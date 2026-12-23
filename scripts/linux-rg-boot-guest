@@ -146,6 +146,22 @@ check_memory() {
 	[ "$high" -ge 20 ] || fail "the floor does not hold"
 }
 
+# The loopback camera is a module on the machines of this package. It does not
+# leave while a device is open, and its devices leave with it.
+check_loopback() {
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		insmod /v4l2loopback.ko devices=3 || fail "the module does not load"
+		[ "$(ls /sys/class/video4linux | wc -l)" -eq 3 ] || fail "not three devices"
+		exec 3</dev/video0
+		if rmmod v4l2loopback 2>/dev/null; then
+			fail "the module left an open device"
+		fi
+		exec 3<&-
+		rmmod v4l2loopback || fail "the module does not leave"
+		[ "$(ls /sys/class/video4linux | wc -l)" -eq 0 ] || fail "a device is left"
+	done
+}
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
@@ -153,7 +169,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
 failed=0
-for part in asa bore adios tcp memory; do
+for part in asa bore adios tcp memory loopback; do
 	(
 		set -eu
 		"check_$part"
