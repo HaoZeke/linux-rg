@@ -12,6 +12,7 @@ refind_conf=${REFIND_CONF:-$boot_dir/EFI/refind/refind.conf}
 refind_icon=${REFIND_ICON:-/EFI/refind/icons/os_linux_rg.png}
 refind_icon_source=${REFIND_ICON_SOURCE:-/usr/share/linux-rg/refind/os_linux_rg.png}
 refind_icon_target=${REFIND_ICON_TARGET:-$boot_dir$refind_icon}
+checkout_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 kernel_pkg=${LINUX_RG_KERNEL_PKG:-}
 headers_pkg=${LINUX_RG_HEADERS_PKG:-}
 stamp=$(date +%Y%m%d-%H%M%S)
@@ -33,16 +34,20 @@ default_artifact_dir() {
   printf '%s/.local/share/rg-kernel/artifacts/linux-rg\n' "${home:-${HOME:-/root}}"
 }
 
-# The newest linux-rg package in DIR by version, and the headers package of
-# the same version beside it. A path the caller has set stays.
+# The newest linux-rg package in DIR by version and then by date, and the
+# headers package of the same version beside it. Without DIR it looks in the
+# checkout, where makepkg leaves its packages, and in the artifact directory. A
+# path the caller has set stays.
 resolve_packages() {
   local dir=$1 name
-  local -a found=()
+  local -a found=() dirs=("$dir")
+  [[ -n $dir ]] || dirs=("$checkout_root" "$(default_artifact_dir)")
   if [[ -z $kernel_pkg ]]; then
-    mapfile -d '' -t found < <(find "$dir" -maxdepth 1 -type f \
-      -name 'linux-rg-[0-9]*-x86_64.pkg.tar.zst' -print0 2>/dev/null | sort -zV)
-    ((${#found[@]})) || die "no linux-rg package found under $dir"
-    kernel_pkg=${found[-1]}
+    mapfile -d '' -t found < <(find "${dirs[@]}" -maxdepth 1 -type f \
+      -name 'linux-rg-[0-9]*-x86_64.pkg.tar.zst' -printf '%f/%T@/%p\0' 2>/dev/null |
+      sort -zV)
+    ((${#found[@]})) || die "no linux-rg package found under ${dirs[*]}"
+    kernel_pkg=${found[-1]#*/*/}
   fi
   if [[ -z $headers_pkg ]]; then
     name=${kernel_pkg##*/}

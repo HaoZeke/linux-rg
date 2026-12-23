@@ -85,7 +85,9 @@ carrying `cryptdevice=`, `root=/dev/mapper/luks`, `rootflags=subvol=@`,
 as well when `/boot` has no room for the new kernel and initramfs, or when
 `/etc/vconsole.conf` sets no `KEYMAP`. It prints the keymap, because the disk
 passphrase is typed on that layout. The installer also enables the hibernate
-image cap of 8 GiB.
+image cap of 8 GiB. It takes the newest package from the checkout or from
+`~/.local/share/rg-kernel/artifacts/linux-rg`; `LINUX_RG_ARTIFACT_DIR` names
+another directory.
 
 ```sh
 scripts/rgx1gen11-install-refind-root --dry-run
