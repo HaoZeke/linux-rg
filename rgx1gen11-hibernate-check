@@ -21,7 +21,7 @@ max_image_size=${RGX1GEN11_HIBERNATE_MAX_IMAGE_SIZE:-8589934592}
 min_swapfile_size=${RGX1GEN11_HIBERNATE_MIN_SWAPFILE_SIZE:-8589934592}
 power_root=${RGX1GEN11_POWER_ROOT:-/sys/power}
 proc_root=${RGX1GEN11_PROC_ROOT:-/proc}
-swapfile_path=${RGX1GEN11_SWAPFILE_PATH:-/btrfs/@swap/swapfile}
+swapfile_path=${RGX1GEN11_SWAPFILE_PATH:-}
 
 usage() {
   cat <<'USAGE'
@@ -202,16 +202,21 @@ want_root_mount() {
   fi
 }
 
+# Without a path this takes the largest swap file in use. The image goes to the
+# one that starts at resume_offset, which only root can look up.
 want_swapfile_active() {
   local swaps=$proc_root/swaps
   if [[ ! -r $swaps ]]; then
-    result SKIP swapfile-active "unreadable" "$swapfile_path"
+    result SKIP swapfile-active "unreadable" "${swapfile_path:-a swap file}"
     return
+  fi
+  if [[ -z $swapfile_path ]]; then
+    swapfile_path=$(awk '$2 == "file" && $3 > size { size = $3; path = $1 } END { print path }' "$swaps")
   fi
   if awk -v path="$swapfile_path" '$1 == path { found = 1 } END { exit(found ? 0 : 1) }' "$swaps"; then
     result ok swapfile-active "$swapfile_path" "$swapfile_path"
   else
-    result FAIL swapfile-active "missing" "$swapfile_path"
+    result FAIL swapfile-active "missing" "${swapfile_path:-a swap file}"
   fi
 }
 
@@ -242,7 +247,13 @@ want_cmdline_prefix cryptdevice=
 want_cmdline_word root=/dev/mapper/luks
 want_cmdline_word rootflags=subvol=@
 want_cmdline_word resume=/dev/mapper/luks
-want_cmdline_prefix resume_offset=
+# The kernel writes the image to resume_offset, and the next boot looks for it
+# at the offset on its command line.
+if [[ -r $power_root/resume_offset ]]; then
+  want_cmdline_word "resume_offset=$(read_trimmed "$power_root/resume_offset")"
+else
+  want_cmdline_prefix resume_offset=
+fi
 want_root_mount
 want_swapfile_active
 want_swapfile_capacity

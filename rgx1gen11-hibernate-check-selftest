@@ -108,6 +108,11 @@ expect_fail 'FAIL power-resume_offset found=0 expected=^[1-9][0-9]*$'
 write_good
 printf '8589934592\n' >"$power/image_size"
 
+printf '5933370\n' >"$power/resume_offset"
+expect_fail 'FAIL cmdline-resume_offset=5933370 found=missing'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
 printf '/dev/sda1 / ext4 rw 0 0\n' >"$proc/mounts"
 expect_fail 'FAIL root-mount found=/dev/sda1 ext4 expected=/dev/mapper/luks btrfs'
 write_good
@@ -115,6 +120,20 @@ printf '8589934592\n' >"$power/image_size"
 
 printf 'Filename Type Size Used Priority\n/other/swap file 1 0 -1\n' >"$proc/swaps"
 expect_fail "FAIL swapfile-active found=missing expected=$swapfile"
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+# Without a path the check takes the largest swap file in use.
+larger=$swapdir/swapfile.24G
+truncate -s 24G "$larger"
+printf 'Filename Type Size Used Priority\n/dev/zram0 partition 99999999 0 100\n%s file 9437184 0 20\n%s file 25165820 0 10\n' \
+  "$swapfile" "$larger" >"$proc/swaps"
+swapfile=
+expect_ok
+rg -q -F "ok swapfile-active found=$larger expected=$larger" "$tmpdir/last.out" \
+  || fail "the larger swap file should be found: $(<"$tmpdir/last.out")"
+printf 'Filename Type Size Used Priority\n/dev/zram0 partition 99999999 0 100\n' >"$proc/swaps"
+expect_fail 'FAIL swapfile-active found=missing expected=a swap file'
 write_good
 printf '8589934592\n' >"$power/image_size"
 
