@@ -301,6 +301,16 @@ prepare() {
     fi
   done < "../$linux_rg_profile.config"
   make olddefconfig
+  # A line of the overlay that is not in the result means a missing tool or a
+  # changed dependency. Without pahole, for one, the schedulers of sched_ext go.
+  local dropped=0
+  while IFS= read -r rg_cfg; do
+    case "$rg_cfg" in
+      "# CONFIG_"*" is not set") rg_cfg=${rg_cfg#\# }; ! grep -q "^${rg_cfg%% *}=" .config ;;
+      CONFIG_*) grep -qxF -- "$rg_cfg" .config ;;
+    esac || { echo "$linux_rg_profile.config: olddefconfig did not take: $rg_cfg" >&2; dropped=1; }
+  done < "../$linux_rg_profile.config"
+  (( dropped == 0 )) || exit 1
   if ! grep -q '^CONFIG_SOCK_CGROUP_DATA=y' .config; then
     echo "CONFIG_SOCK_CGROUP_DATA dropped after olddefconfig" >&2
     exit 1
