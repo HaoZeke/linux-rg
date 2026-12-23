@@ -21,6 +21,8 @@ Changes of this package on top of it:
   and goes on with an uninitialized configuration.
 - The module parameter max_buffers falls back to its default when it is
   below 1. With -1 the original writes past the array of buffers.
+- Module removal looks up each device anew. The original removes them from
+  inside idr_for_each(), which then reads the freed node of the index.
 ---
 diff --git a/drivers/media/v4l2-core/Kconfig b/drivers/media/v4l2-core/Kconfig
 index d50ccac9733c..745f3f26b82c 100644
@@ -56,10 +58,10 @@ index 329f0eadce99..46133938bfd0 100644
  
 diff --git a/drivers/media/v4l2-core/v4l2loopback.c b/drivers/media/v4l2-core/v4l2loopback.c
 new file mode 100644
-index 000000000000..e7a02d7c2c57
+index 000000000000..041fca2234d1
 --- /dev/null
 +++ b/drivers/media/v4l2-core/v4l2loopback.c
-@@ -0,0 +1,3409 @@
+@@ -0,0 +1,3408 @@
 +/* -*- c-file-style: "linux" -*- */
 +/*
 + * v4l2loopback.c  --  video4linux2 loopback driver
@@ -3332,15 +3334,14 @@ index 000000000000..e7a02d7c2c57
 +	// clang-format on
 +};
 +
-+static int free_device_cb(int id, void *ptr, void *data)
-+{
-+	struct v4l2_loopback_device *dev = ptr;
-+	v4l2_loopback_remove(dev);
-+	return 0;
-+}
 +static void free_devices(void)
 +{
-+	idr_for_each(&v4l2loopback_index_idr, &free_device_cb, NULL);
++	struct v4l2_loopback_device *dev;
++	int id;
++
++	/* idr_for_each() would go on in a node that the removal has freed */
++	idr_for_each_entry(&v4l2loopback_index_idr, dev, id)
++		v4l2_loopback_remove(dev);
 +	idr_destroy(&v4l2loopback_index_idr);
 +}
 +
