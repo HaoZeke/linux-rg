@@ -112,7 +112,7 @@ tried_three_times() { [[ $(grep -cx 'start -s scx_bpfland' "$log") -ge 3 ]]; }
 # Watch mode, once with the python watcher and once with the shell's. A plain
 # file sends no event, so the timeouts drive both.
 mkdir "$tmp/bin"
-for tool in awk cat id sleep; do ln -s "$(command -v "$tool")" "$tmp/bin/$tool"; done
+for tool in cat id sleep; do ln -s "$(command -v "$tool")" "$tmp/bin/$tool"; done
 for path in "$PATH" "$tmp/bin"; do
 	rm -f "$tmp/running"
 	: >"$log"
@@ -133,6 +133,25 @@ for path in "$PATH" "$tmp/bin"; do
 	wait "$bgpid" || :
 	bgpid=
 	grep -qx 0 "$asa/enabled" || fail "sampling must end with the router"
+
+	# A refused load waits until the time is up.
+	rm -f "$tmp/running"
+	: >"$log"
+	: >"$tmp/refuse"
+	echo scx_bpfland >"$asa/recommended_scheduler"
+	PATH=$path ASA_WAIT_MS=8000 "$router" --enable >"$tmp/out" 2>&1 &
+	bgpid=$!
+	wait_for "a load is tried" test -s "$log"
+	sleep 2.5
+	[[ $(wc -l <"$log") -eq 1 ]] || fail "a refused load did not wait: $(<"$log")"
+	if [[ $path == "$tmp/bin" ]]; then
+		echo scx_lavd >"$asa/recommended_scheduler"
+		sleep 3
+		grep -qx 'start -s scx_lavd' "$log" || fail "the shell's watcher missed a change"
+	fi
+	kill "$bgpid"
+	wait "$bgpid" || :
+	bgpid=
 done
 
 # systemd accepts the unit, and one of the two directories is enough to start it.

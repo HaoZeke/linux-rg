@@ -139,9 +139,9 @@ fi
 # Print the recommendation now, after each change and after each timeout. The
 # read arms the next poll, so a change between the two is not lost.
 watch_recommendations() {
-	local ms
+	local file=$ASA_SYSFS/recommended_scheduler last end ms
 	if command -v python3 >/dev/null; then
-		exec python3 - "$ASA_SYSFS/recommended_scheduler" "${ASA_WAIT_MS:-60000}" <<'PY'
+		exec python3 - "$file" "${ASA_WAIT_MS:-60000}" <<'PY'
 import os, select, signal, sys
 
 # End quietly when the reader of the pipe is gone.
@@ -154,9 +154,15 @@ while True:
     poller.poll(int(sys.argv[2]))
 PY
 	fi
-	while cat "$ASA_SYSFS/recommended_scheduler"; do
-		ms=$(cat "$ASA_SYSFS/sample_ms")
-		sleep "$(awk -v ms="$ms" 'BEGIN { print ms / 1000 }')"
+	# Without python, look for a change once per sample.
+	while last=$(<"$file"); do
+		printf '%s\n' "$last"
+		end=$((SECONDS + ${ASA_WAIT_MS:-60000} / 1000))
+		while :; do
+			ms=$(<"$ASA_SYSFS/sample_ms")
+			sleep "$((ms / 1000)).$(printf %03d $((ms % 1000)))"
+			((SECONDS < end)) && [[ $(<"$file") == "$last" ]] || break
+		done
 	done
 }
 
