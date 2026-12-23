@@ -14,7 +14,8 @@ Changes of this package on top of it:
 
 - The floors hold for global reclaim only. They count the pages of the
   node, and a cgroup that reaches its own limit has to give back its own
-  pages whatever the rest of the node holds.
+  pages whatever the rest of the node holds. A request through
+  memory.reclaim gets what it asks for.
 - On the multi-gen LRU a hard floor leaves one type evictable. The end of
   the swappiness range that stands for this type now goes into the scan
   count, the check for aging and the eviction. In the original only the
@@ -33,7 +34,7 @@ Signed-off-by: Alexandre Frade <kernel@xanmod.org>
 ---
 
 diff --git a/Documentation/admin-guide/sysctl/vm.rst b/Documentation/admin-guide/sysctl/vm.rst
-index 5b318d17aa4b..8e173eba7c26 100644
+index 5b318d17aa4b..6a79ba2e93a2 100644
 --- a/Documentation/admin-guide/sysctl/vm.rst
 +++ b/Documentation/admin-guide/sysctl/vm.rst
 @@ -22,6 +22,9 @@ the writeout of dirty data to disk.
@@ -71,8 +72,8 @@ index 5b318d17aa4b..8e173eba7c26 100644
 +This floor, clean_low_ratio and clean_min_ratio hold for reclaim that serves
 +a whole node: kswapd, and allocations that find no free page. A memory
 +cgroup that reaches its own limit gives back its own pages, whatever the
-+rest of the node holds. MADV_PAGEOUT and other requests for given pages are
-+not limited either.
++rest of the node holds. memory.reclaim, MADV_PAGEOUT and other requests for
++given pages are not limited either.
 +
 +
 +clean_low_ratio
@@ -153,7 +154,7 @@ index 604c58199acb..0ab265f92237 100644
  	bool
  
 diff --git a/mm/vmscan.c b/mm/vmscan.c
-index 3a770e87ba53..2cbc100f4573 100644
+index 3a770e87ba53..c4eff3a54dfa 100644
 --- a/mm/vmscan.c
 +++ b/mm/vmscan.c
 @@ -148,6 +148,15 @@ struct scan_control {
@@ -222,7 +223,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  		nr[lru] = scan;
  	}
  }
-@@ -2689,6 +2720,45 @@ static bool can_age_anon_pages(struct lruvec *lruvec,
+@@ -2689,6 +2720,47 @@ static bool can_age_anon_pages(struct lruvec *lruvec,
  			  lruvec_memcg(lruvec));
  }
  
@@ -230,7 +231,8 @@ index 3a770e87ba53..2cbc100f4573 100644
 + * Compare the anonymous and the clean file pages of the node with
 + * vm.anon_min_ratio, vm.clean_low_ratio and vm.clean_min_ratio. A cgroup that
 + * reaches its own limit has to give back its own pages whatever the rest of
-+ * the node holds, so the floors are for global reclaim only.
++ * the node holds, so the floors are for global reclaim only, and not for the
++ * amount that somebody asks for through memory.reclaim.
 + */
 +static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
 +{
@@ -242,7 +244,8 @@ index 3a770e87ba53..2cbc100f4573 100644
 +	sc->clean_below_low = 0;
 +	sc->clean_below_min = 0;
 +
-+	if (!READ_ONCE(sysctl_workingset_protection) || !root_reclaim(sc))
++	if (!READ_ONCE(sysctl_workingset_protection) || !root_reclaim(sc) ||
++	    sc->proactive)
 +		return;
 +
 +	for_each_managed_zone_pgdat(zone, pgdat, z, MAX_NR_ZONES - 1)
@@ -268,7 +271,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  #ifdef CONFIG_LRU_GEN
  
  DEFINE_STATIC_KEY_FALSE(lru_switch);
-@@ -5001,14 +5071,15 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
+@@ -5001,14 +5073,15 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc,
  	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
  
  	/*
@@ -290,7 +293,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  		if (!can_reclaim_anon_pages(memcg, pgdat->node_id, sc))
  			return 0;
  	}
-@@ -5055,6 +5126,33 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5055,6 +5128,33 @@ static bool should_abort_scan(struct lruvec *lruvec, struct scan_control *sc)
  	return true;
  }
  
@@ -324,7 +327,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  /*
   * For future optimizations:
   * 1. Defer try_to_inc_max_seq() to workqueues to reduce latency for memcg
-@@ -5065,8 +5163,12 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5065,8 +5165,12 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
  	bool need_rotate = false, should_age = false;
  	long nr_batch, nr_to_scan;
  	int swappiness = get_swappiness(lruvec, sc);
@@ -337,7 +340,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  	nr_to_scan = get_nr_to_scan(lruvec, sc, memcg, swappiness);
  	while (nr_to_scan > 0) {
  		int delta;
-@@ -5078,7 +5180,8 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5078,7 +5182,8 @@ static bool try_to_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
  		}
  
  		if (should_run_aging(lruvec, max_seq, sc, swappiness)) {
@@ -347,7 +350,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  				need_rotate = true;
  			should_age = true;
  		}
-@@ -5113,6 +5216,8 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
+@@ -5113,6 +5218,8 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
  	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
  	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
  
@@ -356,7 +359,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  	/*
  	 * For kswapd, mem_cgroup_calculate_protection() has already
  	 * been called during the top-down cgroup traversal.
-@@ -6278,6 +6383,8 @@ again:
+@@ -6278,6 +6385,8 @@ again:
  
  	prepare_scan_control(pgdat, sc);
  
@@ -365,7 +368,7 @@ index 3a770e87ba53..2cbc100f4573 100644
  	shrink_node_memcgs(pgdat, sc);
  
  	flush_reclaim_state(sc);
-@@ -7748,6 +7855,40 @@ static const struct ctl_table vmscan_sysctl_table[] = {
+@@ -7748,6 +7857,40 @@ static const struct ctl_table vmscan_sysctl_table[] = {
  		.extra1		= SYSCTL_ZERO,
  		.extra2		= SYSCTL_TWO_HUNDRED,
  	},
