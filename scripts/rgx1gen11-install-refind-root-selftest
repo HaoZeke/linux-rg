@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo=${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)}
 installer="$repo/scripts/rgx1gen11-install-refind-root"
+boot_lib="$repo/scripts/rgx1gen11-boot-lib"
 pkgbuild="$repo/PKGBUILD"
 srcinfo="$repo/.SRCINFO"
 
@@ -17,6 +18,8 @@ test -r "$srcinfo" || fail "missing package metadata: $srcinfo"
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
+export LINUX_RG_BOOT_DIR=$tmpdir/boot
+mkdir "$LINUX_RG_BOOT_DIR"
 
 add_initramfs_modules() {
   local root=$1
@@ -35,6 +38,7 @@ add_initramfs_modules() {
     kernel/drivers/md/dm-integrity.ko.zst; do
     touch "$root/usr/lib/modules/$kver/$rel"
   done
+  touch "$root/usr/lib/modules/$kver/modules.builtin"
 }
 
 write_alpha_icon() {
@@ -150,7 +154,7 @@ EOF
 
 vconsole_conf="$tmpdir/vconsole.conf"
 cat >"$vconsole_conf" <<'EOF'
-KEYMAP=colemak
+KEYMAP=us
 EOF
 
 out="$tmpdir/dry-run.out"
@@ -171,8 +175,8 @@ rg -Fq "boot contract: root=/dev/mapper/luks fstype=btrfs modules=MODULES=(nvme 
   || fail "dry run should probe encrypted btrfs boot contract"
 rg -Fq "base mkinitcpio modules: MODULES=(i915)" "$out" \
   || fail "dry run should report base early graphics module"
-rg -Fq "vconsole keymap: colemak" "$out" \
-  || fail "dry run should require the Colemak initramfs keymap"
+rg -Fq "vconsole keymap: us" "$out" \
+  || fail "dry run should print the keymap of the disk passphrase"
 rg -Fq "initramfs modules: MODULES=(nvme i915)" "$out" \
   || fail "dry run should keep nvme and early i915 in initramfs modules"
 rg -Fq 'refind icon:' "$out" \
@@ -194,7 +198,7 @@ rg -Fq 'systemctl daemon-reload' "$installer" \
   || fail "installer should reload systemd before enabling packaged units"
 rg -Fq 'icon     $refind_icon' "$installer" \
   || fail "installer should write the linux-rg rEFInd icon"
-rg -Fq 'usr/share/linux-rg/refind/os_linux_rg.png' "$installer" \
+rg -Fq 'usr/share/linux-rg/refind/os_linux_rg.png' "$boot_lib" \
   || fail "installer should require the linux-rg rEFInd icon package payload"
 
 bad_out="$tmpdir/bad-dry-run.out"
@@ -281,6 +285,58 @@ if command -v magick >/dev/null 2>&1; then
   rg -Fq 'package rEFInd icon transparent matte is white:' "$bad_matte_out" \
     || fail "white-matte icon rejection should name the rEFInd icon matte"
 fi
+
+dry_run() {
+  env LINUX_RG_ARTIFACT_DIR="$artifact_dir" LINUX_RG_PROC_MOUNTS="$proc_mounts" \
+    LINUX_RG_VCONSOLE_CONF="$vconsole_conf" REFIND_CONF="$refind_conf" \
+    MKINITCPIO_BASE="$mkinitcpio_base" "$@" "$installer" --dry-run >"$out" 2>&1
+}
+
+printf 'FONT=Lat2-Terminus16\n' >"$tmpdir/no-keymap.conf"
+if dry_run LINUX_RG_VCONSOLE_CONF="$tmpdir/no-keymap.conf"; then
+  fail "dry run should reject a vconsole.conf without a keymap"
+fi
+rg -Fq "$tmpdir/no-keymap.conf sets no KEYMAP" "$out" \
+  || fail "keymap rejection should name the file"
+
+# The linux-rg entry follows the stock one. Every other line stays.
+edited="$tmpdir/edited.conf"
+{
+  cat "$refind_conf"
+  printf '\nmenuentry "Other" {\n    loader /EFI/other.efi\n}\n'
+} >"$edited"
+write_entry() (
+  export REFIND_CONF=$edited
+  # shellcheck source=/dev/null
+  source "$installer"
+  write_refind_entry
+)
+other_lines() {
+  sed '/^# linux-rg BEGIN$/,/^# linux-rg END$/d' "$1" | rg -v '^$'
+}
+for options in 12345 67890; do
+  # The first match is the stock entry.
+  sed -i "0,/resume_offset=[0-9]*/s//resume_offset=$options/" "$edited"
+  other_lines "$edited" >"$tmpdir/before"
+  write_entry >"$out"
+  rg -Fq "wrote: $edited" "$out" || fail "the entry should follow the stock options"
+  other_lines "$edited" | cmp -s - "$tmpdir/before" \
+    || fail "every line outside the linux-rg entry should stay: $(<"$edited")"
+  [[ $(rg -c "resume_offset=$options" "$edited") == 2 ]] \
+    || fail "both entries should resume from $options: $(<"$edited")"
+  [[ $(rg '^menuentry' "$edited" | cut -d'"' -f2 | paste -sd,) == \
+    "Arch Linux,Arch Linux linux-rg,Other" ]] \
+    || fail "the entry should stand once after the stock one: $(<"$edited")"
+done
+write_entry >"$out"
+rg -Fq "unchanged: $edited" "$out" || fail "a second run should change nothing"
+
+sed '/^# linux-rg END$/d' "$edited" >"$tmpdir/unclosed.conf"
+if dry_run REFIND_CONF="$tmpdir/unclosed.conf"; then
+  fail "dry run should reject a linux-rg entry without its end marker"
+fi
+rg -Fq 'without a # linux-rg END line' "$out" \
+  || fail "end marker rejection should name the marker"
 
 rg -q "'scx-tools:.*scx_loader" "$pkgbuild" \
   || fail "PKGBUILD should name the Arch package that provides scx_loader"

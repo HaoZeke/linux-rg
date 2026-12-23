@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016  # run evaluates its argument in the new program
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+boot=$tmpdir/boot
+mkdir -p "$boot" "$tmpdir/tmp" "$tmpdir/bin"
+export lib=$repo/scripts/rgx1gen11-boot-lib tmpdir boot
+export LINUX_RG_BOOT_DIR=$boot TMPDIR=$tmpdir/tmp PATH=$tmpdir/bin:$PATH
+
+# The statements run in a program that sources the library, as the two root
+# programs do.
+run() {
+  bash -c 'source "$lib"; eval "$1"' run "$1" >"$tmpdir/out" 2>&1
+}
+
+passes() {
+  run "$1" || fail "[$1] failed: $(<"$tmpdir/out")"
+}
+
+refuses() {
+  ! run "$1" || fail "[$1] should fail: $(<"$tmpdir/out")"
+  prints "$2"
+}
+
+prints() {
+  grep -Fq -- "$1" "$tmpdir/out" || fail "missing [$1] in: $(<"$tmpdir/out")"
+}
+
+stub() {
+  printf '#!/usr/bin/env bash\n%s\n' "$2" >"$tmpdir/bin/$1"
+  chmod +x "$tmpdir/bin/$1"
+}
+
+unstub() {
+  rm -f "$tmpdir/bin/$1"
+}
+
+passes 'printf "%s" "$workdir"; [[ -d $workdir ]]'
+[[ ! -e $(<"$tmpdir/out") ]] || fail "the work directory should go when the program ends"
+
+# 7.3.10 is newer than 7.3.9, and the headers follow the kernel package.
+export dir=$tmpdir/artifacts
+mkdir "$dir"
+for version in 7.3.9 7.3.10; do
+  touch "$dir/linux-rg-$version.arch1-1-x86_64.pkg.tar.zst" \
+    "$dir/linux-rg-headers-$version.arch1-1-x86_64.pkg.tar.zst"
+done
+show='printf "%s\n" "${kernel_pkg##*/}" "${headers_pkg##*/}"'
+passes "resolve_packages \$dir; $show"
+prints linux-rg-7.3.10.arch1-1-x86_64.pkg.tar.zst
+prints linux-rg-headers-7.3.10.arch1-1-x86_64.pkg.tar.zst
+passes "kernel_pkg=\$dir/linux-rg-7.3.9.arch1-1-x86_64.pkg.tar.zst; resolve_packages \$dir; $show"
+prints linux-rg-headers-7.3.9.arch1-1-x86_64.pkg.tar.zst
+rm "$dir/linux-rg-headers-7.3.10.arch1-1-x86_64.pkg.tar.zst"
+refuses 'resolve_packages "$dir"' \
+  "missing file: $dir/linux-rg-headers-7.3.10.arch1-1-x86_64.pkg.tar.zst"
+refuses 'resolve_packages "$tmpdir/absent"' "no linux-rg package found under $tmpdir/absent"
+
+# A package with lz4 built into the kernel. The thousands of other members
+# would end a reader that stops at the first match.
+root=$tmpdir/root
+tree=$root/usr/lib/modules/7.3.10-rg
+mkdir -p "$root/usr/bin" "$root/usr/lib/systemd/system" \
+  "$root/usr/share/linux-rg/refind" "$tree/kernel/crypto/async_tx" \
+  "$tree/kernel/drivers/md" "$tree/build"
+touch "$root/usr/bin/rgx1gen11-"{boot-check,hibernate-image-size,live-check} \
+  "$root/usr/lib/systemd/system/rgx1gen11-hibernate-image-size.service" \
+  "$tree/kernel/crypto/async_tx/async_"{tx,xor}.ko.zst \
+  "$tree/kernel/crypto/lz4hc.ko.zst" \
+  "$tree/kernel/drivers/md/dm-"{bufio,integrity}.ko.zst
+cp "$repo/os_linux_rg.png" "$root/usr/share/linux-rg/refind/"
+head -c 100000 /dev/zero >"$tree/vmlinuz"
+printf '%s\n' "$tree/build/header-with-a-long-name-"{1..5000} | xargs touch
+pack() {
+  rm -f "$tmpdir/linux-rg.pkg"
+  bsdtar --zstd -cf "$tmpdir/linux-rg.pkg" -C "$root" usr
+}
+export LINUX_RG_KERNEL_PKG=$tmpdir/linux-rg.pkg
+printf 'kernel/crypto/crc32c.ko\nkernel/crypto/lz4.ko\n' >"$tree/modules.builtin"
+pack
+passes 'validate_package_payload "$(package_kver)"'
+
+# lz4 is neither a module nor built in, and a similar name does not count.
+printf 'kernel/crypto/crc32c.ko\n' >"$tree/modules.builtin"
+touch "$tree/kernel/crypto/lz4xko.zst" "$tree/kernel/crypto/lz4.ko.zst.sig"
+pack
+refuses 'validate_package_payload "$(package_kver)"' \
+  'package payload missing: usr/lib/modules/7.3.10-rg/kernel/crypto/lz4.ko.zst'
+touch "$tree/kernel/crypto/lz4.ko.zst"
+pack
+passes 'validate_package_payload "$(package_kver)"'
+
+# 100000 bytes of kernel and an image like the largest one, 300000 bytes. The
+# old linux-rg files, 290000 bytes, go before the new ones come.
+head -c 300000 /dev/zero >"$boot/initramfs-linux.img"
+head -c 200000 /dev/zero >"$boot/initramfs-linux-rg.img"
+head -c 90000 /dev/zero >"$boot/vmlinuz-linux-rg"
+stub df 'printf "Avail\n%s\n" "$free"'
+export free=110000
+passes 'require_boot_space 7.3.10-rg'
+free=109999
+refuses 'require_boot_space 7.3.10-rg' "$boot has 0 MiB free, need 1 MiB"
+passes 'require_boot_space 7.3.10-rg 1'
+unstub df
+
+# Old files leave the boot partition before they go to the trash.
+stub trash-put 'printf "%s\n" "$*" >"$tmpdir/trashed"; mv -- "$2" "$tmpdir/trash"'
+passes 'clean_boot_junk'
+prints "ok: no known rEFInd/FSCK junk under $boot"
+[[ ! -e $tmpdir/trashed ]] || fail "nothing was there to trash"
+mkdir -p "$boot/.Trash-0/files" "$boot/EFI"
+touch "$boot/.Trash-0/files/old" "$boot/screenshot_001.bmp" "$boot/FSCK0000.REC" \
+  "$boot/linux-rg.new" "$boot/EFI/screenshot_002.bmp"
+passes 'file_bytes "$boot/absent" "$boot/vmlinuz-linux-rg"'
+prints 90000
+passes 'clean_boot_junk'
+prints "trashed: $boot/screenshot_001.bmp"
+[[ $(<"$tmpdir/trashed") == "-- $TMPDIR/linux-rg-boot."* ]] ||
+  fail "the trash should get a directory outside the boot partition: $(<"$tmpdir/trashed")"
+[[ -e $tmpdir/trash/.Trash-0/files/old && -e $tmpdir/trash/FSCK0000.REC &&
+  -e $tmpdir/trash/linux-rg.new ]] ||
+  fail "the trash should hold the old files"
+[[ -z $(cd "$boot" && ls -d .Trash-* screenshot_* FSCK* linux-rg.new 2>/dev/null) ]] ||
+  fail "the old files should be gone from the boot partition"
+[[ -e $boot/EFI/screenshot_002.bmp && -e $boot/initramfs-linux.img ]] ||
+  fail "other files should stay"
+
+# A file is replaced as a whole or not at all.
+printf 'new\n' >"$tmpdir/new"
+passes 'replace_file "$boot/a/file" "$tmpdir/new"'
+prints "wrote: $boot/a/file"
+passes 'replace_file "$boot/a/file" "$tmpdir/new"'
+prints "unchanged: $boot/a/file"
+printf 'newer\n' >"$tmpdir/newer"
+stub mv 'exit 1'
+refuses 'replace_file "$boot/a/file" "$tmpdir/newer"' "could not write $boot/a/file"
+unstub mv
+[[ $(<"$boot/a/file") == new ]] || fail "a failed write should leave the old file"
+[[ $(ls -A "$boot/a") == file ]] || fail "a failed write should leave no other file"
+stub sync '[[ -e $boot/a/linux-rg.new ]] && touch "$tmpdir/half-way"; kill "$PPID"'
+! run 'replace_file "$boot/a/file" "$tmpdir/newer"' || fail "an interrupted program should fail"
+unstub sync
+[[ -e $tmpdir/half-way ]] || fail "the interruption should come with the new file half-way"
+[[ $(<"$boot/a/file") == new ]] || fail "an interruption should leave the old file"
+[[ $(ls -A "$boot/a") == file ]] || fail "an interruption should leave no other file"
+passes 'replace_config "$boot/a/file" "$tmpdir/newer"'
+[[ $(<"$boot/a/file") == newer && $(cat "$boot/a/file.rg-linux-rg-"*.bak) == new ]] ||
+  fail "a changed configuration should leave a backup"
+passes 'replace_config "$boot/a/file" "$tmpdir/newer"'
+[[ $(find "$boot/a" -type f | wc -l) == 2 ]] || fail "an equal configuration needs no backup"
+
+# The last path of the package is missing on disk.
+stub pacman 'printf "%s\n" "$boot/a/file" "$boot/absent"'
+stub chown 'printf "%s\n" "$*" >>"$tmpdir/owned"'
+passes 'repair_package_ownership'
+[[ $(<"$tmpdir/owned") == "-h root:root -- $boot/a/file" ]] ||
+  fail "only the file that exists gets its owner: $(<"$tmpdir/owned")"
+
+stub pacman 'echo "linux-rg: 9000 total files, 0 altered files"'
+passes 'check_package_files'
+stub pacman 'echo "linux-rg: 9000 total files, 1 altered file"; exit 1'
+refuses 'check_package_files' 'installed linux-rg files differ from their packages'
+prints '1 altered file'
+
+printf 'ok\n'

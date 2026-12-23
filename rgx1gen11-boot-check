@@ -539,6 +539,34 @@ want_local_ping() {
   fi
 }
 
+# A kernel cannot load the modules of another build.
+want_boot_kernel_match() {
+  local tree=$modules_root/$1/vmlinuz
+  if [[ ! -r $boot_kernel || ! -r $tree ]]; then
+    result SKIP boot-kernel-match "unreadable" "$tree"
+  elif cmp -s -- "$boot_kernel" "$tree"; then
+    result ok boot-kernel-match "same" "$tree"
+  else
+    result FAIL boot-kernel-match "another-build" "$tree"
+  fi
+}
+
+# The initramfs carries the modules that unlock the disk. Modules of another
+# version do not load, and the boot ends without a root.
+want_initramfs_modules() {
+  local kver=$1 found
+  if ! command -v lsinitcpio >/dev/null 2>&1; then
+    result SKIP initramfs-modules "lsinitcpio-missing" "$kver"
+  elif ! found=$(lsinitcpio "$boot_initramfs" 2>/dev/null |
+    sed -nE 's#^usr/lib/modules/([^/]+)/.+\.ko(\.[a-z0-9]+)?$#\1#p' | sort -u); then
+    result SKIP initramfs-modules "unreadable" "$kver"
+  elif [[ $found == "$kver" ]]; then
+    result ok initramfs-modules "$found" "$kver"
+  else
+    result FAIL initramfs-modules "${found:-none}" "$kver"
+  fi
+}
+
 check_installed() {
   local kver config_path modules_dir
   want_package linux
@@ -562,6 +590,8 @@ check_installed() {
     return
   fi
   result ok modules-tree "$kver" "newest-*-rg"
+  want_boot_kernel_match "$kver"
+  want_initramfs_modules "$kver"
   config_path=$modules_root/$kver/build/.config
   modules_dir=$modules_root/$kver
   want_file "$config_path" kernel-config

@@ -79,10 +79,13 @@ new entry has booted.
 On rgx1gen11, `scripts/rgx1gen11-install-refind-root` adds an rEFInd stanza
 after the stock entry and writes a linux-rg initramfs whose early modules
 are `nvme` and `i915`. The dry-run stops unless the running machine is that
-laptop: encrypted btrfs on `/dev/mapper/luks`, the stock rEFInd line carrying
-`cryptdevice=`, `root=/dev/mapper/luks`, `rootflags=subvol=@`, `resume=`,
-`resume_offset=`, `i915`, and `pcie_aspm.policy=powersave`, and
-`KEYMAP=colemak`. It also enables the hibernate image cap of 8 GiB.
+laptop: encrypted btrfs on `/dev/mapper/luks`, and the stock rEFInd line
+carrying `cryptdevice=`, `root=/dev/mapper/luks`, `rootflags=subvol=@`,
+`resume=`, `resume_offset=`, `i915`, and `pcie_aspm.policy=powersave`. It stops
+as well when `/boot` has no room for the new kernel and initramfs, or when
+`/etc/vconsole.conf` sets no `KEYMAP`. It prints the keymap, because the disk
+passphrase is typed on that layout. The installer also enables the hibernate
+image cap of 8 GiB.
 
 ```sh
 scripts/rgx1gen11-install-refind-root --dry-run

@@ -35,7 +35,8 @@ mkdir -p "$tmpdir/bin" "$tmpdir/boot/EFI/refind/icons" \
   "$tmpdir/modules/9.9.9-rg/kernel/crypto" \
   "$tmpdir/modules/9.9.9-rg/kernel/arch/x86/crypto" \
   "$tmpdir/firmware"
-touch "$tmpdir/boot-kernel" "$tmpdir/boot-initramfs" "$tmpdir/modules/9.9.9-rg/build/.config" \
+printf 'build 1\n' | tee "$tmpdir/boot-kernel" >"$tmpdir/modules/9.9.9-rg/vmlinuz"
+touch "$tmpdir/modules/9.9.9-rg/build/.config" \
   "$tmpdir/modules/9.9.9-rg/kernel/crypto/cryptd.ko" \
   "$tmpdir/modules/9.9.9-rg/kernel/crypto/essiv.ko" \
   "$tmpdir/modules/9.9.9-rg/kernel/crypto/lz4.ko" \
@@ -53,6 +54,16 @@ fi
 exit 2
 SH
 chmod +x "$tmpdir/bin/pacman"
+
+# The test image is the text that lsinitcpio would print for it.
+printf '#!/usr/bin/env bash\nexec cat -- "$1"\n' >"$tmpdir/bin/lsinitcpio"
+chmod +x "$tmpdir/bin/lsinitcpio"
+printf '%s\n' \
+  usr/lib/firmware/i915/adlp_dmc.bin.zst \
+  usr/lib/modules/9.9.9-rg/kernel/drivers/md/dm-crypt.ko.zst \
+  usr/lib/modules/9.9.9-rg/kernel/drivers/nvme/host/nvme.ko \
+  usr/lib/modules/9.9.9-rg/modules.dep.bin \
+  >"$tmpdir/boot-initramfs"
 
 for helper in \
   rgx1gen11-ax211-check \
@@ -124,6 +135,8 @@ rg -q -F 'ok refind-icon-alpha' "$tmpdir/last.out"
 rg -q -F 'ok vconsole-keymap found=us expected=set' "$tmpdir/last.out"
 rg -q -F 'ok vconsole-font found=Lat2-Terminus16 expected=set' "$tmpdir/last.out"
 rg -q -F 'ok modules-tree found=9.9.9-rg expected=newest-*-rg' "$tmpdir/last.out"
+rg -q -F 'ok boot-kernel-match found=same' "$tmpdir/last.out"
+rg -q -F 'ok initramfs-modules found=9.9.9-rg expected=9.9.9-rg' "$tmpdir/last.out"
 if command -v identify >/dev/null 2>&1; then
   rg -q -F 'ok refind-icon-corner' "$tmpdir/last.out" \
     || fail "installed check should require the linux-rg rEFInd icon corner alpha"
@@ -132,6 +145,20 @@ if command -v magick >/dev/null 2>&1; then
   rg -q -F 'ok refind-icon-matte' "$tmpdir/last.out" \
     || fail "installed check should require a non-white transparent icon matte"
 fi
+
+# A kernel or an initramfs of another build does not boot this tree.
+other=$tmpdir/other
+printf 'build 2\n' >"$other"
+expect_rc 1 'FAIL boot-kernel-match found=another-build' installed --boot-kernel "$other"
+sed 's/9\.9\.9-rg/9.9.8-rg/' "$tmpdir/boot-initramfs" >"$other"
+expect_rc 1 'FAIL initramfs-modules found=9.9.8-rg expected=9.9.9-rg' \
+  installed --boot-initramfs "$other"
+cat "$tmpdir/boot-initramfs" >>"$other"
+expect_rc 1 'FAIL initramfs-modules found=9.9.8-rg 9.9.9-rg expected=9.9.9-rg' \
+  installed --boot-initramfs "$other"
+printf 'usr/bin/busybox\n' >"$other"
+expect_rc 1 'FAIL initramfs-modules found=none expected=9.9.9-rg' \
+  installed --boot-initramfs "$other"
 
 rm -f "$tmpdir/modules/9.9.9-rg/kernel/crypto/cryptd.ko"
 expect_rc 1 'FAIL crypto-module-cryptd found=missing expected=cryptd.ko' installed
@@ -230,8 +257,7 @@ expect_rc 1 'FAIL checker-rgx1gen11-memory-check found=exit-1 expected=exit-0' i
 printf '#!/usr/bin/env bash\nexit 0\n' >"$tmpdir/bin/rgx1gen11-memory-check"
 iso=$tmpdir/isolated
 mkdir -p "$iso"
-cp "$checker" "$repo/linux-rg-check-lib" "$tmpdir/bin/pacman" "$iso/"
-chmod +x "$iso/rgx1gen11-boot-check" "$iso/pacman"
+cp "$checker" "$repo/linux-rg-check-lib" "$tmpdir/bin/pacman" "$tmpdir/bin/lsinitcpio" "$iso/"
 for helper in rgx1gen11-memory-check rgx1gen11-gpu-check \
   rgx1gen11-sof-check rgx1gen11-nvme-check; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$iso/$helper"

@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# Steps that rgx1gen11-install-refind-root and rgx1gen11-reinstall-check-root
+# share. Both source this file. $workdir holds their temporary files and goes
+# when the program ends.
+set -euo pipefail
+
+boot_dir=${LINUX_RG_BOOT_DIR:-/boot}
+boot_kernel=${BOOT_KERNEL:-$boot_dir/vmlinuz-linux-rg}
+boot_initramfs=${BOOT_INITRAMFS:-$boot_dir/initramfs-linux-rg.img}
+# shellcheck disable=SC2034  # read by the two programs
+refind_conf=${REFIND_CONF:-$boot_dir/EFI/refind/refind.conf}
+refind_icon=${REFIND_ICON:-/EFI/refind/icons/os_linux_rg.png}
+refind_icon_source=${REFIND_ICON_SOURCE:-/usr/share/linux-rg/refind/os_linux_rg.png}
+refind_icon_target=${REFIND_ICON_TARGET:-$boot_dir$refind_icon}
+kernel_pkg=${LINUX_RG_KERNEL_PKG:-}
+headers_pkg=${LINUX_RG_HEADERS_PKG:-}
+stamp=$(date +%Y%m%d-%H%M%S)
+workdir=$(mktemp -d)
+unfinished=
+trap 'rm -rf -- "$workdir" ${unfinished:+"$unfinished"}' EXIT
+
+die() {
+  printf 'error: %s\n' "$1" >&2
+  exit 1
+}
+
+# Under sudo the packages are in the home of the user who called it.
+default_artifact_dir() {
+  local home=${LINUX_RG_ARTIFACT_HOME:-}
+  if [[ -z $home && -n ${SUDO_USER:-} ]]; then
+    home=$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)
+  fi
+  printf '%s/.local/share/rg-kernel/artifacts/linux-rg\n' "${home:-${HOME:-/root}}"
+}
+
+# The newest linux-rg package in DIR by version, and the headers package of
+# the same version beside it. A path the caller has set stays.
+resolve_packages() {
+  local dir=$1 name
+  local -a found=()
+  if [[ -z $kernel_pkg ]]; then
+    mapfile -d '' -t found < <(find "$dir" -maxdepth 1 -type f \
+      -name 'linux-rg-[0-9]*-x86_64.pkg.tar.zst' -print0 2>/dev/null | sort -zV)
+    ((${#found[@]})) || die "no linux-rg package found under $dir"
+    kernel_pkg=${found[-1]}
+  fi
+  if [[ -z $headers_pkg ]]; then
+    name=${kernel_pkg##*/}
+    headers_pkg=${kernel_pkg%"$name"}linux-rg-headers-${name#linux-rg-}
+  fi
+  [[ -f $kernel_pkg ]] || die "missing file: $kernel_pkg"
+  [[ -f $headers_pkg ]] || die "missing file: $headers_pkg"
+}
+
+package_kver() {
+  local kver
+  kver=$(bsdtar -tf "$kernel_pkg" |
+    sed -n 's#^usr/lib/modules/\([^/]*-rg\)/vmlinuz$#\1#p')
+  [[ -n $kver ]] || die "could not read linux-rg kernel version from $kernel_pkg"
+  printf '%s\n' "$kver"
+}
+
+png_corner_alpha() {
+  local path=$1
+  python3 - "$path" 2>/dev/null <<'PY' || true
+import struct
+import sys
+import zlib
+
+path = sys.argv[1]
+with open(path, "rb") as handle:
+    data = handle.read()
+
+if data[:8] != b"\x89PNG\r\n\x1a\n":
+    raise SystemExit(1)
+
+pos = 8
+width = bit_depth = color_type = interlace = None
+idat = []
+while pos + 8 <= len(data):
+    length = struct.unpack(">I", data[pos : pos + 4])[0]
+    kind = data[pos + 4 : pos + 8]
+    chunk = data[pos + 8 : pos + 8 + length]
+    pos += length + 12
+    if kind == b"IHDR":
+        width, _height, bit_depth, color_type, _compression, _filter, interlace = struct.unpack(
+            ">IIBBBBB", chunk
+        )
+    elif kind == b"IDAT":
+        idat.append(chunk)
+    elif kind == b"IEND":
+        break
+
+if bit_depth != 8 or color_type not in (4, 6) or interlace != 0 or not idat:
+    raise SystemExit(1)
+
+raw = zlib.decompress(b"".join(idat))
+channels = {4: 2, 6: 4}[color_type]
+first_row = raw[: 1 + (width * channels)]
+if len(first_row) < 1 + channels:
+    raise SystemExit(1)
+
+print(first_row[channels])
+PY
+}
+
+# rEFInd draws the icon over its own background, so the icon needs an alpha
+# channel, a transparent corner, and no white under the transparency.
+check_icon() {
+  local file=$1 what=$2 name=$3 value
+  value=$(od -An -tu1 -j25 -N1 "$file" 2>/dev/null | tr -d '[:space:]')
+  [[ $value == [46] ]] ||
+    die "$what lacks PNG alpha channel: $name (color type ${value:-unreadable})"
+  value=$(png_corner_alpha "$file")
+  [[ $value == 0 ]] ||
+    die "$what corner is not transparent: $name (alpha ${value:-unreadable})"
+  if command -v magick >/dev/null 2>&1; then
+    value=$(magick "$file" -alpha off -format '%[pixel:p{0,0}]' info: 2>/dev/null || true)
+    case $value in
+      srgb\(25[0-5],25[0-5],25[0-5]\) | srgba\(25[0-5],25[0-5],25[0-5]*)
+        die "$what transparent matte is white: $value"
+        ;;
+    esac
+  fi
+}
+
+# The listing goes to a file first: a reader that stops at the first match
+# would end bsdtar early, and pipefail would report a member that is there as
+# missing. 7.3 builds lz4 into the kernel, so a line in modules.builtin counts
+# as the module file.
+validate_package_payload() {
+  local kver=$1 path
+  local icon=usr/share/linux-rg/refind/os_linux_rg.png
+  bsdtar -tf "$kernel_pkg" >"$workdir/payload"
+  bsdtar -xOf "$kernel_pkg" "usr/lib/modules/$kver/modules.builtin" |
+    sed "s#.*#usr/lib/modules/$kver/&.zst#" >>"$workdir/payload"
+  for path in \
+    usr/bin/rgx1gen11-boot-check \
+    usr/bin/rgx1gen11-hibernate-image-size \
+    usr/bin/rgx1gen11-live-check \
+    "$icon" \
+    "usr/lib/modules/$kver/kernel/crypto/async_tx/async_tx.ko.zst" \
+    "usr/lib/modules/$kver/kernel/crypto/async_tx/async_xor.ko.zst" \
+    "usr/lib/modules/$kver/kernel/crypto/lz4.ko.zst" \
+    "usr/lib/modules/$kver/kernel/crypto/lz4hc.ko.zst" \
+    "usr/lib/modules/$kver/kernel/drivers/md/dm-bufio.ko.zst" \
+    "usr/lib/modules/$kver/kernel/drivers/md/dm-integrity.ko.zst" \
+    usr/lib/systemd/system/rgx1gen11-hibernate-image-size.service; do
+    grep -Fxq -- "$path" "$workdir/payload" || die "package payload missing: $path"
+  done
+  bsdtar -xOf "$kernel_pkg" "$icon" >"$workdir/icon.png"
+  check_icon "$workdir/icon.png" "package rEFInd icon" "$icon"
+}
+
+# Bytes of the files under the given paths. A missing path counts as zero.
+file_bytes() {
+  { find "$@" -type f -printf '%s\n' 2>/dev/null || true; } |
+    awk '{ sum += $1 } END { print sum + 0 }'
+}
+
+# Room for the new kernel and for an initramfs as large as the largest one
+# there. pacman's hook removes the old linux-rg kernel and image before the
+# new ones are written, so they count as free. EXTRA is what a dry run would
+# have moved away.
+require_boot_space() {
+  local kver=$1 extra=${2:-0} kernel largest free need
+  kernel=$(bsdtar -xOf "$kernel_pkg" "usr/lib/modules/$kver/vmlinuz" | wc -c)
+  largest=$(find "$boot_dir" -maxdepth 1 -name 'initramfs-*.img' -printf '%s\n' |
+    sort -n | tail -n 1)
+  free=$(df --output=avail -B1 -- "$boot_dir" | tail -n 1)
+  free=$((free + extra + $(file_bytes "$boot_kernel" "$boot_initramfs")))
+  need=$((kernel + ${largest:-0}))
+  ((free >= need)) ||
+    die "$boot_dir has $((free >> 20)) MiB free, need $(((need >> 20) + 1)) MiB"
+}
+
+# linux-rg.new is what a power cut leaves of replace_file.
+boot_junk_paths() {
+  find "$boot_dir" -mindepth 1 -maxdepth 1 \
+    \( -type f \( -name 'screenshot_*.bmp' -o -name 'FSCK*.REC' -o -name linux-rg.new \) \
+    -o -type d -name '.Trash-*' \) -print
+}
+
+# trash-put keeps a file on its own file system, so it would free nothing on
+# the boot partition. The files move to another one first.
+clean_boot_junk() {
+  local -a paths=()
+  local dest
+  mapfile -t paths < <(boot_junk_paths)
+  if ((${#paths[@]} == 0)); then
+    printf 'ok: no known rEFInd/FSCK junk under %s\n' "$boot_dir"
+    return
+  fi
+  command -v trash-put >/dev/null 2>&1 || die "trash-put is required for $boot_dir cleanup"
+  dest=$(mktemp -d "${TMPDIR:-/var/tmp}/linux-rg-boot.XXXXXX")
+  mv -- "${paths[@]}" "$dest/"
+  trash-put -- "$dest"
+  printf 'trashed: %s\n' "${paths[@]}"
+}
+
+# The new file is complete beside the old one before it takes its name, so a
+# full disk, an interruption or a power cut leaves the old one whole.
+replace_file() {
+  local dest=$1 src=$2 dir
+  if cmp -s -- "$src" "$dest"; then
+    printf 'unchanged: %s\n' "$dest"
+    return
+  fi
+  dir=$(dirname -- "$dest")
+  mkdir -p -- "$dir"
+  unfinished=$dir/linux-rg.new
+  { cp -- "$src" "$unfinished" && chmod 0644 -- "$unfinished" && sync -- "$unfinished" &&
+    mv -f -- "$unfinished" "$dest" && sync -- "$dir"; } || die "could not write $dest"
+  unfinished=
+  printf 'wrote: %s\n' "$dest"
+}
+
+replace_config() {
+  local dest=$1 src=$2 backup=$1.rg-linux-rg-$stamp.bak
+  if [[ -e $dest ]] && ! cmp -s -- "$src" "$dest"; then
+    cp -a -- "$dest" "$backup"
+    printf 'backup: %s\n' "$backup"
+  fi
+  replace_file "$dest" "$src"
+}
+
+install_refind_icon() {
+  [[ -f $refind_icon_source ]] || die "missing rEFInd icon source: $refind_icon_source"
+  check_icon "$refind_icon_source" "rEFInd icon source" "$refind_icon_source"
+  replace_file "$refind_icon_target" "$refind_icon_source"
+}
+
+repair_package_ownership() {
+  local path
+  while IFS= read -r path; do
+    if [[ -e $path || -L $path ]]; then
+      chown -h root:root -- "$path"
+    fi
+  done < <(pacman -Qlq linux-rg linux-rg-headers)
+}
+
+# pacman returns 1 when a file differs from the package in content, owner or
+# mode, or is gone. It names every one of them.
+check_package_files() {
+  pacman -Qkk linux-rg linux-rg-headers 2>&1 | tail -n 120 ||
+    die "installed linux-rg files differ from their packages"
+}
