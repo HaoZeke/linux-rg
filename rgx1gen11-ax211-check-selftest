@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgx1gen11-ax211-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable AX211 checker"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 15 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+expect_rc 0 'ok modprobe-bt_coex_active found=bt_coex_active=1 expected=bt_coex_active=1' \
+  "$checker" --config "$repo/rgx1gen11.config" --modprobe-file "$repo/rgx1gen11-iwlwifi.conf"
+
+cp "$repo/rgx1gen11.config" "$tmpdir/good.config"
+symbols=()
+while IFS= read -r line; do
+  [[ $line == ok\ config-CONFIG_* ]] || continue
+  name=${line#ok config-}
+  name=${name%% *}
+  symbols+=("$name")
+done <"$tmpdir/last.out"
+[[ ${#symbols[@]} -gt 0 ]] || fail "config checks did not run"
+
+for symbol in "${symbols[@]}"; do
+  grep -Ev "^(# )?${symbol}(=| is not set)" "$tmpdir/good.config" >"$tmpdir/bad.config"
+  expect_rc 1 "FAIL config-${symbol} found=missing expected=" \
+    "$checker" --config "$tmpdir/bad.config" --modprobe-file "$repo/rgx1gen11-iwlwifi.conf"
+done
+
+printf 'options iwlwifi disable_bt_coex_active=1\n' >"$tmpdir/bad-modprobe.conf"
+expect_rc 1 'FAIL modprobe-bt_coex_active found=missing expected=bt_coex_active=1' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/bad-modprobe.conf"
+
+printf 'options iwlwifi bt_coex_active=0\n' >"$tmpdir/bad-modprobe.conf"
+expect_rc 1 'FAIL modprobe-bt_coex_active found=missing expected=bt_coex_active=1' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/bad-modprobe.conf"
+
+printf 'options iwlmvm bt_coex_active=1\n' >"$tmpdir/bad-modprobe.conf"
+expect_rc 1 'FAIL modprobe-bt_coex_active found=missing expected=bt_coex_active=1' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/bad-modprobe.conf"
+
+printf 'options iwlwifi power_save=0 bt_coex_active=1\n' >"$tmpdir/good-modprobe.conf"
+expect_rc 0 'ok modprobe-bt_coex_active found=bt_coex_active=1 expected=bt_coex_active=1' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf"
+
+modules=$tmpdir/modules
+mkdir -p "$modules"
+for module in cfg80211 mac80211 iwlwifi iwlmvm iwlmld btusb btintel; do
+  touch "$modules/$module.ko"
+done
+fw=$tmpdir/fw
+mkdir -p "$fw/intel"
+touch "$fw/iwlwifi-ma-b0-gf-a0-89.ucode" "$fw/iwlwifi-ma-b0-gf-a0.pnvm" \
+  "$fw/intel/ibt-0040-0041.sfi" "$fw/intel/ibt-0040-0041.ddc"
+expect_rc 0 'ok module-iwlwifi' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --modules-dir "$modules" --firmware-root "$fw" --require-firmware
+
+rm -f "$modules/iwlwifi.ko"
+touch "$modules/iwlwifi_extra.ko"
+expect_rc 1 'FAIL module-iwlwifi found=missing expected=iwlwifi.ko' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --modules-dir "$modules" --firmware-root "$fw" --require-firmware
+rm -f "$modules/iwlwifi_extra.ko"
+touch "$modules/iwlwifi.ko"
+
+rm -f "$fw/intel/ibt-0040-0041.sfi"
+expect_rc 1 'FAIL firmware-intel/ibt-0040-0041.sfi* found=missing' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --modules-dir "$modules" --firmware-root "$fw" --require-firmware
+touch "$fw/intel/ibt-0040-0041.sfi"
+expect_rc 0 'ok module-iwlwifi' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --modules-dir "$modules" --firmware-root "$fw"
+
+mkdir -p "$tmpdir/proc" "$tmpdir/poison" "$tmpdir/dmi"
+printf 'CONFIG_IWLWIFI=n\n' >"$tmpdir/poison/rgx1gen11.config"
+gzip -c "$tmpdir/good.config" >"$tmpdir/proc/config.gz"
+(
+  cd "$tmpdir/poison"
+  expect_rc 0 'expected=running-kernel' \
+    "$checker" --live --proc-root "$tmpdir/proc" \
+    --modules-dir "$modules" --modprobe-file "$tmpdir/good-modprobe.conf" \
+    --firmware-root "$fw"
+)
+rg -q -F "ok config-source found=$tmpdir/proc/config.gz expected=running-kernel" "$tmpdir/last.out" \
+  || fail "live mode should read proc/config.gz, not the package overlay"
+
+printf 'CONFIG_IWLWIFI=n\n' | gzip -c >"$tmpdir/proc/config.gz"
+(
+  cd "$tmpdir/poison"
+  expect_rc 1 'FAIL config-CONFIG_IWLWIFI' \
+    "$checker" --live --proc-root "$tmpdir/proc" \
+    --modules-dir "$modules" --modprobe-file "$tmpdir/good-modprobe.conf" \
+    --firmware-root "$fw"
+)
+
+printf 'Other\n' >"$tmpdir/dmi/product_name"
+RGX1GEN11_DMI_ROOT="$tmpdir/dmi" \
+  expect_rc 2 'SKIP machine' \
+  "$checker" --live --config "$tmpdir/good.config" \
+  --modules-dir "$modules" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fw"
+
+printf 'ok\n'

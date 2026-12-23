@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgam5terra-nvme-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable rgam5terra NVMe checker"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 20 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+expect_rc 0 'ok config-CONFIG_NVME_CORE found=CONFIG_NVME_CORE=m expected=CONFIG_NVME_CORE=m' \
+  "$checker" --config "$repo/rgam5terra.config"
+
+symbols=()
+while IFS= read -r line; do
+  [[ $line == ok\ config-CONFIG_* ]] || continue
+  name=${line#ok config-}
+  name=${name%% *}
+  symbols+=("$name")
+done <"$tmpdir/last.out"
+[[ ${#symbols[@]} -ge 6 ]] || fail "expected the NVMe config checks, got ${#symbols[@]}"
+
+for symbol in "${symbols[@]}"; do
+  grep -Ev "^(# )?${symbol}(=| is not set)" "$repo/rgam5terra.config" >"$tmpdir/bad.config"
+  expect_rc 1 "FAIL config-${symbol} found=missing expected=" \
+    "$checker" --config "$tmpdir/bad.config"
+done
+
+sys=$tmpdir/sys
+mkdir -p "$sys/class/nvme/nvme-test" "$sys/block/nvme-testn1/queue" "$tmpdir/bin" "$tmpdir/proc"
+printf 'WD_BLACK SN850X 4000GB\n' >"$sys/class/nvme/nvme-test/model"
+printf 'none [bfq] mq-deadline\n' >"$sys/block/nvme-testn1/queue/scheduler"
+printf 'root=/dev/nvme0n1p2 quiet\n' >"$tmpdir/cmdline"
+cat >"$tmpdir/bin/nvme" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${NVME_FEATURE_OUTPUT:?}"
+SH
+chmod +x "$tmpdir/bin/nvme"
+gzip -c "$repo/rgam5terra.config" >"$tmpdir/proc/config.gz"
+
+live() {
+  local feature=$1
+  shift
+  NVME_FEATURE_OUTPUT=$feature PATH="$tmpdir/bin:$PATH" \
+    "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" --cmdline "$tmpdir/cmdline" \
+    --nvme nvme-test --block nvme-testn1 --feature-device /dev/fake --live "$@"
+}
+
+expect_rc 0 'ok nvme-model found=WD_BLACK SN850X 4000GB expected=WD_BLACK SN850X' \
+  live 'unused'
+rg -q -F 'ok nvme-scheduler found=[bfq] expected=[bfq]' "$tmpdir/last.out"
+rg -q -F 'ok cmdline-apst found=absent expected=absent' "$tmpdir/last.out"
+
+printf 'XWD_BLACK SN850X\n' >"$sys/class/nvme/nvme-test/model"
+expect_rc 1 'FAIL nvme-model found=XWD_BLACK SN850X expected=WD_BLACK SN850X' live 'unused'
+printf 'WD_BLACK SN850X 4000GB\n' >"$sys/class/nvme/nvme-test/model"
+
+printf 'bfq [none]\n' >"$sys/block/nvme-testn1/queue/scheduler"
+expect_rc 1 'FAIL nvme-scheduler found=bfq [none] expected=[bfq]' live 'unused'
+printf 'none [bfq] mq-deadline\n' >"$sys/block/nvme-testn1/queue/scheduler"
+
+printf 'quiet nvme_core.default_ps_max_latency_us=0\n' >"$tmpdir/cmdline"
+expect_rc 1 'FAIL cmdline-apst found=nvme_core.default_ps_max_latency_us=0 expected=absent' live 'unused'
+expect_rc 0 'ok cmdline-apst found=nvme_core.default_ps_max_latency_us=0 expected=nvme_core.default_ps_max_latency_us=0' \
+  live 'unused' --allow-apst-disabled
+printf 'quiet nvme_core.default_ps_max_latency_us=00\n' >"$tmpdir/cmdline"
+expect_rc 0 'ok cmdline-apst found=absent expected=absent' live 'unused'
+printf 'root=/dev/nvme0n1p2 quiet\n' >"$tmpdir/cmdline"
+
+expect_rc 1 'FAIL nvme-apst found=unknown expected=enabled' \
+  live 'Autonomous Power State Transition (APST): Current value:0x000010' --require-apst
+expect_rc 1 'FAIL nvme-apst found=disabled expected=enabled' \
+  live $'Autonomous Power State Transition Enable (APSTE): Disabled\nOther Feature: Enabled' --require-apst
+expect_rc 0 'ok nvme-apst found=enabled expected=enabled' \
+  live 'Autonomous Power State Transition (APST): Current value:0x000001' --require-apst
+
+PATH=/usr/bin:/bin expect_rc 2 'SKIP nvme-apst found=nvme-cli-missing expected=enabled' \
+  "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" --cmdline "$tmpdir/cmdline" \
+  --nvme nvme-test --block nvme-testn1 --live --require-apst
+
+mkdir -p "$tmpdir/decoy"
+printf 'CONFIG_NVME_CORE=n\n' >"$tmpdir/decoy/rgam5terra.config"
+(
+  cd "$tmpdir/decoy"
+  expect_rc 0 "ok config-source found=$tmpdir/proc/config.gz expected=running-kernel" \
+    "$checker" --live --proc-root "$tmpdir/proc" --sys-root "$sys" --cmdline "$tmpdir/cmdline" \
+    --nvme nvme-test --block nvme-testn1
+)
+printf 'CONFIG_IOSCHED_BFQ=n\n' | gzip -c >"$tmpdir/proc/config.gz"
+(
+  cd "$tmpdir/decoy"
+  expect_rc 1 'FAIL config-CONFIG_IOSCHED_BFQ found=CONFIG_IOSCHED_BFQ=n expected=CONFIG_IOSCHED_BFQ=y' \
+    "$checker" --live --proc-root "$tmpdir/proc" --sys-root "$sys" --cmdline "$tmpdir/cmdline" \
+    --nvme nvme-test --block nvme-testn1
+)
+
+printf 'ok\n'

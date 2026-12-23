@@ -1,11 +1,35 @@
 #!/usr/bin/env bash
+# Prove the rgx1gen11 AX211 Wi-Fi and Bluetooth contract.
+# Without --live, --config and --modprobe-file name the files to read
+# (defaults: rgx1gen11.config and rgx1gen11-iwlwifi.conf in the working directory).
+# --live reads the running kernel config from /proc/config.gz, the modules
+# of the running kernel, and /usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf,
+# unless those paths were given explicitly. It does not read the package overlay.
 set -euo pipefail
 
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+lib=$here/linux-rg-check-lib
+if [[ ! -r $lib ]]; then
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=linux-rg-check-lib
+source "$lib"
+
+config_explicit=0
+modules_explicit=0
+modprobe_explicit=0
 config_path=${RGX1GEN11_CONFIG:-rgx1gen11.config}
+if [[ -n ${RGX1GEN11_CONFIG:-} ]]; then
+  config_explicit=1
+fi
 modules_dir=
 firmware_root=/lib/firmware
 modprobe_file=rgx1gen11-iwlwifi.conf
 require_firmware=0
+live=0
+proc_root=/proc
+running_tmp=
 
 usage() {
   cat <<'USAGE'
@@ -18,6 +42,7 @@ Options:
   --modules-dir PATH     Installed module tree, for example /usr/lib/modules/7.0.12-1-rg
   --modprobe-file PATH   iwlwifi modprobe drop-in (default: rgx1gen11-iwlwifi.conf)
   --firmware-root PATH   Firmware directory (default: /lib/firmware)
+  --proc-root PATH       procfs root for the running kernel config (default: /proc)
   --require-firmware     Require AX211 firmware files under --firmware-root
   --live                 Check the running kernel module tree and system drop-in
   -h, --help             Show this help
@@ -28,18 +53,25 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)
       config_path=$2
+      config_explicit=1
       shift 2
       ;;
     --modules-dir)
       modules_dir=$2
+      modules_explicit=1
       shift 2
       ;;
     --modprobe-file)
       modprobe_file=$2
+      modprobe_explicit=1
       shift 2
       ;;
     --firmware-root)
       firmware_root=$2
+      shift 2
+      ;;
+    --proc-root)
+      proc_root=$2
       shift 2
       ;;
     --require-firmware)
@@ -47,10 +79,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --live)
-      config_path="/usr/lib/modules/$(uname -r)/build/.config"
-      modules_dir="/usr/lib/modules/$(uname -r)"
-      modprobe_file=/usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf
-      require_firmware=1
+      live=1
       shift
       ;;
     -h|--help)
@@ -65,65 +94,110 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-failures=0
+cleanup() {
+  if [[ -n $running_tmp ]]; then
+    rm -f -- "$running_tmp"
+  fi
+}
+trap cleanup EXIT
 
-pass() {
-  printf 'ok: %s\n' "$1"
+if ((live)); then
+  require_firmware=1
+  if (( ! modules_explicit )); then
+    modules_dir=/usr/lib/modules/$(uname -r)
+  fi
+  if (( ! modprobe_explicit )); then
+    modprobe_file=/usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf
+  fi
+fi
+
+if [[ -n ${RGX1GEN11_DMI_ROOT:-} ]]; then
+  machine_gate_rgx1gen11 "$RGX1GEN11_DMI_ROOT" || finish
+elif [[ $live -eq 1 && $config_explicit -eq 0 && $modules_explicit -eq 0 && $proc_root == /proc ]]; then
+  machine_gate_rgx1gen11 /sys/class/dmi/id || finish
+fi
+
+check_symbols() {
+  local path=$1
+  want_config_file "$path" CONFIG_FW_LOADER 'CONFIG_FW_LOADER=y'
+  want_config_file "$path" CONFIG_EXTRA_FIRMWARE 'CONFIG_EXTRA_FIRMWARE=""'
+  want_config_file "$path" CONFIG_CFG80211 'CONFIG_CFG80211=m'
+  want_config_file "$path" CONFIG_MAC80211 'CONFIG_MAC80211=m'
+  want_config_file "$path" CONFIG_WLAN_VENDOR_INTEL 'CONFIG_WLAN_VENDOR_INTEL=y'
+  want_config_file "$path" CONFIG_IWLWIFI 'CONFIG_IWLWIFI=m'
+  want_config_file "$path" CONFIG_IWLMVM 'CONFIG_IWLMVM=m'
+  want_config_file "$path" CONFIG_IWLMLD 'CONFIG_IWLMLD=m'
+  want_config_file "$path" CONFIG_IWLWIFI_LEDS 'CONFIG_IWLWIFI_LEDS=y'
+  want_config_file "$path" CONFIG_BT 'CONFIG_BT=m'
+  want_config_file "$path" CONFIG_BT_INTEL 'CONFIG_BT_INTEL=m'
+  want_config_file "$path" CONFIG_BT_HCIBTUSB 'CONFIG_BT_HCIBTUSB=m'
+  want_config_file "$path" CONFIG_BT_HCIBTUSB_AUTOSUSPEND 'CONFIG_BT_HCIBTUSB_AUTOSUSPEND=y'
+  want_config_file "$path" CONFIG_BT_HCIBTUSB_POLL_SYNC 'CONFIG_BT_HCIBTUSB_POLL_SYNC=y'
+  want_config_file "$path" CONFIG_BT_HCIUART 'CONFIG_BT_HCIUART=m'
+  want_config_file "$path" CONFIG_BT_HCIUART_INTEL 'CONFIG_BT_HCIUART_INTEL=y'
+  want_config_file "$path" CONFIG_BT_INTEL_PCIE '# CONFIG_BT_INTEL_PCIE is not set'
 }
 
-fail() {
-  printf 'fail: %s\n' "$1" >&2
-  failures=$((failures + 1))
-}
+if ((live && ! config_explicit)); then
+  running_tmp=$(mktemp)
+  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+    result ok config-source "$source_path" "running-kernel"
+    check_symbols "$running_tmp"
+  else
+    result SKIP config-source "missing" "running-kernel"
+  fi
+elif [[ ! -r $config_path ]]; then
+  result SKIP config-source "missing" "$config_path"
+else
+  result ok config-source "$config_path" "given-file"
+  check_symbols "$config_path"
+fi
 
-want_config() {
-  local symbol=$1
-  local want=$2
-  local got
-
-  if [[ ! -r $config_path ]]; then
-    fail "config is not readable: $config_path"
+want_modprobe() {
+  local line found=0
+  local -a words=()
+  local word
+  if [[ ! -e $modprobe_file ]]; then
+    result SKIP modprobe-bt_coex_active "missing" "bt_coex_active=1"
     return
   fi
-
-  got=$(grep -E "^(# )?${symbol}(=| is not set)" "$config_path" || true)
-  if [[ $got == "$want" ]]; then
-    pass "$want"
-  elif [[ -n $got ]]; then
-    fail "$symbol is '$got', expected '$want'"
+  if [[ ! -r $modprobe_file ]]; then
+    result SKIP modprobe-bt_coex_active "unreadable" "bt_coex_active=1"
+    return
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r -a words <<<"$line" || true
+    [[ ${#words[@]} -ge 2 ]] || continue
+    [[ ${words[0]} == options && ${words[1]} == iwlwifi ]] || continue
+    for word in "${words[@]:2}"; do
+      if [[ $word == bt_coex_active=1 ]]; then
+        found=1
+      fi
+    done
+  done <"$modprobe_file"
+  if ((found)); then
+    result ok modprobe-bt_coex_active "bt_coex_active=1" "bt_coex_active=1"
   else
-    fail "$symbol is missing, expected '$want'"
+    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
   fi
 }
 
 want_module() {
   local module=$1
   local found
-
-  [[ -n $modules_dir ]] || return 0
+  if [[ -z $modules_dir ]]; then
+    return 0
+  fi
   if [[ ! -d $modules_dir ]]; then
-    fail "modules directory is not readable: $modules_dir"
+    result SKIP "module-${module}" "missing-tree" "$module.ko"
     return
   fi
-
   found=$(find "$modules_dir" -type f \( -name "$module.ko" -o -name "$module.ko.*" \) -print -quit)
   if [[ -n $found ]]; then
-    pass "module $module: ${found#"$modules_dir"/}"
+    result ok "module-${module}" "${found#"$modules_dir"/}" "$module.ko"
   else
-    fail "module $module is missing from $modules_dir"
-  fi
-}
-
-want_modprobe() {
-  if [[ ! -r $modprobe_file ]]; then
-    fail "modprobe file is not readable: $modprobe_file"
-    return
-  fi
-
-  if grep -Eq '^[[:space:]]*options[[:space:]]+iwlwifi([[:space:]].*)?bt_coex_active=1([[:space:]]|$)' "$modprobe_file"; then
-    pass "iwlwifi bt_coex_active=1"
-  else
-    fail "iwlwifi bt_coex_active=1 is missing from $modprobe_file"
+    result FAIL "module-${module}" "missing" "$module.ko"
   fi
 }
 
@@ -132,50 +206,30 @@ want_firmware() {
   local firmware_dir=$firmware_root
   local firmware_name=$pattern
   local found
-
-  [[ $require_firmware -eq 1 ]] || return 0
+  if ((require_firmware != 1)); then
+    return 0
+  fi
   if [[ ! -d $firmware_root ]]; then
-    fail "firmware directory is not readable: $firmware_root"
+    result SKIP "firmware-${pattern}" "missing-root" "$pattern"
     return
   fi
-
   if [[ $pattern == */* ]]; then
-    firmware_dir="$firmware_root/${pattern%/*}"
+    firmware_dir=$firmware_root/${pattern%/*}
     firmware_name=${pattern##*/}
   fi
   if [[ ! -d $firmware_dir ]]; then
-    fail "firmware directory is not readable: $firmware_dir"
+    result FAIL "firmware-${pattern}" "missing" "$pattern"
     return
   fi
-
   found=$(find "$firmware_dir" -maxdepth 1 \( -type f -o -type l \) -name "$firmware_name" -print -quit)
   if [[ -n $found ]]; then
-    pass "firmware ${found#"$firmware_root"/}"
+    result ok "firmware-${pattern}" "${found#"$firmware_root"/}" "$pattern"
   else
-    fail "firmware pattern missing: $firmware_root/$pattern"
+    result FAIL "firmware-${pattern}" "missing" "$pattern"
   fi
 }
 
-want_config CONFIG_FW_LOADER 'CONFIG_FW_LOADER=y'
-want_config CONFIG_EXTRA_FIRMWARE 'CONFIG_EXTRA_FIRMWARE=""'
-want_config CONFIG_CFG80211 'CONFIG_CFG80211=m'
-want_config CONFIG_MAC80211 'CONFIG_MAC80211=m'
-want_config CONFIG_WLAN_VENDOR_INTEL 'CONFIG_WLAN_VENDOR_INTEL=y'
-want_config CONFIG_IWLWIFI 'CONFIG_IWLWIFI=m'
-want_config CONFIG_IWLMVM 'CONFIG_IWLMVM=m'
-want_config CONFIG_IWLMLD 'CONFIG_IWLMLD=m'
-want_config CONFIG_IWLWIFI_LEDS 'CONFIG_IWLWIFI_LEDS=y'
-want_config CONFIG_BT 'CONFIG_BT=m'
-want_config CONFIG_BT_INTEL 'CONFIG_BT_INTEL=m'
-want_config CONFIG_BT_HCIBTUSB 'CONFIG_BT_HCIBTUSB=m'
-want_config CONFIG_BT_HCIBTUSB_AUTOSUSPEND 'CONFIG_BT_HCIBTUSB_AUTOSUSPEND=y'
-want_config CONFIG_BT_HCIBTUSB_POLL_SYNC 'CONFIG_BT_HCIBTUSB_POLL_SYNC=y'
-want_config CONFIG_BT_HCIUART 'CONFIG_BT_HCIUART=m'
-want_config CONFIG_BT_HCIUART_INTEL 'CONFIG_BT_HCIUART_INTEL=y'
-want_config CONFIG_BT_INTEL_PCIE '# CONFIG_BT_INTEL_PCIE is not set'
-
 want_modprobe
-
 want_module cfg80211
 want_module mac80211
 want_module iwlwifi
@@ -183,12 +237,8 @@ want_module iwlmvm
 want_module iwlmld
 want_module btusb
 want_module btintel
-
 want_firmware 'iwlwifi-ma-b0-gf-a0-*.ucode*'
 want_firmware 'iwlwifi-ma-b0-gf-a0.pnvm*'
 want_firmware 'intel/ibt-0040-0041.sfi*'
 want_firmware 'intel/ibt-0040-0041.ddc*'
-
-if [[ $failures -gt 0 ]]; then
-  exit 1
-fi
+finish

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-checker="$repo/rgx1gen11-boot-check"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgx1gen11-boot-check
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -13,6 +13,22 @@ test -x "$checker" || fail "missing executable boot checker"
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 25 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
 
 mkdir -p "$tmpdir/bin" "$tmpdir/boot/EFI/refind/icons" \
   "$tmpdir/modules/9.9.9-rg/build" \
@@ -44,12 +60,13 @@ for helper in \
   rgx1gen11-pstore-check \
   rgx1gen11-gpu-check \
   rgx1gen11-sof-check \
-  rgx1gen11-nvme-check; do
+  rgx1gen11-nvme-check \
+  rgx1gen11-hibernate-check; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$tmpdir/bin/$helper"
   chmod +x "$tmpdir/bin/$helper"
 done
 
-refind_conf="$tmpdir/refind.conf"
+refind_conf=$tmpdir/refind.conf
 cat >"$refind_conf" <<'EOF'
 menuentry "Arch Linux" {
     loader /vmlinuz-linux
@@ -70,7 +87,7 @@ menuentry "Arch Linux linux-rg" {
 # linux-rg END
 EOF
 
-mkinitcpio_conf="$tmpdir/mkinitcpio-linux-rg.conf"
+mkinitcpio_conf=$tmpdir/mkinitcpio-linux-rg.conf
 cat >"$mkinitcpio_conf" <<'EOF'
 MODULES=(nvme i915)
 CRYPTO_MODULES=(aesni_intel cryptd essiv lz4 lz4hc)
@@ -79,143 +96,179 @@ FILES=()
 HOOKS=(base udev keyboard keymap consolefont block encrypt btrfs resume filesystems fsck)
 EOF
 
-vconsole_conf="$tmpdir/vconsole.conf"
-cat >"$vconsole_conf" <<'EOF'
-KEYMAP=colemak
-FONT=Lat2-Terminus16
-EOF
+vconsole_conf=$tmpdir/vconsole.conf
+printf 'KEYMAP=us\nFONT=Lat2-Terminus16\n' >"$vconsole_conf"
 
-output=$(
-  RGX1GEN11_HELPER_DIR="$tmpdir/bin" \
-  PATH="$tmpdir/bin:$PATH" \
+installed() {
+  RGX1GEN11_HELPER_DIR=$tmpdir/bin PATH="$tmpdir/bin:$PATH" \
     "$checker" --installed \
-      --refind-conf "$refind_conf" \
-      --refind-root "$tmpdir/boot" \
-      --mkinitcpio-conf "$mkinitcpio_conf" \
-      --boot-kernel "$tmpdir/boot-kernel" \
-      --boot-initramfs "$tmpdir/boot-initramfs" \
-      --modules-root "$tmpdir/modules" \
-      --firmware-root "$tmpdir/firmware" \
-      --vconsole-conf "$vconsole_conf"
-)
+    --refind-conf "$refind_conf" \
+    --refind-root "$tmpdir/boot" \
+    --mkinitcpio-conf "$mkinitcpio_conf" \
+    --boot-kernel "$tmpdir/boot-kernel" \
+    --boot-initramfs "$tmpdir/boot-initramfs" \
+    --modules-root "$tmpdir/modules" \
+    --firmware-root "$tmpdir/firmware" \
+    --vconsole-conf "$vconsole_conf" \
+    "$@"
+}
 
-rg -q 'ok: crypto module cryptd:' <<<"$output" \
-  || fail "installed check should require cryptd.ko in the linux-rg module tree"
-rtrash -f "$tmpdir/modules/9.9.9-rg/kernel/crypto/cryptd.ko"
-if RGX1GEN11_HELPER_DIR="$tmpdir/bin" PATH="$tmpdir/bin:$PATH" \
-    "$checker" --installed \
-      --refind-conf "$refind_conf" \
-      --refind-root "$tmpdir/boot" \
-      --mkinitcpio-conf "$mkinitcpio_conf" \
-      --boot-kernel "$tmpdir/boot-kernel" \
-      --boot-initramfs "$tmpdir/boot-initramfs" \
-      --modules-root "$tmpdir/modules" \
-      --firmware-root "$tmpdir/firmware" \
-      --vconsole-conf "$vconsole_conf" >/dev/null 2>&1; then
-  fail "installed check accepted a module tree without cryptd.ko"
-fi
-touch "$tmpdir/modules/9.9.9-rg/kernel/crypto/cryptd.ko"
-rg -q 'ok: mkinitcpio hook encrypt' <<<"$output" \
-  || fail "installed check should require the encrypt hook"
-rg -q 'ok: mkinitcpio hook btrfs' <<<"$output" \
-  || fail "installed check should require the btrfs hook"
-rg -q 'ok: rEFInd linux-rg option cryptdevice=\*' <<<"$output" \
-  || fail "installed check should require a cryptdevice option"
-rg -q 'ok: rEFInd linux-rg option i915' <<<"$output" \
-  || fail "installed check should require the standalone i915 option"
-rg -q 'ok: rEFInd linux-rg icon /EFI/refind/icons/os_linux_rg.png' <<<"$output" \
-  || fail "installed check should require the linux-rg rEFInd icon"
-rg -q "ok: rEFInd linux-rg icon file $tmpdir/boot/EFI/refind/icons/os_linux_rg.png" <<<"$output" \
-  || fail "installed check should require the linux-rg rEFInd icon file"
-rg -q 'ok: rEFInd linux-rg icon keeps PNG alpha channel' <<<"$output" \
-  || fail "installed check should require the linux-rg rEFInd icon alpha channel"
+expect_rc 0 'ok crypto-module-cryptd found=' installed
+rg -q -F 'ok mkinitcpio-hook-encrypt found=encrypt expected=encrypt' "$tmpdir/last.out"
+rg -q -F 'ok mkinitcpio-hook-btrfs found=btrfs expected=btrfs' "$tmpdir/last.out"
+rg -q -F 'ok refind-option-cryptdevice found=cryptdevice=' "$tmpdir/last.out"
+rg -q -F 'ok refind-option-i915 found=i915 expected=i915' "$tmpdir/last.out"
+rg -q -F 'ok refind-icon found=/EFI/refind/icons/os_linux_rg.png expected=/EFI/refind/icons/os_linux_rg.png' "$tmpdir/last.out"
+rg -q -F "ok refind-icon-file found=$tmpdir/boot/EFI/refind/icons/os_linux_rg.png expected=present" "$tmpdir/last.out"
+rg -q -F 'ok refind-icon-alpha' "$tmpdir/last.out"
+rg -q -F 'ok vconsole-keymap found=us expected=set' "$tmpdir/last.out"
+rg -q -F 'ok vconsole-font found=Lat2-Terminus16 expected=set' "$tmpdir/last.out"
+rg -q -F 'ok modules-tree found=9.9.9-rg expected=newest-*-rg' "$tmpdir/last.out"
 if command -v identify >/dev/null 2>&1; then
-  rg -q 'ok: rEFInd linux-rg icon has transparent corner' <<<"$output" \
+  rg -q -F 'ok refind-icon-corner' "$tmpdir/last.out" \
     || fail "installed check should require the linux-rg rEFInd icon corner alpha"
 fi
 if command -v magick >/dev/null 2>&1; then
-  rg -q 'ok: rEFInd linux-rg icon transparent matte is dark' <<<"$output" \
+  rg -q -F 'ok refind-icon-matte' "$tmpdir/last.out" \
     || fail "installed check should require a non-white transparent icon matte"
 fi
-rg -q 'ok: vconsole keymap colemak' <<<"$output" \
-  || fail "installed check should require Colemak for the LUKS prompt"
-rg -q 'ok: vconsole font Lat2-Terminus16' <<<"$output" \
-  || fail "installed check should require FONT in vconsole.conf"
+
+rm -f "$tmpdir/modules/9.9.9-rg/kernel/crypto/cryptd.ko"
+expect_rc 1 'FAIL crypto-module-cryptd found=missing expected=cryptd.ko' installed
+touch "$tmpdir/modules/9.9.9-rg/kernel/crypto/cryptd.ko"
+
+# The library decompressor is not the crypto module of the same name.
+rm -f "$tmpdir/modules/9.9.9-rg/kernel/crypto/lz4.ko"
+printf 'kernel/lib/lz4/lz4_decompress.ko\n' >"$tmpdir/modules/9.9.9-rg/modules.builtin"
+expect_rc 1 'FAIL crypto-module-lz4 found=missing expected=lz4.ko' installed
+printf 'kernel/crypto/lz4.ko\n' >>"$tmpdir/modules/9.9.9-rg/modules.builtin"
+expect_rc 0 'ok crypto-module-lz4 found=built-in expected=lz4.ko' installed
+touch "$tmpdir/modules/9.9.9-rg/kernel/crypto/lz4.ko"
+
+# The installed check says nothing about the kernel that happens to run.
+printf '#!/usr/bin/env bash\nexit 1\n' >"$tmpdir/bin/rgx1gen11-pstore-check"
+expect_rc 0 'ok modules-tree found=9.9.9-rg expected=newest-*-rg' installed
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmpdir/bin/rgx1gen11-pstore-check"
 
 base64 -d >"$tmpdir/boot/EFI/refind/icons/os_linux_rg.png" <<'EOF'
 iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAIGNIUk0AAHomAACAhAAA+gAAAIDoAAB1MAAA6mAAADqYAAAXcJy6UTwAAAAGYktHRAD/AP8A/6C9p5MAAAAHdElNRQfqBhUWMjPZhyrsAAAAJXRFWHRkYXRlOmNyZWF0ZQAyMDI2LTA2LTIxVDIyOjUwOjUxKzAwOjAwhxfuQwAAACV0RVh0ZGF0ZTptb2RpZnkAMjAyNi0wNi0yMVQyMjo1MDo1MSswMDowMPZKVv8AAAAodEVYdGRhdGU6dGltZXN0YW1wADIwMjYtMDYtMjFUMjI6NTA6NTErMDA6MDChX3cgAAAADElEQVQI12P4//8/AAX+Av7czFnnAAAAAElFTkSuQmCC
 EOF
-if PATH="$tmpdir/bin:$PATH" \
-  RGX1GEN11_HELPER_DIR="$tmpdir/bin" \
-  "$checker" --installed \
-    --refind-conf "$refind_conf" \
-    --refind-root "$tmpdir/boot" \
-    --mkinitcpio-conf "$mkinitcpio_conf" \
-    --boot-kernel "$tmpdir/boot-kernel" \
-    --boot-initramfs "$tmpdir/boot-initramfs" \
-    --modules-root "$tmpdir/modules" \
-    --firmware-root "$tmpdir/firmware" \
-    --vconsole-conf "$vconsole_conf" >/tmp/rgx1gen11-boot-check.flat-icon 2>&1; then
-  fail "installed check should fail when the linux-rg rEFInd icon is flattened"
-fi
-rg -q 'fail: rEFInd linux-rg icon lacks PNG alpha channel:' /tmp/rgx1gen11-boot-check.flat-icon \
-  || fail "flattened-icon failure should be explicit"
+expect_rc 1 'FAIL refind-icon-alpha' installed
 cp "$repo/os_linux_rg.png" "$tmpdir/boot/EFI/refind/icons/os_linux_rg.png"
 
 if command -v magick >/dev/null 2>&1; then
   magick -size 1x1 xc:'#FFFFFF00' PNG32:"$tmpdir/boot/EFI/refind/icons/os_linux_rg.png"
-  if PATH="$tmpdir/bin:$PATH" \
-    RGX1GEN11_HELPER_DIR="$tmpdir/bin" \
-    "$checker" --installed \
-      --refind-conf "$refind_conf" \
-      --refind-root "$tmpdir/boot" \
-      --mkinitcpio-conf "$mkinitcpio_conf" \
-      --boot-kernel "$tmpdir/boot-kernel" \
-      --boot-initramfs "$tmpdir/boot-initramfs" \
-      --modules-root "$tmpdir/modules" \
-      --firmware-root "$tmpdir/firmware" \
-      --vconsole-conf "$vconsole_conf" >/tmp/rgx1gen11-boot-check.white-matte-icon 2>&1; then
-    fail "installed check should fail when transparent icon pixels use a white matte"
-  fi
-  rg -q 'fail: rEFInd linux-rg icon transparent matte is white:' /tmp/rgx1gen11-boot-check.white-matte-icon \
-    || fail "white-matte icon failure should be explicit"
+  expect_rc 1 'FAIL refind-icon-matte' installed
   cp "$repo/os_linux_rg.png" "$tmpdir/boot/EFI/refind/icons/os_linux_rg.png"
 fi
 
-bad_mkinitcpio="$tmpdir/mkinitcpio-no-encrypt.conf"
+bad_mkinitcpio=$tmpdir/mkinitcpio-no-encrypt.conf
 sed 's/ encrypt//' "$mkinitcpio_conf" >"$bad_mkinitcpio"
-if PATH="$tmpdir/bin:$PATH" \
-  RGX1GEN11_HELPER_DIR="$tmpdir/bin" \
-  "$checker" --installed \
-    --refind-conf "$refind_conf" \
-    --refind-root "$tmpdir/boot" \
-    --mkinitcpio-conf "$bad_mkinitcpio" \
-    --boot-kernel "$tmpdir/boot-kernel" \
-    --boot-initramfs "$tmpdir/boot-initramfs" \
-    --modules-root "$tmpdir/modules" \
-    --firmware-root "$tmpdir/firmware" \
-    --vconsole-conf "$vconsole_conf" >/tmp/rgx1gen11-boot-check.no-encrypt 2>&1; then
-  fail "installed check should fail without the encrypt hook"
-fi
-rg -q 'fail: mkinitcpio hook missing: encrypt' /tmp/rgx1gen11-boot-check.no-encrypt \
-  || fail "encrypt-hook failure should be explicit"
+expect_rc 1 'FAIL mkinitcpio-hook-encrypt found=missing expected=encrypt' \
+  installed --mkinitcpio-conf "$bad_mkinitcpio"
 
-bad_vconsole="$tmpdir/vconsole-us.conf"
-printf 'KEYMAP=us\n' >"$bad_vconsole"
-if PATH="$tmpdir/bin:$PATH" \
-  RGX1GEN11_HELPER_DIR="$tmpdir/bin" \
-  "$checker" --installed \
-    --refind-conf "$refind_conf" \
-    --refind-root "$tmpdir/boot" \
-    --mkinitcpio-conf "$mkinitcpio_conf" \
-    --boot-kernel "$tmpdir/boot-kernel" \
-    --boot-initramfs "$tmpdir/boot-initramfs" \
-    --modules-root "$tmpdir/modules" \
-    --firmware-root "$tmpdir/firmware" \
-    --vconsole-conf "$bad_vconsole" >/tmp/rgx1gen11-boot-check.bad-keymap 2>&1; then
-  fail "installed check should fail when the LUKS keymap is not colemak"
-fi
-rg -q 'fail: vconsole keymap is not colemak: us' /tmp/rgx1gen11-boot-check.bad-keymap \
-  || fail "keymap failure should be explicit"
+printf 'KEYMAP=colemak\nFONT=Lat2-Terminus16\n' >"$tmpdir/vconsole-colemak.conf"
+expect_rc 0 'ok vconsole-keymap found=colemak expected=set' \
+  installed --vconsole-conf "$tmpdir/vconsole-colemak.conf"
+printf 'FONT=Lat2-Terminus16\n' >"$tmpdir/vconsole-none.conf"
+expect_rc 1 'FAIL vconsole-keymap found=missing expected=set' \
+  installed --vconsole-conf "$tmpdir/vconsole-none.conf"
+
+cat >"$tmpdir/mkinitcpio-nvme-core.conf" <<'EOF'
+MODULES=(nvme_core)
+CRYPTO_MODULES=(aesni_intel cryptd essiv lz4 lz4hc)
+HOOKS=(base udev keyboard keymap consolefont block encrypt btrfs resume filesystems fsck)
+EOF
+expect_rc 1 'FAIL mkinitcpio-nvme found=nvme_core expected=nvme' \
+  installed --mkinitcpio-conf "$tmpdir/mkinitcpio-nvme-core.conf"
+rg -q -F 'FAIL mkinitcpio-i915 found=nvme_core expected=i915' "$tmpdir/last.out"
+
+cat >"$tmpdir/mkinitcpio-comment.conf" <<'EOF'
+MODULES=(nvme_core) # nvme i915
+CRYPTO_MODULES=(aesni_intel cryptd essiv lz4 lz4hc)
+HOOKS=(base udev keyboard keymap consolefont block encrypt btrfs resume filesystems fsck)
+EOF
+expect_rc 1 'FAIL mkinitcpio-nvme found=nvme_core expected=nvme' \
+  installed --mkinitcpio-conf "$tmpdir/mkinitcpio-comment.conf"
+
+cat >"$tmpdir/mkinitcpio-iwlwifi.conf" <<'EOF'
+MODULES=(nvme i915 iwlwifi_extra)
+CRYPTO_MODULES=(aesni_intel cryptd essiv lz4 lz4hc)
+HOOKS=(base udev keyboard keymap consolefont block encrypt btrfs resume filesystems fsck)
+EOF
+expect_rc 0 'ok mkinitcpio-iwlwifi found=absent expected=absent' \
+  installed --mkinitcpio-conf "$tmpdir/mkinitcpio-iwlwifi.conf"
+printf 'MODULES=(nvme i915 iwlwifi)\n' >"$tmpdir/mkinitcpio-iwlwifi.conf"
+cat >>"$tmpdir/mkinitcpio-iwlwifi.conf" <<'EOF'
+CRYPTO_MODULES=(aesni_intel cryptd essiv lz4 lz4hc)
+HOOKS=(base udev keyboard keymap consolefont block encrypt btrfs resume filesystems fsck)
+EOF
+expect_rc 1 'FAIL mkinitcpio-iwlwifi found=iwlwifi expected=absent' \
+  installed --mkinitcpio-conf "$tmpdir/mkinitcpio-iwlwifi.conf"
+
+ver=$tmpdir/ver
+mkdir -p "$ver/7.3.9-rg/build" "$ver/7.3.9-rg/kernel/crypto" "$ver/7.3.9-rg/kernel/arch/x86/crypto" \
+  "$ver/7.3.10-rg/build" "$ver/7.3.10-rg/kernel/crypto" "$ver/7.3.10-rg/kernel/arch/x86/crypto"
+touch "$ver/7.3.9-rg/build/.config" "$ver/7.3.10-rg/build/.config"
+for module in cryptd essiv lz4 lz4hc; do
+  touch "$ver/7.3.9-rg/kernel/crypto/${module}.ko"
+done
+touch "$ver/7.3.9-rg/kernel/arch/x86/crypto/aesni-intel.ko"
+for module in essiv lz4 lz4hc; do
+  touch "$ver/7.3.10-rg/kernel/crypto/${module}.ko"
+done
+touch "$ver/7.3.10-rg/kernel/arch/x86/crypto/aesni-intel.ko"
+expect_rc 1 'ok modules-tree found=7.3.10-rg expected=newest-*-rg' \
+  installed --modules-root "$ver"
+rg -q -F 'FAIL crypto-module-cryptd found=missing expected=cryptd.ko' "$tmpdir/last.out" \
+  || fail "7.3.9 must not satisfy the newer 7.3.10 tree: $(<"$tmpdir/last.out")"
+
+printf '#!/usr/bin/env bash\nexit 2\n' >"$tmpdir/bin/rgx1gen11-memory-check"
+expect_rc 2 'SKIP checker-rgx1gen11-memory-check found=exit-2 expected=exit-0' installed
+printf '#!/usr/bin/env bash\nexit 1\n' >"$tmpdir/bin/rgx1gen11-memory-check"
+expect_rc 1 'FAIL checker-rgx1gen11-memory-check found=exit-1 expected=exit-0' installed
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmpdir/bin/rgx1gen11-memory-check"
+iso=$tmpdir/isolated
+mkdir -p "$iso"
+cp "$checker" "$repo/linux-rg-check-lib" "$tmpdir/bin/pacman" "$iso/"
+chmod +x "$iso/rgx1gen11-boot-check" "$iso/pacman"
+for helper in rgx1gen11-memory-check rgx1gen11-gpu-check \
+  rgx1gen11-sof-check rgx1gen11-nvme-check; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$iso/$helper"
+  chmod +x "$iso/$helper"
+done
+(
+  cd "$iso"
+  expect_rc 2 'SKIP checker-rgx1gen11-ax211-check found=missing expected=rgx1gen11-ax211-check' \
+    env RGX1GEN11_HELPER_DIR=$iso PATH="$iso:/usr/bin:/bin" \
+    "$iso/rgx1gen11-boot-check" --installed \
+  --refind-conf "$refind_conf" \
+  --refind-root "$tmpdir/boot" \
+  --mkinitcpio-conf "$mkinitcpio_conf" \
+  --boot-kernel "$tmpdir/boot-kernel" \
+  --boot-initramfs "$tmpdir/boot-initramfs" \
+  --modules-root "$tmpdir/modules" \
+  --firmware-root "$tmpdir/firmware" \
+  --vconsole-conf "$vconsole_conf"
+)
+
+mkdir -p "$tmpdir/sys/class/net/lo"
+printf 'unknown\n' >"$tmpdir/sys/class/net/lo/operstate"
+printf 'i915 pcie_aspm.policy=powersave quiet\n' >"$tmpdir/cmdline"
+expect_rc 0 'ok uname found=7.3.10-rg expected=*-rg' \
+  env PATH="$tmpdir/bin:/bin" RGX1GEN11_HELPER_DIR=$tmpdir/bin \
+  "$checker" --live --uname-release 7.3.10-rg --cmdline "$tmpdir/cmdline" --sys-root "$tmpdir/sys"
+expect_rc 1 'FAIL uname found=7.3.10 expected=*-rg' \
+  env PATH="$tmpdir/bin:/bin" RGX1GEN11_HELPER_DIR=$tmpdir/bin \
+  "$checker" --live --uname-release 7.3.10 --cmdline "$tmpdir/cmdline" --sys-root "$tmpdir/sys"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$tmpdir/bin/rgx1gen11-pstore-check"
+expect_rc 1 'FAIL checker-rgx1gen11-pstore-check found=exit-1 expected=exit-0' \
+  env PATH="$tmpdir/bin:/bin" RGX1GEN11_HELPER_DIR=$tmpdir/bin \
+  "$checker" --live --uname-release 7.3.10-rg --cmdline "$tmpdir/cmdline" --sys-root "$tmpdir/sys"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmpdir/bin/rgx1gen11-pstore-check"
+printf 'i915.modeset=1 pcie_aspm.policy=powersave\n' >"$tmpdir/cmdline"
+expect_rc 1 'FAIL cmdline-i915 found=missing expected=i915' \
+  env PATH="$tmpdir/bin:/bin" RGX1GEN11_HELPER_DIR=$tmpdir/bin \
+  "$checker" --live --uname-release 7.3.10-rg --cmdline "$tmpdir/cmdline" --sys-root "$tmpdir/sys"
 
 printf 'ok\n'

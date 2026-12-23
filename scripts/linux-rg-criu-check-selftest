@@ -3,11 +3,62 @@
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 check=$repo/scripts/linux-rg-criu-check
-fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
-"$check" || fail "overlays must pass"
-tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
-printf 'CONFIG_CHECKPOINT_RESTORE=y\n' >"$tmp"
-"$check" "$tmp" && fail "sparse config must fail" || true
-echo ok
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$check" || fail "missing executable CRIU checker"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(printf '%s\n' "$out" | tail -n 15)"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $(printf '%s\n' "$out" | tail -n 15)"
+  fi
+  printf '%s\n' "$out" >"$tmp/last.out"
+}
+
+expect_rc 0 'ok criu-rgx1gen11.config-CONFIG_CHECKPOINT_RESTORE found=CONFIG_CHECKPOINT_RESTORE=y expected=CONFIG_CHECKPOINT_RESTORE=y' \
+  "$check"
+
+keys=()
+wants=()
+while IFS= read -r line; do
+  [[ $line == ok\ criu-rgx1gen11.config-CONFIG_* ]] || continue
+  name=${line#ok criu-rgx1gen11.config-}
+  name=${name%% *}
+  want=${line#*found=}
+  want=${want%% *}
+  keys+=("$name")
+  wants+=("$want")
+done <"$tmp/last.out"
+[[ ${#keys[@]} -ge 20 ]] || fail "expected the CRIU keys, got ${#keys[@]}"
+
+for i in "${!keys[@]}"; do
+  symbol=${keys[$i]}
+  want=${wants[$i]}
+  grep -Fvx -- "$want" "$repo/rgx1gen11.config" >"$tmp/bad.config"
+  expect_rc 1 "FAIL criu-bad.config-${symbol} found=missing expected=${want}" \
+    "$check" "$tmp/bad.config"
+done
+
+printf 'CONFIG_KCMP=yy\nCONFIG_CHECKPOINT_RESTORE=y\n' >"$tmp/prefix.config"
+expect_rc 1 'FAIL criu-prefix.config-CONFIG_KCMP found=missing expected=CONFIG_KCMP=y' \
+  "$check" "$tmp/prefix.config"
+
+expect_rc 2 'SKIP criu-missing.config found=missing expected=readable' \
+  "$check" "$tmp/missing.config"
+
+printf 'ok\n'

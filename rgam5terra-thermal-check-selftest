@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgam5terra-thermal-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable rgam5terra thermal checker"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 20 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+expect_rc 0 'ok config-CONFIG_X86_AMD_PSTATE found=CONFIG_X86_AMD_PSTATE=y expected=CONFIG_X86_AMD_PSTATE=y' \
+  "$checker" --config "$repo/rgam5terra.config"
+
+symbols=()
+while IFS= read -r line; do
+  [[ $line == ok\ config-CONFIG_* ]] || continue
+  name=${line#ok config-}
+  name=${name%% *}
+  symbols+=("$name")
+done <"$tmpdir/last.out"
+[[ ${#symbols[@]} -ge 5 ]] || fail "expected the thermal config checks, got ${#symbols[@]}"
+
+for symbol in "${symbols[@]}"; do
+  grep -Ev "^(# )?${symbol}(=| is not set)" "$repo/rgam5terra.config" >"$tmpdir/bad.config"
+  expect_rc 1 "FAIL config-${symbol} found=missing expected=" \
+    "$checker" --config "$tmpdir/bad.config"
+done
+
+sys=$tmpdir/sys
+proc=$tmpdir/proc
+mkdir -p "$sys/class/hwmon/hwmon0" "$sys/devices/system/cpu/cpufreq/policy0" \
+  "$proc/pressure" "$tmpdir/bin" "$tmpdir/kproc"
+printf 'k10temp\n' >"$sys/class/hwmon/hwmon0/name"
+printf 'Tctl\n' >"$sys/class/hwmon/hwmon0/temp1_label"
+printf '45000\n' >"$sys/class/hwmon/hwmon0/temp1_input"
+printf 'balance_performance\n' >"$sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference"
+for name in cpu memory io; do
+  printf 'some avg10=0.00\n' >"$proc/pressure/$name"
+done
+cat >"$tmpdir/bin/nvidia-smi" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${GPU_TEMP:?}"
+SH
+chmod +x "$tmpdir/bin/nvidia-smi"
+gzip -c "$repo/rgam5terra.config" >"$tmpdir/kproc/config.gz"
+
+live() {
+  GPU_TEMP=${GPU_TEMP:-40} PATH="$tmpdir/bin:$PATH" \
+    "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" --proc-root "$proc" --live "$@"
+}
+
+expect_rc 0 'ok cpu-temp found=45 expected=<=95' live
+rg -q -F 'ok epp-policy0 found=balance_performance expected=balance_performance' "$tmpdir/last.out"
+rg -q -F 'ok gpu-temp-1 found=40 expected=<=85' "$tmpdir/last.out"
+rg -q -F 'ok psi-memory found=present expected=present' "$tmpdir/last.out"
+
+printf '96000\n' >"$sys/class/hwmon/hwmon0/temp1_input"
+expect_rc 1 'FAIL cpu-temp found=96 expected=<=95' live
+printf '45000\n' >"$sys/class/hwmon/hwmon0/temp1_input"
+
+printf 'performance\n' >"$sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference"
+expect_rc 1 'FAIL epp-policy0 found=performance expected=balance_performance' live
+printf 'balance_performance\n' >"$sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference"
+
+GPU_TEMP=90 expect_rc 1 'FAIL gpu-temp-1 found=90 expected=<=85' live
+GPU_TEMP=N/A expect_rc 1 'FAIL gpu-temp-1 found=N/A expected=<=85' live
+GPU_TEMP=40 expect_rc 0 'ok gpu-temp-1 found=40 expected=<=85' live
+
+PATH=/usr/bin:/bin expect_rc 2 'SKIP gpu-temp found=nvidia-smi-missing expected=<=85' \
+  "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" --proc-root "$proc" --live
+
+rm -f "$proc/pressure/io"
+expect_rc 1 'FAIL psi-io found=missing expected=present' \
+  env GPU_TEMP=40 PATH="$tmpdir/bin:$PATH" \
+  "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" --proc-root "$proc" --live
+printf 'some avg10=0.00\n' >"$proc/pressure/io"
+
+mkdir -p "$tmpdir/kproc/pressure" "$tmpdir/decoy"
+for name in cpu memory io; do
+  printf 'some avg10=0.00\n' >"$tmpdir/kproc/pressure/$name"
+done
+printf 'CONFIG_PSI=n\n' >"$tmpdir/decoy/rgam5terra.config"
+(
+  cd "$tmpdir/decoy"
+  GPU_TEMP=40 PATH="$tmpdir/bin:$PATH" \
+    expect_rc 0 "ok config-source found=$tmpdir/kproc/config.gz expected=running-kernel" \
+    "$checker" --live --proc-root "$tmpdir/kproc" --sys-root "$sys"
+)
+printf 'CONFIG_HWMON=n\n' | gzip -c >"$tmpdir/kproc/config.gz"
+(
+  cd "$tmpdir/decoy"
+  GPU_TEMP=40 PATH="$tmpdir/bin:$PATH" \
+    expect_rc 1 'FAIL config-CONFIG_HWMON found=CONFIG_HWMON=n expected=CONFIG_HWMON=y' \
+    "$checker" --live --proc-root "$tmpdir/kproc" --sys-root "$sys"
+)
+(
+  cd "$tmpdir/decoy"
+  GPU_TEMP=40 PATH="$tmpdir/bin:$PATH" \
+    expect_rc 0 "ok config-source found=$repo/rgam5terra.config expected=given-file" \
+    "$checker" --config "$repo/rgam5terra.config" --live --proc-root "$tmpdir/kproc" --sys-root "$sys"
+)
+
+printf 'ok\n'

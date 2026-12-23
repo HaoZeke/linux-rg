@@ -1,11 +1,24 @@
 #!/usr/bin/env bash
-# Check a kernel .config or profile overlay for CRIU required knobs
-# (https://criu.org/Linux_kernel). Usage: linux-rg-criu-check [file ...]
-# Default: the three profile overlays in this repo.
+# Prove a kernel config has the CRIU knobs from https://criu.org/Linux_kernel.
+# Each argument is a file. With no arguments, the profile overlays in this
+# tree are checked, or the installed copies when this tree is not present.
+# A missing file is SKIP. A missing or different key is FAIL.
 set -euo pipefail
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-if (($# == 0)); then
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../linux-rg-check-lib ]]; then
+  lib=$here/../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../linux-rg-check-lib
+source "$lib"
+
+repo=$(cd -- "$here/.." && pwd)
+if [[ $# -eq 0 ]]; then
   if [[ -f $repo/rgx1gen11.config ]]; then
     set -- "$repo/rgx1gen11.config" "$repo/rgam5terra.config" "$repo/rgSURFLat.config" "$repo/rglat5340.config"
   else
@@ -36,8 +49,8 @@ need=(
   CONFIG_PACKET=y
   CONFIG_PACKET_DIAG=y
   CONFIG_NETLINK_DIAG=y
-  # x_tables is a module in the Arch base, which caps xt_mark at =m;
-  # the kernel autoloads it for CRIU's mark rules.
+  # x_tables is a module in the Arch base, which caps xt_mark at =m.
+  # The kernel autoloads it for CRIU mark rules.
   CONFIG_NETFILTER_XT_MARK=m
   CONFIG_TUN=y
   CONFIG_INOTIFY_USER=y
@@ -49,22 +62,20 @@ need=(
   CONFIG_TIME_NS=y
 )
 
-fail=0
 for cfg in "$@"; do
-  if [[ ! -f $cfg ]]; then
-    printf 'FAIL: missing %s\n' "$cfg" >&2
-    fail=1
+  base=$(basename "$cfg")
+  if [[ ! -r $cfg ]]; then
+    result SKIP "criu-${base}" "missing" "readable"
     continue
   fi
   for key in "${need[@]}"; do
-    if ! grep -Fqx -- "$key" "$cfg"; then
-      printf 'FAIL: %s missing %s\n' "$cfg" "$key" >&2
-      fail=1
+    symbol=${key%%=*}
+    if grep -Fqx -- "$key" "$cfg"; then
+      result ok "criu-${base}-${symbol}" "$key" "$key"
+    else
+      result FAIL "criu-${base}-${symbol}" "missing" "$key"
     fi
   done
 done
 
-if ((fail)); then
-  exit 1
-fi
-printf 'ok: %s file(s)\n' "$#"
+finish
