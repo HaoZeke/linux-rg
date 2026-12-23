@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+script=$repo/rgx1gen11-hibernate-image-size
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+test -x "$script" || fail "missing executable hibernate image size helper"
+
+tmpdir=$(mktemp -d)
+trap 'chmod -R u+w "$tmpdir"; rm -rf "$tmpdir"' EXIT
+
+# sysfs lets root write image_size and create nothing beside it.
+size=$tmpdir/power/image_size
+mkdir "$tmpdir/power"
+printf '1\n' >"$size"
+chmod 555 "$tmpdir/power"
+
+helper() {
+  RGX1GEN11_POWER_IMAGE_SIZE=$size "$script" "$@"
+}
+
+helper apply 4096 >"$tmpdir/apply.out"
+grep -qxF 'hibernate image_size: 4096' "$tmpdir/apply.out" \
+  || fail "apply should report the size it wrote"
+[[ $(<"$size") == 4096 ]] || fail "apply should write the file in place"
+
+helper apply >/dev/null
+[[ $(<"$size") == 8589934592 ]] || fail "the default cap should be 8 GiB"
+helper apply 0 >/dev/null
+[[ $(<"$size") == 0 ]] || fail "0 should be written, it asks for the smallest image"
+
+for bad in "\$(touch $tmpdir/canary)" 4096M -1; do
+  if helper apply "$bad" >"$tmpdir/bad.out" 2>&1; then
+    fail "should be refused as a size: $bad"
+  fi
+  grep -qF "invalid image size: $bad" "$tmpdir/bad.out" \
+    || fail "should be named as an invalid size: $bad"
+done
+[[ ! -e $tmpdir/canary ]] || fail "a size was executed"
+[[ $(<"$size") == 0 ]] || fail "a refused size changed the file"
+
+size=$tmpdir/power/missing
+for command in apply status; do
+  if helper "$command" >"$tmpdir/missing.out" 2>&1; then
+    fail "$command should fail without the file"
+  fi
+  grep -qF ": $size" "$tmpdir/missing.out" || fail "$command should name the missing file"
+done
+
+printf 'ok\n'

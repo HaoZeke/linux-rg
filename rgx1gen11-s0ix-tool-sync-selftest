@@ -85,5 +85,33 @@ rg -q "clone --depth=1 https://github.com/intel/S0ixSelftestTool.git $fallback_r
   || fail "sync helper should fall back when cache is not writable"
 rg -q "S0ixSelftestTool: $fallback_root/S0ixSelftestTool/s0ix-selftest-tool.sh" <<<"$output" \
   || fail "sync helper should report the fallback checkout path"
+[[ $(stat -c %a "$fallback_root") == 700 ]] \
+  || fail "the fallback directory should be closed to other users"
+
+# The tool runs as root, so the fallback directory has to be this user's own.
+mkdir -p "$readonly_cache/rg-kernel" "$tmpdir/elsewhere"
+chmod 500 "$readonly_cache/rg-kernel"
+ln -s "$tmpdir/elsewhere" "$tmpdir/fallback-link"
+foreign=("$tmpdir/fallback-link")
+[[ -O /usr ]] || foreign+=(/usr)
+for root in "${foreign[@]}"; do
+  rm -f "$tmpdir/git.log"
+  if GIT_LOG="$tmpdir/git.log" \
+    XDG_CACHE_HOME="$readonly_cache" \
+    S0IX_TOOL_FALLBACK_ROOT="$root" \
+    HOME="$tmpdir/home" \
+    PATH="$tmpdir/bin:$PATH" \
+    "$syncer" >"$tmpdir/foreign.out" 2>&1; then
+    fail "a fallback directory of somebody else should be refused: $root"
+  fi
+  rg -Fq "fail: not this user's directory: $root" "$tmpdir/foreign.out" \
+    || fail "the refused fallback directory should be named: $root"
+  [[ ! -e $tmpdir/git.log ]] || fail "git ran for a refused directory: $root"
+done
+chmod 700 "$readonly_cache/rg-kernel"
+
+if "$syncer" --not-an-option >"$tmpdir/unknown.out" 2>&1; then
+  fail "an unknown option should be an error"
+fi
 
 printf 'ok\n'

@@ -71,21 +71,31 @@ if RGX1GEN11_STRICT_PMC=1 \
   RGX1GEN11_SYS_ROOT="$tmpdir/sys" \
   S0IX_TOOL="$tmpdir/tool/s0ix-selftest-tool.sh" \
   PATH="$tmpdir/bin:$PATH" \
-  "$checker" >/tmp/rgx1gen11-s0ix-preflight.pmc 2>&1; then
+  "$checker" >"$tmpdir/preflight.pmc" 2>&1; then
   fail "strict preflight should fail when the PMC counter exists but is not readable"
 fi
 chmod 600 "$tmpdir/sys/kernel/debug/pmc_core/slp_s0_residency_usec"
-rg -q 'fail: pmc_core SLP_S0 residency counter present but not readable' /tmp/rgx1gen11-s0ix-preflight.pmc \
+rg -q 'fail: pmc_core SLP_S0 residency counter present but not readable' "$tmpdir/preflight.pmc" \
   || fail "strict preflight should distinguish root-only PMC debugfs access"
 
 printf 'deep\n' >"$tmpdir/sys/power/mem_sleep"
 if RGX1GEN11_SYS_ROOT="$tmpdir/sys" \
   S0IX_TOOL="$tmpdir/tool/s0ix-selftest-tool.sh" \
   PATH="$tmpdir/bin:$PATH" \
-  "$checker" >/tmp/rgx1gen11-s0ix-preflight.bad 2>&1; then
+  "$checker" >"$tmpdir/preflight.bad" 2>&1; then
   fail "preflight should fail when s2idle is unavailable"
 fi
-rg -q 'fail: mem_sleep lacks s2idle' /tmp/rgx1gen11-s0ix-preflight.bad \
+rg -q 'fail: mem_sleep lacks s2idle' "$tmpdir/preflight.bad" \
   || fail "preflight failure should name missing s2idle"
+
+rm "$tmpdir/sys/power/state"
+if RGX1GEN11_SYS_ROOT="$tmpdir/sys" \
+  S0IX_TOOL="$tmpdir/tool/s0ix-selftest-tool.sh" \
+  PATH="$tmpdir/bin:$PATH" \
+  "$checker" >"$tmpdir/preflight.state" 2>&1; then
+  fail "preflight should fail without power/state"
+fi
+rg -q 'fail: power/state lacks mem' "$tmpdir/preflight.state" \
+  || fail "preflight failure should name the missing power/state"
 
 printf 'ok\n'
