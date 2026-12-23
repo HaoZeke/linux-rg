@@ -73,6 +73,7 @@ fi
 
 echo "host=$(hostname) job=${SLURM_JOB_ID:-none} profile=$profile rustc=$(rustc --version)"
 echo "root=$root repo=$repo builddir=$builddir pkgdest=$pkgdest jobs=$jobs"
+git -C "$repo" log -1 --format="commit=%h %s" || true
 date -Is
 free -h
 df -h "$builddir" "$pkgdest"
