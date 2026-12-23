@@ -1,0 +1,52 @@
+# Changelog
+
+One section for each tagged version, newest first. `docs/patches.org` gives the
+reason for each patch.
+
+## 7.3.11.arch1-1
+
+Linux 7.3.11 with Arch's patch, after 7.2.9.arch1-1. This is the first version
+with a tag.
+
+### Kernel
+
+- BORE 7.0.6 in the release of its author replaces 6.8.0, which had been ported
+  by hand.
+- BBRv3 is the port for 7.3. `bbrrg` refuses a parameter that would divide by
+  zero, and its loss gate looks at one full round trip.
+- ADIOS 3.3.0. A failed allocation no longer loses a request.
+- le9uo 1.15. The floors for anonymous and clean file pages now work with the
+  multi-gen LRU, which every profile uses, and hold for global reclaim only.
+- The ASA router is one patch instead of nine. Its rates begin again when it is
+  switched on or gets another seat, a walk covers 65536 tasks instead of 4096,
+  and the pressure of an idle seat falls.
+- v4l2loopback 0.15.4 and ddcci 0.4.5 no longer touch a camera or a monitor
+  that has been freed.
+- Four patches are gone. 7.3 has made `0011`, `0015` and `0022` unnecessary,
+  and `0014` made memory pressure worse.
+
+### Package
+
+- Every profile gets the same eleven patches. The build applies them without
+  fuzz and stops when a patch does not fit or an option of the overlay is lost.
+- dkms leaves ddcci and v4l2loopback to the kernel. The patches for the sources
+  of ddcci, evdi and rtl88xxau are gone: evdi 1.15.1 builds against 7.3 as it
+  is, and the kernel's `rtw88` serves the RTL88xxAU sticks.
+- The laptops keep drivers that a module list of a running system misses:
+  OpenVPN, NFSv4, phone tethering, USB audio, Thunderbolt networking, printers
+  and serial adapters.
+- The laptops keep evidence of a freeze: crash records in the EFI store, the
+  hard lockup detector, and reports about stalled workqueues, stalled RCU and
+  devices that hang in suspend.
+- `asa-router.service` can start. `asa-router` loads schedulers with `scxctl`.
+
+### Installation and checks
+
+- The boot installer of the X1 Carbon takes the newest package from the
+  checkout or the artifact directory, looks for room on `/boot` first and puts
+  the new kernel in place in one step.
+- Every check prints `ok`, `FAIL` or `SKIP` with the value found and the value
+  expected. What cannot be read is a `SKIP`.
+- `linux-rg-bench` compares two settings by frame times, the time of a load and
+  the energy it takes.
+- CI starts the patched kernel in a virtual machine, plain and with KASAN.
