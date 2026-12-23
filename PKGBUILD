@@ -274,7 +274,9 @@ prepare() {
   local lsmod_snapshot="$startdir/$linux_rg_profile.lsmod"
   if [[ $localmodconfig = 1 && -s $lsmod_snapshot ]]; then
     echo "Applying $linux_rg_profile module allowlist..."
-    make LSMOD="$lsmod_snapshot" localmodconfig
+    # Its oldconfig asks for each new symbol on a terminal; at the end of the
+    # input it takes the default.
+    make LSMOD="$lsmod_snapshot" localmodconfig </dev/null
   fi
   echo "Applying $linux_rg_profile config..."
   while IFS= read -r rg_cfg; do
