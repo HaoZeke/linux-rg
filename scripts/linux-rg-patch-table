@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Print the numbered patch table, or check the copy in README.md.
+
+The rows follow PKGBUILD source=() order. Only names that match
+NNNN-*.patch are included. The subject cell is the Subject: line with
+the [PATCH] prefix removed. The origin cell is the From: field, then the first sentence of the
+body when the header has one, then a non-zero commit id from the
+leading "From <sha>" line.
+
+A bare unified diff has no mail header. Its row says "no Subject
+header" and "no origin", so adding a header later changes the row and
+--check fails. A mail header that has From: or Subject: but not both
+is an error: the table cannot say what that patch does.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import re
+import sys
+from pathlib import Path
+
+BEGIN = "<!-- linux-rg-patch-table:begin -->"
+END = "<!-- linux-rg-patch-table:end -->"
+
+SOURCE_ARRAY = re.compile(r"^source=\((.*?)^\)\s*$", re.M | re.S)
+PATCH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.patch")
+PATCH_NAME = re.compile(r"[0-9]{4}-[A-Za-z0-9._-]+\.patch")
+SUBJECT_PREFIX = re.compile(r"^\[PATCH[^\]]*\]\s*")
+MBOX_FROM = re.compile(r"^From \S+ ")
+SHA = re.compile(r"[0-9a-f]{40}")
+FIELD = re.compile(r"^(From|Subject):\s?(.*)$")
+TRAILER = re.compile(
+    r"^(?:Signed-off-by|Acked-by|Reviewed-by|Tested-by|Reported-by|Cc|Link|Fixes|Suggested-by):"
+)
+DIFF_START = re.compile(r"^(?:diff --git |diff -|Index: |--- a/|\*\*\* )")
+
+
+class HeaderError(Exception):
+    """The patch started a mail header and left out From: or Subject:."""
+
+
+def repo_root_from_script() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def patch_names(pkgbuild: str) -> list[str]:
+    match = SOURCE_ARRAY.search(pkgbuild)
+    if not match:
+        raise SystemExit("PKGBUILD has no source array")
+    names: list[str] = []
+    for line in match.group(1).splitlines():
+        code = line.split("#", 1)[0]
+        names.extend(
+            token for token in PATCH_TOKEN.findall(code) if PATCH_NAME.fullmatch(token)
+        )
+    return names
+
+
+def first_paragraph(body: list[str]) -> str:
+    words: list[str] = []
+    for line in body:
+        if TRAILER.match(line):
+            if words:
+                break
+            continue
+        if not line.strip():
+            if words:
+                break
+            continue
+        words.append(line.strip())
+    paragraph = " ".join(" ".join(words).split())
+    # The first sentence is the provenance line. Later sentences in the
+    # same paragraph are the patch's own rationale.
+    split = re.search(r"\.\s+[A-Z]", paragraph)
+    if split:
+        return paragraph[: split.start() + 1]
+    return paragraph
+
+
+def parse_patch(path: Path) -> tuple[str, str]:
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    fields: dict[str, str] = {}
+    commit = ""
+    saw_mail = False
+    body: list[str] = []
+    in_body = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if DIFF_START.match(line) or line == "---":
+            break
+        if not in_body:
+            if MBOX_FROM.match(line):
+                saw_mail = True
+                parts = line.split()
+                if len(parts) >= 2 and SHA.fullmatch(parts[1]):
+                    commit = parts[1]
+                index += 1
+                continue
+            field = FIELD.match(line)
+            if field:
+                saw_mail = True
+                key = field.group(1).lower()
+                value = field.group(2)
+                index += 1
+                while index < len(lines) and lines[index].startswith((" ", "\t")):
+                    value += " " + lines[index].strip()
+                    index += 1
+                fields[key] = value.strip()
+                continue
+            if line.strip() == "" and saw_mail:
+                in_body = True
+            index += 1
+            continue
+        body.append(line)
+        index += 1
+
+    if saw_mail and ("from" not in fields or "subject" not in fields):
+        raise HeaderError(f"no header: {path.name}")
+    if not saw_mail:
+        if any(DIFF_START.match(line) for line in lines):
+            return ("no Subject header", "no origin")
+        raise HeaderError(f"no header: {path.name}")
+
+    subject = " ".join(SUBJECT_PREFIX.sub("", fields["subject"]).split())
+    parts: list[str] = []
+    if fields.get("from"):
+        parts.append(" ".join(fields["from"].split()))
+    paragraph = first_paragraph(body)
+    if paragraph:
+        parts.append(paragraph)
+    origin = ": ".join(parts) if parts else "no origin"
+    if commit and commit != "0" * 40:
+        origin += f" commit {commit[:12]}"
+    return (subject, origin)
+
+
+def cell(text: str) -> str:
+    return text.replace("|", "\\|")
+
+
+def render(root: Path) -> str:
+    pkgbuild = (root / "PKGBUILD").read_text(encoding="utf-8")
+    rows: list[tuple[str, str, str]] = []
+    for name in patch_names(pkgbuild):
+        path = root / name
+        if not path.is_file():
+            raise SystemExit(f"missing patch: {name}")
+        subject, origin = parse_patch(path)
+        rows.append((name[:4], subject, origin))
+    lines = [
+        "| Number | What it does | Origin |",
+        "| --- | --- | --- |",
+    ]
+    lines.extend(
+        f"| {cell(number)} | {cell(subject)} | {cell(origin)} |"
+        for number, subject, origin in rows
+    )
+    return "\n".join(lines) + "\n"
+
+
+def readme_table(text: str) -> str:
+    begin = text.find(BEGIN)
+    end = text.find(END)
+    if begin < 0 or end < 0 or end < begin:
+        raise SystemExit("README has no patch table markers")
+    chunk = text[begin + len(BEGIN) : end]
+    if chunk.startswith("\n"):
+        chunk = chunk[1:]
+    if not chunk.endswith("\n"):
+        chunk += "\n"
+    return chunk
+
+
+def check(root: Path, readme_path: Path) -> int:
+    expected = render(root)
+    actual = readme_table(readme_path.read_text(encoding="utf-8"))
+    if actual == expected:
+        return 0
+    diff = "".join(
+        difflib.unified_diff(
+            expected.splitlines(True),
+            actual.splitlines(True),
+            fromfile="patch-table",
+            tofile=str(readme_path),
+        )
+    )
+    sys.stderr.write(diff)
+    sys.stderr.write("README patch table does not match\n")
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--root",
+        type=Path,
+        help="package root (default: the repository that holds this script)",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="fail when the README table differs from the patch headers",
+    )
+    parser.add_argument(
+        "--readme",
+        type=Path,
+        help="README to check (default: README.md under --root)",
+    )
+    args = parser.parse_args(argv)
+    root = (args.root or repo_root_from_script()).resolve()
+    try:
+        table = render(root)
+    except HeaderError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if args.check:
+        readme = args.readme or (root / "README.md")
+        if not readme.is_file():
+            print(f"missing README: {readme}", file=sys.stderr)
+            return 1
+        return check(root, readme)
+    sys.stdout.write(table)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

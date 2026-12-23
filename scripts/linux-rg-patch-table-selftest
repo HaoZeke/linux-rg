@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Check of linux-rg-patch-table against made-up trees and against README.md.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+table="$repo/scripts/linux-rg-patch-table"
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+run_table() {
+  local root=$1
+  shift
+  python3 "$table" --root "$root" "$@"
+}
+
+write_patch() {
+  local path=$1 subject=$2
+  cat >"$path" <<EOF
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Example <example@example.com>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+Subject: [PATCH] ${subject}
+
+${subject} is the first sentence. The second sentence stays out of the cell.
+
+---
+diff --git a/a b/a
+EOF
+}
+
+# A mail header that never gains a Subject: is not a row.
+mkdir -p "$tmpdir/nohdr"
+cat >"$tmpdir/nohdr/PKGBUILD" <<'EOF'
+source=(
+  0001-no-subject.patch
+)
+EOF
+cat >"$tmpdir/nohdr/0001-no-subject.patch" <<'EOF'
+From: Example <example@example.com>
+Date: Thu, 1 Jan 2026 00:00:00 +0000
+
+This body has no subject line.
+EOF
+set +e
+run_table "$tmpdir/nohdr" --check >"$tmpdir/nohdr.out" 2>"$tmpdir/nohdr.err"
+rc=$?
+set -e
+[[ $rc -eq 2 ]] || fail "a patch with no Subject should exit 2 (got $rc)"
+grep -F -q 'no header: 0001-no-subject.patch' "$tmpdir/nohdr.err" \
+  || fail "missing no-header error"
+
+# A bare unified diff is a placeholder row, not exit 2. Adding a header
+# later changes the row, which is what --check is for.
+mkdir -p "$tmpdir/bare"
+cat >"$tmpdir/bare/PKGBUILD" <<'EOF'
+source=(
+  0001-bare.patch
+)
+EOF
+printf 'diff --git a/a b/a\n--- a/a\n+++ b/a\n' >"$tmpdir/bare/0001-bare.patch"
+run_table "$tmpdir/bare" >"$tmpdir/bare.table"
+grep -F -q '| 0001 | no Subject header | no origin |' "$tmpdir/bare.table" \
+  || fail "a bare diff should be a placeholder row"
+
+# Wrong PKGBUILD order against a README that lists the other order.
+mkdir -p "$tmpdir/order"
+write_patch "$tmpdir/order/0001-alpha.patch" "alpha subject"
+write_patch "$tmpdir/order/0002-beta.patch" "beta subject"
+cat >"$tmpdir/order/PKGBUILD" <<'EOF'
+source=(
+  0001-alpha.patch
+  0002-beta.patch
+)
+EOF
+run_table "$tmpdir/order" >"$tmpdir/order/table.md"
+{
+  printf '<!-- linux-rg-patch-table:begin -->\n'
+  cat "$tmpdir/order/table.md"
+  printf '<!-- linux-rg-patch-table:end -->\n'
+} >"$tmpdir/order/README.md"
+run_table "$tmpdir/order" --check || fail "a fresh table should match"
+
+python3 - "$tmpdir/order/README.md" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+lines = path.read_text().splitlines(True)
+rows = [i for i, line in enumerate(lines) if line.startswith("| 000")]
+if len(rows) != 2:
+    raise SystemExit(f"expected two patch rows, found {len(rows)}")
+lines[rows[0]], lines[rows[1]] = lines[rows[1]], lines[rows[0]]
+path.write_text("".join(lines))
+PY
+set +e
+run_table "$tmpdir/order" --check >"$tmpdir/order.out" 2>"$tmpdir/order.err"
+rc=$?
+set -e
+[[ $rc -eq 1 ]] || fail "a swapped table should exit 1 (got $rc)"
+grep -F -q 'README patch table does not match' "$tmpdir/order.err" \
+  || fail "a swapped table should say the README does not match"
+
+# Same order, stale subject.
+{
+  printf '<!-- linux-rg-patch-table:begin -->\n'
+  sed 's/alpha subject/stale subject/' "$tmpdir/order/table.md"
+  printf '<!-- linux-rg-patch-table:end -->\n'
+} >"$tmpdir/order/README.md"
+set +e
+run_table "$tmpdir/order" --check >"$tmpdir/stale.out" 2>"$tmpdir/stale.err"
+rc=$?
+set -e
+[[ $rc -eq 1 ]] || fail "an outdated subject should exit 1 (got $rc)"
+grep -F -q 'README patch table does not match' "$tmpdir/stale.err" \
+  || fail "an outdated subject should say the README does not match"
+
+run_table "$repo" --check || fail "README.md is behind the patch headers"
+
+printf 'ok\n'
