@@ -77,13 +77,16 @@ cat >"$tmpdir/bin/journalctl" <<'SH'
 #!/usr/bin/env bash
 pattern=
 prev=
+log=$JOURNAL_LOG
 for arg in "$@"; do
   if [[ $prev == -g ]]; then
     pattern=$arg
+  elif [[ $arg == --namespace=kernel ]]; then
+    log=$JOURNAL_LOG.kernel
   fi
   prev=$arg
 done
-grep -E -- "$pattern" "$JOURNAL_LOG"
+grep -E -- "$pattern" "$log"
 SH
 chmod +x "$tmpdir/bin/lspci" "$tmpdir/bin/journalctl"
 cat >"$tmpdir/journal" <<'EOF'
@@ -140,8 +143,20 @@ expect_rc 1 'FAIL firmware-i915/tgl_huc*.bin* found=missing expected=i915/tgl_hu
   live "$tmpdir/good.pci"
 : >"$tmpdir/fw/i915/tgl_huc.bin"
 
+expect_rc 0 'ok boot-huc found=present expected=HuC: authenticated' \
+  live "$tmpdir/good.pci" --require-boot-log
 printf 'Finished loading DMC firmware i915/adlp_dmc\n' >"$tmpdir/journal"
 expect_rc 1 'FAIL boot-guc found=missing expected=GT0: GuC firmware i915/adlp_guc_70.bin' \
+  live "$tmpdir/good.pci" --require-boot-log
+
+# The kernel messages are in the namespace, and only root can read them.
+mv "$tmpdir/journal" "$tmpdir/journal.kernel"
+: >"$tmpdir/journal"
+expect_rc 1 'FAIL boot-guc found=missing expected=GT0: GuC firmware i915/adlp_guc_70.bin' \
+  live "$tmpdir/good.pci" --require-boot-log
+rg -q -F 'ok boot-dmc found=present' "$tmpdir/last.out"
+rm -f "$tmpdir/journal.kernel"
+expect_rc 2 'SKIP boot-dmc found=kernel-log-unreadable' \
   live "$tmpdir/good.pci" --require-boot-log
 
 mkdir -p "$tmpdir/decoy"
