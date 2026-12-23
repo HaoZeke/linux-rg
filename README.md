@@ -106,8 +106,10 @@ or has moved to a newer series.
 Changing the version is a `PKGBUILD` edit. The CI job `replay` runs
 `scripts/linux-rg-ci-replay`, which fetches the tarball and Arch patch named
 in `.SRCINFO` and fails unless `scripts/linux-rg-reject-audit` can replay the
-series with `patch -Np1` and no fuzz. After the patch list changes, refresh
-the table in this file with `scripts/linux-rg-patch-table`.
+series with `patch -Np1` and no fuzz. The workflow `boot` builds a small kernel
+from the same tree and uses what the series adds in a QEMU guest
+(`scripts/linux-rg-boot-test`), once plain and once with KASAN. After the patch
+list changes, refresh the table in this file with `scripts/linux-rg-patch-table`.
 `scripts/linux-rg-rebase-fetch` downloads a tarball and Arch patch;
 `scripts/linux-rg-rebase-apply` applies every patch in `_patches`.
 
@@ -117,3 +119,4 @@ the table in this file with `scripts/linux-rg-patch-table`.
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
+- `.github/workflows/boot.yml` -- the series in a virtual machine

@@ -1,0 +1,172 @@
+#!/bin/sh
+# The first process of the boot test. scripts/linux-rg-boot-test packs it with
+# busybox, iproute2, ci/guest-helper.c and scripts/linux-rg-asa-guest-test. It
+# runs each part in a subshell, prints "ok PART" or "FAIL PART", and ends with
+# the number of failed parts. What the kernel logs meanwhile is for the host.
+export PATH=/bin
+
+fail() {
+	echo "reason: $*" >&2
+	exit 1
+}
+
+# busybox prefers its own ip and tc, which know neither veth nor netem.
+ip() { /bin/ip "$@"; }
+tc() { /bin/tc "$@"; }
+
+# Ends the load that a part started. A command of it that failed is a fault.
+end_load() {
+	rm /tmp/load
+	for pid in $pids; do
+		wait "$pid" || fail "a command of the load failed"
+	done
+}
+
+check_asa() {
+	linux-rg-asa-guest-test
+}
+
+# BORE works in fork and exit, so its switches change while processes start.
+check_bore() {
+	sysctl=/proc/sys/kernel
+	touch /tmp/load
+	pids=
+	for _ in 1 2 3 4 5 6 7 8; do
+		while [ -e /tmp/load ]; do (: | :); done &
+		pids="$pids $!"
+	done
+	for _ in 1 2 3 4 5; do
+		for inherit in 0 1 2; do
+			echo "$inherit" >$sysctl/sched_burst_inherit_type
+			for on in 0 1; do
+				echo "$on" >$sysctl/sched_bore
+				[ "$(cat $sysctl/sched_bore)" = "$on" ] || fail "sched_bore is not $on"
+				usleep 200000
+			done
+		done
+	done
+	end_load
+}
+
+# The scheduler of a disk changes under four writers that read back what they
+# wrote, after a flush that empties their page cache. The content changes each
+# time, so that a lost write shows as well.
+check_adios() {
+	queue=/sys/block/nullb0/queue
+	for turn in 0 1; do
+		seq $turn 700000 | head -c 4194304 >/tmp/pattern$turn
+	done
+	touch /tmp/load
+	pids=
+	for region in 0 1024 2048 3072; do
+		while [ -e /tmp/load ]; do
+			turn=$((1 - turn))
+			dd if=/tmp/pattern$turn of=/dev/nullb0 bs=4k seek=$region conv=fsync &&
+				blockdev --flushbufs /dev/nullb0 &&
+				dd if=/dev/nullb0 bs=4k skip=$region count=1024 |
+				cmp - /tmp/pattern$turn || exit 1
+		done 2>/dev/null &
+		pids="$pids $!"
+	done
+	for _ in 1 2 3 4 5; do
+		for name in adios bfq adios mq-deadline adios none; do
+			echo "$name" >$queue/scheduler
+			grep -qF "[$name]" $queue/scheduler || fail "the scheduler is not $name"
+			cat $queue/iosched/* >/dev/null 2>&1 || :
+			usleep 200000
+		done
+	done
+	end_load
+}
+
+# 20 MiB over a link that delays and loses packets, for each congestion control.
+check_tcp() {
+	ip netns add far
+	ip link add near0 type veth peer name far0 netns far
+	ip addr add 192.0.2.1/24 dev near0
+	ip link set near0 up
+	ip -n far addr add 192.0.2.2/24 dev far0
+	ip -n far link set far0 up
+	tc qdisc add dev near0 root netem delay 20ms loss random 1%
+	seq 1 4000000 | head -c 20971520 >/tmp/payload
+	for name in bbr3 bbrrg; do
+		echo "$name" >/proc/sys/net/ipv4/tcp_congestion_control
+		ip netns exec far guest-helper listen 9000 >/tmp/received &
+		guest-helper send 192.0.2.2 9000 </tmp/payload || fail "$name: no connection"
+		wait $! || fail "$name: nothing received"
+		cmp /tmp/payload /tmp/received || fail "$name: other data received"
+	done
+	for param in /sys/module/tcp_bbrrg/parameters/*; do
+		[ -e "$param" ] || fail "tcp_bbrrg has no parameters"
+		if echo 100000000 >"$param" 2>/dev/null; then
+			fail "$param took 100000000"
+		fi
+	done
+}
+
+# Fills the page cache from the disk, then takes as much memory as there is.
+# Prints how many percent of the memory the page cache still holds.
+cache_after_pressure() {
+	echo "$1" >/proc/sys/vm/clean_min_ratio
+	dd if=/dev/nullb0 of=/dev/null bs=1M 2>/dev/null
+	guest-helper memhog "$memory" || fail "clean_min_ratio $1: memhog failed"
+	awk -v pages=$((memory * 256)) '/^nr_(in)?active_file / { cached += $2 }
+		END { print int(cached * 100 / pages) }' /proc/vmstat
+}
+
+check_memory() {
+	memory=$(awk '/^MemTotal/ { print int($2 / 1024) }' /proc/meminfo)
+	echo 2G >/sys/block/zram0/disksize
+	mkswap /dev/zram0 >/dev/null
+	swapon /dev/zram0
+	for name in anon_min_ratio clean_low_ratio clean_min_ratio; do
+		if echo 101 >/proc/sys/vm/$name 2>/dev/null; then
+			fail "$name took 101"
+		fi
+	done
+
+	# The floors belong to the whole machine. A group at its own limit goes on
+	# reclaiming, also when every page of the machine is below a floor.
+	mkdir /sys/fs/cgroup/small
+	echo +memory >/sys/fs/cgroup/cgroup.subtree_control
+	echo 32M >/sys/fs/cgroup/small/memory.max
+	echo 100 >/proc/sys/vm/anon_min_ratio
+	echo 100 >/proc/sys/vm/clean_min_ratio
+	(echo 0 >/sys/fs/cgroup/small/cgroup.procs && exec guest-helper memhog 64) ||
+		fail "a group at its limit cannot swap"
+	echo 1 >/proc/sys/vm/anon_min_ratio
+
+	# A disk that nobody has open keeps no page cache.
+	exec 3</dev/nullb0
+	echo 0 >/proc/sys/vm/clean_low_ratio
+	low=$(cache_after_pressure 0)
+	high=$(cache_after_pressure 25)
+	echo "page cache after memory pressure: $low percent without a floor, $high percent with 25"
+	[ "$low" -lt 20 ] || fail "the pressure does not reach the page cache"
+	[ "$high" -ge 20 ] || fail "the floor does not hold"
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+echo 30 >/proc/sys/kernel/hung_task_timeout_secs
+
+failed=0
+for part in asa bore adios tcp memory; do
+	(
+		set -eu
+		"check_$part"
+	)
+	status=$?
+	# A part that failed has left its load running.
+	rm -f /tmp/load
+	if [ "$status" -eq 0 ]; then
+		echo "ok $part"
+	else
+		echo "FAIL $part exit $status"
+		failed=$((failed + 1))
+	fi
+done
+echo "boot test: $failed parts failed"
+poweroff -f
