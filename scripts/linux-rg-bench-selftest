@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# The frame model for a second, a table from recorded runs, and whole
+# comparisons with counters of our own, one of them interrupted. No root.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bench=$PWD/scripts/linux-rg-bench
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# Usage: expect TEXT FILE; one blank in TEXT stands for any number of them.
+expect() {
+  [[ $(tr -s ' ' <"$2") == *"$1"* ]] || fail "no \"$1\" in $(cat "$2")"
+}
+
+gcc -O2 -Wall -Wextra -Werror -pthread -o "$tmp/frame" bench/linux-rg-frame.c
+head -c 4M /dev/urandom >"$tmp/mapped"
+"$tmp/frame" "$tmp/mapped" >"$tmp/frame.json" &
+sleep 1
+grep -q ' r--s .*/mapped$' /proc/$!/maps || fail "the file is not mapped read-only"
+kill $!
+wait $!
+python3 - "$tmp/frame.json" <<'PY'
+import json, sys
+got = json.load(open(sys.argv[1]))
+for what in ("wake_us", "frame_us"):
+    times = [got[f"{what}_{name}"] for name in ("p50", "p99", "p999", "max")]
+    assert times == sorted(times), got
+assert got["frame_us_p50"] > got["wake_us_p50"] + 500, got
+assert 0 <= got["late_per_1000"] <= 1000, got
+PY
+
+# Seven runs of each side. The first measure is clearly longer on B, the
+# second clearly more on B, the third the same, the fourth cannot be judged.
+for i in 0 1 2 3 4 5 6; do
+  for side in A B; do
+    if [[ $side = A ]]; then b=0 only='"load_s": 5,'; else b=1 only=; fi
+    printf '{"side": "%s", "warm_up": false, "command": null, "kernel": "k", "on_battery": false, "values": {%s "frame_us_p99": %d, "deepest_idle_percent": %d, "wake_us_p99": %d, "pgmajfault": %d}}\n' \
+      "$side" "$only" $((100 + 100 * b + i)) $((10 + 10 * b + i)) $((90 + 5 * b + 10 * i)) $((1 + 98 * b))
+  done
+done >"$tmp/recorded"
+sed -n '1s/false/true/; 1s/100/99999/; 1p' "$tmp/recorded" >>"$tmp/recorded"
+"$bench" compare "$tmp/recorded" >"$tmp/table"
+expect 'A: 7 runs' "$tmp/table"
+expect 'frame_us_p99 103 203 +97.1% A better (p 0.00058)' "$tmp/table"
+expect 'deepest_idle_percent 13 23 +76.9% B better (p 0.00058)' "$tmp/table"
+expect 'wake_us_p99 120 125 +4.2% no difference shown (p 0.71)' "$tmp/table"
+expect 'load_s measured on one side only' "$tmp/table"
+expect 'pgmajfault 1 99 +9800.0% 1 .. 1 99 .. 99' "$tmp/table"
+grep '"side": "A"' "$tmp/recorded" >"$tmp/a"
+grep '"side": "B"' "$tmp/recorded" >"$tmp/b"
+"$bench" compare "$tmp/a" "$tmp/b" | cmp - "$tmp/table" || fail "two files give another table than one"
+
+# The energy counter goes past its end in each run: 1 J before and 1 J after.
+export LINUX_RG_BENCH_ROOT=$tmp/root
+rapl=$LINUX_RG_BENCH_ROOT/sys/class/powercap/intel-rapl:0
+battery=$LINUX_RG_BENCH_ROOT/sys/class/power_supply/BAT0
+mkdir -p "$rapl" "$battery" "$LINUX_RG_BENCH_ROOT/proc/pressure" \
+  "$LINUX_RG_BENCH_ROOT"/sys/devices/system/cpu/cpu{0,1}/cpuidle/state{0,1}
+echo 1000000000 >"$rapl/max_energy_range_uj"
+echo Discharging >"$battery/status"
+printf 'nr_free_pages 9\npgmajfault 10\n' >"$LINUX_RG_BENCH_ROOT/proc/vmstat"
+echo 'some avg10=0.00 avg60=0.00 avg300=0.00 total=70' >"$LINUX_RG_BENCH_ROOT/proc/pressure/io"
+for file in "$LINUX_RG_BENCH_ROOT"/sys/devices/system/cpu/cpu?/cpuidle/state?; do echo 0 >"$file/time"; done
+cat >"$tmp/load" <<'SH'
+echo 1000000 >"$RAPL/energy_uj"
+echo 999000 >"$BATTERY/energy_now"
+echo 'pgmajfault 14' >"$LINUX_RG_BENCH_ROOT/proc/vmstat"
+sleep 60 &
+echo $! >>"$TMP/pids"
+SH
+export RAPL=$rapl BATTERY=$battery TMP=$tmp
+side='>>"$TMP/order"; echo 999000000 >"$RAPL/energy_uj"; echo 1000000 >"$BATTERY/energy_now"; echo "pgmajfault 10" >"$LINUX_RG_BENCH_ROOT/proc/vmstat"'
+
+# Every process that the loads left has to go.
+none_left() {
+  local pid
+  for pid in $(cat "$tmp/pids"); do
+    for _ in $(seq 50); do
+      kill -0 "$pid" 2>/dev/null || continue 2
+      sleep 0.1
+    done
+    fail "process $pid of a load is still there"
+  done
+}
+
+"$bench" ab --a "echo A $side" --b "echo B $side" --load "sh $tmp/load" \
+  --no-frame --runs 1 --seconds 0.5 --out "$tmp/ab" >"$tmp/table"
+[[ $(tr -d '\n' <"$tmp/order") = ABBAA ]] || fail "order of the sides: $(cat "$tmp/order")"
+none_left
+expect 'package_j 2 2 +0.0% too few runs' "$tmp/table"
+expect 'battery_j 3.6 3.6 +0.0% too few runs' "$tmp/table"
+expect 'pgmajfault 4 4 +0.0%' "$tmp/table"
+expect 'io_pressure_us 0 0' "$tmp/table"
+expect 'deepest_idle_percent 0 0 too few runs' "$tmp/table"
+
+# A long run: the energy counter starts again twice. Of the idle states only
+# the deepest one of each processor counts.
+for time in 0/cpuidle/state0/time:5 0/cpuidle/state1/time:600 1/cpuidle/state1/time:1000; do
+  echo "${time#*:}" >"$LINUX_RG_BENCH_ROOT/sys/devices/system/cpu/cpu${time%:*}"
+done
+python3 - "$bench" <<'PY'
+import runpy, sys
+bench = runpy.run_path(sys.argv[1], run_name="bench")
+got = bench["differences"]([{"time": 0, "package_uj": joule * 10**6} for joule in (900, 100, 950, 200)])
+assert got == {"package_j": 1300}, got
+assert bench["counters"]()["deepest_idle_us"] == 800
+PY
+
+: >"$tmp/order"
+: >"$tmp/pids"
+"$bench" ab --a "echo A $side" --b "echo B $side" --load "sh $tmp/load; sleep 60" --no-frame >/dev/null &
+until [[ -s $tmp/pids ]]; do sleep 0.1; done
+kill $!
+wait $! && fail "an interrupted comparison reports success"
+[[ $(tr -d '\n' <"$tmp/order") = AA ]] || fail "after an interruption: $(cat "$tmp/order")"
+none_left
+
+: >"$tmp/order"
+"$bench" ab --a "echo A $side" --b "echo B $side" --load false --no-frame >/dev/null 2>"$tmp/err" &&
+  fail "a load that fails counts as a run"
+expect 'the load ended with status 1' "$tmp/err"
+[[ $(tr -d '\n' <"$tmp/order") = AA ]] || fail "after a failed load: $(cat "$tmp/order")"
+printf 'ok\n'

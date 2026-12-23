@@ -355,6 +355,8 @@ build() {
   _linux_rg_apply_path_remap
   make all
   make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
+  gcc $CPPFLAGS $CFLAGS $LDFLAGS -pthread \
+    -o "$srcdir/linux-rg-frame" "$startdir/bench/linux-rg-frame.c"
 }
 
 _package() {
@@ -370,6 +372,7 @@ _package() {
     'ddcutil: userspace DDC/CI monitor controls'
     'dkms: build external modules for linux-rg'
     'linux-firmware: AX211 Wi-Fi/BT and SOF firmware (also in depends)'
+    'python: linux-rg-bench'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
     'v4l2loopback-utils: utilities to control v4l2loopback devices'
@@ -446,6 +449,8 @@ _package() {
     "$pkgdir/usr/bin/linux-rg-grokos-tune-check"
   install -Dm755 "$startdir/scripts/linux-rg-asa-router-check" \
     "$pkgdir/usr/bin/linux-rg-asa-router-check"
+  install -Dm755 "$startdir/scripts/linux-rg-bench" "$pkgdir/usr/bin/linux-rg-bench"
+  install -Dm755 "$srcdir/linux-rg-frame" "$pkgdir/usr/lib/linux-rg/linux-rg-frame"
   install -Dm755 "$srcdir/rg-terra-power" "$pkgdir/usr/bin/rg-terra-power"
   # The check programs source this file from their own directory.
   install -Dm644 "$srcdir/linux-rg-check-lib" "$pkgdir/usr/bin/linux-rg-check-lib"

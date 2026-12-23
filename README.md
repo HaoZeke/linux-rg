@@ -113,6 +113,23 @@ list changes, refresh the table in this file with `scripts/linux-rg-patch-table`
 `scripts/linux-rg-rebase-fetch` downloads a tarball and Arch patch;
 `scripts/linux-rg-rebase-apply` applies every patch in `_patches`.
 
+## Measure a setting
+
+`linux-rg-bench ab` switches between two settings by turns, seven times each,
+and says which one lets a desktop program draw its frames on time beside a
+load, finishes the load sooner, or uses less energy. A is the setting that
+stays; it is switched on again at the end.
+
+```sh
+linux-rg-bench ab \
+  --a 'echo 1 | sudo tee /proc/sys/kernel/sched_bore' \
+  --b 'echo 0 | sudo tee /proc/sys/kernel/sched_bore' \
+  --load 'make -C ~/tree clean && make -C ~/tree -j12'
+```
+
+For two kernels, `linux-rg-bench run --out FILE` on each and `linux-rg-bench
+compare FILE FILE` afterwards.
+
 ## Where the rest is
 
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
