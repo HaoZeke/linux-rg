@@ -21,9 +21,10 @@ Hardware, drivers, targets, and boot safety: `docs/rgx1gen11.org`,
 
 `prepare()` starts from Arch's `config.x86_64`, applies the numbered patches
 below, and then applies one overlay. `LINUX_RG_PROFILE` selects the overlay.
-The default profile is `rgx1gen11`. Every profile gets the same patches. The
-kernel builds ddcci and v4l2loopback in its own tree, so the package installs
-`/etc/dkms/MODULE.conf` files that keep dkms from building them a second time.
+The default profile is `rgx1gen11`. Every profile gets the same patches. Where
+a profile builds ddcci or v4l2loopback in the kernel tree, the package installs
+`/etc/dkms/MODULE.conf`, which keeps dkms from building that driver a second
+time.
 
 When `<profile>.lsmod` exists, `localmodconfig` runs first
 (`LINUX_RG_LOCALMODCONFIG=0` skips it). The three laptop profiles then refuse
@@ -52,13 +53,13 @@ block does not match.
 | 0001 | sched/bore: BORE 7.0.6 for Linux 7.3.10 | Masahito Suzuki <firelzrd@gmail.com>: The stable release from https://github.com/firelzrd/bore-scheduler, commit 84da188d86c5, file patches/stable/0001-linux7.3.10-bore-7.0.6.patch. |
 | 0003 | tcp/bbr3: add BBRv3 congestion control | Oleksandr Natalenko <oleksandr@natalenko.name>: [ naim: Split bbr3 into its own module ] commit 8cf22fefe701 |
 | 0005 | media: add v4l2loopback 0.15.4 | IOhannes m zmoelnig <zmoelnig@iem.at>: The loopback video device of https://github.com/v4l2loopback/v4l2loopback at release 0.15.4, built as part of the media core. commit 0f9ee86760b7 |
-| 0006 | ddcci: add the DDC/CI bus and monitor backlight 0.4.5 | Christoph Grenz <christophg+gitorious@grenz-bonn.de>: The bus driver and the backlight driver of https://gitlab.com/ddcci-driver-linux/ddcci-driver-linux at the commit above, built as part of the kernel. commit bbb7553373f8 |
+| 0006 | ddcci: add the DDC/CI bus and monitor backlight 0.4.5 | Christoph Grenz <christophg+gitorious@grenz-bonn.de>: The bus driver and the backlight driver of https://gitlab.com/ddcci-driver-linux/ddcci-driver-linux, built as part of the kernel: release 0.4.5 and the build fixes after it, up to the commit above. commit bbb7553373f8 |
 | 0007 | block: try the scheduler lock on a bio merge | Peter Jung <admin@ptr1337.dev>: BFQ and mq-deadline take the scheduler lock from the bio merge path after the plug merge has already run. commit 030fce5a46c2 |
 | 0008 | block: add the ADIOS I/O scheduler 3.3.0 | Masahito Suzuki <firelzrd@gmail.com>: Add the Adaptive Deadline I/O scheduler as a module option (the package does not select it as the default). commit 8117e935197f |
 | 0009 | sched: recommend a sched_ext scheduler from workload samples | linux-rg <linux-rg@local>: The router samples PSI, run-queue depth, context switches and interrupt time of the machine or of one cgroup, votes over a window of samples with Algorithm 1 of arXiv:2511.11628 and publishes the name of the sched_ext scheduler that fits. |
 | 0013 | sched/fair: take the desktop migration cost from CachyOS | linux-rg <linux-rg@local>: 400000 ns instead of 500000, the value of the CachyOS desktop kernels (CachyOS/linux commit 20b5544262ae, branches 7.3/cachy and 7.4/cachy). |
-| 0016 | cpuidle: Prefer teo over menu governor | Christian Loehle <christian.loehle@arm.com>: Since menu no longer has the interactivity boost teo works better overall, so make it the default. commit aab6fa965088 |
-| 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. commit 402e95655a78 |
+| 0016 | cpuidle: Prefer teo over menu governor | Christian Loehle <christian.loehle@arm.com>: Since menu no longer has the interactivity boost teo works better overall, so make it the default. |
+| 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. |
 | 0035 | tcp_bbrrg: BBRv3 tuned for the linux-rg workflow | linux-rg <linux-rg@local>: A congestion control module derived from tcp_bbr3.c of 0003: |
 <!-- linux-rg-patch-table:end -->
 
@@ -76,18 +77,18 @@ Keep the distribution `linux` package installed. Install the built packages
 with `pacman -U`. Leave the stock boot entry in place and default until the
 new entry has booted.
 
-On rgx1gen11, `scripts/rgx1gen11-install-refind-root` adds an rEFInd stanza
-after the stock entry and writes a linux-rg initramfs whose early modules
-are `nvme` and `i915`. The dry-run stops unless the running machine is that
-laptop: encrypted btrfs on `/dev/mapper/luks`, and the stock rEFInd line
-carrying `cryptdevice=`, `root=/dev/mapper/luks`, `rootflags=subvol=@`,
-`resume=`, `resume_offset=`, `i915`, and `pcie_aspm.policy=powersave`. It stops
-as well when `/boot` has no room for the new kernel and initramfs, or when
-`/etc/vconsole.conf` sets no `KEYMAP`. It prints the keymap, because the disk
-passphrase is typed on that layout. The installer also enables the hibernate
-image cap of 8 GiB. It takes the newest package from the checkout or from
-`~/.local/share/rg-kernel/artifacts/linux-rg`; `LINUX_RG_ARTIFACT_DIR` names
-another directory.
+On rgx1gen11, `scripts/rgx1gen11-install-refind-root` does all of it:
+
+- it installs the newest packages from the checkout or from
+  `~/.local/share/rg-kernel/artifacts/linux-rg`; `LINUX_RG_ARTIFACT_DIR` names
+  another directory
+- it writes a linux-rg initramfs that loads `nvme` and `i915` early
+- it adds an rEFInd entry after the stock one
+- it caps the hibernation image at 8 GiB
+
+The dry-run changes nothing. It stops unless the machine is set up like that
+laptop, and it prints the keymap, because the disk passphrase is typed on that
+layout. `docs/rgx1gen11.org` lists the checks.
 
 ```sh
 scripts/rgx1gen11-install-refind-root --dry-run
@@ -112,8 +113,8 @@ series with `patch -Np1` and no fuzz. The workflow `boot` builds a small kernel
 from the same tree and uses what the series adds in a QEMU guest
 (`scripts/linux-rg-boot-test`), once plain and once with KASAN. After the patch
 list changes, refresh the table in this file with `scripts/linux-rg-patch-table`.
-`scripts/linux-rg-rebase-fetch` downloads a tarball and Arch patch;
-`scripts/linux-rg-rebase-apply` applies every patch in `_patches`.
+`scripts/linux-rg-rebase-fetch` unpacks a tarball, applies the Arch patch and
+then the whole series with `scripts/linux-rg-rebase-apply`.
 
 ## Measure a setting
 
