@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# linux-rg-dkms-skip.conf leaves linux-rg kernels out and no other kernel,
+# and the package installs it under the names dkms looks for.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+conf=$repo/linux-rg-dkms-skip.conf
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# dkms reads the file with kernelver set. It then leaves the module out when
+# the release does not match BUILD_EXCLUSIVE_KERNEL.
+builds() {
+  local kernelver=$1 BUILD_EXCLUSIVE_KERNEL=${2:-}
+  # shellcheck disable=SC1090
+  source "$conf"
+  [[ -z $BUILD_EXCLUSIVE_KERNEL || $kernelver =~ $BUILD_EXCLUSIVE_KERNEL ]]
+}
+
+for release in 7.3.10-arch1-1-rg 7.4-arch1-2-rg; do
+  if builds "$release"; then
+    fail "$release has the driver in its own tree and should be left out"
+  fi
+done
+for release in 7.3.10-arch1-1 6.18.40-1-lts 7.3.10-arch1-1-rg-test; do
+  builds "$release" || fail "$release should still be built"
+done
+
+# The limit a module sets in its own dkms.conf stays for other kernels.
+builds 6.18.40-1-lts '^6\.' || fail "a module's own limit should let 6.18 through"
+if builds 7.3.10-arch1-1 '^6\.'; then
+  fail "a module's own limit should still leave 7.3 out"
+fi
+
+for driver in DDCCI:ddcci V4L2_LOOPBACK:v4l2loopback; do
+  grep -qE "^  for driver in .*\\b$driver\\b" "$repo/PKGBUILD" \
+    || fail "PKGBUILD should install the file for $driver"
+  grep -qxF "    etc/dkms/${driver#*:}.conf" "$repo/PKGBUILD" \
+    || fail "PKGBUILD backup should name etc/dkms/${driver#*:}.conf"
+done
+
+printf 'ok\n'

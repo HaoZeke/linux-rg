@@ -21,9 +21,9 @@ Hardware, drivers, targets, and boot safety: `docs/rgx1gen11.org`,
 
 `prepare()` starts from Arch's `config.x86_64`, applies the numbered patches
 below, and then applies one overlay. `LINUX_RG_PROFILE` selects the overlay.
-The default profile is `rgx1gen11`. `0022-amd-znver5-rdseed.patch` is applied
-only when the profile is `rgam5terra`. The `*-linux-7.0.patch` files are DKMS
-overlays; `prepare()` does not apply them to the kernel tree.
+The default profile is `rgx1gen11`. Every profile gets the same patches. The
+kernel builds ddcci and v4l2loopback in its own tree, so the package installs
+`/etc/dkms/MODULE.conf` files that keep dkms from building them a second time.
 
 When `<profile>.lsmod` exists, `localmodconfig` runs first
 (`LINUX_RG_LOCALMODCONFIG=0` skips it). The three laptop profiles then refuse
@@ -119,8 +119,7 @@ in `.SRCINFO` and fails unless `scripts/linux-rg-reject-audit` can replay the
 series with `patch -Np1` and no fuzz. After the patch list changes, refresh
 the table in this file with `scripts/linux-rg-patch-table`.
 `scripts/linux-rg-rebase-fetch` downloads a tarball and Arch patch;
-`scripts/linux-rg-rebase-apply` applies every numbered patch except `0022`
-and the DKMS overlays.
+`scripts/linux-rg-rebase-apply` applies every patch in `_patches`.
 
 ## Where the rest is
 

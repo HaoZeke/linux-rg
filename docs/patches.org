@@ -3,13 +3,10 @@
 
 The applied series is the =NNNN-*.patch= entries in =PKGBUILD=, in that
 order. =README.md= holds the table that =scripts/linux-rg-patch-table=
-prints from those headers. This file is the decision: carried, gated, or
-left out, and where the code says the change comes from.
+prints from those headers. This file is the decision: carried or left out,
+and where the code says the change comes from.
 
-=prepare()= applies every numbered patch except =0022=, which it applies
-only for =rgam5terra=. It does not apply =ddcci-0.4.5-linux-7.0.patch=,
-=rtl88xxau-r1314-linux-7.0.patch=, or =evdi-1.14.7-linux-7.0.patch=. Those
-three are DKMS source overlays.
+=prepare()= applies every patch in =_patches=, for every profile.
 
 * Carried on every profile
 
@@ -35,19 +32,12 @@ header= until a header is added. What the diff itself contains:
 | =0006-ddcci-driver.patch= | =CONFIG_DDCCI= and the DDC/CI driver. Copyright 2015 Christoph Grenz. Laptop overlays set =CONFIG_DDCCI=m= and =CONFIG_BACKLIGHT_DDCCI=m=. =rgam5terra.config= turns both off. |
 | =0008-adios-cachy.patch= | =CONFIG_MQ_IOSCHED_ADIOS= and =block/adios.c=, Adaptive Deadline I/O Scheduler 3.1.7, copyright 2025 Masahito Suzuki. The file name is the CachyOS carry. Every overlay builds it as a module and leaves =CONFIG_MQ_IOSCHED_DEFAULT_ADIOS= unset. |
 
-* Gated
-
-=0022-amd-znver5-rdseed.patch= is from Eric Naim, extracted from
-sirlucjan =cachyos-fixes-patches-v27= piece 19 of 46. On Zen 5, stale
-microcode used to clear the RDSEED32 CPUID bit. The patch logs an
-emergency line and leaves the bit set. =prepare()= skips it unless
-=LINUX_RG_PROFILE=rgam5terra=. The Intel profiles never apply it.
-
 * Dropped with 7.3
 
 | Patch | Why the tree no longer needs it |
 | =0011= =detach_tasks= loop cap | 7.3 sets =env.loop_max= from =busiest->nr_running= for every busy run queue. The patch recomputed it under the lock with a value that could only shrink from one queue to the next. CachyOS carries it in its 7.3 tree and no longer in 7.4. |
 | =0015= schedutil =limits_changed= | =need_freq_update= is what the deadline path has to set to pass the rate limit. =limits_changed= belongs to a change of the policy limits and is read with its own barrier. |
+| =0022= Zen 5 RDSEED | =arch/x86/kernel/cpu/amd.c= holds the microcode revisions with the repair (=zen5_rdseed_microcode=) and hides RDSEED only below them. The patch kept the bit on old microcode, where the 16 and 32 bit instruction can return zero and report success. |
 
 * Not in the source array
 
@@ -73,10 +63,16 @@ The wired NIC on =rgam5terra= is =CONFIG_R8169=m=, not an out-of-tree r8125
 module. =0023= through =0028= are the ASA series, not the older candidate
 numbers that reused those filenames for btrfs, compiler flags, or r8125.
 
-* DKMS overlays
+* External modules and dkms
 
-=ddcci-0.4.5-linux-7.0.patch=, =rtl88xxau-r1314-linux-7.0.patch=, and
-=evdi-1.14.7-linux-7.0.patch= ship for out-of-tree modules. They are not
-part of the numbered series and they have no mail headers. DDCCI is also
-built into the kernel by =0006= on the laptop profiles; the DKMS patch is
-the fallback for other kernels.
+The kernel builds ddcci (=0006=) and v4l2loopback (=0005=) in its own tree.
+When the profile has one of them on, the package installs
+=linux-rg-dkms-skip.conf= as =/etc/dkms/ddcci.conf= or
+=/etc/dkms/v4l2loopback.conf=. dkms reads that file after the module's own
+=dkms.conf= and leaves out releases that end in =-rg=. Other kernels still
+get the external module. pacman's dkms hook prints a warning with exit
+status 77 for the skipped build.
+
+The package does not change the sources of external modules. evdi 1.15.1
+compiles against 7.3 as it is. The kernel's =rtw88= driver serves the
+RTL8812AU, RTL8814AU and RTL8821AU sticks on =rgx1gen11=.
