@@ -1,5 +1,37 @@
+From bbb7553373f815d78e93a4a9f071ce968563694a Mon Sep 17 00:00:00 2001
+From: Christoph Grenz <christophg+gitorious@grenz-bonn.de>
+Date: Sat, 27 Sep 2025 00:45:36 +0200
+Subject: [PATCH] ddcci: add the DDC/CI bus and monitor backlight 0.4.5
+
+The bus driver and the backlight driver of
+https://gitlab.com/ddcci-driver-linux/ddcci-driver-linux at the commit
+above, built as part of the kernel. They set the brightness of external
+monitors.
+
+Changes of this package on top of it:
+
+- Linux 7.3 has no strncpy(). The sysfs files copy the length they have
+  just measured.
+- Removing the I2C device removes its monitors. The original compares the
+  parent of a monitor with the pointer to the i2c_client instead of its
+  device, so nothing matches: the monitor stays registered and uses memory
+  that the I2C core has freed.
+- The bus data has a reference count, and an open device node keeps its
+  monitor. A transfer after the removal returns -ENODEV.
+- The minor number is given back after device_del(), which still needs it to
+  remove the device node.
+- When device_add() fails, the bus mutex is not unlocked a second time.
+- With O_NONBLOCK a read or write returned -EAGAIN when it got the bus mutex
+  and then kept it. The test is the other way round now.
+- A counter instead of a semaphore keeps an O_EXCL user alone. A semaphore
+  must not be held across the return to user space.
+- read() limits the size to its buffer. The transfer takes an unsigned
+  char, so 256 bytes arrived as 0.
+- The message about auto-probing does not start with "WARNING:", which
+  marks a kernel fault in the log.
+---
 diff --git a/drivers/char/Kconfig b/drivers/char/Kconfig
-index 2a3a37b..4fa60c2 100644
+index 9865227af167..b3242c4256b4 100644
 --- a/drivers/char/Kconfig
 +++ b/drivers/char/Kconfig
 @@ -31,6 +31,15 @@ config TTY_PRINTK_LEVEL
@@ -19,7 +51,7 @@ index 2a3a37b..4fa60c2 100644
  	tristate "Parallel printer support"
  	depends on PARPORT
 diff --git a/drivers/char/Makefile b/drivers/char/Makefile
-index 47bdc88..4f95e61 100644
+index a46d7bf7c4c8..70707ee3f7ef 100644
 --- a/drivers/char/Makefile
 +++ b/drivers/char/Makefile
 @@ -4,6 +4,7 @@
@@ -32,10 +64,10 @@ index 47bdc88..4f95e61 100644
  obj-$(CONFIG_TEST_MISC_MINOR)	+= misc_minor_kunit.o
 diff --git a/drivers/char/ddcci.c b/drivers/char/ddcci.c
 new file mode 100644
-index 0000000..6b41eab
+index 000000000000..f775775bc836
 --- /dev/null
 +++ b/drivers/char/ddcci.c
-@@ -0,0 +1,1921 @@
+@@ -0,0 +1,1959 @@
 +/*
 + *  DDC/CI sub-bus driver
 + *
@@ -50,6 +82,7 @@ index 0000000..6b41eab
 + */
 +
 +#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++#include <linux/atomic.h>
 +#include <linux/fcntl.h>
 +#include <linux/cdev.h>
 +#include <linux/delay.h>
@@ -58,7 +91,7 @@ index 0000000..6b41eab
 +#include <linux/i2c.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
-+#include <linux/rwsem.h>
++#include <linux/refcount.h>
 +#include <linux/slab.h>
 +#include <linux/uaccess.h>
 +#include <linux/version.h>
@@ -97,8 +130,16 @@ index 0000000..6b41eab
 +	unsigned long quirks;
 +	struct i2c_client *i2c_dev;
 +	struct mutex lock;
++	refcount_t refs;
 +	unsigned char recv_buffer[DDCCI_RECV_BUFFER_SIZE];
 +};
++
++/* The I2C client and every device hold one reference */
++static void ddcci_bus_put(struct ddcci_bus_drv_data *drv_data)
++{
++	if (refcount_dec_and_test(&drv_data->refs))
++		kfree(drv_data);
++}
 +
 +/* Replace non-alphanumeric characters in a string (used for modalias) */
 +static void ddcci_modalias_clean(char *string, size_t n, char replacement)
@@ -214,6 +255,10 @@ index 0000000..6b41eab
 +	unsigned char *sendbuf;
 +	int ret;
 +
++	/* Cleared by ddcci_remove() */
++	if (!client)
++		return -ENODEV;
++
 +	drv_data = i2c_get_clientdata(client);
 +
 +
@@ -318,6 +363,10 @@ index 0000000..6b41eab
 +	struct ddcci_bus_drv_data *drv_data;
 +	unsigned char *recvbuf;
 +	int ret;
++
++	/* Cleared by ddcci_remove() */
++	if (!client)
++		return -ENODEV;
 +
 +	drv_data = i2c_get_clientdata(client);
 +	recvbuf = drv_data->recv_buffer;
@@ -599,12 +648,12 @@ index 0000000..6b41eab
 +	fp_data->exclusive = filp->f_flags & O_EXCL;
 +
 +	if (fp_data->exclusive) {
-+		if (down_write_trylock(&dev->cdev_sem) == 0) {
++		if (atomic_cmpxchg(&dev->cdev_users, 0, -1) != 0) {
 +			kfree(fp_data);
 +			return -EBUSY;
 +		}
 +	} else {
-+		if (down_read_trylock(&dev->cdev_sem) == 0) {
++		if (!atomic_inc_unless_negative(&dev->cdev_users)) {
 +			kfree(fp_data);
 +			return -EBUSY;
 +		}
@@ -623,9 +672,9 @@ index 0000000..6b41eab
 +	struct ddcci_device *dev = fp_data->dev;
 +
 +	if (fp_data->exclusive)
-+		up_write(&dev->cdev_sem);
++		atomic_set(&dev->cdev_users, 0);
 +	else
-+		up_read(&dev->cdev_sem);
++		atomic_dec(&dev->cdev_users);
 +
 +	filp->private_data = NULL;
 +	kfree(fp_data);
@@ -645,9 +694,12 @@ index 0000000..6b41eab
 +	if ((filp->f_mode & FMODE_READ) == 0)
 +		return -EBADF;
 +
++	/* ddcci_read() takes an unsigned char, 256 would arrive as 0 */
++	length = min(length, sizeof(fp_data->buffer));
++
 +	/* Lock mutex */
 +	if (nonblocking) {
-+		if (mutex_trylock(&dev->bus_drv_data->lock))
++		if (!mutex_trylock(&dev->bus_drv_data->lock))
 +			return -EAGAIN;
 +	} else {
 +		if (mutex_lock_interruptible(&dev->bus_drv_data->lock))
@@ -689,7 +741,7 @@ index 0000000..6b41eab
 +
 +	/* Lock mutex */
 +	if (nonblocking) {
-+		if (mutex_trylock(&dev->bus_drv_data->lock))
++		if (!mutex_trylock(&dev->bus_drv_data->lock))
 +			return -EAGAIN;
 +	} else {
 +		if (mutex_lock_interruptible(&dev->bus_drv_data->lock))
@@ -746,12 +798,14 @@ index 0000000..6b41eab
 +		goto out;
 +	}
 +
-+	/* Initialize rwsem */
-+	init_rwsem(&device->cdev_sem);
++	/* Initialize count of openers */
++	atomic_set(&device->cdev_users, 0);
 +
 +	/* Initialize character device node */
 +	cdev_init(&device->cdev, &ddcci_fops);
 +	device->cdev.owner = THIS_MODULE;
++	/* An open file keeps the device */
++	cdev_set_parent(&device->cdev, &device->dev.kobj);
 +
 +	/* Publish char device */
 +	device->dev.devt = ddcci_cdev_next;
@@ -1031,20 +1085,12 @@ index 0000000..6b41eab
 +			driver->remove(device);
 +	}
 +
-+	/* Teardown chardev */
-+	if (dev->devt) {
-+		mutex_lock(&core_lock);
-+		if (device->cdev.dev == ddcci_cdev_next-1)
-+			ddcci_cdev_next--;
-+		cdev_del(&device->cdev);
-+		mutex_unlock(&core_lock);
-+	}
-+
 +	/* Free capability string */
 +	if (device->capabilities) {
 +		device->capabilities_len = 0;
 +		kfree(device->capabilities);
 +	}
++	ddcci_bus_put(device->bus_drv_data);
 +	/* Free device */
 +	kfree(device);
 +}
@@ -1495,6 +1541,16 @@ index 0000000..6b41eab
 +	return 0;
 +}
 +
++/* Teardown chardev, after device_del() has removed the node of this minor */
++static void ddcci_remove_char_device(struct ddcci_device *device)
++{
++	mutex_lock(&core_lock);
++	if (device->cdev.dev == ddcci_cdev_next-1)
++		ddcci_cdev_next--;
++	cdev_del(&device->cdev);
++	mutex_unlock(&core_lock);
++}
++
 +/* Probe for a device on an inner address and create a ddcci_device for it */
 +static int ddcci_detect_device(struct i2c_client *client, unsigned char addr,
 +			       int dependent)
@@ -1528,6 +1584,7 @@ index 0000000..6b41eab
 +	device->outer_addr = outer_addr;
 +	device->inner_addr = addr;
 +	device->bus_drv_data = drv_data;
++	refcount_inc(&drv_data->refs);
 +	device->i2c_client = client;
 +
 +	if (!dependent) {
@@ -1629,8 +1686,10 @@ index 0000000..6b41eab
 +	mutex_unlock(&drv_data->lock);
 +	pr_debug("found device at %d:%02x:%02x\n", client->adapter->nr, outer_addr, addr);
 +	ret = device_add(&device->dev);
-+	if (ret)
-+		goto err_free;
++	if (ret) {
++		ddcci_remove_char_device(device);
++		put_device(&device->dev);
++	}
 +
 +	goto end;
 +err_free:
@@ -1723,11 +1782,12 @@ index 0000000..6b41eab
 +	struct ddcci_bus_drv_data *drv_data;
 +
 +	/* Initialize driver data structure */
-+	drv_data = devm_kzalloc(&client->dev, sizeof(struct ddcci_bus_drv_data), GFP_KERNEL);
++	drv_data = kzalloc(sizeof(struct ddcci_bus_drv_data), GFP_KERNEL);
 +	if (!drv_data)
 +		return -ENOMEM;
 +	drv_data->i2c_dev = client;
 +	mutex_init(&drv_data->lock);
++	refcount_set(&drv_data->refs, 1);
 +
 +	/* Set i2c client data */
 +	i2c_set_clientdata(client, drv_data);
@@ -1774,11 +1834,15 @@ index 0000000..6b41eab
 +		dev_warn(&client->dev,
 +			 "probe() called with invalid i2c device id\n");
 +		ret = -EINVAL;
++		goto err_free;
 +	}
 +
 +	goto end;
 +err_free:
-+	devm_kfree(&client->dev, drv_data);
++	mutex_lock(&drv_data->lock);
++	drv_data->i2c_dev = NULL;
++	mutex_unlock(&drv_data->lock);
++	ddcci_bus_put(drv_data);
 +end:
 +	return ret;
 +}
@@ -1816,16 +1880,21 @@ index 0000000..6b41eab
 +	struct ddcci_bus_drv_data *drv_data = i2c_get_clientdata(client);
 +	struct device *dev;
 +
++	/* From here on every transfer returns -ENODEV */
 +	mutex_lock(&drv_data->lock);
++	drv_data->i2c_dev = NULL;
++	mutex_unlock(&drv_data->lock);
++
 +	while (1) {
-+		dev = bus_find_device(&ddcci_bus_type, NULL, client,
++		dev = bus_find_device(&ddcci_bus_type, NULL, &client->dev,
 +				      ddcci_remove_helper);
 +		if (!dev)
 +			break;
 +		device_unregister(dev);
++		ddcci_remove_char_device(to_ddcci_device(dev));
 +		put_device(dev);
 +	}
-+	mutex_unlock(&drv_data->lock);
++	ddcci_bus_put(drv_data);
 +	return 0;
 +}
 +
@@ -1882,7 +1951,7 @@ index 0000000..6b41eab
 +	pr_debug("initializing ddcci driver\n");
 +
 +	#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
-+	pr_warn("WARNING: Auto-probing of displays is not available on kernel 6.8 and later\n");
++	pr_info("Auto-probing of displays is not available on kernel 6.8 and later\n");
 +	#endif
 +
 +	/* Allocate a device number region for the character devices */
@@ -1934,6 +2003,7 @@ index 0000000..6b41eab
 +		if (!dev)
 +			break;
 +		device_unregister(dev);
++		ddcci_remove_char_device(to_ddcci_device(dev));
 +		put_device(dev);
 +	}
 +
@@ -1958,10 +2028,10 @@ index 0000000..6b41eab
 +MODULE_VERSION("0.4.5");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
-index a7a3fba..d4c673c 100644
+index dbf4ca23a9b6..fe7d30018997 100644
 --- a/drivers/video/backlight/Kconfig
 +++ b/drivers/video/backlight/Kconfig
-@@ -482,6 +482,16 @@ config BACKLIGHT_GPIO
+@@ -497,6 +497,16 @@ config BACKLIGHT_GPIO
  	  If you have a LCD backlight adjustable by GPIO, say Y to enable
  	  this driver.
  
@@ -1979,7 +2049,7 @@ index a7a3fba..d4c673c 100644
  	tristate "Sanyo LV5207LP Backlight"
  	depends on I2C
 diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
-index 794820a..e9b7959 100644
+index 34469711c6cd..9212cc17edd0 100644
 --- a/drivers/video/backlight/Makefile
 +++ b/drivers/video/backlight/Makefile
 @@ -33,6 +33,7 @@ obj-$(CONFIG_BACKLIGHT_DA903X)		+= da903x_bl.o
@@ -1992,7 +2062,7 @@ index 794820a..e9b7959 100644
  obj-$(CONFIG_BACKLIGHT_IPAQ_MICRO)	+= ipaq_micro_bl.o
 diff --git a/drivers/video/backlight/ddcci-backlight.c b/drivers/video/backlight/ddcci-backlight.c
 new file mode 100644
-index 0000000..99b8027
+index 000000000000..99b80276923d
 --- /dev/null
 +++ b/drivers/video/backlight/ddcci-backlight.c
 @@ -0,0 +1,427 @@
@@ -2425,7 +2495,7 @@ index 0000000..99b8027
 +MODULE_ALIAS("ddcci:monitor-*-*-*-*");
 diff --git a/include/linux/ddcci.h b/include/linux/ddcci.h
 new file mode 100644
-index 0000000..f2999d5
+index 000000000000..75b690438ee6
 --- /dev/null
 +++ b/include/linux/ddcci.h
 @@ -0,0 +1,176 @@
@@ -2518,7 +2588,7 @@ index 0000000..f2999d5
 + * @bus_drv_data: Driver internal data structure.
 + * @dev: Driver model device node for the slave.
 + * @cdev: Character device structure
-+ * @cdev_sem: RW semaphore for exclusive access on character device.
++ * @cdev_users: Number of openers of the character device, -1 if exclusive.
 + * @prot: Device class ("protocol", from capability string)
 + * @type: Device subclass ("type", from capability string)
 + * @model: Device model (from capability string)
@@ -2536,7 +2606,7 @@ index 0000000..f2999d5
 +	struct ddcci_bus_drv_data *bus_drv_data;
 +	struct device dev;
 +	struct cdev cdev;
-+	struct rw_semaphore cdev_sem;
++	atomic_t cdev_users;
 +	char prot[9];
 +	char type[9];
 +	char model[9];

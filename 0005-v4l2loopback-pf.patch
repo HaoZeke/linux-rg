@@ -1,37 +1,65 @@
+From 0f9ee86760b7f2bea174b7e3e7a1d38845da0ab4 Mon Sep 17 00:00:00 2001
+From: IOhannes m zmoelnig <zmoelnig@iem.at>
+Date: Wed, 24 Jun 2026 13:50:52 +0000
+Subject: [PATCH] media: add v4l2loopback 0.15.4
+
+The loopback video device of
+https://github.com/v4l2loopback/v4l2loopback at release 0.15.4, built as
+part of the media core.
+
+Changes of this package on top of it:
+
+- The loopback device, its private data and the video device are freed in
+  the release callback of the video device. The original frees them while
+  V4L2LOOPBACK_CTL_REMOVE runs, although the media core reads the embedded
+  v4l2_device once more after that, and so does an open() in progress.
+- open() counts its caller under the mutex of the control device, and
+  close() holds that mutex. A device cannot be removed halfway through
+  either of them.
+- A failed copy_from_user() ends the control ioctl with -EFAULT. The
+  original tests for a negative value, which that function never returns,
+  and goes on with an uninitialized configuration.
+- The module parameter max_buffers falls back to its default when it is
+  below 1. With -1 the original writes past the array of buffers.
+---
 diff --git a/drivers/media/v4l2-core/Kconfig b/drivers/media/v4l2-core/Kconfig
-index d50ccac..bd785d6 100644
+index d50ccac9733c..745f3f26b82c 100644
 --- a/drivers/media/v4l2-core/Kconfig
 +++ b/drivers/media/v4l2-core/Kconfig
-@@ -40,6 +40,11 @@ config VIDEO_TUNER
+@@ -40,6 +40,15 @@ config VIDEO_TUNER
  config V4L2_JPEG_HELPER
  	tristate
  
 +config V4L2_LOOPBACK
 +	tristate "V4L2 loopback device"
++	depends on VIDEO_DEV
 +	help
-+	  V4L2 loopback device
++	  V4L2 loopback device.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called v4l2loopback.
 +
  # Used by drivers that need v4l2-h264.ko
  config V4L2_H264
  	tristate
 diff --git a/drivers/media/v4l2-core/Makefile b/drivers/media/v4l2-core/Makefile
-index 329f0ea..dd34e32 100644
+index 329f0eadce99..46133938bfd0 100644
 --- a/drivers/media/v4l2-core/Makefile
 +++ b/drivers/media/v4l2-core/Makefile
-@@ -34,5 +34,7 @@ obj-$(CONFIG_V4L2_JPEG_HELPER) += v4l2-jpeg.o
+@@ -31,6 +31,7 @@ obj-$(CONFIG_V4L2_FWNODE) += v4l2-fwnode.o
+ obj-$(CONFIG_V4L2_H264) += v4l2-h264.o
+ obj-$(CONFIG_V4L2_ISP) += v4l2-isp.o
+ obj-$(CONFIG_V4L2_JPEG_HELPER) += v4l2-jpeg.o
++obj-$(CONFIG_V4L2_LOOPBACK) += v4l2loopback.o
  obj-$(CONFIG_V4L2_MEM2MEM_DEV) += v4l2-mem2mem.o
  obj-$(CONFIG_V4L2_VP9) += v4l2-vp9.o
  
-+obj-$(CONFIG_V4L2_LOOPBACK) += v4l2loopback.o
-+
- obj-$(CONFIG_VIDEO_TUNER) += tuner.o
- obj-$(CONFIG_VIDEO_DEV) += v4l2-dv-timings.o videodev.o
 diff --git a/drivers/media/v4l2-core/v4l2loopback.c b/drivers/media/v4l2-core/v4l2loopback.c
 new file mode 100644
-index 0000000..43ecbff
+index 000000000000..e7a02d7c2c57
 --- /dev/null
 +++ b/drivers/media/v4l2-core/v4l2loopback.c
-@@ -0,0 +1,3371 @@
+@@ -0,0 +1,3409 @@
 +/* -*- c-file-style: "linux" -*- */
 +/*
 + * v4l2loopback.c  --  video4linux2 loopback driver
@@ -2384,15 +2412,27 @@ index 0000000..43ecbff
 +	struct v4l2_loopback_device *dev;
 +	struct v4l2_loopback_opener *opener;
 +
-+	dev = v4l2loopback_getdevice(file);
-+	if (dev->open_count.counter >= dev->max_openers)
-+		return -EBUSY;
 +	/* kfree on close */
 +	opener = kzalloc(sizeof(*opener), GFP_KERNEL);
 +	if (opener == NULL)
 +		return -ENOMEM;
 +
++	/* the device can be removed until it is counted as open */
++	mutex_lock(&v4l2loopback_ctl_mutex);
++	if (!video_is_registered(video_devdata(file))) {
++		mutex_unlock(&v4l2loopback_ctl_mutex);
++		kfree(opener);
++		return -ENODEV;
++	}
++	dev = v4l2loopback_getdevice(file);
++	if (dev->open_count.counter >= dev->max_openers) {
++		mutex_unlock(&v4l2loopback_ctl_mutex);
++		kfree(opener);
++		return -EBUSY;
++	}
 +	atomic_inc(&dev->open_count);
++	mutex_unlock(&v4l2loopback_ctl_mutex);
++
 +	if (dev->timeout_image_io && dev->format_tokens & V4L2L_TOKEN_TIMEOUT)
 +		/* will clear timeout_image_io once buffer set acquired */
 +		opener->io_method = V4L2L_IO_TIMEOUT;
@@ -2408,10 +2448,14 @@ index 0000000..43ecbff
 +
 +static int v4l2_loopback_close(struct file *file)
 +{
-+	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
++	struct v4l2_loopback_device *dev;
 +	struct v4l2_loopback_opener *opener =
 +		v4l2l_f_to_opener(file, file->private_data);
 +	int result = 0;
++
++	/* the device can be removed as soon as the last opener is gone */
++	mutex_lock(&v4l2loopback_ctl_mutex);
++	dev = v4l2loopback_getdevice(file);
 +	dprintk("close() -> dev@%p with image@%p\n", dev,
 +		dev ? dev->image : NULL);
 +
@@ -2452,6 +2496,7 @@ index 0000000..43ecbff
 +
 +	v4l2_fh_del(&opener->fh, file);
 +	v4l2_fh_exit(&opener->fh);
++	mutex_unlock(&v4l2loopback_ctl_mutex);
 +
 +	kfree(opener);
 +	return 0;
@@ -2708,6 +2753,19 @@ index 0000000..43ecbff
 +	dev->timeout_buffer.buffer.m.offset = MAX_BUFFERS * buffer_size;
 +}
 +
++/* called when the last user of the video device is gone, also after
++ * v4l2_loopback_remove(): the v4l2 core still needs v4l2_dev until here */
++static void v4l2loopback_vdev_release(struct video_device *vdev)
++{
++	struct v4l2_loopback_device *dev = container_of(
++		vdev->v4l2_dev, struct v4l2_loopback_device, v4l2_dev);
++
++	kfree(video_get_drvdata(vdev));
++	video_device_release(vdev);
++	v4l2_device_unregister(&dev->v4l2_dev);
++	kfree(dev);
++}
++
 +/* fills and register video device */
 +static void init_vdev(struct video_device *vdev, int nr)
 +{
@@ -2718,7 +2776,7 @@ index 0000000..43ecbff
 +	vdev->vfl_type = VFL_TYPE_VIDEO;
 +	vdev->fops = &v4l2_loopback_fops;
 +	vdev->ioctl_ops = &v4l2_loopback_ioctl_ops;
-+	vdev->release = &video_device_release;
++	vdev->release = &v4l2loopback_vdev_release;
 +	vdev->minor = -1;
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
 +	vdev->device_caps = V4L2_CAP_DEVICE_CAPS | V4L2_CAP_VIDEO_CAPTURE |
@@ -2835,6 +2893,10 @@ index 0000000..43ecbff
 +	struct v4l2_format _fmt;
 +
 +	int nr = -1;
++
++	/* Fix: Ensure buffer count does not exceed the statically allocated array size */
++	if (_max_buffers > MAX_BUFFERS)
++		_max_buffers = MAX_BUFFERS;
 +
 +	if (conf) {
 +		const int output_nr = conf->output_nr;
@@ -3057,11 +3119,9 @@ index 0000000..43ecbff
 +	mutex_unlock(&dev->image_mutex);
 +	v4l2loopback_remove_sysfs(dev->vdev);
 +	v4l2_ctrl_handler_free(&dev->ctrl_handler);
-+	kfree(video_get_drvdata(dev->vdev));
-+	video_unregister_device(dev->vdev);
-+	v4l2_device_unregister(&dev->v4l2_dev);
 +	idr_remove(&v4l2loopback_index_idr, device_nr);
-+	kfree(dev);
++	/* frees dev through v4l2loopback_vdev_release() */
++	video_unregister_device(dev->vdev);
 +}
 +
 +static long v4l2loopback_control_ioctl(struct file *file, unsigned int cmd,
@@ -3087,9 +3147,11 @@ index 0000000..43ecbff
 +	case V4L2LOOPBACK_CTL_ADD:
 +	case V4L2LOOPBACK_CTL_ADD_legacy:
 +		if (parm) {
-+			if ((ret = copy_from_user(&conf, (void *)parm,
-+						  sizeof(conf))) < 0)
++			if (copy_from_user(&conf, (void *)parm,
++					   sizeof(conf))) {
++				ret = -EFAULT;
 +				break;
++			}
 +		} else
 +			confptr = NULL;
 +		ret = v4l2_loopback_add(confptr, &device_nr);
@@ -3115,9 +3177,10 @@ index 0000000..43ecbff
 +	case V4L2LOOPBACK_CTL_QUERY_legacy:
 +		if (!parm)
 +			break;
-+		if ((ret = copy_from_user(&conf, (void *)parm, sizeof(conf))) <
-+		    0)
++		if (copy_from_user(&conf, (void *)parm, sizeof(conf))) {
++			ret = -EFAULT;
 +			break;
++		}
 +		capture_nr = output_nr = conf.output_nr;
 +#ifdef SPLIT_DEVICES
 +		capture_nr = conf.capture_nr;
@@ -3313,6 +3376,9 @@ index 0000000..43ecbff
 +		       MAX_DEVICES);
 +	}
 +
++	if (max_buffers < 1)
++		max_buffers = V4L2LOOPBACK_DEFAULT_MAX_BUFFERS;
++
 +	if (max_buffers > MAX_BUFFERS) {
 +		max_buffers = MAX_BUFFERS;
 +		printk(KERN_INFO
@@ -3405,7 +3471,7 @@ index 0000000..43ecbff
 +module_exit(v4l2loopback_cleanup_module);
 diff --git a/drivers/media/v4l2-core/v4l2loopback.h b/drivers/media/v4l2-core/v4l2loopback.h
 new file mode 100644
-index 0000000..8961a98
+index 000000000000..0006385a3298
 --- /dev/null
 +++ b/drivers/media/v4l2-core/v4l2loopback.h
 @@ -0,0 +1,108 @@
@@ -3423,7 +3489,7 @@ index 0000000..8961a98
 +
 +#define V4L2LOOPBACK_VERSION_MAJOR 0
 +#define V4L2LOOPBACK_VERSION_MINOR 15
-+#define V4L2LOOPBACK_VERSION_BUGFIX 3
++#define V4L2LOOPBACK_VERSION_BUGFIX 4
 +
 +/* /dev/v4l2loopback interface */
 +
@@ -3519,7 +3585,7 @@ index 0000000..8961a98
 +#endif /* _V4L2LOOPBACK_H */
 diff --git a/drivers/media/v4l2-core/v4l2loopback_formats.h b/drivers/media/v4l2-core/v4l2loopback_formats.h
 new file mode 100644
-index 0000000..ac2f1cb
+index 000000000000..ac2f1cbc062c
 --- /dev/null
 +++ b/drivers/media/v4l2-core/v4l2loopback_formats.h
 @@ -0,0 +1,453 @@
