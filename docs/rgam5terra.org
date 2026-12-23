@@ -1,0 +1,103 @@
+#+TITLE: rgam5terra
+#+DATE: [2026-12-23 Wed]
+
+Fractal Terra desktop. Build with =LINUX_RG_PROFILE=rgam5terra=. The overlay
+is =rgam5terra.config=. There is no =rgam5terra.lsmod= in the tree, so
+=localmodconfig= does not run, and the module cap stays at 0 (no cap) unless
+=LINUX_RG_MODULE_BUDGET= is set. This is the only profile that receives
+=0022-amd-znver5-rdseed.patch=.
+
+The parts below are the build list. PCI and USB IDs have not been recorded
+from a booted linux-rg kernel in this tree.
+
+* Hardware
+
+| Part | Model |
+| Case | Fractal Design Terra, mini-ITX |
+| CPU | AMD Ryzen 9 9950X, Zen 5 Granite Ridge, 16 cores / 32 threads, two CCDs |
+| Cooler | Noctua NH-L9a-AM4 mounted on AM5 |
+| Case fan | Arctic P12 Pro 120 mm |
+| GPU | ASUS GeForce RTX 5070 Dual, 12 GB GDDR7 |
+| Board | ASRock B650I Lightning WiFi |
+| SSD | WD Black SN850X, 2 TB, PCIe Gen4 |
+| RAM | 48 GiB DDR5-8000, 2x24 GiB |
+| PSU | Lian Li SP850, 850 W, ATX 3.1 |
+
+The cooler is a low-profile L9a mounted on AM5. =rg-terra-power= prints a
+PPT note and does not write PPT; firmware or =ryzenadj= still owns that
+limit. No temperature from inside this case is stored in the tree.
+
+* Drivers and overlay
+
+CPU: =CONFIG_X86_AMD_PSTATE=y=, =CONFIG_X86_AMD_PSTATE_DEFAULT_MODE=3=,
+=CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y=. =CONFIG_INTEL_IDLE= is off.
+=CONFIG_CPU_IDLE_GOV_TEO=y= and =0016= still apply; TEO is not skipped for
+this profile. =CONFIG_PINCTRL_AMD=y= and =CONFIG_AMD_IOMMU=y=.
+=amd-ucode= is the microcode package. The kernel document for the driver is
+https://docs.kernel.org/admin-guide/pm/amd-pstate.html.
+
+GPU: no AMD iGPU on this CPU. =CONFIG_DRM_AMDGPU=, =CONFIG_DRM_I915=,
+=CONFIG_DRM_XE=, and =CONFIG_DRM_NOUVEAU= are off. The RTX 5070 uses the
+out-of-tree open NVIDIA modules (=nvidia-open= on Arch). =rgam5terra-nvidia.conf=
+sets =nvidia_drm.modeset=1=, =NVreg_PreserveVideoMemoryAllocations=1=, and
+=NVreg_DynamicPowerManagement=0x02=, and blacklists =nouveau=, =nova_core=,
+and =nova_drm=. =NVreg_UsePageAttributeTable= is not set: the file records
+that the open modules reject that parameter. Arch's module choice for
+Blackwell is documented at https://wiki.archlinux.org/title/NVIDIA.
+=CONFIG_DDCCI= is off; an external monitor's DDC path is userspace =ddcutil=
+if it is installed. GSP firmware stays in the NVIDIA userspace package.
+=CONFIG_EXTRA_FIRMWARE= is empty.
+
+Storage and net: =CONFIG_BLK_DEV_NVME=m=, =CONFIG_NVME_HWMON=y=, =CONFIG_R8169=m=
+for the board's 2.5 GbE, and =CONFIG_RTW89=m= (=RTW89_8852BE= and
+=RTW89_8922AE=). =CONFIG_IWLWIFI= is off. =CONFIG_BT_HCIBTUSB=m= remains for a
+combo module. =51-linux-rg-net-rgam5terra.conf= does not set
+=tcp_notsent_lowat=. It sets =tcp_slow_start_after_idle=0=,
+=netdev_budget=600=, =netdev_budget_usecs=4000=, and
+=netdev_max_backlog=2000=. The overlay's TCP default is =bbr3= with =fq=.
+
+=CONFIG_PCIEASPM=y= and =CONFIG_PCIEASPM_POWER_SUPERSAVE= is not set. Do not
+copy the laptop =powersave= ASPM cmdline onto this box without a resume
+test; the overlay already refuses the supersave Kconfig.
+
+Memory and scheduling match the other profiles where the knobs are shared:
+PSI, MGLRU, zswap zstd on, zstd built in, DAMON with stat default off, KSM,
+BORE, sched_ext, ASA, =CONFIG_SCHED_CACHE=y=, BFQ, ADIOS as a module and not
+the default, pstore with EFI pstore disabled by default. The ratio defaults
+in the overlay are anon 1, clean low 15, clean min 4. Checks:
+=rgam5terra-memory-check=, =rgam5terra-nvme-check=,
+=rgam5terra-thermal-check=, =rg-terra-power=.
+
+=rg-terra-power= defaults to a dry run. =--apply= writes the EPP sysfs node
+and, when =nvidia-smi= exists, the GPU power limit. PPT is only printed.
+
+| Profile | EPP | GPU power limit | PPT note |
+| daily | =balance_performance= | 200 W | 95 W |
+| build | =performance= | 180 W | 120 W |
+| gaming | =balance_performance= | 220 W | 105 W |
+| quiet | =power= | 160 W | 80 W |
+| stress | =performance= | unchanged | 120 W |
+
+* Targets
+
+Two CCDs with separate L3 caches, 32 threads, a Gen4 SSD, and a discrete
+GPU in a small case. =CONFIG_SCHED_CACHE=y= is the cache-locality knob that
+is actually in the overlay; there is no =0020= patch. =0011= and =0013= are
+applied here because they are not profile-gated, even though their original
+motivation was the Intel hybrid laptop. =0010= and =0012= are not in the
+source array on any profile. ADIOS stays non-default until an A/B on the
+SN850X says otherwise. zram sizing for 48 GiB is not fixed in the package.
+
+* Boot safety
+
+Keep the distribution =linux= package and boot it by default until display
+and resume have been tried. There is no rEFInd installer for this profile,
+and the X1 initramfs list (=nvme= plus =i915=) is the wrong GPU. =nvme=
+stays modular, matching Arch. NVIDIA early KMS, if the root unlock needs a
+picture, is =nvidia=, =nvidia_modeset=, and =nvidia_drm= from =nvidia-open=,
+plus =nvidia-drm.modeset=1=, which the modprobe file already sets.
+
+=CONFIG_HIBERNATION=y= is on. No resume offset or image-size unit is shipped
+for this machine. =amd-ucode= belongs in the initramfs. Rollback is the
+stock menu entry, then a reinstall of =nvidia-open= if the module ABI does
+not match the running kernel.

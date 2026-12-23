@@ -1,348 +1,130 @@
 # linux-rg
 
-`linux-rg` is an Arch Linux kernel package with support for multiple machine
-profiles. It follows Arch's `linux` PKGBUILD layout and produces `linux-rg` plus
-`linux-rg-headers`.
+`linux-rg` is an Arch Linux kernel package for four machines. It uses Arch's
+`linux` packaging and installs next to it as `linux-rg` and `linux-rg-headers`.
+`PKGBUILD` is the source for the version and the patch list. This page does
+not repeat the version number.
 
-The package starts from the upstream Arch source and `config.x86_64`, then
-applies a small machine-specific overlay (e.g. `rgx1gen11.config`). Shared patch
-series live at the repo root; each profile contributes its own config overlay
-and hardware-specific validation.
+## Machines
 
-## Machine profiles
+| Profile | Machine |
+| --- | --- |
+| rgx1gen11 | ThinkPad X1 Carbon Gen 11, Intel i7-1365U, Iris Xe |
+| rglat5340 | Dell Latitude 5340, Intel i5-1345U, Iris Xe |
+| rgSURFLat | Dell Latitude 7430, Intel Alder Lake-U, Iris Xe |
+| rgam5terra | Fractal Terra, Ryzen 9 9950X, NVIDIA RTX 5070 |
 
-| Slug       | Form factor | CPU / GPU                  | Status     | Key files                  |
-|------------|-------------|----------------------------|------------|----------------------------|
-| rgx1gen11  | Laptop      | Intel i7-1365U / Iris Xe   | Active     | rgx1gen11.config + docs    |
-| rgam5terra | Desktop     | Ryzen 9 9950X / ASUS RTX 5070 Dual / B650I Terra | Researching | rgam5terra.config + docs |
+Hardware, drivers, targets, and boot safety: `docs/rgx1gen11.org`,
+`docs/rglat5340.org`, `docs/rgSURFLat.org`, `docs/rgam5terra.org`.
 
-- Shared research evidence and candidate evaluation: `docs/literature-review.org`, `docs/candidates.org`
-- Per-profile hardware targets, drivers, boot contracts, and patch applicability notes live in the profile-specific docs.
-- The patch stack (0001-*.patch) is evaluated for one or more profiles; applicability is tracked in candidates.org and per-profile targets.
+## How this differs from Arch's kernel
 
-Current focus: rgx1gen11 (daily driver). rgam5terra (AM5/RTX) profile docs and
-vissues feed both the Archiso selector and NixOS provisioning evaluation.
+`prepare()` starts from Arch's `config.x86_64`, applies the numbered patches
+below, and then applies one overlay. `LINUX_RG_PROFILE` selects the overlay.
+The default profile is `rgx1gen11`. `0022-amd-znver5-rdseed.patch` is applied
+only when the profile is `rgam5terra`. The `*-linux-7.0.patch` files are DKMS
+overlays; `prepare()` does not apply them to the kernel tree.
 
-## Selected Changes (current carry set)
+When `<profile>.lsmod` exists, `localmodconfig` runs first
+(`LINUX_RG_LOCALMODCONFIG=0` skips it). The three laptop profiles then refuse
+the build if the module count exceeds 1500, unless `LINUX_RG_MODULE_BUDGET`
+is set higher. `rgam5terra` has no snapshot in the tree and no module cap.
 
-The changes below are the currently carried set. Most were motivated by the
-rgx1gen11 profile; applicability to other profiles (e.g. rgam5terra) is tracked
-in =docs/candidates.org= and the per-profile kernel/targets docs.
+The overlays share PSI, MGLRU, zswap (zstd, on), DAMON, BORE, sched_ext, ASA,
+BFQ, modular ADIOS (not the default), and fq. `rgx1gen11`, `rgSURFLat`, and
+`rgam5terra` build BBRv3 in and select it. `rglat5340` builds BBRv3 as a
+module and selects cubic. `rgam5terra` leaves PCIe ASPM supersave off and
+turns the Intel iGPU and iwlwifi options off. The desktop GPU driver is the
+out-of-tree open NVIDIA module, not a patch in this tree.
 
-- BORE from the CachyOS patch set, adapted for Arch 7.0 fair scheduler layout.
-- BBRv3 from the CachyOS patch set, adapted for the Arch 7.0 TCP layout.
-- v4l2loopback from pf-kernel, built in-tree as `CONFIG_V4L2_LOOPBACK=m`.
-- DDCCI and DDCCI backlight support from `ddcci-driver-linux`, built in-tree.
-- CachyOS block-layer contention patch for BFQ and mq-deadline.
-- Scheduler weld for hybrid i7-1365U (rgx1gen11): hot-path inlines (0010),
-  detach_tasks fix (0011), sched_ext SMT idle (0012), migration_cost sysctl (0013).
-- Cache-aware fair-class placement experiment (0020), enabled as
-  `CONFIG_SCHED_CACHE=y` for LLC locality testing on the hybrid CPU (rgx1gen11).
-- Liquorix zen cherry-picks (no PDS): kswapd_waiters MM fix (0014), schedutil
-  DL limits_changed (0015). iwlwifi/i915 zen hunks skipped -- already in Arch 7.0.12.
-- ADIOS block scheduler module (non-default) and ASA sched_ext router prototype
-  (arXiv:2511.11628) with `asa-router` userspace helper.
-- GrokOS sessiond user drop-in (`GROKOS_JAIL=auto`, `Delegate=yes`,
-  oomd omit) plus `linux-rg-grokos-sessiond-check`.
-- PSI, memcg, DAMON, MGLRU, KSM, zswap, zram, BFQ, sched_ext, and
-  platform support pinned in per-profile config overlays (rgx1gen11 example:
-  ThinkPad/Intel laptop paths).
-- Compression policy support: zswap defaults to zstd, zram writeback/tracking is
-  available, and the installed kernel keeps zstd modules available for compressed
-  memory, initramfs, module, and btrfs policy work.
-- Pstore crash evidence support: EFI pstore is compiled in but disabled by
-  default, pstore compression is enabled, and ramoops/pstore-blk remain modular
-  for tested crash-log escalation.
-- CachyOS working-set protection ratio extract (0018): `vm.anon_min_ratio`,
-  `vm.clean_low_ratio`, `vm.clean_min_ratio`, and `vm.workingset_protection`
-  wired into classic reclaim and MGLRU without carrying `CONFIG_CACHY`.
-- MGLRU dev-tree vmscan weld (0019): writeback handling helper, evictable-size
-  scan budgeting, and batch eviction flow adapted to keep the 0018 ratio gates.
-- MM bulk-free hot paths (0021): `free_contig_range()` and `vfree()` batched
-  page freeing carried for memory-pressure benchmarking.
-- udmabuf scatterlist construction: Arch 7.0.12 already builds the table from
-  `ubuf->pages` with `sg_alloc_table_from_pages()`, so the older folio-offset
-  carry is recorded as satisfied by the base source rather than applied.
-- Intel AX211 Wi-Fi/BT: `IWLMLD`, `bt_coex_active` modprobe drop-in; `linux-firmware`
-  in package depends; `rgx1gen11-ax211-check` validates the config, module tree,
-  modprobe policy, and firmware inventory.
-- BBR and fq selected as the default TCP congestion control and qdisc.
+Patch decisions: `docs/patches.org`. Measurements and papers:
+`docs/literature.org`. Scheduler userspace: `docs/scheduler-userspace.org`.
 
-## Build
+## Patches
 
-Use home-backed build and compiler temporary directories; `/tmp` is too small for a full kernel build
-on this machine.
+`scripts/linux-rg-patch-table` prints the table from the patch headers in
+`PKGBUILD` order. `scripts/linux-rg-patch-table --check` exits 1 when this
+block does not match.
 
-```sh
-cd ~/Git/Github/Tools/linux-rg
-env GNUPGHOME=${GNUPGHOME:-/home/rgoswami/.local/share/chezmoi/.kernel-build/gnupg} \
-  MAKEFLAGS=-j9 \
-  TMPDIR=/home/rgoswami/.local/share/chezmoi/.kernel-build/tmp \
-  BUILDDIR=/home/rgoswami/.local/share/chezmoi/.kernel-build/linux-rg-build \
-  PKGDEST=/home/rgoswami/.local/share/chezmoi/.kernel-build/pkgdest \
-  makepkg --nodeps --cleanbuild --clean --log
-```
+<!-- linux-rg-patch-table:begin -->
+| Number | What it does | Origin |
+| --- | --- | --- |
+| 0001 | bore-cachy: BORE 6.8.0 for Arch 7.2.7 | linux-rg <linux-rg@local>: CachyOS kernel-patches 7.2/sched/0001-bore-cachy.patch at c9ed808e86 (BORE 6.8.0, forward-ported to 7.2-rc5), with its six fair.c rejects on Arch 7.2.7 resolved: the tunables and base-slice block, vslice starting at 0 in place_entity, the flags parameter on requeue_delayed_entity and both of its enqueue_task_fair callers, and the sleep-dequeue restart_burst_bore call. |
+| 0003 | tcp/bbr3: add BBRv3 congestion control | Oleksandr Natalenko <oleksandr@natalenko.name>: [ naim: Split bbr3 into its own module ] commit f7f00444a9ad |
+| 0005 | no Subject header | no origin |
+| 0006 | no Subject header | no origin |
+| 0007 | block | Peter Jung <admin@ptr1337.dev> commit 030fce5a46c2 |
+| 0008 | no Subject header | no origin |
+| 0009 | sched: ASA router prototype (arXiv:2511.11628) | linux-rg <linux-rg@local>: Adaptive Scheduling Agent kernel router for sched_ext expert selection. |
+| 0011 | sched/fair: detach_tasks loop_max fix (#09) | linux-rg maintainers <linux-rg@local> |
+| 0013 | sched/fair: lower default migration_cost (Cachy/Kolivas-adjacent) | linux-rg maintainers <linux-rg@local>: CachyOS desktop policy uses 300000 ns vs mainline 500000. |
+| 0014 | mm: keep kswapd awake while allocators are waiting | damentz <damentz@users.noreply.github.com>: Cherry-picked from Liquorix zen/v7.0.12-lqx1.patch (MM subset only). |
+| 0015 | sched: cpufreq_schedutil: use limits_changed for DL boost | damentz <damentz@users.noreply.github.com>: Cherry-picked from Liquorix zen/v7.0.12-lqx1.patch (schedutil subset only). |
+| 0016 | cpuidle: Prefer teo over menu governor | Christian Loehle <christian.loehle@arm.com>: Since menu no longer has the interactivity boost teo works better overall, so make it the default. commit aab6fa965088 |
+| 0018 | mm: anon and clean file ratio floors on 7.2 | linux-rg <linux-rg@local>: Carry vm.anon_min_ratio, vm.clean_low_ratio, vm.clean_min_ratio, and vm.workingset_protection onto the 7.2 reclaim paths. |
+| 0022 | x86/cpu/amd: Don't clear RDSEED32 bit on znver5 | Eric Naim <dnaim@cachyos.org>: Extracted from sirlucjan/cachyos-fixes-patches-v27 (#19/46) for rgam5terra (Ryzen 9 9950X / Zen 5). |
+| 0023 | sched/asa: sample on workqueue and classify from seat PSI | linux-rg <linux-rg@local>: Move ASA sampling off a timer so PSI and cgroup lookup run in process context. |
+| 0024 | sched/asa: vote with paper Algorithm 1 | linux-rg <linux-rg@local>: Gate each sample class by theta, weight with alpha^(W-t), and index the ring without unsigned underflow. |
+| 0025 | sched/asa: fix review bugs in sample vote and cooldown | linux-rg <linux-rg@local>: Use FIXED_1 PSI percents, raw ctxsw/s, skip zero-weight ages, clamp sysfs stores, hold asa.lock on readers, and apply cooldown to recommended before uevent. |
+| 0026 | sched/asa: classify from seat-scoped runqueue and ctxsw | linux-rg <linux-rg@local>: BARMA 16/16: next change is seat-local nr_running and nvcsw, plus irq/iowait/load1 from Wang Table 1. |
+| 0027 | sched/asa: count goal leaves, notify, and wrap the vote ring | linux-rg <linux-rg@local>: Count populated grokos-goal-* descendants for classify bias. |
+| 0028 | sched/asa: build the router without BTF or sched_ext | linux-rg <linux-rg@local>: SCHED_CLASS_EXT depends on DEBUG_INFO_BTF. |
+| 0030 | sched/asa: drop userspace goal-prefix classify bias | linux-rg <linux-rg@local>: ASA classifies from seat PSI and seat-scoped runqueue/ctxsw. |
+| 0031 | sched/asa: pin descendants across the seat walk | linux-rg <linux-rg@local>: css_for_each_descendant_pre requires rcu_read_lock for the whole loop. |
+| 0034 | tcp_bbr3: give bbr3 its own kfunc names | linux-rg <linux-rg@local>: zen's tcp_bbr3.c exports its struct_ops kfuncs under the same names as stock tcp_bbr.c (bbr_init, bbr_main, ...) and the same set name, tcp_bbr_check_kfunc_ids. |
+| 0035 | tcp_bbrrg: BBRv3 tuned for the linux-rg workflow | linux-rg <linux-rg@local>: A congestion control module derived from zen's tcp_bbr3.c (with 0034): |
+<!-- linux-rg-patch-table:end -->
 
-`-j9` keeps the local build under the configured 80% CPU cap for this 12-thread
-machine.
-
-For `rgx1gen11`, the build recipe applies `rgx1gen11.lsmod` through
-`localmodconfig` before the profile overlay. The overlay then re-pins the boot,
-input, GPU, Wi-Fi, Bluetooth, audio, camera, DDC/CI, pstore, and sched-ext
-contracts. `LINUX_RG_MODULE_BUDGET` defaults to `1500` for this profile so a
-broad Arch-style module build fails during `prepare()` instead of during final
-module linking.
-
-## Upstream lag
-
-Check whether Arch has tagged a newer kernel than the one `PKGBUILD` builds:
+## Build one profile
 
 ```sh
-scripts/linux-rg-upstream-check
+LINUX_RG_PROFILE=rgx1gen11 makepkg -s
 ```
 
-It prints the packaged tag, the newest Arch tag in the same series, the
-newest Arch tag overall, and kernel.org's stable and mainline versions. It
-exits 0 when the package is current, 10 when Arch has a newer tag in the same
-series, and 11 when Arch has only moved to a newer series.
+Use `rglat5340`, `rgSURFLat`, or `rgam5terra` for the other machines.
 
+## Install beside the distribution kernel, and go back
 
-## CI
+Keep the distribution `linux` package installed. Install the built packages
+with `pacman -U`. Leave the stock boot entry in place and default until the
+new entry has booted.
 
-`.github/workflows/ci.yml` runs on every push without building a kernel:
-
-- `lint`: `bash -n` and `shellcheck -S error` on every shell script,
-  `py_compile` on the Python helpers, and `scripts/linux-rg-srcinfo-check`,
-  which also hashes every local source against `sha256sums` and `b2sums`.
-- `selftests`: `scripts/linux-rg-ci-selftests` runs every `*-selftest`.
-- `replay`: `scripts/linux-rg-ci-replay` fetches the tarball and Arch patch
-  named in `.SRCINFO`, checks their sha256sums, and fails if
-  `scripts/linux-rg-reject-audit` reports a reject, fuzz, or ambiguous context.
-  On the same patched tree, `scripts/linux-rg-overlay-check` configures each
-  profile like `prepare()` and fails on any overlay line `olddefconfig` drops.
-- `upstream`: weekly, `scripts/linux-rg-upstream-check` fails the run when
-  Arch has tagged a newer kernel. It opens no issues.
-
-## Hardware Checks
-
-Validate the AX211 policy from the repo config:
-
-```sh
-./rgx1gen11-ax211-check
-```
-
-Validate the cgroup-aware network-policy classifier contract. The same
-command checks the routing symbols prepare() refuses to drop, the NIC pin
-for each overlay, and the per-host sysctl files (`51-linux-rg-net-*.conf`):
-
-```sh
-scripts/rgx1gen11-network-policy-check
-```
-
-Validate a prepared build tree before packaging:
-
-```sh
-./rgx1gen11-ax211-check \
-  --config /path/to/linux-7.0.12/.config
-```
-
-Validate an installed linux-rg boot:
-
-```sh
-rgx1gen11-ax211-check --live
-```
-
-Validate the PSI/MGLRU/DAMON/zram memory-pressure contract:
-
-```sh
-./rgx1gen11-memory-check
-rgx1gen11-memory-check --live --require-oomd
-```
-
-The same checker asserts the pstore crash-log config contract. Active pstore
-backend selection is tracked separately so EFI-variable writes are not enabled
-blindly.
-
-Inspect pstore post-boot evidence and `systemd-pstore` state:
-
-```sh
-rgx1gen11-pstore-check
-```
-
-Validate the cpuidle/intel_idle/TEO contract:
-
-```sh
-./rgx1gen11-idle-check
-rgx1gen11-idle-check --live
-```
-
-Validate the Iris Xe i915/xe boot-driver contract:
-
-```sh
-./rgx1gen11-gpu-check
-rgx1gen11-gpu-check --live --require-boot-log
-```
-
-Validate the SOF + HDA audio contract:
-
-```sh
-./rgx1gen11-sof-check
-rgx1gen11-sof-check --live --require-boot-log
-```
-
-Validate the KIOXIA XG8 NVMe/APST contract:
-
-```sh
-./rgx1gen11-nvme-check
-rgx1gen11-nvme-check --live
-```
-
-Validate the encrypted btrfs hibernate path and image-size cap:
-
-```sh
-./rgx1gen11-hibernate-check --live
-rgx1gen11-hibernate-image-size status
-```
-
-Validate S2idle/S0ix diagnostic prerequisites before running Intel's root-only
-S0ixSelftestTool:
-
-```sh
-rgx1gen11-s0ix-tool-sync
-rgx1gen11-s0ix-preflight
-```
-
-The sync helper clones or updates Intel's S0ixSelftestTool under
-`${XDG_CACHE_HOME:-$HOME/.cache}/rg-kernel/S0ixSelftestTool` and prints the
-root commands for suspend and runtime PC10 checks. If the user cache is not
-writable, it falls back to `/tmp/rg-kernel/S0ixSelftestTool`; set
-`S0IX_TOOL_FALLBACK_ROOT=/path` to choose another writable root. The preflight
-also accepts `S0IX_TOOL=/path/to/s0ix-selftest-tool.sh` for an existing
-checkout. Non-root preflight treats root-only PMC debugfs access as an
-actionable root-required state; use `RGX1GEN11_STRICT_PMC=1` when a caller
-needs unreadable PMC counters to fail.
-
-## Install for rEFInd
-
-After a successful build, install the generated packages, create the linux-rg
-mkinitcpio preset, and add a non-default rEFInd stanza:
+On rgx1gen11, `scripts/rgx1gen11-install-refind-root` adds an rEFInd stanza
+after the stock entry and writes a linux-rg initramfs whose early modules
+are `nvme` and `i915`. The dry-run stops unless the running machine is that
+laptop: encrypted btrfs on `/dev/mapper/luks`, the stock rEFInd line carrying
+`cryptdevice=`, `root=/dev/mapper/luks`, `rootflags=subvol=@`, `resume=`,
+`resume_offset=`, `i915`, and `pcie_aspm.policy=powersave`, and
+`KEYMAP=colemak`. It also enables the hibernate image cap of 8 GiB.
 
 ```sh
 scripts/rgx1gen11-install-refind-root --dry-run
 sudo bash scripts/rgx1gen11-install-refind-root
 ```
 
-By default the installer discovers the newest `linux-rg` and
-`linux-rg-headers` packages under
-`~/.local/share/rg-kernel/artifacts/linux-rg`. Under `sudo`, it resolves that
-path from `SUDO_USER` rather than root's home directory. Override with
-`LINUX_RG_ARTIFACT_DIR`, `LINUX_RG_KERNEL_PKG`, or `LINUX_RG_HEADERS_PKG` when
-testing a different build output.
+To go back, select the stock Arch entry. Uninstalling `linux` is not how to
+undo a bad linux-rg boot. The other profiles have no bootloader installer
+here: add a non-default entry for the linux-rg image and keep the stock one.
 
-The script keeps the stock Arch entry intact and inserts `Arch Linux linux-rg`
-after it. It copies `/usr/lib/modules/*-rg/vmlinuz` to `/boot/vmlinuz-linux-rg`
-and writes `/boot/initramfs-linux-rg.img` from a separate mkinitcpio config with
-`MODULES=(nvme i915)`.
+## Taking a new kernel version
 
-The dry-run is a hardware probe. It refuses to proceed unless the live machine
-matches the rgx1gen11 boot contract: encrypted btrfs root on `/dev/mapper/luks`,
-the stock rEFInd command line carries `cryptdevice=`, `rootflags=subvol=@`,
-`resume=`, `resume_offset=`, standalone `i915`, and `pcie_aspm.policy=powersave`,
-the linux-rg initramfs keeps early `nvme i915`, and `/etc/vconsole.conf` uses
-`KEYMAP=colemak` so the LUKS prompt remains typeable.
+`scripts/linux-rg-upstream-check` compares `pkgver` with Arch's tags and with
+kernel.org. The CI job `upstream` runs it on the weekly schedule and on a
+manual dispatch, and fails when Arch has a newer tag in the packaged series
+or has moved to a newer series.
 
-The installer also enables `rgx1gen11-hibernate-image-size.service`, which sets
-`/sys/power/image_size` to 8 GiB at boot. This keeps the hibernate image below
-the btrfs swapfile capacity and reduces suspend-to-disk write volume for laptop
-workflows.
+Changing the version is a `PKGBUILD` edit. The CI job `replay` runs
+`scripts/linux-rg-ci-replay`, which fetches the tarball and Arch patch named
+in `.SRCINFO` and fails unless `scripts/linux-rg-reject-audit` can replay the
+series with `patch -Np1` and no fuzz. After the patch list changes, refresh
+the table in this file with `scripts/linux-rg-patch-table`.
+`scripts/linux-rg-rebase-fetch` downloads a tarball and Arch patch;
+`scripts/linux-rg-rebase-apply` applies every numbered patch except `0022`
+and the DKMS overlays.
 
-Validate the installer dry-run and package discovery path without root:
+## Where the rest is
 
-```sh
-bash scripts/rgx1gen11-install-refind-root-selftest
-scripts/rgx1gen11-install-refind-root --dry-run
-```
-
-After selecting `Arch Linux linux-rg` in rEFInd:
-
-```sh
-sudo rg-linux-rg-postboot-check
-```
-
-The postboot helper is installed to
-`~/.local/bin/rg-linux-rg-postboot-check`. It checks the running linux-rg
-kernel, module export table, external DKMS modules, in-tree v4l2loopback,
-boot/live contracts, active userspace profile policy, and a thermal snapshot.
-For a targeted repair of an already installed tree, use:
-
-```sh
-sudo rg-linux-rg-userspace-root-setup
-```
-
-That helper syncs the current linux-rg validation helpers into `/usr/bin`,
-refreshes installed `Module.symvers` from module export tables, rebuilds
-out-of-tree DKMS overlays, reloads memory/profile policy, rebuilds the linux-rg
-initramfs, and runs the live bundle.
-
-If the package is already built and the installed tree needs to be repaired
-without rebuilding, run the reinstall verifier from the checkout:
-
-```sh
-scripts/rgx1gen11-reinstall-check-root --dry-run
-sudo bash scripts/rgx1gen11-reinstall-check-root
-```
-
-The script validates the package payload, trashes only known rEFInd screenshots
-and `FSCK*.REC` files from `/boot`, reinstalls `linux-rg` and
-`linux-rg-headers`, refreshes DKMS compatibility overlays and module export
-symbols, rebuilds the linux-rg initramfs, runs `rgx1gen11-boot-check
---installed`, and checks pacman file ownership.
-
-## DKMS Overlays
-
-The package ships compatibility overlays for out-of-tree modules that lag the
-Linux 7.0 kernel API:
-
-- `ddcci/0.4.5` (in-tree on linux-rg; DKMS kept for fallback kernels)
-- `rtl88xxau/r1314.7344855`
-- `evdi/1.14.7`
-
-After installing `linux-rg` and `linux-rg-headers`, apply the overlays and
-rebuild the modules for the installed kernel:
-
-```sh
-sudo RG_DKMS_JOBS=9 rgx1gen11-dkms-overlay-apply 7.1.8-arch1-1-rg
-```
-
-The helper backs up the DKMS sources under
-`/tmp/rg-linux-rg-dkms-overlay-backups`, patches both `/usr/src` and active
-`/var/lib/dkms/*/build` trees idempotently, then runs `dkms build`, `dkms
-install`, and `depmod` for the target kernel.
-
-## Notes
-
-### Profile docs
-
-- `docs/profiles.org` -- index of machine profiles, hardware summaries, and applicability map
-- `docs/rgx1gen11-kernel.org` -- rgx1gen11 profile + carried patches rationale
-- `docs/rgx1gen11-targets.org` -- verified hardware inventory, workload profiles, targets
-- `docs/rgx1gen11-drivers.org` -- driver map for the profile
-- `docs/rgx1gen11-boot-safety.org` -- rollback and mkinitcpio contract (read first for the profile)
-- `docs/rgx1gen11-userspace.org` -- durable userspace/root policy and verification ladder
-
-Shared evidence (applies across profiles unless noted):
-
-- `docs/literature-review.org` -- research sources, evidence grades, venue map
-- `docs/candidates.org` -- patch and policy candidates with per-profile applicability notes
-
-### Patch and policy rules
-
-Patch carry decisions are intentionally narrow: selected patches must apply
-reproducibly, compile against the Arch kernel base, and have documented
-applicability to one or more active profiles (see candidates.org and the
-profile targets docs).
-
-rgam5terra profile docs include a CachyOS/sirlucjan downstream patch survey.
-=0022-amd-znver5-rdseed.patch= is profile-gated for the Zen 5 build. Archiso
-profile-selector behavior is tracked in =linux-rg-1xe1=, and NixOS provisioning
-evaluation is tracked in =linux-rg-gdg7=.
+- `docs/patches.org` -- carried, gated, and left out, with the source of each
+- `docs/literature.org` -- reference, what was measured, what this package does
+- `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
+- `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`

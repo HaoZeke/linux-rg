@@ -1,0 +1,78 @@
+#+TITLE: Patch decisions
+#+DATE: [2026-12-23 Wed]
+
+The applied series is the =NNNN-*.patch= entries in =PKGBUILD=, in that
+order. =README.md= holds the table that =scripts/linux-rg-patch-table=
+prints from those headers. This file is the decision: carried, gated, or
+left out, and where the code says the change comes from.
+
+=prepare()= applies every numbered patch except =0022=, which it applies
+only for =rgam5terra=. It does not apply =ddcci-0.4.5-linux-7.0.patch=,
+=rtl88xxau-r1314-linux-7.0.patch=, or =evdi-1.14.7-linux-7.0.patch=. Those
+three are DKMS source overlays.
+
+* Carried on every profile
+
+| Patch | What the tree says |
+| =0001-bore-cachy.patch= | BORE 6.8.0 from CachyOS =kernel-patches= 7.2/sched/0001-bore-cachy.patch at c9ed808e86, with the fair.c rejects against the Arch tree fixed inside this file. The separate fair.c adaptation file is not in the source array. |
+| =0003-bbr3-zen.patch= | BBRv3 from Oleksandr Natalenko, commit f7f00444a9ad, split into its own module by Eric Naim. =0034= and =0035= are the later TCP fixes. |
+| =0007-block-cachy.patch= | Peter Jung, commit 030fce5a46c2, subject "block". The diff takes =spin_trylock= on the BFQ and mq-deadline merge paths and skips a BFQ dispatch when one is already in progress. |
+| =0009-asa-sched-router.patch= | ASA router prototype for arXiv:2511.11628. The follow-ups are =0023= through =0028=, =0030=, and =0031=. See =docs/scheduler-userspace.org=. |
+| =0011-detach-tasks-fix.patch= | =detach_tasks= keeps =loop_max= under the runqueue lock and caps it with =cfs.h_nr_queued=. The header has no body and no commit id. |
+| =0013-sched-migration-cost.patch= | Default =sysctl_sched_migration_cost= is 300000 ns. The header cites the CachyOS desktop value against the mainline 500000 ns. |
+| =0014-zen-kswapd-waiters.patch= | Liquorix =zen/v7.0.12-lqx1.patch=, MM subset, from damentz. =kswapd= stays awake while allocators are waiting. |
+| =0015-zen-schedutil-limits.patch= | Same Liquorix file, schedutil subset. The DL bandwidth path sets =limits_changed= instead of =need_freq_update=. |
+| =0016-cpuidle-teo-default.patch= | Christian Loehle, commit aab6fa965088. Menu no longer has the interactivity boost, so TEO is the default governor. Every overlay sets =CONFIG_CPU_IDLE_GOV_TEO=y=, including =rgam5terra=. |
+| =0018-cachy-mm-ratios.patch= | =vm.anon_min_ratio=, =vm.clean_low_ratio=, =vm.clean_min_ratio=, and =vm.workingset_protection= on the reclaim path. No =CONFIG_CACHY= symbol is added. Overlays set the ratios to 1, 15, and 4. |
+| =0034-bbr3-distinct-kfunc-names.patch= | =tcp_bbr3= kfuncs are renamed so =tcp_bbr= and =tcp_bbr3= can both be built. |
+| =0035-tcp-bbrrg.patch= | =bbrrg=, a module derived from zen's =tcp_bbr3.c= after =0034=. It is not the default congestion control. The numbers in its header are quoted in =docs/literature.org=. |
+
+* Carried, no mail header in the file
+
+=0005=, =0006=, and =0008= are unified diffs. The table says =no Subject
+header= until a header is added. What the diff itself contains:
+
+| Patch | In the diff |
+| =0005-v4l2loopback-pf.patch= | =CONFIG_V4L2_LOOPBACK= and =drivers/media/v4l2-core/v4l2loopback.c=. The copyright block names Vasily Levin, IOhannes m zmoelnig, Stefan Diewald, and Anton Novikov. The file name is the pf-kernel packaging of that driver. Overlays set the option to =m=. |
+| =0006-ddcci-driver.patch= | =CONFIG_DDCCI= and the DDC/CI driver. Copyright 2015 Christoph Grenz. Laptop overlays set =CONFIG_DDCCI=m= and =CONFIG_BACKLIGHT_DDCCI=m=. =rgam5terra.config= turns both off. |
+| =0008-adios-cachy.patch= | =CONFIG_MQ_IOSCHED_ADIOS= and =block/adios.c=, Adaptive Deadline I/O Scheduler 3.1.7, copyright 2025 Masahito Suzuki. The file name is the CachyOS carry. Every overlay builds it as a module and leaves =CONFIG_MQ_IOSCHED_DEFAULT_ADIOS= unset. |
+
+* Gated
+
+=0022-amd-znver5-rdseed.patch= is from Eric Naim, extracted from
+sirlucjan =cachyos-fixes-patches-v27= piece 19 of 46. On Zen 5, stale
+microcode used to clear the RDSEED32 CPUID bit. The patch logs an
+emergency line and leaves the bit set. =prepare()= skips it unless
+=LINUX_RG_PROFILE=rgam5terra=. The Intel profiles never apply it.
+
+* Not in the source array
+
+Older notes called the following carried. =PKGBUILD= does not list them,
+so they are not applied:
+
+| Name used in those notes | State of the tree |
+| =0010= hot-path inlines | no file |
+| =0012= sched_ext SMT-idle | no file |
+| =0019= MGLRU vmscan weld | no file |
+| =0020= cache-aware scheduler patch | no file. =0001= already has =CONFIG_SCHED_CACHE= as context, and every overlay sets =CONFIG_SCHED_CACHE=y=. The option is the base kernel's, enabled by the overlay. |
+| =0021= bulk free of =free_contig_range= and =vfree= | no file |
+| =0002= fair.c adaptation, =0004= BBRv3 adaptation | no files. =0001= says the fair.c adaptation was folded into itself. |
+
+Also absent, so not carried: a =CONFIG_CACHY= fair-class scheduler, PDS, BMQ,
+MUQSS, PREEMPT_RT, UKSM, a re-swappiness patch, an in-tree =r8125=, a
+udmabuf scatterlist patch, a btrfs direct-I/O patch, a =znver5= compiler
+march patch, and a gaming-sched cgroup mode. =CONFIG_PREEMPT=y= with
+=CONFIG_PREEMPT_DYNAMIC=y= is the preemption setting, and
+=CONFIG_RT_GROUP_SCHED= is off. =CONFIG_CACHY= does not appear in any overlay.
+
+The wired NIC on =rgam5terra= is =CONFIG_R8169=m=, not an out-of-tree r8125
+module. =0023= through =0028= are the ASA series, not the older candidate
+numbers that reused those filenames for btrfs, compiler flags, or r8125.
+
+* DKMS overlays
+
+=ddcci-0.4.5-linux-7.0.patch=, =rtl88xxau-r1314-linux-7.0.patch=, and
+=evdi-1.14.7-linux-7.0.patch= ship for out-of-tree modules. They are not
+part of the numbered series and they have no mail headers. DDCCI is also
+built into the kernel by =0006= on the laptop profiles; the DKMS patch is
+the fallback for other kernels.
