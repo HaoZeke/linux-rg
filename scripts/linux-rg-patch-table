@@ -24,7 +24,7 @@ from pathlib import Path
 BEGIN = "<!-- linux-rg-patch-table:begin -->"
 END = "<!-- linux-rg-patch-table:end -->"
 
-SOURCE_ARRAY = re.compile(r"^source=\((.*?)^\)\s*$", re.M | re.S)
+ARRAY_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\}")
 PATCH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.patch")
 PATCH_NAME = re.compile(r"[0-9]{4}-[A-Za-z0-9._-]+\.patch")
 SUBJECT_PREFIX = re.compile(r"^\[PATCH[^\]]*\]\s*")
@@ -45,16 +45,25 @@ def repo_root_from_script() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def patch_names(pkgbuild: str) -> list[str]:
-    match = SOURCE_ARRAY.search(pkgbuild)
+def array_lines(pkgbuild: str, name: str) -> list[str]:
+    match = re.search(rf"^{re.escape(name)}=\((.*?)^\)\s*$", pkgbuild, re.M | re.S)
     if not match:
-        raise SystemExit("PKGBUILD has no source array")
+        raise SystemExit(f"PKGBUILD has no {name} array")
+    return [line.split("#", 1)[0] for line in match.group(1).splitlines()]
+
+
+def patch_names(pkgbuild: str) -> list[str]:
     names: list[str] = []
-    for line in match.group(1).splitlines():
-        code = line.split("#", 1)[0]
-        names.extend(
-            token for token in PATCH_TOKEN.findall(code) if PATCH_NAME.fullmatch(token)
-        )
+    for line in array_lines(pkgbuild, "source"):
+        # source=() may name the patches itself or hold "${_patches[@]}".
+        reference = ARRAY_REFERENCE.search(line)
+        entries = array_lines(pkgbuild, reference.group(1)) if reference else [line]
+        for entry in entries:
+            names.extend(
+                token
+                for token in PATCH_TOKEN.findall(entry)
+                if PATCH_NAME.fullmatch(token)
+            )
     return names
 
 
@@ -150,6 +159,8 @@ def render(root: Path) -> str:
             raise SystemExit(f"missing patch: {name}")
         subject, origin = parse_patch(path)
         rows.append((name[:4], subject, origin))
+    if not rows:
+        raise SystemExit("PKGBUILD names no numbered patch")
     lines = [
         "| Number | What it does | Origin |",
         "| --- | --- | --- |",
