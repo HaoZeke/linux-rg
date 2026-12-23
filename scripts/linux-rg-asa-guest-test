@@ -140,12 +140,19 @@ if [ "$rate" -lt $((real / 2)) ] || [ "$rate" -gt $((real * 2)) ]; then
 fi
 rmdir /sys/fs/cgroup/asa-quiet
 
-# The seat does not keep a cgroup from being removed.
+# The pressure of a seat falls once its tasks have ended, although psi no longer
+# updates the averages of an idle group.
 put sample_ms 50
 put seat_cgroup /asa-seat
+busy=$(seen cpu_psi_pct)
 # shellcheck disable=SC2086 # a list of process ids
 { kill $burners; wait $burners || :; }
 pids=$readers
+sleep 15
+idle=$(seen cpu_psi_pct)
+[ "$idle" -lt $((busy / 2)) ] || fail "$idle percent pressure in the idle seat, $busy before"
+
+# The seat does not keep a cgroup from being removed.
 eventually "the child group stays" rmdir "$seat/child"
 eventually "the seat pins its cgroup" rmdir "$seat"
 is seat_cgroup / "after the seat was removed"
