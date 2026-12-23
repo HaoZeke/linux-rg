@@ -381,10 +381,10 @@ _package() {
     "$pkgbase-headers: headers and scripts for building modules"
     'ddcutil: userspace DDC/CI monitor controls'
     'dkms: build external modules for linux-rg'
-    'linux-firmware: AX211 Wi-Fi/BT and SOF firmware (also in depends)'
     'python: linux-rg-bench'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
+    'sof-firmware: sound on laptops whose audio DSP runs SOF'
     'v4l2loopback-utils: utilities to control v4l2loopback devices'
     'wireless-regdb: to set the correct wireless channels of your country'
   )
