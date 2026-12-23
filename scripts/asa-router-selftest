@@ -3,6 +3,7 @@
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 router=$repo/asa-router
+unit=$repo/asa-router.service
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 [[ -x $router ]] || fail "asa-router not executable"
@@ -11,57 +12,139 @@ grep -q 'SCX_LOADER' "$router" || fail "asa-router missing SCX_LOADER override"
 grep -q -- '--once' "$router" || fail "asa-router missing --once"
 grep -q -- '--probe' "$router" || fail "asa-router missing --probe"
 grep -q 'POLLPRI' "$router" || fail "asa-router missing sysfs poll"
-test -f "$repo/asa-router.service" || fail "missing asa-router.service"
-grep -q 'ConditionPathIsDirectory=/sys/kernel/sched_ext/asa' "$repo/asa-router.service" \
+test -f "$unit" || fail "missing asa-router.service"
+grep -qx 'ConditionPathIsDirectory=|/sys/kernel/sched_ext/asa' "$unit" \
 	|| fail "unit missing sched_ext ASA condition"
-grep -q 'ConditionPathIsDirectory=|/sys/kernel/asa' "$repo/asa-router.service" \
+grep -qx 'ConditionPathIsDirectory=|/sys/kernel/asa' "$unit" \
 	|| fail "unit missing standalone ASA condition"
-grep -q 'asa-router --enable --seat-cgroup auto' "$repo/asa-router.service" \
+grep -q 'asa-router --enable --seat-cgroup auto' "$unit" \
 	|| fail "unit ExecStart must enable seat_cgroup auto"
 grep -q 'asa-router.service' "$repo/PKGBUILD" || fail "PKGBUILD missing asa-router.service"
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+bgpid=
+cleanup() {
+	[[ -z $bgpid ]] || kill "$bgpid" 2>/dev/null || :
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+
 asa=$tmp/asa
-mkdir -p "$asa"
-printf 'none\n' >"$asa/recommended_scheduler"
-printf '50\n' >"$asa/sample_ms"
-printf '0\n' >"$asa/enabled"
+mkdir "$asa"
+echo none >"$asa/recommended_scheduler"
+echo 50 >"$asa/sample_ms"
+echo 0 >"$asa/enabled"
 : >"$asa/mapping"
 : >"$asa/seat_cgroup"
 
+# Answers like scxctl. Refuses every load while the file "refuse" exists.
 loader=$tmp/fake-loader
 log=$tmp/loader.log
 cat >"$loader" <<EOF
 #!/bin/bash
-printf '%s\n' "\$*" >>"$log"
+cd "$tmp" || exit
+if [[ \$1 == get ]]; then
+	cat running 2>/dev/null || echo "no scx scheduler running"
+	exit 0
+fi
+echo "\$*" >>loader.log
+if [[ -e refuse ]]; then
+	echo "no such scheduler"
+	exit 1
+fi
+echo "running \$3" >running
 EOF
 chmod +x "$loader"
 
 export ASA_SYSFS=$asa
 export SCX_LOADER=$loader
 
-"$router" --probe | grep -qx "ASA_SYSFS=$asa" || fail "probe ASA_SYSFS"
-"$router" --probe | grep -qx "SCX_LOADER=$loader" || fail "probe SCX_LOADER"
+probe=$("$router" --probe) || fail "probe"
+grep -qx "ASA_SYSFS=$asa" <<<"$probe" || fail "probe ASA_SYSFS"
+grep -qx "SCX_LOADER=$loader" <<<"$probe" || fail "probe SCX_LOADER"
 
-printf 'scx_rusty\n' >"$asa/recommended_scheduler"
+echo scx_rusty >"$asa/recommended_scheduler"
 "$router" --once --enable --seat-cgroup /user.slice/user-1000.slice \
 	|| fail "once apply"
 grep -qx 1 "$asa/enabled" || fail "enabled not written"
 grep -qx '/user.slice/user-1000.slice' "$asa/seat_cgroup" || fail "seat_cgroup not written"
-grep -qx 'switch scx_rusty' "$log" || fail "loader not invoked for scx_rusty"
+grep -qx 'start -s scx_rusty' "$log" || fail "loader not invoked for scx_rusty"
 
-: >"$log"
-"$router" --once --dry-run
-test ! -s "$log" || fail "dry-run must not invoke loader"
+# With a scheduler running, scxctl wants "switch".
+echo scx_lavd >"$asa/recommended_scheduler"
+"$router" --once || fail "once apply of a second scheduler"
+grep -qx 'switch -s scx_lavd' "$log" || fail "loader not invoked for scx_lavd"
 
-missing=$tmp/missing
-ASA_SYSFS=$missing "$router" --once && fail "missing sysfs must fail" || true
-ASA_SYSFS=$missing "$router" --probe && fail "probe on missing sysfs must fail" || true
-
+# A dry run writes nothing, whatever the other flags say.
 map=$tmp/map.txt
 printf 'latency=scx_lavd\n# comment\n\nthroughput=scx_rusty\n' >"$map"
+: >"$log"
+echo 0 >"$asa/enabled"
+cp -R "$asa" "$tmp/before"
+"$router" --once --dry-run --enable --seat-cgroup / --mapping "$map" || fail "dry-run"
+diff -r "$tmp/before" "$asa" || fail "dry-run wrote to sysfs"
+test ! -s "$log" || fail "dry-run must not invoke loader"
+
+ASA_SYSFS=$tmp/missing "$router" --once && fail "missing sysfs must fail" || true
+ASA_SYSFS=$tmp/missing "$router" --probe && fail "probe on missing sysfs must fail" || true
+
+for flag in --mapping --seat-cgroup; do
+	rc=0
+	out=$("$router" "$flag" 2>&1) || rc=$?
+	[[ $rc -eq 1 && $out == Usage:* ]] || fail "$flag without a value: exit $rc, $out"
+done
+
 "$router" --once --mapping "$map" || fail "mapping apply"
 grep -q 'throughput=scx_rusty' "$asa/mapping" || fail "mapping not written"
+
+wait_for() {
+	local what=$1 i
+	shift
+	for ((i = 0; i < 100; i++)); do
+		if "$@"; then return 0; fi
+		sleep 0.1
+	done
+	cat "$tmp/out" >&2
+	fail "watch mode: $what"
+}
+tried_three_times() { [[ $(grep -cx 'start -s scx_bpfland' "$log") -ge 3 ]]; }
+
+# Watch mode, once with the python watcher and once with the shell's. A plain
+# file sends no event, so the timeouts drive both.
+mkdir "$tmp/bin"
+for tool in awk cat id sleep; do ln -s "$(command -v "$tool")" "$tmp/bin/$tool"; done
+for path in "$PATH" "$tmp/bin"; do
+	rm -f "$tmp/running"
+	: >"$log"
+	: >"$tmp/refuse"
+	echo scx_bpfland >"$asa/recommended_scheduler"
+	PATH=$path ASA_WAIT_MS=100 "$router" --enable >"$tmp/out" 2>&1 &
+	bgpid=$!
+	wait_for "a refused load is tried again" tried_three_times
+	[[ $(grep -c 'scx_bpfland not loaded: no such scheduler' "$tmp/out") -eq 1 ]] \
+		|| fail "a refused load must be reported once"
+	rm "$tmp/refuse"
+	wait_for "the load follows the end of the refusal" \
+		grep -qx 'ASA: loaded scx_bpfland' "$tmp/out"
+	echo scx_rusty >"$asa/recommended_scheduler"
+	wait_for "a new recommendation is loaded" grep -qx 'switch -s scx_rusty' "$log"
+	grep -qx 1 "$asa/enabled" || fail "--enable must hold while the router runs"
+	kill "$bgpid"
+	wait "$bgpid" || :
+	bgpid=
+	grep -qx 0 "$asa/enabled" || fail "sampling must end with the router"
+done
+
+# systemd accepts the unit, and one of the two directories is enough to start it.
+sed "s|/usr/bin/asa-router|$router|" "$unit" >"$tmp/asa-router.service"
+systemd-analyze verify "$tmp/asa-router.service" || fail "systemd-analyze verify"
+mapfile -t conditions < <(sed -n "/^Condition/s|/sys/kernel|$tmp/kernel|p" "$unit")
+unit_starts() { systemd-analyze condition "${conditions[@]}" &>/dev/null; }
+unit_starts && fail "unit starts without an ASA kernel" || true
+for dir in sched_ext/asa asa; do
+	mkdir -p "$tmp/kernel/$dir"
+	unit_starts || fail "unit does not start with only /sys/kernel/$dir"
+	rm -r "$tmp/kernel"
+done
 
 echo ok

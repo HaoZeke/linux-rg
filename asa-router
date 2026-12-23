@@ -1,6 +1,6 @@
 #!/bin/bash
-# ASA userspace action module (arXiv:2511.11628 prototype).
-# Watches ASA sysfs and loads expert sched_ext schedulers.
+# Loads the sched_ext scheduler that the ASA router in the kernel recommends
+# (arXiv:2511.11628).
 set -euo pipefail
 
 # ASA_SYSFS overrides the live kernel path (mock selftest or a bind-mount).
@@ -14,11 +14,11 @@ if [[ -z ${ASA_SYSFS:-} ]]; then
 	fi
 fi
 
-# SCX_LOADER overrides the expert switch helper (path or argv string).
+# SCX_LOADER overrides the client of scx_loader (path or argv string).
 if [[ -n ${SCX_LOADER:-} ]]; then
 	read -r -a SCX_CMD <<< "$SCX_LOADER"
 else
-	SCX_CMD=(scx_loader)
+	SCX_CMD=(scxctl)
 fi
 
 usage() {
@@ -26,16 +26,17 @@ usage() {
 Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
                   [--once] [--probe]
 
-  --enable         Write 1 to asa/enabled after starting
-  --dry-run        Print recommendations without loading schedulers
+  --enable         Sample while asa-router runs (with --once: from now on)
+  --dry-run        Print recommendations; write nothing and load nothing
   --mapping        Optional mapping file (class=scheduler per line)
   --seat-cgroup    cgroup v2 path for ASA PSI (default auto = sessiond user.slice)
   --once           Apply the current recommendation and exit
   --probe          Print resolved ASA_SYSFS / SCX_LOADER and exit
 
-ASA_SYSFS and SCX_LOADER override the live paths. Waits on
-recommended_scheduler via sysfs poll (sysfs_notify). sample_ms is
-milliseconds. Requires: CONFIG_SCHED_ASA; scx_loader for apply.
+ASA_SYSFS and SCX_LOADER override the live paths. asa-router sleeps in
+poll() until the kernel changes recommended_scheduler, and at most
+ASA_WAIT_MS (default 60000), so a load that was refused is tried again.
+Requires: CONFIG_SCHED_ASA; scxctl and scx_loader to load schedulers.
 EOF
 }
 
@@ -44,7 +45,7 @@ dry_run=0
 once=0
 probe=0
 mapping_file=
-seat_cgroup=
+seat_cgroup=auto
 
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -52,10 +53,16 @@ while [[ $# -gt 0 ]]; do
 	--dry-run) dry_run=1 ;;
 	--once) once=1 ;;
 	--probe) probe=1 ;;
-	--mapping) mapping_file=$2; shift ;;
-	--seat-cgroup) seat_cgroup=$2; shift ;;
-	-h|--help) usage; exit 0 ;;
-	*) echo "unknown arg: $1" >&2; usage; exit 1 ;;
+	--mapping | --seat-cgroup)
+		if [[ -z ${2:-} ]]; then
+			usage >&2
+			exit 1
+		fi
+		if [[ $1 == --mapping ]]; then mapping_file=$2; else seat_cgroup=$2; fi
+		shift
+		;;
+	-h | --help) usage; exit 0 ;;
+	*) echo "unknown arg: $1" >&2; usage >&2; exit 1 ;;
 	esac
 	shift
 done
@@ -63,10 +70,8 @@ done
 if [[ $probe -eq 1 ]]; then
 	printf 'ASA_SYSFS=%s\n' "$ASA_SYSFS"
 	printf 'SCX_LOADER=%s\n' "${SCX_CMD[*]}"
-	if [[ -d $ASA_SYSFS ]]; then
-		exit 0
-	fi
-	exit 1
+	[[ -d $ASA_SYSFS ]]
+	exit
 fi
 
 if [[ ! -d $ASA_SYSFS ]]; then
@@ -74,10 +79,7 @@ if [[ ! -d $ASA_SYSFS ]]; then
 	exit 1
 fi
 
-if [[ -z $seat_cgroup && -e $ASA_SYSFS/seat_cgroup ]]; then
-	seat_cgroup=auto
-fi
-if [[ -n $seat_cgroup ]]; then
+if [[ $dry_run -eq 0 ]]; then
 	if [[ $seat_cgroup == auto ]]; then
 		if [[ $(id -u) -eq 0 && -n ${SUDO_UID:-} && -d /sys/fs/cgroup/user.slice/user-${SUDO_UID}.slice ]]; then
 			seat_cgroup=/user.slice/user-${SUDO_UID}.slice
@@ -87,79 +89,79 @@ if [[ -n $seat_cgroup ]]; then
 			seat_cgroup=/user.slice/user-$(id -u).slice
 		fi
 	fi
-	if [[ ! -e $ASA_SYSFS/seat_cgroup ]]; then
-		echo "ASA seat_cgroup sysfs missing; boot a kernel with the workqueue ASA patch" >&2
-		exit 1
-	fi
 	echo "$seat_cgroup" >"$ASA_SYSFS/seat_cgroup"
+
+	if [[ -n $mapping_file ]]; then
+		while IFS= read -r line || [[ -n $line ]]; do
+			[[ -z $line || $line == \#* ]] && continue
+			echo "$line" >"$ASA_SYSFS/mapping"
+		done <"$mapping_file"
+	fi
+
+	if [[ $enable_asa -eq 1 ]]; then
+		echo 1 >"$ASA_SYSFS/enabled"
+		# The samples are for the loop below, so they end with it.
+		[[ $once -eq 1 ]] || trap 'echo 0 >"$ASA_SYSFS/enabled"' EXIT
+	fi
 fi
 
-if [[ -n $mapping_file ]]; then
-	while IFS= read -r line || [[ -n $line ]]; do
-		[[ $line =~ ^# ]] && continue
-		[[ -z $line ]] && continue
-		echo "$line" >"$ASA_SYSFS/mapping"
-	done <"$mapping_file"
-fi
-
-if [[ $enable_asa -eq 1 ]]; then
-	echo 1 >"$ASA_SYSFS/enabled"
-fi
+# scxctl has one verb for the first scheduler and one for the next.
+load() {
+	local verb=switch
+	[[ $("${SCX_CMD[@]}" get) != *"no scx scheduler running"* ]] || verb=start
+	"${SCX_CMD[@]}" "$verb" -s "$1"
+}
 
 current=
+refused=
 apply_scheduler() {
-	local sched=$1
-	[[ $sched == none || -z $sched ]] && return 0
-	[[ $sched == "$current" ]] && return 0
+	local sched=$1 out
+	[[ -z $sched || $sched == none || $sched == "$current" ]] && return 0
 	if [[ $dry_run -eq 1 ]]; then
 		echo "[dry-run] would load $sched"
-		current=$sched
-		return 0
-	fi
-	if ! command -v "${SCX_CMD[0]}" >/dev/null; then
-		echo "${SCX_CMD[0]} not found; recommendation: $sched" >&2
+	elif out=$(load "$sched" 2>&1); then
+		echo "ASA: loaded $sched"
+	else
+		# One message per name, not one per try.
+		[[ $sched == "$refused" ]] || echo "ASA: $sched not loaded: $out" >&2
+		refused=$sched
 		return 1
 	fi
-	echo "ASA: switching sched_ext expert to $sched"
-	"${SCX_CMD[@]}" switch "$sched"
 	current=$sched
+	refused=
 }
 
-wait_for_recommendation() {
-	local path=$ASA_SYSFS/recommended_scheduler
-	local ms sleep_s
-	if command -v python3 >/dev/null 2>&1; then
-		if python3 - "$path" <<'PY'
-import os, select, sys
-
-path = sys.argv[1]
-try:
-    fd = os.open(path, os.O_RDONLY)
-except OSError:
-    sys.exit(1)
-try:
-    poller = select.poll()
-    poller.register(fd, select.POLLPRI | select.POLLERR)
-    os.read(fd, 4096)
-    poller.poll()
-finally:
-    os.close(fd)
-PY
-		then
-			return 0
-		fi
-	fi
-	ms=$(cat "$ASA_SYSFS/sample_ms" 2>/dev/null || echo 1000)
-	[[ $ms =~ ^[0-9]+$ ]] || ms=1000
-	((ms < 50)) && ms=50
-	sleep_s=$(awk -v ms="$ms" 'BEGIN { printf "%.3f", ms / 1000 }')
-	sleep "$sleep_s"
-}
-
-while :; do
+if [[ $once -eq 1 ]]; then
 	apply_scheduler "$(cat "$ASA_SYSFS/recommended_scheduler")"
-	if [[ $once -eq 1 ]]; then
-		exit 0
+	exit
+fi
+
+# Print the recommendation now, after each change and after each timeout. The
+# read arms the next poll, so a change between the two is not lost.
+watch_recommendations() {
+	local ms
+	if command -v python3 >/dev/null; then
+		exec python3 - "$ASA_SYSFS/recommended_scheduler" "${ASA_WAIT_MS:-60000}" <<'PY'
+import os, select, signal, sys
+
+# End quietly when the reader of the pipe is gone.
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+fd = os.open(sys.argv[1], os.O_RDONLY)
+poller = select.poll()
+poller.register(fd, select.POLLPRI)
+while True:
+    print(os.pread(fd, 4096, 0).decode().strip(), flush=True)
+    poller.poll(int(sys.argv[2]))
+PY
 	fi
-	wait_for_recommendation
-done
+	while cat "$ASA_SYSFS/recommended_scheduler"; do
+		ms=$(cat "$ASA_SYSFS/sample_ms")
+		sleep "$(awk -v ms="$ms" 'BEGIN { print ms / 1000 }')"
+	done
+}
+
+while IFS= read -r sched; do
+	apply_scheduler "$sched" || :
+done < <(watch_recommendations)
+echo "ASA: $ASA_SYSFS/recommended_scheduler is gone" >&2
+exit 1

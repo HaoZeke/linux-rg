@@ -1,42 +1,49 @@
 #+TITLE: Scheduler userspace
 #+DATE: [2026-12-23 Wed]
 
-The kernel router is =0009-asa-sched-router.patch= and the follow-ups
-=0023= through =0028=, =0030=, and =0031=. Userspace is =asa-router=, the
-systemd unit, the preset, the sysctl file, and the session drop-in.
-=PKGBUILD= installs all of them into =linux-rg=.
+The kernel router is =0009-asa-sched-router.patch=. Userspace is
+=asa-router=, the systemd unit, the preset, the sysctl file, and the
+session drop-in. =PKGBUILD= installs all of them into =linux-rg=.
 
 * What the kernel exposes
 
 =0009= adds =CONFIG_SCHED_ASA= and a router that recommends a sched_ext
-expert. The header cites arXiv:2511.11628. Userspace loads the expert;
-the kernel does not. The later patches change how that recommendation
-is computed:
+scheduler. The header cites arXiv:2511.11628. Userspace loads the
+scheduler; the kernel does not. The files are in
+=/sys/kernel/sched_ext/asa=, or in =/sys/kernel/asa= when sched_ext is off:
+the router needs neither sched_ext nor BTF. Every overlay sets
+=CONFIG_SCHED_CLASS_EXT=y= and =CONFIG_SCHED_ASA=y=.
 
-| Patch | Effect on the built tree |
-| =0023= | Sampling runs in process context, and the class comes from seat PSI. |
-| =0024= | The vote follows the paper's Algorithm 1: each sample class is gated by theta and weighted by alpha^(W-t). |
-| =0025= | PSI percents use =FIXED_1=, ctxsw stays raw, zero-weight ages are skipped, sysfs stores are clamped, readers take =asa.lock=, and cooldown applies before the uevent. |
-| =0026= | The class uses seat-local =nr_running= and =nvcsw=, plus irq, iowait, and load1 from Wang Table 1. |
-| =0027= | Counts populated descendants whose names use a goal prefix and feeds that count into the class. |
-| =0030= | Removes that count. Classification stays on seat PSI and the seat-scoped runqueue and context-switch counters. A directory name is not a kernel contract. |
-| =0031= | Holds =rcu_read_lock= for the whole descendant walk. |
-| =0028= | =CONFIG_SCHED_CLASS_EXT= depends on =DEBUG_INFO_BTF=. =0028= builds =asa.o= from =PSI= and =SYSFS= only, and registers =/sys/kernel/asa= when sched_ext is off. |
+| File | Content |
+| =enabled= | 1 starts the sampling. The kernel does nothing while it is 0, the default. |
+| =sample_ms= | Time between two samples. The first one comes after one such period. |
+| =seat_cgroup= | The cgroup that is sampled, with everything below it. =/= is the whole machine, and so is a seat that has been removed. |
+| =perception= | The rates since the last sample and the current scores: PSI, runnable tasks per CPU, context switches, interrupt time, iowait, load. |
+| =workload= | The class that won: =interactive=, =cpu=, =io=, or =mixed=. |
+| =voting_window=, =vote_threshold_pct=, =decay_pct= | The paper's Algorithm 1. Each sample gives every class a probability. A probability up to the threshold (in 1/10000) counts as 0, and older samples weigh less. |
+| =mapping= | The scheduler of each class. |
+| =recommended_scheduler= | The scheduler of the class that won. It is =none= before the first vote, changes at most once per =cooldown_ms=, and wakes readers in =poll()=. |
 
-=0027= is still in the series because =0030= deletes the lines it added.
-The tree after both patches does not classify on a directory-name prefix.
-
-Every overlay sets =CONFIG_SCHED_CLASS_EXT=y= and =CONFIG_SCHED_ASA=y=,
-so the sched_ext sysfs path is the one a normal build uses. =0028= is
-what keeps the object compiling when BTF, and therefore sched_ext, is
-off.
+A new seat, and switching the sampling on, starts the rates and the vote
+again. =scripts/linux-rg-asa-guest-test= checks all of this in a virtual
+machine.
 
 * asa-router
 
 =asa-router.service= starts =/usr/bin/asa-router --enable --seat-cgroup auto=.
 =auto= resolves to the sessiond user slice and is written to the
 =seat_cgroup= sysfs node. The unit runs only when
-=/sys/kernel/sched_ext/asa= or =/sys/kernel/asa= is a directory. =80-linux-rg.preset= enables the unit.
+=/sys/kernel/sched_ext/asa= or =/sys/kernel/asa= is a directory.
+=80-linux-rg.preset= enables the unit where presets are applied, which is
+=systemctl preset= and a first boot. On an installed system
+=systemctl enable --now asa-router.service= does it.
+
+=asa-router= loads the recommendation with =scxctl= from =scx-tools=:
+=start= when no scheduler runs, =switch= otherwise. Then it sleeps in =poll()=
+until the kernel changes the recommendation. A load that was refused is
+tried again after at most =ASA_WAIT_MS= (60000). The sampling ends with the
+program.
+
 =scripts/linux-rg-asa-router-check= checks the unit, the preset, and
 that the binary is executable. On a live ASA sysfs it also runs
 =asa-router --probe=.
