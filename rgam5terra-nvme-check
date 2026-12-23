@@ -54,7 +54,8 @@ Options:
   --model TEXT              Expected model prefix (default: WD_BLACK SN850X)
   --scheduler NAME          Expected active queue scheduler (default: bfq)
   --feature-device PATH     Device for nvme-cli APST feature reads (default: /dev/nvme0)
-  --require-apst            Require nvme-cli APST feature 0x0c to report enabled
+  --require-apst            With --live and as root, require APST feature 0x0c
+                            to report enabled
   --allow-apst-disabled     Accept nvme_core.default_ps_max_latency_us=0 fallback
   --live                    Check live sysfs and nvme-cli state
   -h, --help                Show this help
@@ -177,29 +178,10 @@ want_cmdline() {
   fi
 }
 
-want_apst() {
-  local output state
-  if [[ $live -ne 1 || $require_apst -ne 1 ]]; then
-    return 0
-  fi
-  if ! command -v nvme >/dev/null 2>&1; then
-    result SKIP nvme-apst "nvme-cli-missing" "enabled"
-    return
-  fi
-  if ! output=$(nvme get-feature "$feature_device" -f 0x0c -H 2>&1); then
-    result FAIL nvme-apst "${output:-failed}" "enabled"
-    return
-  fi
-  state=$(apst_state "$output")
-  if [[ $state == enabled ]]; then
-    result ok nvme-apst "$state" "enabled"
-  else
-    result FAIL nvme-apst "$state" "enabled"
-  fi
-}
-
 want_model
 want_scheduler
 want_cmdline
-want_apst
+if [[ $require_apst -eq 1 ]]; then
+  want_apst "$feature_device"
+fi
 finish

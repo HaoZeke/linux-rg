@@ -61,7 +61,8 @@ Options:
   --power-control VALUE     Expected PCI runtime PM control (default: auto)
   --latency-us VALUE        Expected nvme_core default_ps_max_latency_us (default: 100000)
   --feature-device PATH     Device for nvme-cli APST feature reads (default: /dev/nvme0)
-  --require-feature         Require nvme-cli APST feature 0x0c to report enabled
+  --require-feature         With --live and as root, require APST feature 0x0c
+                            to report enabled
   --live                    Check live lspci and sysfs state
   -h, --help                Show this help
 USAGE
@@ -232,27 +233,6 @@ want_pci() {
   result FAIL nvme-pci "${seen:-none}" "$expected_driver $expected_driver"
 }
 
-want_apst() {
-  local output state
-  if [[ $require_feature -ne 1 ]]; then
-    return 0
-  fi
-  if ! command -v nvme >/dev/null 2>&1; then
-    result SKIP nvme-apst "nvme-cli-missing" "enabled"
-    return
-  fi
-  if ! output=$(nvme get-feature "$feature_device" -f 0x0c -H 2>&1); then
-    result FAIL nvme-apst "${output:-failed}" "enabled"
-    return
-  fi
-  state=$(apst_state "$output")
-  if [[ $state == enabled ]]; then
-    result ok nvme-apst "$state" "enabled"
-  else
-    result FAIL nvme-apst "$state" "enabled"
-  fi
-}
-
 want_pci
 want_model
 want_exact nvme-firmware "$sys_root/class/nvme/$nvme_name/firmware_rev" "$expected_firmware"
@@ -260,5 +240,7 @@ want_exact nvme-power "$sys_root/class/nvme/$nvme_name/device/power/control" "$e
 want_exact nvme-latency "$sys_root/module/nvme_core/parameters/default_ps_max_latency_us" "$expected_latency_us"
 want_scheduler
 want_cmdline
-want_apst
+if [[ $require_feature -eq 1 ]]; then
+  want_apst "$feature_device"
+fi
 finish
