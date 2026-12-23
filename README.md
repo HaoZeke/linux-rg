@@ -49,30 +49,17 @@ block does not match.
 <!-- linux-rg-patch-table:begin -->
 | Number | What it does | Origin |
 | --- | --- | --- |
-| 0001 | bore-cachy: BORE 6.8.0 for Arch 7.2.7 | linux-rg <linux-rg@local>: CachyOS kernel-patches 7.2/sched/0001-bore-cachy.patch at c9ed808e86 (BORE 6.8.0, forward-ported to 7.2-rc5), with its six fair.c rejects on Arch 7.2.7 resolved: the tunables and base-slice block, vslice starting at 0 in place_entity, the flags parameter on requeue_delayed_entity and both of its enqueue_task_fair callers, and the sleep-dequeue restart_burst_bore call. |
-| 0003 | tcp/bbr3: add BBRv3 congestion control | Oleksandr Natalenko <oleksandr@natalenko.name>: [ naim: Split bbr3 into its own module ] commit f7f00444a9ad |
+| 0001 | sched/bore: BORE 7.0.6 for Linux 7.3.10 | Masahito Suzuki <firelzrd@gmail.com>: The stable release from https://github.com/firelzrd/bore-scheduler, commit 84da188d86c5, file patches/stable/0001-linux7.3.10-bore-7.0.6.patch. |
+| 0003 | tcp/bbr3: add BBRv3 congestion control | Oleksandr Natalenko <oleksandr@natalenko.name>: [ naim: Split bbr3 into its own module ] commit 8cf22fefe701 |
 | 0005 | no Subject header | no origin |
 | 0006 | no Subject header | no origin |
-| 0007 | block | Peter Jung <admin@ptr1337.dev> commit 030fce5a46c2 |
-| 0008 | no Subject header | no origin |
-| 0009 | sched: ASA router prototype (arXiv:2511.11628) | linux-rg <linux-rg@local>: Adaptive Scheduling Agent kernel router for sched_ext expert selection. |
-| 0011 | sched/fair: detach_tasks loop_max fix (#09) | linux-rg maintainers <linux-rg@local> |
-| 0013 | sched/fair: lower default migration_cost (Cachy/Kolivas-adjacent) | linux-rg maintainers <linux-rg@local>: CachyOS desktop policy uses 300000 ns vs mainline 500000. |
-| 0014 | mm: keep kswapd awake while allocators are waiting | damentz <damentz@users.noreply.github.com>: Cherry-picked from Liquorix zen/v7.0.12-lqx1.patch (MM subset only). |
-| 0015 | sched: cpufreq_schedutil: use limits_changed for DL boost | damentz <damentz@users.noreply.github.com>: Cherry-picked from Liquorix zen/v7.0.12-lqx1.patch (schedutil subset only). |
+| 0007 | block: try the scheduler lock on a bio merge | Peter Jung <admin@ptr1337.dev>: BFQ and mq-deadline take the scheduler lock from the bio merge path after the plug merge has already run. commit 030fce5a46c2 |
+| 0008 | block: add the ADIOS I/O scheduler 3.3.0 | Masahito Suzuki <firelzrd@gmail.com>: Add the Adaptive Deadline I/O scheduler as a module option (the package does not select it as the default). commit 8117e935197f |
+| 0009 | sched: recommend a sched_ext scheduler from workload samples | linux-rg <linux-rg@local>: The router samples PSI, run-queue depth, context switches and interrupt time of the machine or of one cgroup, votes over a window of samples with Algorithm 1 of arXiv:2511.11628 and publishes the name of the sched_ext scheduler that fits. |
+| 0013 | sched/fair: take the desktop migration cost from CachyOS | linux-rg <linux-rg@local>: 400000 ns instead of 500000, the value of the CachyOS desktop kernels (CachyOS/linux commit 20b5544262ae, branches 7.3/cachy and 7.4/cachy). |
 | 0016 | cpuidle: Prefer teo over menu governor | Christian Loehle <christian.loehle@arm.com>: Since menu no longer has the interactivity boost teo works better overall, so make it the default. commit aab6fa965088 |
-| 0018 | mm: anon and clean file ratio floors on 7.2 | linux-rg <linux-rg@local>: Carry vm.anon_min_ratio, vm.clean_low_ratio, vm.clean_min_ratio, and vm.workingset_protection onto the 7.2 reclaim paths. |
-| 0022 | x86/cpu/amd: Don't clear RDSEED32 bit on znver5 | Eric Naim <dnaim@cachyos.org>: Extracted from sirlucjan/cachyos-fixes-patches-v27 (#19/46) for rgam5terra (Ryzen 9 9950X / Zen 5). |
-| 0023 | sched/asa: sample on workqueue and classify from seat PSI | linux-rg <linux-rg@local>: Move ASA sampling off a timer so PSI and cgroup lookup run in process context. |
-| 0024 | sched/asa: vote with paper Algorithm 1 | linux-rg <linux-rg@local>: Gate each sample class by theta, weight with alpha^(W-t), and index the ring without unsigned underflow. |
-| 0025 | sched/asa: fix review bugs in sample vote and cooldown | linux-rg <linux-rg@local>: Use FIXED_1 PSI percents, raw ctxsw/s, skip zero-weight ages, clamp sysfs stores, hold asa.lock on readers, and apply cooldown to recommended before uevent. |
-| 0026 | sched/asa: classify from seat-scoped runqueue and ctxsw | linux-rg <linux-rg@local>: BARMA 16/16: next change is seat-local nr_running and nvcsw, plus irq/iowait/load1 from Wang Table 1. |
-| 0027 | sched/asa: count goal leaves, notify, and wrap the vote ring | linux-rg <linux-rg@local>: Count populated grokos-goal-* descendants for classify bias. |
-| 0028 | sched/asa: build the router without BTF or sched_ext | linux-rg <linux-rg@local>: SCHED_CLASS_EXT depends on DEBUG_INFO_BTF. |
-| 0030 | sched/asa: drop userspace goal-prefix classify bias | linux-rg <linux-rg@local>: ASA classifies from seat PSI and seat-scoped runqueue/ctxsw. |
-| 0031 | sched/asa: pin descendants across the seat walk | linux-rg <linux-rg@local>: css_for_each_descendant_pre requires rcu_read_lock for the whole loop. |
-| 0034 | tcp_bbr3: give bbr3 its own kfunc names | linux-rg <linux-rg@local>: zen's tcp_bbr3.c exports its struct_ops kfuncs under the same names as stock tcp_bbr.c (bbr_init, bbr_main, ...) and the same set name, tcp_bbr_check_kfunc_ids. |
-| 0035 | tcp_bbrrg: BBRv3 tuned for the linux-rg workflow | linux-rg <linux-rg@local>: A congestion control module derived from zen's tcp_bbr3.c (with 0034): |
+| 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. commit 402e95655a78 |
+| 0035 | tcp_bbrrg: BBRv3 tuned for the linux-rg workflow | linux-rg <linux-rg@local>: A congestion control module derived from tcp_bbr3.c of 0003: |
 <!-- linux-rg-patch-table:end -->
 
 ## Build one profile
