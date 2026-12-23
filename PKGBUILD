@@ -1,7 +1,7 @@
 # Maintainer: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
 
 pkgbase=linux-rg
-pkgver=7.2.9.arch1
+pkgver=7.3.10.arch1
 pkgrel=1
 pkgdesc='Linux kernel for linux-rg machine profiles'
 url='https://github.com/archlinux/linux'
@@ -37,9 +37,9 @@ options=(
 )
 _srcname=linux-${pkgver%.*}
 _srctag=v${pkgver%.*}-${pkgver##*.}
-source=(
-  https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
-  $url/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
+# Carry series, in apply order. Dropping a patch is this one line
+# plus its sha256sums and b2sums entries.
+_patches=(
   0001-bore-cachy.patch
   0003-bbr3-zen.patch
   0005-v4l2loopback-pf.patch
@@ -64,6 +64,22 @@ source=(
   0031-asa-seat-walk-rcu.patch
   0034-bbr3-distinct-kfunc-names.patch
   0035-tcp-bbrrg.patch
+)
+
+# DKMS overlays shipped for out-of-tree modules. Not applied to the kernel.
+# source=() and the install loop use this list. makepkg resolves a local
+# source to its basename beside PKGBUILD, so each name is also a link
+# there. The bytes are the file under dkms-overlays/.
+_dkms_overlays=(
+  dkms-overlays/ddcci-0.4.5-linux-7.0.patch
+  dkms-overlays/rtl88xxau-r1314-linux-7.0.patch
+  dkms-overlays/evdi-1.14.7-linux-7.0.patch
+)
+
+source=(
+  https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
+  $url/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
+  "${_patches[@]}"
   rgx1gen11.config
   rgam5terra.config
   rgSURFLat.config
@@ -105,9 +121,7 @@ source=(
   51-linux-rg-net-rgSURFLat.conf
   51-linux-rg-net-rgam5terra.conf
   rgam5terra-nvidia.conf
-  ddcci-0.4.5-linux-7.0.patch
-  rtl88xxau-r1314-linux-7.0.patch
-  evdi-1.14.7-linux-7.0.patch
+  "${_dkms_overlays[@]}"
 )
 source_x86_64=(config.x86_64)
 validpgpkeys=(
@@ -115,9 +129,9 @@ validpgpkeys=(
   647F28654894E3BD457199BE38DBBDC86092693E  # Greg Kroah-Hartman
   83BC8889351B5DEBBB68416EB8AC08600F108CDF  # Jan Alexander Steffens (heftig)
 )
-sha256sums=('b4c5dfbe51a364a6c7f03869200f88c8e1f77403539005f14b7fc6bc91b8d8ba'
+sha256sums=('42d0e97a7573f377b98f372b69a71c4e7551c9694937917134f076d4961030a1'
             'SKIP'
-            '95eac21ec3b619945f86b205af0c2dd3eae2d01c79d1bf7da4b180556097ce03'
+            '5ef4ab6dbfb48dcf58a43f61c560d94b2c6ad3358aa200bcadd90f9388141305'
             'SKIP'
             'fb10b2981b4694e4efa9bbe8c0e20558b17aac8974e44e7c2b1b8e2e4ac79522'
             'eacf4fe7d9a17919647f0f2aab37c5e182cdd20a5aa455004046255e55aae939'
@@ -172,7 +186,7 @@ sha256sums=('b4c5dfbe51a364a6c7f03869200f88c8e1f77403539005f14b7fc6bc91b8d8ba'
             'e45756ec02180abc2fe7fc87f561d604b72dfcea3a6c535996b39d3a6fd747f0'
             '9b548bd20cf85ff19bdc986f8ebc7cb4e13bb094f85aba31616223c74b81da59'
             '923c3c53fc4d7be8d039c92671abcecee60d46a179e02ea6d8f661a35c050d19'
-            '482597aafccfbf369f1ad8172a922fd01f14953535bed7341412eb9c52ef6634'
+            'b7abab9f3839ec1459b13b4f7b330d8c131485d4e9f83493e81f7cfc80558d92'
             '64ff056d5f9ae3e019a73414bddccd764f1da9841f90a69021f6237e109bdce5'
             '134551c9ab2a33011cd2cdf366e66da4cc9297011146a8abe8840f5b7a3f7408'
             '3ef3c4a79ef713154998cfecf47f66244ed81dd8d181b970f768e0a873e65e74'
@@ -188,9 +202,9 @@ sha256sums=('b4c5dfbe51a364a6c7f03869200f88c8e1f77403539005f14b7fc6bc91b8d8ba'
             '7d94ba2a4decc1143152e7e7699b82a14ecc23cc003b45669116f0b6946d64ca'
             '91dd3f39a7204db4dbc8c288dbf199120d4ce796f00c67cf1911ee57715e202b')
 sha256sums_x86_64=('2c2c01664b1ad474413a9c1ba1df1c27d59d099905defa31c2db4eaf215b3433')
-b2sums=('c853d45f0df3b713a84695c487b56e44d40da007fb48700be4bf0180c6aa15e7f087ac2d52f1cf7997b4de262aeae5094c772f36297405de1c7b8985a420328b'
+b2sums=('85a6e43a858680c26554ec38459a12e7d87baa6c0c2a8e91e3ea596ec0b5f763ef54812702cb25b5f46284c5060f5e3c927068c974d8fdf0c2ccac9b55033b68'
         'SKIP'
-        '16446f9f4a28f4d372c03e42927637a0e13fc6d921d7535ee8cca9e059c27142980ff85ad6d7518f77008394636d3e0f6afc00251347adc8f2ef6d6939846050'
+        'a3380946d2ac58f5c272a4599522505c74bdf5c0e5040bd485bf4d0affe111a5d31ff9dc19e35b7becda12e6b680e37b8d5f49b1642b358de8749c1c89b38aae'
         'SKIP'
         '8cdcfea5a3d0784b926d773b608d5546da6881a838fcbf0be79bb9f4f44513ffe50b5ebfdc44f165be699bb9995a638fb5fea4a086086360f28d8d2ca9574ec3'
         '75941d0221429b03f3725ce10435fa06d5a4ff044f3010dc544d022fccc21bc58bf048b96ac53b769fc6575f36fa7f6a5f715278a30e479111075c37efb88058'
@@ -245,7 +259,7 @@ b2sums=('c853d45f0df3b713a84695c487b56e44d40da007fb48700be4bf0180c6aa15e7f087ac2
         '343db7ebfff2ebc96f42b0f3658c6333378ea42215da61342d8e76d0958b0bf300323dcc6e888262a167f77aa36e92d3e01614e6d6a0e5e718e4e41c0140f591'
         '8f9c9227e8a7efd60ba78317ab85952841124b564b5120061fb085769cddebaf21259e711d2cc1160465e6866b409d35d460cb75a5b727e7a0b140888baf07b5'
         '11a2a6f73b5b4f33f5901db372444832061e450efbe5123cca67751b2cbc934504cb4f1824acb14df4fe586d8c8da714b22e26ce2213f974a970625d114e729b'
-        'a60dcae06fcc5c52a878fd952c9c44a745488739073e43f96bf77406c33fd379e25018403691a46257033ab0c5883b5f0e2126db68fa1dbd835d8e814b2a94b4'
+        'b8dbed1e71a5a676f01638a7da611cee8e2136ac4fe12f92c573691a4404e4f6b84cc594248cb0be58b0d346abcb970697fd52916a74ef17f2acd62f8a9b9e74'
         '25ac8b6b62138b8be097fcdf23240fb6f0ffa2c6248fa5b2feca9d6913883fee232ca0c00c1154e084567032312a9e1699d12230999fa0a0fe827f1795d473f6'
         '9baa113f8982af04ffafd26096c48c0a099e7aebeafc635c97e79fd5c70da2c348d7b40e05110d01a5f2e2c2ebf5750bab37ebe6b080b5e6c27520aec6dffc82'
         '800007316ffd19470b262b109d225952860986f45d74156a680b8297d5ffbff86f8da44390153617df16edb89693765c3825b2e14f053f966c6377109c57997a'
@@ -296,18 +310,25 @@ prepare() {
   esac
   echo "Using linux-rg profile: $linux_rg_profile"
 
-  local src
-  for src in "${source[@]}"; do
-    src="${src%%::*}"
-    src="${src##*/}"
-    src="${src%.zst}"
-    [[ $src = *.patch ]] || continue
-    [[ $src = ddcci-0.4.5-linux-7.0.patch ]] && continue
-    [[ $src = rtl88xxau-r1314-linux-7.0.patch ]] && continue
-    [[ $src = evdi-1.14.7-linux-7.0.patch ]] && continue
-    [[ $src = 0022-amd-znver5-rdseed.patch && $linux_rg_profile != rgam5terra ]] && continue
+  # -F0 rejects context that does not match. Stop at the first failure
+  # so a later patch cannot land on a half-applied tree.
+  local src arch_patch
+  arch_patch="linux-${_srctag}.patch"
+  echo "Applying patch $arch_patch..."
+  if ! patch -Np1 -F0 --batch --forward < "../$arch_patch"; then
+    printf 'failed to apply %s\n' "$arch_patch" >&2
+    exit 1
+  fi
+  for src in "${_patches[@]}"; do
+    if [[ $src == 0022-amd-znver5-rdseed.patch && $linux_rg_profile != rgam5terra ]]; then
+      echo "Skipping patch $src..."
+      continue
+    fi
     echo "Applying patch $src..."
-    patch -Np1 < "../$src"
+    if ! patch -Np1 -F0 --batch --forward < "../$src"; then
+      printf 'failed to apply %s\n' "$src" >&2
+      exit 1
+    fi
   done
 
   echo "Setting config..."
@@ -512,13 +533,19 @@ _package() {
   install -Dm644 "$srcdir/rgSURFLat-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rgSURFLat-btusb.conf"
   install -Dm644 "$srcdir/rglat5340-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-iwlwifi.conf"
   install -Dm644 "$srcdir/rglat5340-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-btusb.conf"
-  install -Dm644 "$srcdir/rgam5terra-nvidia.conf" "$pkgdir/usr/lib/modprobe.d/rgam5terra-nvidia.conf"
-  install -Dm644 "$srcdir/ddcci-0.4.5-linux-7.0.patch" \
-    "$pkgdir/usr/share/linux-rg/dkms-overlays/ddcci-0.4.5-linux-7.0.patch"
-  install -Dm644 "$srcdir/rtl88xxau-r1314-linux-7.0.patch" \
-    "$pkgdir/usr/share/linux-rg/dkms-overlays/rtl88xxau-r1314-linux-7.0.patch"
-  install -Dm644 "$srcdir/evdi-1.14.7-linux-7.0.patch" \
-    "$pkgdir/usr/share/linux-rg/dkms-overlays/evdi-1.14.7-linux-7.0.patch"
+  # nouveau stays available on the Intel profiles. The blacklist is the
+  # rgam5terra NVIDIA install.
+  if [[ $linux_rg_net_profile == rgam5terra ]]; then
+    install -Dm644 "$srcdir/rgam5terra-nvidia.conf" \
+      "$pkgdir/usr/lib/modprobe.d/rgam5terra-nvidia.conf"
+  fi
+  # makepkg copies each source into $srcdir under its basename.
+  local dkms_overlay dkms_base
+  for dkms_overlay in "${_dkms_overlays[@]}"; do
+    dkms_base=$(basename "$dkms_overlay")
+    install -Dm644 "$srcdir/$dkms_base" \
+      "$pkgdir/usr/share/linux-rg/dkms-overlays/$dkms_base"
+  done
 
   # remove build link
   rm "$modulesdir"/build
@@ -550,14 +577,12 @@ _package-headers() {
   esac
 
   echo "Installing build files..."
+  # Module.symvers is the build's modversion table. CONFIG_MODVERSIONS=y
+  # stores a real CRC there. Rewriting a CRC as 0x00000000 makes a module
+  # built against this tree record that zero, and the kernel then refuses
+  # the load ("disagrees about version of symbol").
   install -Dt "$builddir" -m644 .config Makefile Module.symvers System.map \
     localversion.* version vmlinux tools/bpf/bpftool/vmlinux.h
-
-  echo "Completing Module.symvers from module export tables..."
-  "$srcdir/linux-rg-module-symvers" "$PWD" > "$builddir/Module.symvers.modules"
-  awk '!seen[$2]++' "$builddir/Module.symvers" "$builddir/Module.symvers.modules" \
-    > "$builddir/Module.symvers.merged"
-  mv "$builddir/Module.symvers.merged" "$builddir/Module.symvers"
   install -Dt "$builddir/kernel" -m644 kernel/Makefile
   install -Dt "$builddir/arch/$karch" -m644 arch/$karch/Makefile
   cp -t "$builddir" -a --no-preserve=ownership scripts

@@ -8,7 +8,7 @@
 #SBATCH --time=06:00:00
 #SBATCH --output=linux-rg-pkg-%j.out
 #
-# Arch linux-rg makepkg on rg.terra. One profile per invocation.
+# Arch linux-rg makepkg. One profile per invocation.
 # Usage: LINUX_RG_PROFILE=rgx1gen11 sbatch scripts/linux-rg-makepkg-terra.sbatch
 set -euo pipefail
 
@@ -18,7 +18,36 @@ case "$profile" in
   *) printf 'unsupported linux-rg profile: %s\n' "$profile" >&2; exit 2 ;;
 esac
 
-root=${LINUX_RG_ROOT:-$HOME/tmp/linux-rg-718}
+# The default work directory is named from pkgver. LINUX_RG_ROOT overrides
+# it and does not need a PKGBUILD of its own. The version is read from
+# LINUX_RG_REPO, then this script's repository, then the submit directory.
+pkgbuild_for_version() {
+  local candidate
+  for candidate in \
+    "${LINUX_RG_REPO:-}/PKGBUILD" \
+    "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/PKGBUILD" \
+    "${SLURM_SUBMIT_DIR:-}/PKGBUILD" \
+    "$PWD/PKGBUILD"
+  do
+    if [[ -f $candidate ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [[ -n ${LINUX_RG_ROOT:-} ]]; then
+  root=$LINUX_RG_ROOT
+else
+  version_pkgbuild=$(pkgbuild_for_version) || {
+    printf 'set LINUX_RG_ROOT or run from a tree that contains PKGBUILD\n' >&2
+    exit 2
+  }
+  # shellcheck disable=SC1090
+  kver=$(bash -c 'source "$1"; printf %s "${pkgver%.*}"' _ "$version_pkgbuild")
+  root=$HOME/tmp/linux-rg-$kver
+fi
 repo=${LINUX_RG_REPO:-$root/src}
 srcdest=${LINUX_RG_SRCDEST:-$root/srcdest}
 builddir=${LINUX_RG_BUILDDIR:-$root/build-$profile}
@@ -43,13 +72,15 @@ if command -v rustup >/dev/null 2>&1; then
 fi
 
 echo "host=$(hostname) job=${SLURM_JOB_ID:-none} profile=$profile rustc=$(rustc --version)"
-echo "repo=$repo builddir=$builddir pkgdest=$pkgdest jobs=$jobs"
+echo "root=$root repo=$repo builddir=$builddir pkgdest=$pkgdest jobs=$jobs"
 date -Is
 free -h
 df -h "$builddir" "$pkgdest"
 
 cd "$repo"
-env \
+# prepare() exits on the first patch that does not apply. Stop the job
+# there instead of packaging a half-applied tree.
+if ! env \
   LINUX_RG_PROFILE="$profile" \
   MAKEFLAGS="-j${jobs}" \
   SRCDEST="$srcdest" \
@@ -59,27 +90,35 @@ env \
   PACKAGER="linux-rg remote <rgoswami@ieee.org>" \
   makepkg --nodeps --skippgpcheck --cleanbuild --log \
     --config /etc/makepkg.conf
+then
+  printf 'makepkg failed for profile %s\n' "$profile" >&2
+  exit 1
+fi
 
 date -Is
 echo "packages:"
-ls -lh "$pkgdest"/linux-rg-*.pkg.tar.*
+ls -lh "$pkgdest"/linux-rg-*.pkg.tar.* || true
 python3 - "$pkgdest" "$profile" <<'PY'
 import glob, os, sys, tarfile
 pkgdest, profile = sys.argv[1], sys.argv[2]
-pkgs = sorted(p for p in glob.glob(os.path.join(pkgdest, "linux-rg-*-x86_64.pkg.tar.*"))
-              if "-headers-" not in p and "-debug-" not in p)
+pkgs = sorted(glob.glob(os.path.join(pkgdest, "linux-rg-*.pkg.tar.*")))
 if not pkgs:
     raise SystemExit("missing linux-rg package")
-pkg = pkgs[-1]
-want = "usr/lib/modules/"
-found = False
+main = [p for p in pkgs if "-headers-" not in p and "-debug-" not in p]
+if not main:
+    raise SystemExit("missing linux-rg image package")
 wanted = ["nft_socket", "xt_cgroup", "nft_reject", "nft_reject_inet", "nft_fib_inet",
           "nft_nat", "nft_masq", "xt_comment", "xt_owner", "cls_cgroup", "wireguard", "veth"]
-with tarfile.open(pkg) as tf:
-    names = tf.getnames()
-missing = [m for m in wanted
-           if not any(n.endswith(f"/{m}.ko.zst") or n.endswith(f"/{m}.ko") for n in names)]
-if missing:
-    raise SystemExit(f"{pkg} lacks network modules: {' '.join(missing)}")
-print("network modules present in", os.path.basename(pkg), "profile", profile)
+for pkg in pkgs:
+    with tarfile.open(pkg) as tf:
+        names = tf.getnames()
+    modules = sum(1 for n in names if n.endswith(".ko") or n.endswith(".ko.zst"))
+    print(f"{os.path.basename(pkg)} bytes={os.path.getsize(pkg)} modules={modules}")
+    if pkg != main[-1]:
+        continue
+    missing = [m for m in wanted
+               if not any(n.endswith(f"/{m}.ko.zst") or n.endswith(f"/{m}.ko") for n in names)]
+    if missing:
+        raise SystemExit(f"{pkg} lacks network modules: {' '.join(missing)}")
+    print("network modules present in", os.path.basename(pkg), "profile", profile)
 PY

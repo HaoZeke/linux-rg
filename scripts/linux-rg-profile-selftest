@@ -158,6 +158,19 @@ def extract_sums(name: str) -> list[str]:
         raise SystemExit(f"cannot parse {name}")
     return re.findall(r"'([^']*)'", m.group(1))
 
+def parse_array(name: str) -> list[str]:
+    m = re.search(rf"^{re.escape(name)}=\((.*?)^\)", text, re.M | re.S)
+    if not m:
+        return []
+    out = []
+    for line in m.group(1).splitlines():
+        line = line.split("#")[0].strip().strip("'").strip('"')
+        if line:
+            out.append(line)
+    return out
+
+arrays = {name: parse_array(name) for name in ("_patches", "_dkms_overlays")}
+
 def source_lines() -> list[str]:
     m = re.search(r"^source=\((.*?)^\)", text, re.M | re.S)
     if not m:
@@ -165,8 +178,15 @@ def source_lines() -> list[str]:
     out = []
     for line in m.group(1).splitlines():
         line = line.split("#")[0].strip()
-        if line:
-            out.append(line)
+        if not line:
+            continue
+        ref = re.fullmatch(r'"\$\{(_patches|_dkms_overlays)\[@\]\}"', line)
+        if ref:
+            if not arrays[ref.group(1)]:
+                raise SystemExit(f"source= uses empty {ref.group(1)}")
+            out.extend(arrays[ref.group(1)])
+            continue
+        out.append(line)
     return out
 
 def expand_makepkg_braces(entry: str) -> list[str]:

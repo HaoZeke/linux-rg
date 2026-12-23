@@ -1,14 +1,57 @@
 #!/usr/bin/env bash
-# Fetch Arch 7.1.8.arch1 sources into DEST and unpack + apply the Arch patch.
+# Download the kernel tarball and the Arch patch into DEST, unpack them,
+# apply the Arch patch with no fuzz, then apply the carry series.
+# VERSION and ARCHTAG default to pkgver in PKGBUILD. When they are that
+# version, the downloaded files are checked against its sha256sums.
+# A patch that does not apply stops the script.
+#
+#   linux-rg-rebase-fetch DEST [VERSION [ARCHTAG]]
 set -euo pipefail
 
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 dest=${1:-}
-ver=${2:-7.1.8}
-archtag=${3:-arch1}
+req_ver=${2:-}
+req_tag=${3:-}
 if [[ -z $dest ]]; then
-  printf 'usage: %s DEST [7.1.8] [arch1]\n' "$0" >&2
+  printf 'usage: %s DEST [VERSION [ARCHTAG]]\n' "$0" >&2
   exit 2
 fi
+
+# shellcheck disable=SC1091
+source "$repo/PKGBUILD"
+pkg_ver=${pkgver%.*}
+pkg_tag=${pkgver##*.}
+ver=${req_ver:-$pkg_ver}
+archtag=${req_tag:-$pkg_tag}
+
+sha256_of() {
+  local want=$1
+  local i=0 src base
+  for src in "${source[@]}"; do
+    base=${src##*/}
+    if [[ $base == "$want" ]]; then
+      printf '%s\n' "${sha256sums[$i]}"
+      return 0
+    fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+check_packaged_sum() {
+  local want=$1
+  local sum
+  if ! sum=$(sha256_of "$want"); then
+    printf 'no source named %s in PKGBUILD\n' "$want" >&2
+    exit 1
+  fi
+  if [[ -z $sum || $sum == SKIP ]]; then
+    printf 'missing sha256 for %s\n' "$want" >&2
+    exit 1
+  fi
+  echo "$sum  $want" | sha256sum -c --quiet -
+}
+
 mkdir -p "$dest"
 cd "$dest"
 
@@ -18,13 +61,26 @@ base=https://cdn.kernel.org/pub/linux/kernel/v${ver%%.*}.x
 archurl=https://github.com/archlinux/linux/releases/download/v${ver}-${archtag}
 
 if [[ ! -f $tarball ]]; then
-  curl -fL --retry 3 -o "$tarball" "$base/$tarball"
+  curl -fL --retry 3 -o "$tarball.part" "$base/$tarball"
+  mv "$tarball.part" "$tarball"
 fi
 if [[ ! -f $archpatch ]]; then
-  curl -fL --retry 3 -o "$archpatch" "$archurl/$archpatch"
+  curl -fL --retry 3 -o "$archpatch.part" "$archurl/$archpatch"
+  mv "$archpatch.part" "$archpatch"
+fi
+
+if [[ $ver == "$pkg_ver" && $archtag == "$pkg_tag" ]]; then
+  check_packaged_sum "$tarball"
+  check_packaged_sum "$archpatch"
 fi
 
 rm -rf "linux-${ver}"
 tar -xf "$tarball"
-zstd -d -c "$archpatch" | patch -d "linux-${ver}" -p1 --batch --forward
+if ! zstd -dc "$archpatch" | patch -d "linux-${ver}" -Np1 -F0 --batch --forward; then
+  printf 'failed to apply %s\n' "$archpatch" >&2
+  exit 1
+fi
+
+profile=${LINUX_RG_PROFILE:-rgam5terra}
+bash "$repo/scripts/linux-rg-rebase-apply" "$dest/linux-${ver}" "$profile"
 printf '%s/linux-%s\n' "$dest" "$ver"
