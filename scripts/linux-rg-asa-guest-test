@@ -120,17 +120,25 @@ tasks=$(seen seat_tasks) children=$(seen seat_descendants) load=$(seen rq_avg_pc
 [ "$children" -eq 1 ] || fail "$children groups below the seat, not 1"
 [ "$load" -ge 150 ] || fail "$load percent runnable with two busy loops per CPU"
 
-# The counters of one seat are no base for the rates of the next one.
+# The counters of one seat are no base for the rates of the next one. The first
+# base is that of an empty group, after the burners have run for a while. A new
+# seat that keeps this base counts all their switches at once.
 switches() { awk '/^ctxt/ { print $2 }' /proc/stat; }
+sleep 3
+mkdir /sys/fs/cgroup/asa-quiet
+put enabled 0
 put sample_ms 60000
+put seat_cgroup /asa-quiet
+put enabled 1
 put seat_cgroup /
 before=$(switches)
 sleep 2
 rate=$(seen ctxsw_per_sec)
 real=$((($(switches) - before) / 2))
-if [ "$rate" -lt $((real / 4)) ] || [ "$rate" -gt $((real * 4 + 1000)) ]; then
+if [ "$rate" -lt $((real / 2)) ] || [ "$rate" -gt $((real * 2)) ]; then
 	fail "$rate context switches per second, but $real in /proc/stat"
 fi
+rmdir /sys/fs/cgroup/asa-quiet
 
 # The seat does not keep a cgroup from being removed.
 put sample_ms 50
