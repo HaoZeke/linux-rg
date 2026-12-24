@@ -22,17 +22,36 @@ if grep -q '^ConditionPathIsDirectory=/sys/' "$unit"; then
 fi
 grep -q 'asa-router --enable --seat-cgroup auto' "$unit" \
 	|| fail "$unit ExecStart must enable seat_cgroup auto"
+# LINUX_RG_CHECK_ROOT prefixes installed paths so a test can stand in
+# for this machine. Empty is the real root.
+root=${LINUX_RG_CHECK_ROOT:-}
+preset_path=$root/usr/lib/systemd/system-preset/80-linux-rg.preset
+profile_dir=$root/usr/share/linux-rg/profiles
 preset=${2:-}
-if [[ -z $preset ]]; then
-	if [[ -f /usr/lib/systemd/system-preset/80-linux-rg.preset ]]; then
-		preset=/usr/lib/systemd/system-preset/80-linux-rg.preset
+if [[ -n ${2:-} ]]; then
+	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
+	grep -q 'enable asa-router.service' "$preset" \
+		|| fail "$preset must enable asa-router.service"
+elif [[ -f $profile_dir/rgam5terra.config \
+	&& ! -f $profile_dir/rgx1gen11.config \
+	&& ! -f $profile_dir/rglat5340.config \
+	&& ! -f $profile_dir/rgSURFLat.config ]]; then
+	# This package is the headless build host. The preset must not
+	# enable asa-router: that unit loads a sched_ext scheduler and
+	# drops the cgroup weights of the build. No preset leaves the unit off.
+	if [[ -f $preset_path ]] && grep -q 'enable asa-router.service' "$preset_path"; then
+		fail "$preset_path must not enable asa-router.service"
+	fi
+else
+	if [[ -f $preset_path ]]; then
+		preset=$preset_path
 	else
 		preset=$repo/80-linux-rg.preset
 	fi
+	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
+	grep -q 'enable asa-router.service' "$preset" \
+		|| fail "$preset must enable asa-router.service"
 fi
-[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
-grep -q 'enable asa-router.service' "$preset" \
-	|| fail "$preset must enable asa-router.service"
 
 router=/usr/bin/asa-router
 if [[ $unit == "$repo/asa-router.service" ]]; then

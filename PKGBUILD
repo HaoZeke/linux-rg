@@ -232,7 +232,11 @@ _package() {
   # What the overlays with config.seat share.
   if grep -qx '# include config.seat' "$startdir/$profile.config"; then
     install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
-    install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 "$startdir/80-linux-rg.preset"
+    # The preset enables asa-router. A headless build host does not:
+    # that unit loads a sched_ext scheduler and drops cgroup weights.
+    if [[ $profile != rgam5terra ]]; then
+      install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 "$startdir/80-linux-rg.preset"
+    fi
     install -Dm644 "$startdir/80-linux-rg-grokos-sessiond.conf" \
       "$pkgdir/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf"
     # The check programs source this file from their own directory.

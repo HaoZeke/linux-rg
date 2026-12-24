@@ -16,6 +16,9 @@ and other package contents.
 - The laptop kernels have the options back that a build from a module list had
   dropped with the driver above them: long file names on CD images, compressed
   files on NTFS, ACLs over NFSv3, and force feedback of Logitech devices.
+- `rgam5terra` leaves `CONFIG_CGROUP_FAVOR_DYNMODS` off. A build is forks
+  and exits, and that option makes them slower. EFI pstore stays enabled
+  so a crash leaves its last messages in firmware variables.
 
 ### Package
 
@@ -28,6 +31,9 @@ and other package contents.
 - `provides` names a module only when the profile builds it.
 - `source=()` lists the four files that are downloaded. Patches and programs
   come from the checkout, where git has their checksums.
+- `rgam5terra` does not install `80-linux-rg.preset`, so `asa-router.service`
+  stays disabled. The NVMe check expects the `none` queue. The Slurm makepkg
+  script builds `rgam5terra` when `LINUX_RG_PROFILE` is unset.
 
 ## 7.3.11.arch1-1
 
