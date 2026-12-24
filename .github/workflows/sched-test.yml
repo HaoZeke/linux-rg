@@ -14,12 +14,9 @@ permissions:
   contents: read
 
 env:
-  DESK_CAMPAIGN: "7"
+  DESK_CAMPAIGN: "8"
   DESK_REPS: "20"
-  # A heavy frame, about 30 percent of a CPU for each of the three threads.
-  # A slow runner is refused.
-  DESK_STEPS: "4400000"
-  DESK_ONLY: "eevdf400,ship,inside,across,nocredit,noinherit,nopenalty,noprotect"
+  DESK_ONLY: "eevdf400,ship,inside,across"
 
 jobs:
   check:
@@ -116,7 +113,7 @@ jobs:
           retention-days: 5
 
   measure:
-    name: ${{ matrix.place }}-${{ matrix.load }}
+    name: ${{ matrix.place }}-${{ matrix.load }}-${{ matrix.frame }}
     needs: [rootfs, kernel]
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -124,12 +121,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {place: grouped, load: build}
-          - {place: grouped, load: hogs}
-          - {place: grouped, load: hogs4}
-          - {place: flat, load: build}
-          - {place: flat, load: hogs}
-          - {place: flat, load: messaging}
+          # A heavy frame takes about 30 percent of a CPU for each of its three
+          # threads, and a slow runner is refused.
+          - {place: grouped, load: build, frame: heavy, steps: 4400000}
+          - {place: grouped, load: build, frame: light, steps: 1843781}
+          - {place: grouped, load: hogs, frame: heavy, steps: 4400000}
+          - {place: grouped, load: hogs, frame: light, steps: 1843781}
+          - {place: grouped, load: hogs4, frame: heavy, steps: 4400000}
+          - {place: grouped, load: messaging, frame: light, steps: 1843781}
+          - {place: weighted, load: build, frame: heavy, steps: 4400000}
+          - {place: weighted, load: build, frame: light, steps: 1843781}
+          - {place: weighted, load: hogs, frame: heavy, steps: 4400000}
+          - {place: flat, load: build, frame: heavy, steps: 4400000}
+          - {place: flat, load: build, frame: light, steps: 1843781}
+          - {place: flat, load: messaging, frame: light, steps: 1843781}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install tools
@@ -156,7 +161,7 @@ jobs:
             --out results \
             --load "${{ matrix.load }}" \
             --place "${{ matrix.place }}" \
-            --steps "$DESK_STEPS" \
+            --steps "${{ matrix.steps }}" \
             --reps "$DESK_REPS" \
             --campaign "$DESK_CAMPAIGN" \
             --only "$DESK_ONLY" \
@@ -164,6 +169,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: records-${{ matrix.place }}-${{ matrix.load }}
+          name: records-${{ matrix.place }}-${{ matrix.load }}-${{ matrix.frame }}
           path: results
           retention-days: 14
