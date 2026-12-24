@@ -66,8 +66,7 @@ guest_lines() {
   make olddefconfig
   local opt
   for opt in OVERLAY_FS 9P_FS NET_9P NET_9P_VIRTIO NET_9P_FD VIRTIO_BLK \
-      VIRTIO_FS EXT4_FS FUSE_FS DEBUG_FS CGROUP_SCHED DEBUG_INFO_BTF \
-      DEBUG_INFO_COMPRESSED_ZSTD TRANSPARENT_HUGEPAGE_ALWAYS; do
+      VIRTIO_FS EXT4_FS FUSE_FS DEBUG_FS CGROUP_SCHED DEBUG_INFO_BTF DEBUG_INFO_COMPRESSED_ZSTD TRANSPARENT_HUGEPAGE_ALWAYS; do
     grep -qx "CONFIG_${opt}=y" .config || { echo "missing CONFIG_${opt}=y" >&2; exit 1; }
   done
   grep -qx "CONFIG_LOCALVERSION=\"$1\"" .config || { echo "LOCALVERSION is not $1" >&2; exit 1; }
@@ -93,7 +92,8 @@ install_tools() {
   sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves zstd \
     cpio python3 gcc make curl wget ca-certificates qemu-system-x86 virtme-ng \
     virtiofsd ccache e2fsprogs lsb-release
-  [[ -e /dev/kvm ]] && sudo chmod 666 /dev/kvm && ls -l /dev/kvm >&2 || { echo 'no /dev/kvm' >&2; exit 1; }
+  printf '%s\n' 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null # udev applies root:kvm 0660 after the qemu packages
+  sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm && sudo udevadm settle && sudo chmod 666 /dev/kvm && python3 -c 'import os; os.open("/dev/kvm", os.O_RDWR)' && ls -l /dev/kvm >&2
   gcc --version | head -1
 }
 install_cvmfs() {
@@ -146,7 +146,7 @@ fill_cache() {
   echo "cache image bytes: $(stat -c %s "$img")" >&2
 }
 boot_one() {
-  rm -f "$out/boot.jsonl"
+  rm -f "$out/boot.jsonl"; sudo chmod 666 /dev/kvm # a later udev event can put the node back
   timeout 40m vng --run "$work/$1.bzImage" --name eessi --cpus 4 --memory 8G \
     --disable-microvm --rwdir "$out" \
     --exec "EESSI_MODE=$mode EESSI_SIDE=$1 EESSI_RECORD=$out/boot.jsonl EESSI_FRAME=$work/frame EESSI_REPO=$repo EESSI_QUOTA=$(cat "$imgdir/quota") EESSI_CACHE_MNT=$mnt EESSI_XDG=$out/xdg $repo/ci/eessi/measure" \
