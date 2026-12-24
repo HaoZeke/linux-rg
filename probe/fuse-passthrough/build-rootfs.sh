@@ -66,12 +66,13 @@ cmake -S "$work/src/cvmfs-cvmfs-${cvmfs_ver}" -B "$work/build" \
 cmake --build "$work/build" -j"$(nproc)"
 
 # Confirm FUSE passthrough support was compiled into libcvmfs_fuse3.
-fuse3_lib=$(find "$work/build" -name 'libcvmfs_fuse3.so*' -type f | head -n 1)
+fuse3_lib=$(find "$work/build" -name 'libcvmfs_fuse3.so.*' -type f -print -quit)
 if [[ -z $fuse3_lib ]]; then
   echo "error: libcvmfs_fuse3.so not found in build output" >&2
   exit 1
 fi
-if ! strings "$fuse3_lib" | grep -qF 'FUSE: Passthrough enabled.'; then
+strings "$fuse3_lib" > "$work/fuse3.strings"
+if ! grep -qF 'FUSE: Passthrough enabled.' "$work/fuse3.strings"; then
   echo "error: FUSE passthrough is NOT compiled into $fuse3_lib" >&2
   exit 1
 fi
