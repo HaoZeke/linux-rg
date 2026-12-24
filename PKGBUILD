@@ -90,6 +90,11 @@ _linux_rg_profile() {
   echo "$name"
 }
 
+# Whether the configured tree builds CONFIG_$1.
+_linux_rg_builds() {
+  grep -qE "^CONFIG_$1=[ym]$" .config
+}
+
 _linux_rg_apply_path_remap() {
   local map_path
   local map_paths=(
@@ -167,25 +172,11 @@ _package() {
     'v4l2loopback-utils: utilities to control v4l2loopback devices'
     'wireless-regdb: to set the correct wireless channels of your country'
   )
-  provides=(
-    DDCCI-MODULE
-    KSMBD-MODULE
-    NTSYNC-MODULE
-    V4L2LOOPBACK-MODULE
-    VIRTUALBOX-GUEST-MODULES
-    WIREGUARD-MODULE
-  )
-  replaces=(
-    virtualbox-guest-modules-arch
-    wireguard-arch
-  )
-  backup=(
-    etc/dkms/ddcci.conf
-    etc/dkms/v4l2loopback.conf
-  )
 
   cd $_srcname
   local modulesdir="$pkgdir/usr/lib/modules/$(<version)"
+  local profile
+  profile=$(_linux_rg_profile) || exit 1
 
   echo "Installing boot image..."
   # systemd expects to find the kernel here to allow hibernation
@@ -193,98 +184,87 @@ _package() {
   install -Dm644 "$(make -s image_name)" "$modulesdir/vmlinuz"
 
   # Used by mkinitcpio to name the kernel
-  install -Dm644 "$startdir/rgx1gen11.config" "$pkgdir/usr/share/linux-rg/profiles/rgx1gen11.config"
-  install -Dm644 "$startdir/rgam5terra.config" "$pkgdir/usr/share/linux-rg/profiles/rgam5terra.config"
-  install -Dm644 "$startdir/rgSURFLat.config" "$pkgdir/usr/share/linux-rg/profiles/rgSURFLat.config"
-  install -Dm644 "$startdir/rglat5340.config" "$pkgdir/usr/share/linux-rg/profiles/rglat5340.config"
-  install -Dm644 "$startdir/os_linux_rg.png" "$pkgdir/usr/share/linux-rg/refind/os_linux_rg.png"
   echo "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
 
   echo "Installing modules..."
   ZSTD_CLEVEL=19 make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
     DEPMOD=/usr/bin/true modules_install  # Pacman hooks regenerate module indices.
 
-  install -Dm755 "$startdir/asa-router" "$pkgdir/usr/bin/asa-router"
-  install -Dm644 "$startdir/asa-router.service" \
-    "$pkgdir/usr/lib/systemd/system/asa-router.service"
-  install -Dm644 "$startdir/80-linux-rg.preset" \
-    "$pkgdir/usr/lib/systemd/system-preset/80-linux-rg.preset"
-  install -Dm644 "$startdir/50-linux-rg-grokos.conf" \
-    "$pkgdir/usr/lib/sysctl.d/50-linux-rg-grokos.conf"
-  local linux_rg_net_profile=${LINUX_RG_PROFILE:-rgx1gen11}
-  case "$linux_rg_net_profile" in
-    rglat5340|rgSURFLat|rgam5terra)
-      install -Dm644 "$startdir/51-linux-rg-net-${linux_rg_net_profile}.conf" \
-        "$pkgdir/usr/lib/sysctl.d/51-linux-rg-net-${linux_rg_net_profile}.conf"
-      ;;
-  esac
-  install -Dm644 "$startdir/51-linux-rg-net-rglat5340.conf" \
-    "$pkgdir/usr/share/linux-rg/net/51-linux-rg-net-rglat5340.conf"
-  install -Dm644 "$startdir/51-linux-rg-net-rgSURFLat.conf" \
-    "$pkgdir/usr/share/linux-rg/net/51-linux-rg-net-rgSURFLat.conf"
-  install -Dm644 "$startdir/51-linux-rg-net-rgam5terra.conf" \
-    "$pkgdir/usr/share/linux-rg/net/51-linux-rg-net-rgam5terra.conf"
-  install -Dm644 "$startdir/80-linux-rg-grokos-sessiond.conf" \
-    "$pkgdir/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf"
-  install -Dm755 "$startdir/scripts/linux-rg-grokos-sessiond-check" \
-    "$pkgdir/usr/bin/linux-rg-grokos-sessiond-check"
-  install -Dm755 "$startdir/scripts/linux-rg-grokos-seat-check" \
-    "$pkgdir/usr/bin/linux-rg-grokos-seat-check"
-  install -Dm755 "$startdir/scripts/linux-rg-criu-check" \
-    "$pkgdir/usr/bin/linux-rg-criu-check"
-  install -Dm755 "$startdir/scripts/rgx1gen11-network-policy-check" \
-    "$pkgdir/usr/bin/rgx1gen11-network-policy-check"
-  install -Dm755 "$startdir/scripts/linux-rg-grokos-tune-check" \
-    "$pkgdir/usr/bin/linux-rg-grokos-tune-check"
-  install -Dm755 "$startdir/scripts/linux-rg-asa-router-check" \
-    "$pkgdir/usr/bin/linux-rg-asa-router-check"
-  install -Dm755 "$startdir/scripts/linux-rg-bench" "$pkgdir/usr/bin/linux-rg-bench"
-  install -Dm755 "$srcdir/linux-rg-frame" "$pkgdir/usr/lib/linux-rg/linux-rg-frame"
-  install -Dm755 "$startdir/rg-terra-power" "$pkgdir/usr/bin/rg-terra-power"
-  # The check programs source this file from their own directory.
-  install -Dm644 "$startdir/linux-rg-check-lib" "$pkgdir/usr/bin/linux-rg-check-lib"
-  install -Dm755 "$startdir/rgam5terra-memory-check" "$pkgdir/usr/bin/rgam5terra-memory-check"
-  install -Dm755 "$startdir/rgam5terra-nvme-check" "$pkgdir/usr/bin/rgam5terra-nvme-check"
-  install -Dm755 "$startdir/rgam5terra-thermal-check" "$pkgdir/usr/bin/rgam5terra-thermal-check"
-  install -Dm755 "$startdir/rgx1gen11-ax211-check" "$pkgdir/usr/bin/rgx1gen11-ax211-check"
-  install -Dm755 "$startdir/rgx1gen11-memory-check" "$pkgdir/usr/bin/rgx1gen11-memory-check"
-  install -Dm755 "$startdir/rgx1gen11-pstore-check" "$pkgdir/usr/bin/rgx1gen11-pstore-check"
-  install -Dm755 "$startdir/rgx1gen11-idle-check" "$pkgdir/usr/bin/rgx1gen11-idle-check"
-  install -Dm755 "$startdir/rgx1gen11-gpu-check" "$pkgdir/usr/bin/rgx1gen11-gpu-check"
-  install -Dm755 "$startdir/rgx1gen11-sof-check" "$pkgdir/usr/bin/rgx1gen11-sof-check"
-  install -Dm755 "$startdir/rgx1gen11-nvme-check" "$pkgdir/usr/bin/rgx1gen11-nvme-check"
-  install -Dm755 "$startdir/rgx1gen11-hibernate-check" "$pkgdir/usr/bin/rgx1gen11-hibernate-check"
-  install -Dm755 "$startdir/rgx1gen11-hibernate-image-size" "$pkgdir/usr/bin/rgx1gen11-hibernate-image-size"
-  install -Dm644 "$startdir/rgx1gen11-hibernate-image-size.service" \
-    "$pkgdir/usr/lib/systemd/system/rgx1gen11-hibernate-image-size.service"
-  install -Dm755 "$startdir/rgx1gen11-s0ix-preflight" "$pkgdir/usr/bin/rgx1gen11-s0ix-preflight"
-  install -Dm755 "$startdir/rgx1gen11-s0ix-tool-sync" "$pkgdir/usr/bin/rgx1gen11-s0ix-tool-sync"
-  install -Dm755 "$startdir/rgx1gen11-boot-check" "$pkgdir/usr/bin/rgx1gen11-boot-check"
-  install -Dm755 "$startdir/rgx1gen11-live-check" "$pkgdir/usr/bin/rgx1gen11-live-check"
-  install -Dm644 "$startdir/rgx1gen11-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf"
-  install -Dm644 "$startdir/rgx1gen11-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rgx1gen11-btusb.conf"
-  install -Dm644 "$startdir/rgSURFLat-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rgSURFLat-iwlwifi.conf"
-  install -Dm644 "$startdir/rgSURFLat-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rgSURFLat-btusb.conf"
-  install -Dm644 "$startdir/rglat5340-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-iwlwifi.conf"
-  install -Dm644 "$startdir/rglat5340-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-btusb.conf"
-  # nouveau stays available on the Intel profiles. The blacklist is the
-  # rgam5terra NVIDIA install.
-  if [[ $linux_rg_net_profile == rgam5terra ]]; then
-    install -Dm644 "$startdir/rgam5terra-nvidia.conf" \
-      "$pkgdir/usr/lib/modprobe.d/rgam5terra-nvidia.conf"
-  fi
-  # dkms reads /etc/dkms/MODULE.conf after the module's own dkms.conf. These
-  # files leave out the drivers that this kernel builds in its own tree.
-  local driver
-  for driver in DDCCI:ddcci V4L2_LOOPBACK:v4l2loopback; do
-    if grep -qE "^CONFIG_${driver%%:*}=[ym]$" .config; then
-      install -Dm644 "$startdir/linux-rg-dkms-skip.conf" \
-        "$pkgdir/etc/dkms/${driver#*:}.conf"
-    fi
-  done
-
   # remove build link
   rm "$modulesdir"/build
+
+  # Modules that other packages ask for by name. dkms reads
+  # /etc/dkms/MODULE.conf after the module's own dkms.conf; these files leave
+  # out the drivers that this kernel builds in its own tree.
+  if _linux_rg_builds DDCCI; then
+    provides+=(DDCCI-MODULE)
+    backup+=(etc/dkms/ddcci.conf)
+    install -Dm644 "$startdir/linux-rg-dkms-skip.conf" "$pkgdir/etc/dkms/ddcci.conf"
+  fi
+  if _linux_rg_builds SMB_SERVER; then
+    provides+=(KSMBD-MODULE)
+  fi
+  if _linux_rg_builds NTSYNC; then
+    provides+=(NTSYNC-MODULE)
+  fi
+  if _linux_rg_builds V4L2_LOOPBACK; then
+    provides+=(V4L2LOOPBACK-MODULE)
+    backup+=(etc/dkms/v4l2loopback.conf)
+    install -Dm644 "$startdir/linux-rg-dkms-skip.conf" "$pkgdir/etc/dkms/v4l2loopback.conf"
+  fi
+  if _linux_rg_builds VBOXGUEST; then
+    provides+=(VIRTUALBOX-GUEST-MODULES)
+  fi
+  if _linux_rg_builds WIREGUARD; then
+    provides+=(WIREGUARD-MODULE)
+  fi
+
+  echo "Installing the programs..."
+  install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
+    "$startdir/scripts/linux-rg-bench"
+  install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
+  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
+  install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
+  install -d "$pkgdir/usr/share/linux-rg/profiles"
+  "$startdir/scripts/linux-rg-configure" --print "$profile" \
+    > "$pkgdir/usr/share/linux-rg/profiles/$profile.config"
+
+  # What the overlays with config.seat share.
+  if grep -qx '# include config.seat' "$startdir/$profile.config"; then
+    install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
+    install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 "$startdir/80-linux-rg.preset"
+    install -Dm644 "$startdir/80-linux-rg-grokos-sessiond.conf" \
+      "$pkgdir/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf"
+    # The check programs source this file from their own directory.
+    install -Dt "$pkgdir/usr/bin" -m644 "$startdir/linux-rg-check-lib"
+    install -Dt "$pkgdir/usr/bin" -m755 \
+      "$startdir/scripts/linux-rg-asa-router-check" \
+      "$startdir/scripts/linux-rg-criu-check" \
+      "$startdir/scripts/linux-rg-grokos-seat-check" \
+      "$startdir/scripts/linux-rg-grokos-sessiond-check" \
+      "$startdir/scripts/linux-rg-grokos-tune-check" \
+      "$startdir/scripts/rgx1gen11-network-policy-check"
+  fi
+
+  # What one machine needs is named PROFILE-NAME.
+  local file name
+  for file in "$startdir/$profile"-*; do
+    [[ -e $file ]] || continue
+    name=${file##*/}
+    case $name in
+      *-selftest) ;;
+      *.conf) install -Dt "$pkgdir/usr/lib/modprobe.d" -m644 "$file" ;;
+      *.service) install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$file" ;;
+      *) install -Dt "$pkgdir/usr/bin" -m755 "$file" ;;
+    esac
+  done
+  file=$startdir/51-linux-rg-net-$profile.conf
+  if [[ -e $file ]]; then
+    install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$file"
+  fi
+  if [[ $profile == rgam5terra ]]; then
+    install -Dt "$pkgdir/usr/bin" -m755 "$startdir/rg-terra-power"
+  fi
 }
 
 _package-headers() {

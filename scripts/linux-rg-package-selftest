@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# The files that _package() puts into the package of each profile, and the
+# modules that the package says it has. The kernel is made up.
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+umask 022
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# make names the image and installs one module with the link to the build.
+mkdir "$tmp/bin"
+cat >"$tmp/bin/make" <<'MAKE'
+#!/bin/sh
+for arg; do
+  case $arg in
+    image_name) echo bzImage ;;
+    INSTALL_MOD_PATH=*)
+      dir=${arg#*=}/lib/modules/$(cat version)
+      mkdir -p "$dir/kernel"
+      : >"$dir/kernel/made-up.ko"
+      ln -s / "$dir/build"
+      ;;
+  esac
+done
+MAKE
+chmod +x "$tmp/bin/make"
+
+# package PROFILE [LINE...]: the files of the package with their modes, then
+# what it backs up and provides. LINE... is the configuration of the kernel.
+package() (
+  export PATH=$tmp/bin:$PATH LINUX_RG_PROFILE=$1
+  shift
+  startdir=$repo
+  srcdir=$(mktemp -d -p "$tmp")
+  pkgdir=$(mktemp -d -p "$tmp")
+  # shellcheck source=../PKGBUILD
+  source "$repo/PKGBUILD"
+  # makepkg starts the function here.
+  cd "$srcdir"
+  mkdir "$_srcname"
+  printf '%s\n' "$@" >"$_srcname/.config"
+  echo 7.0-rg >"$_srcname/version"
+  touch "$_srcname/bzImage" linux-rg-frame
+  backup=() provides=()
+  _package >/dev/null
+  find "$pkgdir" ! -type d -printf '%m %P\n' | sort -k 2
+  ((${#backup[@]} == 0)) || printf 'backup %s\n' "${backup[@]}"
+  ((${#provides[@]} == 0)) || printf 'provides %s\n' "${provides[@]}"
+)
+
+# The package for any machine.
+package generic '# CONFIG_DDCCI is not set' >"$tmp/generic"
+diff -u --label expected --label generic - "$tmp/generic" <<'FILES' \
+  || fail "the generic package holds other files"
+755 usr/bin/asa-router
+755 usr/bin/linux-rg-bench
+755 usr/lib/linux-rg/linux-rg-frame
+644 usr/lib/modules/7.0-rg/kernel/made-up.ko
+644 usr/lib/modules/7.0-rg/pkgbase
+644 usr/lib/modules/7.0-rg/vmlinuz
+644 usr/lib/systemd/system/asa-router.service
+644 usr/share/linux-rg/profiles/generic.config
+644 usr/share/linux-rg/refind/os_linux_rg.png
+FILES
+
+# A module is named when the kernel has it, and dkms leaves it out then.
+while read -r option name conf; do
+  added=$(comm -13 <(sort "$tmp/generic") \
+    <(package generic "CONFIG_$option=m" | sort))
+  want=$(printf '%s\n' ${conf:+"644 $conf" "backup $conf"} "provides $name")
+  [[ $added == "$want" ]] || fail "CONFIG_$option=m adds: ${added:-nothing}"
+done <<'MODULES'
+DDCCI DDCCI-MODULE etc/dkms/ddcci.conf
+SMB_SERVER KSMBD-MODULE
+NTSYNC NTSYNC-MODULE
+V4L2_LOOPBACK V4L2LOOPBACK-MODULE etc/dkms/v4l2loopback.conf
+VBOXGUEST VIRTUALBOX-GUEST-MODULES
+WIREGUARD WIREGUARD-MODULE
+MODULES
+
+# A machine gets its own files, those that the machines share, and none of
+# another machine.
+for config in "$repo"/*.config; do
+  profile=$(basename -- "$config" .config)
+  grep -qx '# include config.seat' "$config" || continue
+  package "$profile" >"$tmp/files"
+  for file in "$repo/$profile"-*; do
+    [[ $file == *-selftest ]] && continue
+    (($(grep -c "/${file##*/}\$" "$tmp/files") == 1)) \
+      || fail "$profile: ${file##*/} is not in the package once"
+  done
+  for file in \
+    '644 usr/bin/linux-rg-check-lib' \
+    '755 usr/bin/linux-rg-asa-router-check' \
+    '755 usr/bin/linux-rg-criu-check' \
+    '755 usr/bin/linux-rg-grokos-seat-check' \
+    '755 usr/bin/linux-rg-grokos-sessiond-check' \
+    '755 usr/bin/linux-rg-grokos-tune-check' \
+    '755 usr/bin/rgx1gen11-network-policy-check' \
+    '644 usr/lib/sysctl.d/50-linux-rg-grokos.conf' \
+    '644 usr/lib/systemd/system-preset/80-linux-rg.preset' \
+    '644 usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf'; do
+    grep -qxF -- "$file" "$tmp/files" || fail "$profile lacks $file"
+  done
+  for other in "$repo"/*.config; do
+    other=$(basename -- "$other" .config)
+    [[ $other != "$profile" ]] || continue
+    if grep -v '/rgx1gen11-network-policy-check$' "$tmp/files" | grep "$other"; then
+      fail "$profile has files of $other"
+    fi
+  done
+done
+
+# These two belong to one machine and are named after something else.
+while read -r profile file; do
+  grep -qxF -- "$file" < <(package "$profile") || fail "$profile lacks $file"
+done <<'FILES'
+rgam5terra 755 usr/bin/rg-terra-power
+rgam5terra 644 usr/lib/sysctl.d/51-linux-rg-net-rgam5terra.conf
+rglat5340 644 usr/lib/sysctl.d/51-linux-rg-net-rglat5340.conf
+rgSURFLat 644 usr/lib/sysctl.d/51-linux-rg-net-rgSURFLat.conf
+FILES
+if package rgx1gen11 | grep 'rg-terra-power\|51-linux-rg-net'; then
+  fail "rgx1gen11 has files of another machine"
+fi
+
+printf 'ok\n'
