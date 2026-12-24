@@ -77,6 +77,31 @@ check_adios() {
 		done
 	done
 	end_load
+
+	# Four CPUs read at the same time, all of them rest, and then each one writes
+	# a page while the disk has nothing else to do. The rest is no latency.
+	echo adios >$queue/scheduler
+	for _ in $(seq 12); do
+		pids=
+		for cpu in 0 1 2 3; do
+			taskset -c $cpu dd if=/dev/nullb0 of=/dev/null bs=4k count=400 \
+				iflag=direct 2>/dev/null &
+			pids="$pids $!"
+		done
+		for pid in $pids; do
+			wait "$pid" || fail "a CPU could not read"
+		done
+		usleep 200000
+		for cpu in 0 1 2 3; do
+			taskset -c $cpu dd if=/tmp/pattern0 of=/dev/nullb0 bs=4k count=1 \
+				oflag=direct 2>/dev/null || fail "a CPU could not write"
+		done
+	done
+	latency=$(awk '/^base/ { print $3 }' $queue/iosched/lat_model_write)
+	echo "a write takes $latency ns by the model of adios"
+	[ "$latency" -gt 0 ] || fail "adios learned nothing from 48 writes"
+	[ "$latency" -lt 10000000 ] || fail "adios counts the rest of a CPU as latency"
+	echo none >$queue/scheduler
 }
 
 # 20 MiB over a link that delays and loses packets, for each congestion control.
