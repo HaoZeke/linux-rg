@@ -95,14 +95,44 @@ def meminfo_kb():
     return info
 
 
+def find_cvmfs_fuse_fd(pid):
+    """Return (fd_num, fdinfo_text) for the /dev/fuse descriptor of pid, or None."""
+    fd_dir = Path(f"/proc/{pid}/fd")
+    try:
+        entries = sorted(fd_dir.iterdir(), key=lambda p: int(p.name))
+    except OSError:
+        return None
+    for entry in entries:
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target == "/dev/fuse" or target.startswith("/dev/fuse"):
+            text = read_text(f"/proc/{pid}/fdinfo/{entry.name}")
+            if "fuse_connection:" in text:
+                return int(entry.name), text
+    return None
+
+
 def find_cvmfs_pid():
+    """Return the PID of the cvmfs2 FUSE daemon (not its __cachemgr__ helper)."""
+    candidates = []
     for entry in os.listdir("/proc"):
         if not entry.isdigit():
             continue
-        comm = read_text(f"/proc/{entry}/comm")
-        if comm == "cvmfs2":
-            return int(entry)
-    raise RuntimeError("cvmfs2 process not found")
+        if read_text(f"/proc/{entry}/comm") == "cvmfs2":
+            pid = int(entry)
+            candidates.append(pid)
+            if find_cvmfs_fuse_fd(pid) is not None:
+                return pid
+    raise RuntimeError(f"cvmfs2 FUSE daemon not found (cvmfs2 pids={candidates})")
+
+
+def any_cvmfs_running():
+    for entry in os.listdir("/proc"):
+        if entry.isdigit() and read_text(f"/proc/{entry}/comm") == "cvmfs2":
+            return True
+    return False
 
 
 def cvmfs_status(pid):
@@ -132,31 +162,26 @@ def cvmfs_cpu_seconds(pid):
 
 
 def cvmfs_fuse_fdinfo(pid):
-    """Read fdinfo from the first /dev/fuse descriptor held by cvmfs2."""
-    fd_dir = Path(f"/proc/{pid}/fd")
-    for entry in sorted(fd_dir.iterdir(), key=lambda p: int(p.name)):
-        try:
-            target = os.readlink(entry)
-        except OSError:
-            continue
-        if target == "/dev/fuse":
-            text = read_text(f"/proc/{pid}/fdinfo/{entry.name}")
-            parsed = {
-                "fd": int(entry.name),
-                "raw": text,
-                "fuse_backing_files": 0,
-                "fuse_backing_opens": 0,
-                "backing_lines": [],
-            }
-            for line in text.splitlines():
-                if line.startswith("fuse_backing_files:"):
-                    parsed["fuse_backing_files"] = int(line.split(":", 1)[1].strip())
-                elif line.startswith("fuse_backing_opens:"):
-                    parsed["fuse_backing_opens"] = int(line.split(":", 1)[1].strip())
-                elif line.startswith("fuse_backing:"):
-                    parsed["backing_lines"].append(line)
-            return parsed
-    raise RuntimeError(f"no /dev/fuse fd found for cvmfs2 pid {pid}")
+    """Read fdinfo from the /dev/fuse descriptor held by the cvmfs2 FUSE daemon."""
+    found = find_cvmfs_fuse_fd(pid)
+    if found is None:
+        raise RuntimeError(f"no /dev/fuse fd found for cvmfs2 pid {pid}")
+    fd_num, text = found
+    parsed = {
+        "fd": fd_num,
+        "raw": text,
+        "fuse_backing_files": 0,
+        "fuse_backing_opens": 0,
+        "backing_lines": [],
+    }
+    for line in text.splitlines():
+        if line.startswith("fuse_backing_files:"):
+            parsed["fuse_backing_files"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith("fuse_backing_opens:"):
+            parsed["fuse_backing_opens"] = int(line.split(":", 1)[1].strip())
+        elif line.startswith("fuse_backing:"):
+            parsed["backing_lines"].append(line)
+    return parsed
 
 
 def drop_caches():
@@ -202,9 +227,7 @@ def mount_eessi():
 def umount_eessi():
     run_cmd("umount /cvmfs/software.eessi.io")
     for _ in range(40):
-        try:
-            find_cvmfs_pid()
-        except RuntimeError:
+        if not any_cvmfs_running():
             return
         time.sleep(0.25)
     raise RuntimeError("cvmfs2 did not exit after umount")
