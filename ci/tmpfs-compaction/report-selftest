@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Self-test for ci/tmpfs-compaction/report.py using synthetic records.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+mkdir -p "$tmp/records/machine-1"
+
+python3 - "$tmp/records/machine-1/records.jsonl" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+modes = ["advise", "within_size", "compact-20", "compact-0"]
+fields = [
+    "load_s", "generate_s", "cc_wall_s", "link_s", "sys_s", "user_s",
+    "op_p99_us", "op_max_us", "write_s", "write_mib_s", "write_p99_us",
+    "write_max_us", "read_s", "read_p99_us", "read_max_us", "unlink_s",
+    "unlink_p99_us", "unlink_max_us", "create_s", "create_p99_us",
+    "create_max_us", "max_rss_mb", "mem_peak_mb", "shmem_peak_mb",
+    "shmem_huge_peak_mb", "shmem_pmd_peak_mb", "pgfault", "pgmajfault",
+    "compile_s", "sequential_s", "random_s", "kcompactd_cpu_s",
+    "compact_stall", "compact_success", "compact_fail", "compact_daemon_wake",
+    "compact_migrate_scanned", "compact_free_scanned", "frame_us_p50",
+    "frame_us_p99", "frame_us_max", "late_per_1000", "frames_over_100ms",
+    "thp_file_alloc", "thp_fault_alloc", "thp_collapse_alloc",
+    "order9_free_before", "order9_free_after", "shmem_alloc_2048kB",
+]
+
+def base():
+    return {name: 1.0 for name in fields}
+
+with open(path, "w") as handle:
+    for index in range(6):
+        for mode in ("advise", "within_size"):
+            handle.write(json.dumps({
+                "mode": mode,
+                "round": index,
+                "kind": "boot",
+                "steal": 0.0,
+                "values": {
+                    "kernel": "7.3.11-scratch",
+                    "thp_enabled": "[always]",
+                    "huge": mode,
+                    "compile_units": 24,
+                    "seq_files": 32,
+                    "seq_mib": 64,
+                },
+            }) + "\n")
+            for kind in ("compile", "sequential", "random"):
+                values = base()
+                if kind == "compile":
+                    if mode == "advise":
+                        values["load_s"] = 10 + index
+                    else:
+                        values["load_s"] = 8 + index * 0.2
+                if kind == "sequential":
+                    values["write_s"] = 2 if mode == "advise" else 2.01
+                    values["shmem_pmd_peak_mb"] = 0 if mode == "advise" else 512
+                    values["shmem_alloc_2048kB"] = 0 if mode == "advise" else 256
+                if kind == "random":
+                    values["create_s"] = 0.5
+                handle.write(json.dumps({
+                    "mode": mode,
+                    "round": index,
+                    "kind": kind,
+                    "steal": 0.0,
+                    "values": values,
+                }) + "\n")
+        for mode, scale in (("compact-20", 0), ("compact-0", 1)):
+            handle.write(json.dumps({
+                "mode": mode,
+                "round": index,
+                "kind": "boot",
+                "steal": 0.0,
+                "values": {
+                    "kernel": "7.3.11-scratch",
+                    "thp_enabled": "[madvise]",
+                    "compaction_proactiveness": 20 if scale == 0 else 0,
+                },
+            }) + "\n")
+            values = base()
+            if scale == 0:
+                values["kcompactd_cpu_s"] = 2 + index * 0.1
+                values["frame_us_max"] = 30000 + index * 1000
+                values["compact_stall"] = 0
+            else:
+                values["kcompactd_cpu_s"] = 0.2 + index * 0.01
+                values["frame_us_max"] = 10000 + index * 1000
+                values["compact_stall"] = 0
+            values["order9_free_before"] = 3000
+            values["order9_free_after"] = 4
+            handle.write(json.dumps({
+                "mode": mode,
+                "round": index,
+                "kind": "frag_scratch_frames",
+                "steal": 0.0,
+                "values": values,
+            }) + "\n")
+    handle.write(json.dumps({
+        "mode": "advise",
+        "round": 99,
+        "kind": "compile",
+        "steal": 0.15,
+        "values": {"load_s": 999.0, "max_rss_mb": 9999.0},
+    }) + "\n")
+PY
+
+out=$(python3 "$repo/ci/tmpfs-compaction/report.py" "$tmp/records" 6)
+grep -q 'Compile and link, s | 12.5 (10..15) | 8.5 (8..9) | -32.0% \* (p=0.002165)' <<<"$out"
+grep -q 'Sequential write, s | 2 (2..2) | 2.01 (2.01..2.01) | +0.5% (p=0.002165)' <<<"$out"
+grep -q 'Random create, s | 0.5 (0.5..0.5) | 0.5 (0.5..0.5) | +0.0% (p=1)' <<<"$out"
+grep -q 'Sequential Shmem PMD, MiB | 0 (0..0) | 512 (512..512) | 512 \* (p=0.002165)' <<<"$out"
+grep -q 'kcompactd CPU, s | 2.25 (2..2.5) | 0.225 (0.2..0.25) | -90.0% \* (p=0.002165)' <<<"$out"
+grep -q 'Frames max, ms | 32.5 (30..35) | 12.5 (10..15) | -61.5% \* (p=0.002165)' <<<"$out"
+grep -q 'compact_stall | 0 (0..0) | 0 (0..0) | p=1' <<<"$out"
+grep -q '2048kB 0 / 256' <<<"$out"
+grep -q '1 workload runs excluded' <<<"$out"
+grep -q 'advise: 6 boots' <<<"$out"
+grep -q '0: 6 boots' <<<"$out"
+! grep -q '999' <<<"$out"
+
+if python3 "$repo/ci/tmpfs-compaction/report.py" "$tmp/records" 7 >/dev/null; then
+	echo "FAIL: report.py accepted incomplete boot count" >&2
+	exit 1
+fi
+
+printf 'ok\n'
