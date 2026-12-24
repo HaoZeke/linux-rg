@@ -1,0 +1,107 @@
+#+TITLE: EESSI on Arch Linux
+#+DATE: [2026-12-24 Thu]
+
+[[https://www.eessi.io/docs/][EESSI]] is a collection of scientific programs, among them GROMACS, LAMMPS,
+OpenFOAM, Quantum ESPRESSO and SciPy. Each is built once for each kind of
+processor. A computer reads the files it needs over the network and keeps
+them. The two packages of this directory set it up on Arch Linux, with the
+kernel of this repository or any other: their test in CI runs Arch's own.
+
+* Set it up
+
+#+begin_src sh
+git clone https://github.com/HaoZeke/linux-rg
+cd linux-rg/eessi
+makepkg -si
+sudo systemctl enable --now cvmfs-software.eessi.io.automount
+linux-rg-eessi-check
+#+end_src
+
+The last command follows the way from the client to the programs for this
+processor. This is its answer on a machine where everything works:
+
+#+begin_example
+ok    client 2.14.2
+ok    /cvmfs/software.eessi.io from s1eessina1-cvmfs.openhtc.io, cache 164 of 10000 MB, 85.136 % of the opens from it
+ok    built for x86_64/intel/sapphirerapids: source /cvmfs/software.eessi.io/versions/2023.06/init/lmod/bash
+ok    built for x86_64/intel/sapphirerapids: source /cvmfs/software.eessi.io/versions/2025.06/init/lmod/bash
+ok    built for x86_64/intel/graniterapids: source /cvmfs/software.eessi.io/versions/2026.06/init/lmod/bash
+#+end_example
+
+At a fault it stops and names the command that repairs it:
+
+#+begin_example
+FAIL  cvmfs-software.eessi.io.automount is masked
+      sudo systemctl unmask cvmfs-software.eessi.io.automount
+#+end_example
+
+* Run a program
+
+#+begin_src sh
+source /cvmfs/software.eessi.io/versions/2025.06/init/lmod/bash
+module load GROMACS/2026.2-foss-2025b
+gmx --version
+#+end_src
+
+From an empty cache these three lines took 8 seconds in the
+[[https://github.com/HaoZeke/linux-rg/actions/runs/51609231871][test of the packages]]. How long a first start takes is a matter of the
+connection and of how much the program reads: on one desktop SciPy with pandas
+took 89 seconds to import from an empty cache, and 2.9 the second time.
+
+=module avail= lists the programs of a version, and there are files beside
+=bash= for =zsh=, =fish= and =csh=. Version 2025.06 has the same GROMACS for
+every processor from Haswell to Sapphire Rapids and from Zen 2 to Zen 5.
+2026.06 was still being filled in December 2026 and had no GROMACS yet.
+
+EESSI picks the build for the processor it finds. To compare two computers with
+the same files, name one that both can run:
+
+#+begin_src sh
+export EESSI_ARCHDETECT_OPTIONS_OVERRIDE=x86_64/intel/haswell:x86_64/generic
+#+end_src
+
+* What the packages hold
+
+=cvmfs= is version 2.14.2 of the CernVM-FS client, the file system behind
+=/cvmfs=. The recipe in the AUR has 2.13.3, and with curl 8.20 and newer that
+version hangs: a directory can be listed, and the first file never opens
+([[https://github.com/cvmfs/cvmfs/issues/4249][report 4249]]).
+
+=linux-rg-eessi= holds EESSI's address and key, two systemd units that mount
+=/cvmfs/software.eessi.io= at the first access, and the check. It takes the
+place of =cvmfs-config-eessi= and works with any client from 2.14 on.
+
+| Setting                                         | Where                                          |
+|-------------------------------------------------+------------------------------------------------|
+| size of the cache, 10000 MB as installed        | =CVMFS_QUOTA_LIMIT= in =/etc/cvmfs/default.local= |
+| a proxy, when several computers share a network | =CVMFS_HTTP_PROXY= in the same file            |
+| other servers                                   | =CVMFS_SERVER_URL= in =/etc/cvmfs/config.d/software.eessi.io.local= |
+
+The cache lies in =/var/lib/cvmfs=. What it holds can be used without a network.
+
+Two older ways to mount EESSI get in the way of the units. A line for
+=/cvmfs/software.eessi.io= in =/etc/fstab= takes their place, and an autofs map
+for =/cvmfs= cannot share the directory with them. Use one of the three.
+
+* What the kernel has to bring
+
+CernVM-FS is a FUSE file system. Containers that use EESSI need user
+namespaces and overlayfs, and their images squashfs or EROFS. Arch's kernel has
+all of these. A kernel built from a list of loaded modules loses the ones that
+were not loaded when the list was taken, so =generic.config= names them, every
+profile of linux-rg takes them from there, and CI stops when one is lost.
+
+A calculation beside a desktop is what the scheduler patches of linux-rg are
+for. EESSI's programs are the load it is measured with, because they are the
+same files everywhere. [[../docs/benchmarks.org][docs/benchmarks.org]] has the numbers and the commands to
+repeat them on another computer.
+
+* Take it off again
+
+#+begin_src sh
+sudo systemctl disable --now cvmfs-software.eessi.io.automount
+sudo systemctl stop cvmfs-software.eessi.io.mount
+sudo pacman -Rs linux-rg-eessi cvmfs
+#+end_src
+
+The cache stays in =/var/lib/cvmfs= until somebody deletes it.

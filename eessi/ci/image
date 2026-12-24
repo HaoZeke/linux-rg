@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Arch Linux with the packages in $1, on a disk for a virtual machine.
+# Runs as root on Arch. Usage: image PACKAGES DISK
+# DISK.vmlinuz is Arch's kernel. It has virtio-blk and ext4 built in, so the
+# machine starts without an initramfs.
+set -euo pipefail
+
+root=$(mktemp -d)
+pacstrap -c "$root" base linux
+pacstrap -c -U "$root" "$1"/*.pkg.tar.zst
+
+printf '[Match]\nName=en*\n[Network]\nDHCP=yes\n' >"$root/etc/systemd/network/en.network"
+ln -sf ../run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"
+useradd -R "$root" -m user
+install -m755 "${0%/*}/guest" "$root/usr/local/bin/guest"
+cat >"$root/etc/systemd/system/guest.service" <<'EOF'
+[Unit]
+Wants=network-online.target
+After=network-online.target
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/guest
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl --root="$root" enable systemd-networkd systemd-resolved guest
+
+cp "$root/boot/vmlinuz-linux" "$2.vmlinuz"
+truncate -s 16G "$2"
+mkfs.ext4 -q -d "$root" "$2"
