@@ -14,7 +14,8 @@ root=/mnt/eessi-root
 
 cleanup() {
   if mountpoint -q "$root"; then
-    umount "$root" || umount -l "$root" || true
+    # pacstrap leaves /dev, /proc and /sys mounted under the root.
+    umount -R "$root" || umount -l "$root" || true
   fi
 }
 trap cleanup EXIT
@@ -34,7 +35,9 @@ mkfs.ext4 -F -L archroot "$image"
 mkdir -p "$root"
 mount -o loop "$image" "$root"
 
-pacstrap -K "$root" base linux systemd dhcpcd sudo python bash kmod iproute2
+# -P copies pacman.conf. The pacman package no longer ships that file,
+# and a later pacman -U in the new root cannot start without it.
+pacstrap -K -P "$root" base linux systemd dhcpcd sudo python bash kmod iproute2
 
 mkdir -p "$root/pkgs"
 cp "$pkgs"/*.pkg.tar.zst "$root/pkgs/"
@@ -91,5 +94,6 @@ else
 fi
 
 cp "$root/boot/vmlinuz-linux" "$image.vmlinuz"
-umount "$root"
+sync
+umount -R "$root"
 trap - EXIT
