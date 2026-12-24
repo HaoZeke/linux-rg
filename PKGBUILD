@@ -1,7 +1,7 @@
 # Maintainer: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
 
 pkgbase=linux-rg
-pkgver=7.2.9.arch1
+pkgver=7.3.11.arch1
 pkgrel=1
 pkgdesc='Linux kernel for linux-rg machine profiles'
 url='https://github.com/archlinux/linux'
@@ -37,9 +37,9 @@ options=(
 )
 _srcname=linux-${pkgver%.*}
 _srctag=v${pkgver%.*}-${pkgver##*.}
-source=(
-  https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
-  $url/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
+# Carry series, in apply order. Dropping a patch is this one line
+# plus its sha256sums and b2sums entries.
+_patches=(
   0001-bore-cachy.patch
   0003-bbr3-zen.patch
   0005-v4l2loopback-pf.patch
@@ -47,23 +47,16 @@ source=(
   0007-block-cachy.patch
   0008-adios-cachy.patch
   0009-asa-sched-router.patch
-  0011-detach-tasks-fix.patch
   0013-sched-migration-cost.patch
-  0014-zen-kswapd-waiters.patch
-  0015-zen-schedutil-limits.patch
   0016-cpuidle-teo-default.patch
   0018-cachy-mm-ratios.patch
-  0022-amd-znver5-rdseed.patch
-  0023-asa-workqueue-seat.patch
-  0024-asa-alg1-vote.patch
-  0025-asa-review-fixes.patch
-  0026-asa-seat-sched.patch
-  0027-asa-goal-notify-ring.patch
-  0028-asa-standalone-obj.patch
-  0030-asa-drop-goal-prefix.patch
-  0031-asa-seat-walk-rcu.patch
-  0034-bbr3-distinct-kfunc-names.patch
   0035-tcp-bbrrg.patch
+)
+
+source=(
+  https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
+  $url/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
+  "${_patches[@]}"
   rgx1gen11.config
   rgam5terra.config
   rgSURFLat.config
@@ -75,6 +68,7 @@ source=(
   50-linux-rg-grokos.conf
   80-linux-rg-grokos-sessiond.conf
   rg-terra-power
+  linux-rg-check-lib
   rgam5terra-memory-check
   rgam5terra-nvme-check
   rgam5terra-thermal-check
@@ -92,9 +86,7 @@ source=(
   rgx1gen11-s0ix-tool-sync
   rgx1gen11-boot-check
   rgx1gen11-live-check
-  rgx1gen11-dkms-overlay-apply
-  linux-rg-module-symvers
-  69-linux-rg-dkms-overlays.hook
+  linux-rg-dkms-skip.conf
   rgx1gen11-iwlwifi.conf
   rgx1gen11-btusb.conf
   rgSURFLat-iwlwifi.conf
@@ -105,9 +97,6 @@ source=(
   51-linux-rg-net-rgSURFLat.conf
   51-linux-rg-net-rgam5terra.conf
   rgam5terra-nvidia.conf
-  ddcci-0.4.5-linux-7.0.patch
-  rtl88xxau-r1314-linux-7.0.patch
-  evdi-1.14.7-linux-7.0.patch
 )
 source_x86_64=(config.x86_64)
 validpgpkeys=(
@@ -115,152 +104,118 @@ validpgpkeys=(
   647F28654894E3BD457199BE38DBBDC86092693E  # Greg Kroah-Hartman
   83BC8889351B5DEBBB68416EB8AC08600F108CDF  # Jan Alexander Steffens (heftig)
 )
-sha256sums=('b4c5dfbe51a364a6c7f03869200f88c8e1f77403539005f14b7fc6bc91b8d8ba'
+sha256sums=('8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e'
             'SKIP'
-            '95eac21ec3b619945f86b205af0c2dd3eae2d01c79d1bf7da4b180556097ce03'
+            '14785d889ab2fca72ad3ecb28ea4b6ffb8bce42f9b7bc58a4d6b27c245c98887'
             'SKIP'
-            'fb10b2981b4694e4efa9bbe8c0e20558b17aac8974e44e7c2b1b8e2e4ac79522'
-            'eacf4fe7d9a17919647f0f2aab37c5e182cdd20a5aa455004046255e55aae939'
-            '4552ccbf50e5a7c45c7f70ca8db55a444584c99c53f61ec42c74ced68ffd4658'
-            'd55b14f459e4622cda1eb8d519d739b488d2022d83271f8653a09d5bc296477b'
-            '786853c9ac0f665d4a659fbc201a599128f96e46aacdfd7b4ddf6bcd5fe29a1c'
-            '0fb154e8401fa57055e184b6fe922a6a81c3d5ae41e19d31548e548339839327'
-            'ee545447edf0f2494d23f0284b05347359d355e93ba5f3ddc2f80d7daf2a3541'
-            '92c8bfd96f91ff0da27d7714360188da4e442aff1722830b1803770b9cd21a0d'
-            '5d378a2a12923cb7efe9ccfdd7ce036670cd93397fd506fe3ebbb4ecfb7f4196'
-            'f81bf4da1b84e20356852bbf43ddafc8d8bfb7883108f34f16abb588627f6888'
-            'f936b1e3264284b87ffe25ddbde24e1f2cbd17337576767c4d630d7271fab0b0'
-            '70f173e5682f791e2c2c7974fe46cb36c3247e770de664b238a6786c20c22c9c'
-            '60c7793494bfbd98849b042487c5dedea8e823c442e2c1e3af6d916826fcdd8b'
-            'c1aa2ff3cfd18e6f024ca97ab5ee39b69d01dd15e7852e1bd3759f449272f9fc'
-            'dea52567d0c7dc2f6f0ccf6e538aa49b82a1829d8decd377bf9f2b544c4858c1'
-            'c1883c2e49882d06e889fab01e8e619283cad97e14beb260ada3be3f043dce76'
-            '8ec566ea1fdaf34087e1ba233b9a49166f7c834d4261663b589e1a5c809156b5'
-            '30b943766522f2184e51ac0870ae28ff8874095eca4775931d70cc7d592797ad'
-            'd86a5aff02d8709774408db971a5d8e7a29b60ce4cbd513e72e3e50d5fea633f'
-            '4cc07cbf6e757db2a870c26dba99d00bf47584c3e0065acaf68d85e725d9d6df'
-            'fed595b88e9e10dc65fdfba8a11a1a15ba43bac05c5232b0317d0e6a0d7655bb'
-            '8cd612b9b0f43b0494baed2f5847fc3db18e248a810f59a060a361304fa3163e'
-            'b3489cae750878ad0f43b926dea6db0d26abb77e15f97c1d784bb717785aee39'
-            'e35cdb57150a4fe1e4efcd08f22cb90d568559635531072c23065916e015d217'
-            'd8259ff1231bbb7b10f795f909023852c636d082c3de27298535f65d2945dc18'
-            'a786b8700a8d877b830e056175093479777604a1ee6823b217be3cfc01dd31ab'
-            'd52fec207133d884d2d3d694448ca3104c770ab11d4d5545aaada82b4bb704d3'
-            '3b9ba8198928202b9b5b990fd531ccb0b422e18f4cc5679a369c6c95f0b937e3'
+            '4655eb5beb5900f11d1d8963c79127a91527e51251d7fe4c478cb92e21147744'
+            '08a85f4da287a9bb446bcda3057824c3a5c135bca0122654968cf9ba08ef41c5'
+            'c81f126432e9583ac71a90355fe9390982d7e82d097b63a4b1ca211f5adf0421'
+            '487d54857415dd6dbbf1e666ef501f927bc4f9559c62b44e304f3613cbe0b9d1'
+            '9855d5c48e747bebebcfad1bbe8976d2a3ac985686fda76562bc932c43df3ba7'
+            'ca78359f5f6ec01db2ab53063c0c865abc8c85560bddfea30dc6ddea9d656bb9'
+            '50d21c1d69cf17f853fffcf2271cbd7fca22b78aff16166457a5b56dc7ee0ac9'
+            '22d44216db96677500ce648f246690fb599e208659bec315331bc5e314abbdb7'
+            '5e7bcba9584ddd1ff6b6fc936310a66e1c375241a46f86f9e91c40ecb3d6c9fe'
+            'eb342d4233622d66eab68dd613a2942a2204a9ed09fe799f0988a1a3e6d9678d'
+            'c239b5bb15d22c7ae4e9e393ae991551b46edd67d2daef72403a1d08e96e3c4b'
+            '1fc96b191ffc069f259d4477bb355a52846fb9b1defd1207e7a340c16b25313d'
+            '0b83cb6d3a2eb02774eda98e8006d5bf53da24144768d04909a9fa25038fd77b'
+            '86f6115ba874a32bf844c87eab1c4a36b43def8ec1e5c5cde284b035630a9b31'
+            '5729059d33447991932e0d275cb1f1f229710caaee700bce906a9610b21030f1'
             '72a8dcd7d2fb934152a4608641abb2638dbedbf41a4ab614be227f1752384e1f'
-            '74451ca1ed7c72d875ef44760171a514fe9e3885d692e1fb373195bc951f9395'
-            'b8fb7602b75aed5b49315d359809b866051c125fbbd2f58ec39f34d87dd8164e'
+            '2e918ea8f7a24395a0dc22526fb98da1e752078bf29924a3e8e7a4514f29d5ab'
+            'b78b8998d5b876bde214188f6af17444b667c848b17b0c68adcbfa2dbcefc5ae'
             '9e1da6ad76ac419bc08fddd80aa0f584d66015247e59c228680aa6d510d6e338'
             '679db61df802494e7df6a86600d8c205cd49a58f7ac19097a5d0aaf66af84faf'
             '50c578bd558d3c32def5cd6d4c84d49356d83e54b00415b5584529d0a8a3b9d9'
-            '7ed090e02c037129860b9042b812751b80d0e9818faad9c6109857f9423be64e'
-            '2c57224feb59907decd8b9822cbda1409ef6c2a30778fbea4ac381abf978ba49'
-            'da416fe965d19ab353b12b3a7d5bcec5e28fb8589f354e1ce026b03abc41e683'
-            '52b000c509a2840978bd45b6cf96e890be34a34998d90e5dfc0fdf1daeefce5d'
-            'ae73ca4affd8a3dd9a46d710774268e085f6bbba8462bb1a65963301f36f0579'
-            'c93eef7a8fd67173d012d994ed2378ed1950beea8818fa418d099411d0de14af'
-            '81f35cfa14c9883a13e75afa531f667edd27fdba0ad4925aabc57c886fee79e1'
-            '1c43d5ad407881020d9d6ec8e1c1a5e23d4d0ea4eb001524e3746e5389cf7d23'
-            'b844e14b2d67ae54959ed319ea02f8be260d11825474f233437f4309a213a907'
-            'b837cfa45a3baddcb40965bd7ca8cac5810dce4db04268dee0890b2d9ae8ccad'
-            '7d164766563598836978d7bfd80e26ff9ccca3eea7d476562fef66d10592a462'
-            'a004b98e2f4cd1b4eec8b01ebb3f43c51c4b763fa2634cc73c9a7ba41063102c'
+            '61d09bad4bf124fe047cf7d2afeb0d10460761f7f80b3fb985cd7bbdeaec0a2c'
+            'dcff5bf51e91fd9c520ee61bef0e5c1f50da429bce31d2495b5e37d9228ad4a0'
+            '37f5fe7d4e6ce9fed8ccd9ed66c7747aa96b14104c95a9496fe8a3bfb024417a'
+            '8f5565bcdafb2642484a4cfdf5f59abca261224a392ae62bdea87eba8f39adda'
+            '4f502354bda160f38d3fc3efdea36c173847d41507e96c11e4add64c9fccde02'
+            '3f9ee7af3e57b941d9b2c1619e03543b9b0b8aa7d5ddce87bb0e56a17a72fb51'
+            'c2e1d4bf2216edc5a2c094f03f0753fb8265d7e7cc173c72b1a26bcbef6f91a5'
+            '59fa8daba444dba2982f3c0c54c16ec56c43be43d2e8942269c60766afbef88d'
+            '51ac743798882f771eb5b3293e12a3c4216808dafb388ced2f9e58948ed23fa0'
+            'a90aaceaec71e381cb8a9375fa5b4d03d07f78aab508039627399ac95fbe4456'
+            '92658c2405731fe98d83519d222085911c0c759dee43df9d42783d12497329ef'
+            '670e46ead5d26463bcf9e585664e7d0b9ffd12c12d95b3de05b941df48effb80'
+            '0e3c7bbfb12440ddba3ceb56281024c9a817a7e55fe34c15c7afb584fda7b747'
             'ea33da5db83296ee3313a060b746e11c184fbb3b60cfe5f5d52fe6d87523ae75'
             '99737bbda3820841aa904a95599cd126a974de262e340dca231b9b8cf8a4758c'
-            '8c3aeff5ae229526346a8ad5aad5e2d8c05e1e2ad49b8d6694a422acdd5d0658'
-            'd6ca16a22bb0c90e6f4f3c1b06386bc270ab41c22db64099404741ac604cac09'
-            'e45756ec02180abc2fe7fc87f561d604b72dfcea3a6c535996b39d3a6fd747f0'
-            '9b548bd20cf85ff19bdc986f8ebc7cb4e13bb094f85aba31616223c74b81da59'
-            '923c3c53fc4d7be8d039c92671abcecee60d46a179e02ea6d8f661a35c050d19'
-            '482597aafccfbf369f1ad8172a922fd01f14953535bed7341412eb9c52ef6634'
-            '64ff056d5f9ae3e019a73414bddccd764f1da9841f90a69021f6237e109bdce5'
-            '134551c9ab2a33011cd2cdf366e66da4cc9297011146a8abe8840f5b7a3f7408'
-            '3ef3c4a79ef713154998cfecf47f66244ed81dd8d181b970f768e0a873e65e74'
-            '717e3d383aa468f29ecb6a366cf45cf73bcd21d28723395770d58123cfd87755'
-            '5493c4bf773dc0f274fe5d526d900556a43cadf39338a1bb0792aeb24c55ed30'
-            'e65a762e14f1af909084c8f4cf591e991b1d42a300d210c8fa1e6fc644fb13a9'
-            '3879b286274def79525900445c560a8584b5cff49789da04aa1b0fff41db9184'
-            'eb918604952cbe25c702b1d7001a744c732c2bbdd7be24218ec56163036f9e12'
-            'b386767a9c26255a692371a9ebef3f6cd4d4d74365131f281c84cd5ebc0dfde6'
-            'c87f172aa4b3f11f7e8bc6416d1d7109c0b398b3b85d3e29136972dd95b31c47'
-            'ff29e5618ea5100bd7938b0da57edcce340f9202773a9ae1f07c62c8e6fcf5d3'
-            '7332851854410e619113de8ea64bc0b917ee74d7edefa807626cadbc3850a37c'
-            '7d94ba2a4decc1143152e7e7699b82a14ecc23cc003b45669116f0b6946d64ca'
-            '91dd3f39a7204db4dbc8c288dbf199120d4ce796f00c67cf1911ee57715e202b')
-sha256sums_x86_64=('37e9b95c827d45cfb16b26bfdd236dd3b73f1064b6cb10c2955f59bd527e39ad')
-b2sums=('c853d45f0df3b713a84695c487b56e44d40da007fb48700be4bf0180c6aa15e7f087ac2d52f1cf7997b4de262aeae5094c772f36297405de1c7b8985a420328b'
+            '362125e01d9f5ea151608764a53b99a8d622f7c9e16c55ca7f754526618c8d0a'
+            '63a20745ab5033adc7aec9b814c8fac60036e3d22c08101e145d9d86a68e1174'
+            'c3e9a79144648b000ab2572fd935c7627cd626ef6150c6afaf2d9e77667c6f6b'
+            '25a1778b9101b7d8152855a82db63cdaf517c395275b31ada20f146038dadff6'
+            '272b50159134b7530a76ca42a16d0a4faf6c879348d14d1acac62068513d55f1'
+            'eb14f84910f2184ddd78831bac8b7df60d483f1379be01a8db653429257e6f83'
+            '771f1f05390143df0c5a921f939ebe53f957becadb1ac9b7405f1fbe09178a30'
+            '5e44e52c04684465894117a4bbbeb1b278331fc0e99202abe10910621f901f51'
+            'c9d5e39e34874b6498df1faca7699b45672a2c8cb62444a7f277a7d59081f26a'
+            'b9087c0fcdbdc74883c06930db7c43d277c3ffb99cc7f95cb4e5627db9268451'
+            'd6730fced60e78998d990207d399b3487daf058db3b9e5a2b27aa833133d4560'
+            '83892a0c30060320ac205df9f9ca48a5a1b12387139cacc24c5a9299734e8944'
+            '2135df238020218e5f739749d890d8ebfd84c7fa2289be002be66a41773eba21'
+            'e160ee4a69b5695252ef4847a3ae8aa1070e36eb1b97ad2c1e68e894c34f79f9'
+            'ff29e5618ea5100bd7938b0da57edcce340f9202773a9ae1f07c62c8e6fcf5d3')
+sha256sums_x86_64=('8e739a0709bb257d9b6fc5311d314417c80ffb54b493ea9986f27865cfe15a23')
+b2sums=('6fa6e6d31484c33c51e5c3f3952231c9255efacf1e7bbc13dce380eb58f149b1be93a106b5aef7a98c1e7c9393f0b70631028a0118cf4c57d9636d0f22d26e7a'
         'SKIP'
-        '16446f9f4a28f4d372c03e42927637a0e13fc6d921d7535ee8cca9e059c27142980ff85ad6d7518f77008394636d3e0f6afc00251347adc8f2ef6d6939846050'
+        '35da2aadc36735e5895efeaecd5c34ae43c22e27a102613217f4ca323c0c00f2d5eb8b45ea27456596a43bfa9ef6611eefb4c54c8c5eb5004b81d6359df517ee'
         'SKIP'
-        '8cdcfea5a3d0784b926d773b608d5546da6881a838fcbf0be79bb9f4f44513ffe50b5ebfdc44f165be699bb9995a638fb5fea4a086086360f28d8d2ca9574ec3'
-        '75941d0221429b03f3725ce10435fa06d5a4ff044f3010dc544d022fccc21bc58bf048b96ac53b769fc6575f36fa7f6a5f715278a30e479111075c37efb88058'
-        'b4f108a878bfcebf5d765c7ef37a96ef4e76894c4453595aaca7a200dd65234572bf95b7bec8640af2c2f97534230e12c06a6330e853134932e22625308b3124'
-        'de500e9b3907ac952b145807f63ba0ac63cfaebf806cf475e4564481afbae9a96cbb355497ea64f46700206cc1c343d60b960b367e8ec5f41972018d7c9c71eb'
-        '98102d53a2a7fa6db5730b6fc2b47216337b8c53dd41aee79521e2df0436503a66f1fcbbc94e838c8ebddcb16f2095bd687a25f5b99c1a232bdf04ff35d7da3d'
-        'de2717075b6af543f888d2a6604180f0d256fa3abe0109efeaf876939ad186195d57b667dc5a757d97c4fdc77a1fca4f4499c144a82793d9cb7bc00db0ef5412'
-        'b005b523eb47ae034ae9c81b0cf7e620a212503b4b3544817b7b28f1808a984c3d21e46092ab633d71ed875361abf725f4494cc83680ddc8265a1b297a744fb7'
-        'c9ff8674f26e0bd49a1cbecbd7ef4ab76507ecca4d5d3e085fdbadf6c809fb652fa209395684e5042b28532cc723ac11083d48414aa7805536c199abfef33797'
-        '21ccf6947f87627b42cdf27ed5993670f38e4369fe8e4ba0771c425bce5b49d717715dc4665814436c2fb67cb306131d142fc5b32a2941ed9960dd7280ef31a9'
-        '531ee06469ee8f8dc938b9d12c05dfd0b762a71f410e86d2c53ed55c4640836aadc6f7ddfbc4dc0373bc99e909e98ec9660ea7419ea155f3717bc3522e95783e'
-        '8ca24572f81b16fbb1138b7b4681e34c107b9e77bf031e69884a4abb0216aa666cf24215e5235276b15e335e397a3a42645103c1cb515f84f69172a145dddc85'
-        'd15aab2d06223b62ba4a675f626539e6b75632cb5ba6820ba71fd2298dd9859eb4d83d614e44504e75f1aae4f6a78f1d8ef9f4f1eb135f79a5cd688fc4ce1253'
-        '43b71c5d4a7009fa90a29132f3e7f85c1d6757b2fef0aad9f51f49da275c86381d0363ea226b625deb5f1dd0ed304d4a666a35104784e25427396253426225fb'
-        'e4adc5f4d70c0a35472e5a1383a9cccb142dff0844cfe9000a4870c9633b7b9c57ea28c12f305c14e9e65a5d7ceb27f99edfb8d42f3434cc65f0142bf64bd862'
-        '8a9e3f9abb37b1699a12567cf6eff643f6176822a2d2f9cae105b9753c9814cfa8a87ea64ff3f2dcf6cbc4566005a76630e4a77ff58b8ab6f1d677800ffd3038'
-        '5c7f055cfee92d2eacedd2a6453c6050b7cafe14612d46cc7dc7a185030c7349602c5a10eb6e5c5972d4b22a7dc5da43593a1ec79700f826f7a5963aa3497490'
-        '8621501c8797abb33b632f23f0a6f2f6488a91d1a922f56b8699172b24a19cd26a72ef700cbdf3132dc65d8d010313ddd92a1842c3f2a7400b47fac324ddfed5'
-        'd45d35a73b72a054909eefdbf951a49d538c6db33b33533b1b91fbdc7704218e7a007aea4d5c30063b7c3ca666fd048c08aca0af6a5adb36a2663dbdf96b95dc'
-        '4adcf704200aeeec81461fe4709e3388667195186e4ae5572e24bfbeb767f0ec8b4596e0696192b119251e11e95933e36fb3b1e030bcb5b7953ea843d28c540d'
-        '54b6a27974b7f8ae3e7805b581fdb47fb6e6df80e83848aa2a1e7cfcb8e4d12be708fc4c27be0d089373791d4a59989d38db2cf891b989b55fc76ac0808a3492'
-        '94c341663fe693e6ddf40e33cb3f7ed018d7f62f28726f25803ffb1af3c5cbaf93b56a28babfc8c220683fccfbb3e68910c268cc39be606c042bee89531a9618'
-        'efda28c310e2d23a196705bba3653b6f3bc10ca2cb1edccdac7b8bb1b6341f516280ef4b1e1eae095cc30d3586edfe72502c1285b0aeb2bd7e3bb369c496a4ef'
-        '0eae9617e86fdf941419828557a1be51062e68317398b07499f3cf23c8deafae3a8ad5039e09e195f138d0108ab91ff26dc3ad6a977a8ddc8186a0e21237553f'
-        'd68e3eb1f7c8fa0d24be6f8991ee30a2c17e9cc34a1ab6e35f6c4a8a6fec6a48aa353e1f5f59b8c5eda6cc15d9dd7194a2feb25509f9117cbf83ea161f36cead'
-        '954cf3b0e25269f0f6ebe9ce968f407f8851c82b64cf63787664396091a31b8655e5d3b403e6203ba2a9249c1438b773b5277e1c0ac1bd32f0317a895be0bee6'
-        '810c0723696d354adbbc2c86810f90dd897c6016c5a1201a4e6661ecb7f6c5eb4c185ad5d52423825fa620d4e993fb01424b709583c404853560fe45da1a26aa'
-        'de1579a3479040c161fdf098b5bef03f234c6f53883993ece58495f499d5e3f5d5d7ef9a20f240ec8ff80866c63987a897a130dd663011a8e5f23e9fe769a6d3'
-        '398a17ec154679ca393993d918fef923db238306b3ad6e82b26b3a65279c94dcb085c821b9f50359666d44b4fc9d33c921d5d4031a40ed7c7828402572b72f41'
+        '9c99b93f34b97bd536557dee3491f281bde282589d59e8602e1d9dad6b61271c90a82ef27276c37c4dca3e010550cb13474014497e7617ac64536faf87c33f8c'
+        '4b6dc02a6753880b8fdaca9060e6962abd745f878dc119e828a13d4c599f12aed09d7678ea08a5569f91b9b5b2d7185e2730aaa471f8357eceea37df269bc742'
+        '00bfce1b59663a7a68ca9f52973904698d82071267c3a1f75c83456d4fe1a454546d042a952cf6d85e140b606f42494b4f00b18fb9bdef020e52feb94148b66a'
+        '617bf4677525e0f65f17ad74a7985ec59e55bd367ba739bf513d1c68bdb4ae3727844de8dfb861c4b47cc0e57bcae978024a5cf1989e7be85d5acd4e98b4dcae'
+        '784e7dc3417867b61bec8dd3d6745f3f2a525d22aae8a52038d17241647887fdfde874171c91bd624f9874ad385cf67ca2b3977fbf832070f47e52e672cdd237'
+        'd3d7426f0a5cf89d4ff88c481235fe16072bf5220c055d5f56a2237fba30ac52b70d64815ea2a8c8e24d42a58428369ad6a63a7158ec2ca2462cdfaf012b4ff0'
+        '7b6d56995943c4f52a717188306d78f136c8f7d953f8449cfa357ea3fd9088733d3a20f503dcd2f719597fcfa5f2acdbc64536b3d0532a6207760e2e2664536d'
+        '672a1af37c23ec9494145d04e8c755713d7438d10608852e7ec1a32c14229ad2e94e53697b7b891b6039871ae5ce0ac05c6660eff0c868e0c6ee33d5dc848b07'
+        'e26dfd856ec6993362825b5c3ff28fa70cfe30bd1ee49d201e2395b017fd21ce3a6178fb122bd45cb8decfa73410f56fbc7d7910b88945deccc122c2a5beaf26'
+        '971c9b8021f749348444ba3dfc1943ed83b204a366d21994dbe1268252258adfb1000368d58e3de6d934e60de85610af9313f1f032a4d33cb4573821c09a9d55'
+        '68f317d8bffdf1401ba060c62d05453ba24510622785797f05492508afaf7830191003df5bc0719bb94e4ea5518522ec598187d408f6856641057280f67f567b'
+        '5173f7ee4a6647b76d2245465dfdaf4e119321c3d74757620179b7ce157e9dbfd831983d07dde69ddf69b9dbd292ef604afc9ceaca9bf5bce3a4ce0c4ed623d1'
+        '03283035aadf8fba3b62dfdf2dac156585f7ba0a9ed9fd11c736d05f3750901d7b9ab252c3629a3a83c649d7fadf2e0ee401a9cb9a276937a5705555a87d5e6e'
+        '417a844c5e93e8f426e3b05a862ab62c83b3f3dca36331c5612d45a5494a64dee57617b76a4ed6a4772885fbc9d14420f2ba8413862f4feec58e16e71a82cee9'
+        '7f8d9fafb4366015a7c6906943745734b0bc2c002448ea2e3eba45248caa8dabf85ac0db4ed80cc8c4788b98fcb15b60df729241054d48d584001eb959a2e664'
         '064a62fc3b63c501cf369e65fb0d9e89d1e87348f373051f37c3ed23630fd77b2b90efc351c2a37663be18d488e623b19e3f25b4922343ab4cfe937224938d93'
-        '6b9ea66c172ae82926bf5bd18fbed6f6a246fa3cc6104599d88709dc634a9e9cdd861cbfcfc86820fe687d80191de2427fa8b48dad11579b2b8335ceb59e2808'
-        '204eb91154ea27a891941a6ce71e6fff2ebf84e815d2ae3bcd03a188759ad4782b6dfb69295558c7598ab0b6c93bc6c739b86e4ae68921707e98cfae2a338a26'
+        '4c1c99f077c1b54b6852177b7a573d955eb7015593eb8c070e4c76a68f5130469f82f285c872dfc7c9af262bdaa148c99c0cc062cca3e0948cf815c2090153a7'
+        'dda31ebcc2c93e88fa51d5fc7a73ccc4c79fa1b6a4438a1351d3c2db5b5f5bbc53cdc8204b9fc2ea91445c99c23af27422b005328abf748618f0c251d23c435a'
         '6b91287d917c2b192712d90548010ddcadad4c0b3c927916827a44d955f797eadef27daf806053570ae59201558199599a0aaffe93a353422d6e3a5d57211437'
         '5de509332b5706b384762321e37d4129e444fe3beb183ae772efea1b22455083c765e107ca74410eb0f282346d87c98ecb1a1b997ca5a7afd339fe6ec1811e5f'
         '268f2f0274be974e5deb544a9c014477afd89974ae1bdb25445718c71c4033b324d89663badb0e718e040b7feb509d170da7eeabcb9016391a92feafae61de33'
-        '46b138b363e9a399b9ec9da510395f39399c25342962b61f97aa5da97cd70dfe30c20f7f5c39072dcf6038b94e30cb142c3dd86c08df53c8ea2466f238103eb1'
-        '8990e9a454aed0459a1a1dd24e8fe8b5cd1b30cb3d2ded11e86c0a7a1e57e828c058541ec461d0ae43261a846e17ba29688a3e7433f98fa9df4b357dec807f4a'
-        '8ccd16659f42098f8c7952346c8091ff508e3f2254f64af68ce7065f4d8efc87f3dacfc9048240b95252978291c14dff13c18bbc1a3d80060c5582ddb47249ae'
-        '23404ef0e006662f6b5cc650e434da71060b6172226a7d5add0389af00ccf0c0b43bf7dfb30f4be52463e3c6780dc568fe70d0ecaff0977fb2c473137a127645'
-        '9025bb521840b05518bb39fff120cc6ba8ee90b09886631cf9868a5731151b064fb2c8ac22ad910eeb1e32437785df97a3e2a3bd43581c314a6ff34bebca85e6'
-        '07cded2cc1fca1953b9c19b3664a1d0eac52b964cee2df683698a79e246eb03de7e4cd646f64187f21ef4da9bc02211496722d71b961347d8b7c85b34c52dca8'
-        'c0efa28a08c225f90e40858319760ee1b6ebcfcaa8241ba996b5df61cd2e457e4dabe35dd4a9b49ed0243c1789902de8d82e4e73e4a02efbd89efcde8d3916d3'
-        '43177b575c96edc140895e6b2ad11d01183cc67a7d26a8f52a9a62a6aff64c2f5d41077465fd5c4e0c37967ba5430107e84f909d88c6fb5b9dee82a661368ed1'
-        '4431ab17223066fe0d4e2f719a747258c8c7459feedf37682154b5b963ec55dabab9c0d6753ffca8016b79d9ed92be96281381bea6f73462bed79f39d70362e5'
-        'c685c965639c1174ce643f8880f9825ed1629049f1baf6bd4b3312ce44ba7bed1ae286dd8ddfbb92f135071e8961432ceccb2d4cdac9b573ed7fd1e2df0073fa'
-        '30486d3e8653f063512764e9dd6a49e5b133e94b25164f9a0bb4f4701aeeee04b55db1148c05165e114559fa6eb9c08b45398ca15a0e9c624ac2c9102df59c23'
-        '3dbadb2775b8fae901140d1ef0b49025370c1dfe34df966a9e697e893fea81844a70edae0a5138f72d3a721bb8e30a63d4f93cd4761a85e0d5303e5f933997dc'
+        '1f0d6cea348f43cae33829779e31658e2082d721ec2b999b5a681cf601536025f9a99db6ee6f112551ecbea994b99d4be07cf8b2e525cf2552ec3e1b26e91b44'
+        '3e03a2e56a1aebacb84983fe0ff4f3e79f5511a0431a5f25bdb14d76c14df39acc165ceb9fab9890aa725d2373fdcf8eacc8e95859a7a2c73b02340930928210'
+        '5883d71003e573d4397f7ff0cac36582f59b3bc315ed02e8f42558c25748248d3c86a60380ed084e98419872bf1bd9754651f9b5b25c9a9bc43abe6652d53746'
+        '79b17f9df1d8bf86f3b1de2ab8210609768f48bcfaf50e4d6b2b479ce19a02da8cbec5b1f3d061d3e385cacf0acf954638a8cfd63987f456a3283ec5b3a98afd'
+        'd388bdb3aa6bb4dcd581cc1d102dc3f86c5a4cbf439de408248bbf8ca82c0263521c60201d70c020b755e5a2130d61a741779b2bf7667d88c3cc66ade8ee75c2'
+        'af9603b8f649cb23128617c78eff1b83f4908e8ac4d96b45ef6833fcc41bdfd90ef6d5db7e4cba8f620c01ab6626ba537bade41062dc03f61e91f50dc2abafcc'
+        '9436b2df8fc1c2dd56b2f256831c1d410e3e7290614d9261a4258010f52dfb3331cb6eccf79e34c89c393b5da36dcece3a72165a8dd44b47d380946445b7f5f8'
+        'a27bbf34f2b12ea77ec33656645d42d8df18230f698e8e8c6b0ac7e6c1b2cd7dffb0ad5f789504b127de74cfe2587e6d57e793afc920f59ce3870c81e8b16101'
+        '246474dc0c3013e194f7430be060d672ffb45badf6ebe5985bdc259a5c9ac88677db5201e0b200826fe77a992a10de1fcf46cfaf3af48d557ac00eb1b4b1cbc1'
+        '2ed3b22e7cf119c06190195208a9f366dac74525104a941377d21daff746c69cae43bde95362e32f69a47bd3720652f9571bb7c9c90e0bceca8c08cb640535a9'
+        '63e64386ba3a943a92486545d8aedf0940598228fb02b8a89a3967d4992eff8022cc94a2d8c75cb39021352c7aaee48f9204c007907ce9bca98cd3085c9f30bb'
+        '38f697ad691ffe12c1e37765dcecb8d004c06bafc9d74eeea0064a99200d1ed90b0601446c67077e4aa6f268356c561d74a49d097ec30bdbf3b0f3e1a2bc2e52'
+        'a9d2f3d5a3c2d301e1fa5fb33a9574c5eb2aa8707cd05d93d994d91e3ed08879d7eff65c487629bd7a0bef3b2eb15ee603cdd0ad609377e02d0ba6dfd85a34f4'
         '98c251ca930db3fea81e264a71ba01042a760ed6dee1c9912cd75f0ad153f339a524423addaf084439c7ff0a8877862be6392e0e3d07f7c759ad0abb9a1ee921'
         '9f8a4de0a246894ecef55637f6c7d13aa01b37f03a92e0b5647e0dae7e16ec3d8a3faeafd907d8455ecd1a6dfd2b59efbb8a1572aed5a7a7084812e76418abb5'
-        'b471180bd622c0a6069b19505b29ac95bfad0f43ca01f5bed5765c11830a8ef75f93b5506b198a16422fe3c8263fc31150a067a336bcbf92224f846ed121614d'
-        '94dbc482b57cb1c1ceb7469a518af49bf684612e5f77ac31ed83b61633b21bcb29c03c0ac8f79a8629c38b0130be81b8e9909a35f5eccdbc4fc832d7cd57b108'
-        '343db7ebfff2ebc96f42b0f3658c6333378ea42215da61342d8e76d0958b0bf300323dcc6e888262a167f77aa36e92d3e01614e6d6a0e5e718e4e41c0140f591'
-        '8f9c9227e8a7efd60ba78317ab85952841124b564b5120061fb085769cddebaf21259e711d2cc1160465e6866b409d35d460cb75a5b727e7a0b140888baf07b5'
-        '11a2a6f73b5b4f33f5901db372444832061e450efbe5123cca67751b2cbc934504cb4f1824acb14df4fe586d8c8da714b22e26ce2213f974a970625d114e729b'
-        'a60dcae06fcc5c52a878fd952c9c44a745488739073e43f96bf77406c33fd379e25018403691a46257033ab0c5883b5f0e2126db68fa1dbd835d8e814b2a94b4'
-        '25ac8b6b62138b8be097fcdf23240fb6f0ffa2c6248fa5b2feca9d6913883fee232ca0c00c1154e084567032312a9e1699d12230999fa0a0fe827f1795d473f6'
-        '9baa113f8982af04ffafd26096c48c0a099e7aebeafc635c97e79fd5c70da2c348d7b40e05110d01a5f2e2c2ebf5750bab37ebe6b080b5e6c27520aec6dffc82'
-        '800007316ffd19470b262b109d225952860986f45d74156a680b8297d5ffbff86f8da44390153617df16edb89693765c3825b2e14f053f966c6377109c57997a'
-        'cdcdec4d9ab47632fec84dcafbd128181af5abda7e36c906edd995d25053f2244a6ffebfb97ebecf8f217dfcdf3a6e346fa111f177c23b463504125cb0535f98'
-        'ebc6c13c18776dc5d366713a0e6fec82f094ecfef8b95eca5a5db842fd710db9fb7ff8b4e276dfb9adace6b343e15b5f342d9eda25b51fb9408acd44f839e835'
-        '5dc0334264fbdbf520b0901acb7d158e7d94b9e50cc0ff548822afb3bf08a3e6277c3487406193742b23a2b0da6ad7193b6ee8720a2a5451dca35b9fcfaaa5f6'
-        'c8209c046435a5ae61d84f19da49fbb2301f81d72c89b4346e7378ad60f523ffb4d16c61272d5e48d141cbedf4f8a30bbb5e4bb17266453a3b56facd4bbeaf15'
-        '73cc4608b8b858794f9931dd3d1ba1892cfa7d100840e401e3dcadc4de2e4b21c32bc2f231b08fce72576978b5b1ee4d7b39fd1c33eb4f946feff0e01f5b5bf6'
-        '84551a56f6fff993b031fc83d7c23cfdd6d047c411859ce333c093f8aa5ccfcc14b0bb8d97eaabf5990b83d1c643a1b4741fe191c9fed0768d6bca583fcf9d33'
-        'd8b349d96ff153540f0ed496e70cf0d897840c06bcbea27791ee44c40b3a242a687f198c85b8d80b0471601cac0a9634bed48c0bbd6fa94922b811fd3356c043'
-        'eff9fd360fcf2299deea61132a10818f7a674811fbe74848bcb405773e97e8dee5db2aa1ad1b2681504ea0a6e78e10e209522f42754ea7f84294832b12330c16'
-        '687e4c74aba0e69a5f6a8f8989d62ca38cceaadd5100f5c7773c010c84efece4968ffed9e7cf429571ee934c09f5fc5cc7835771ee62e7cdd5998561427c8e70'
-        '303599598195026b76c1d8b6a6456a4f2b2ade01026e93c96ae4bc968eee4bea015b7fe0e4180d0a250f98828d52b42b4f4a4d47d3811ce735da9dc0bac3d445'
-        '7b9c5e5e3d3393d2ae1cc2c2cd55c1896c5e6ecc0c7a71178ebb297f9426b11cb7c5f98efc610e09cbaf808ea172375242d38d00bad81a7c08968f499e3869a6')
-b2sums_x86_64=('59a30b7a9010053f33344e3e2b0b1ea92bbb040179c4630cf5e5d05158c7bb99a7af315184310a622e2a838a4ce3a123d8e81bf6c7887bac47fd9c42d9f18330')
+        'b9356766201ae80b1be1f4586e39ed408a1d1688c0da98839844113b16a54d8ea2659c7a24330001c061f2f3da1f1d55748bd60fe10baf3939f1e8a78327533d'
+        'be92f29175cc6e186680764b74eafd2f803d202414e92e96ca40924b75a976dd2c076f43c3b16d78cc5f33ced7cb36b7d72b268b4ffc529a5ad768206df78415'
+        '5d726d47499f40e4c1e5ca2f2c9c6eece1e032070a31bac780b40ce894457b43a1dd370a90b69f3ac0f7d3c3c3a23e502e4ea48576c6ba1915b7f64212fb96a0'
+        'b669559481a9d7bf07bf6a7b192f45a4126ff9384618db2a6862807d778da01d3f81832a61b3cde354e4ff49b4f03471c1d01315173714a34935e403553b4c63'
+        '7531daae38358fb62b066843a01b8150479acdbeac8b191b735f7027c55a3da2d46e9cdefd34760e3d8382ee7b2fe06e202e6493a47a6d7ba40f13d55877ec5d'
+        '0117f8ce0e4373613e872706d8aa9e4a9dcbf94a0a7f9c95d162d07eb7aff7b3c3a4b95fbfd80d26d254dac66dd6b3a93b1d0fac299dce065e008a51aa665ac7'
+        '97626e88f0449d285cf9339d410f2aaea0c493e616792f5dd4f159d77254c36917a872de15f1dd31e7ab77fef794d7a5f53f33e5d56bd058492ae9535fb7b32d'
+        'fef00b78f93e23cbecd49761e5cbafddeb6b344e4a2e81dcbe72f25ec0602e7f09d68ea12f92dcbbd835e60f779f6a978de5681695613c7688713865a960c104'
+        '18920cecb8487b06dc67651b37fb1b6cab0fb0ee9d4bfeb6a170070e2a77c9bdc4bc378291558e6e721e3006cec5a9d4756a96bfce8de7a77c648a1d46d5643a'
+        'e9003d1b0ed94288aa98f8c0da69e2cc4f054902180e9d39389026acd3c34e13ae3d51b87380106239389dadf52e9f3b1183ebc49b44a77287f7d1c6dd230cfa'
+        '793b7bb2e30be1714aa006c454cf6eda3084e2d07f3eece34556323b2277fde1b64246b32461f1343dc4c033f108869aa35495669009d3a0f321a5b4d118f671'
+        'fd299b281cd739756f7650585c55e8144ad5b1067232e272f6e89580a0ff99bc51d5cc6c8c21539cb8256ce90aa43d7a3ce90b2a5366ad577f303209d6665c9e'
+        '77c1ed2f06c892ec3aa66c6bb55ea46fa308390905cde33417427a4750e712571d90eaf501ceb56ebdbea6cb3bbc782f44225c2e2d00aa2707bf88d5e901c3c4'
+        '27f4a06618adca57d64c8a9f8f20a6909d96d3d89e4f38419e0f0fd940308c27412cfac190b5d5d724b5d0fc11e3c7479670f89585cd0fb17fc2e73bd775503f'
+        'eff9fd360fcf2299deea61132a10818f7a674811fbe74848bcb405773e97e8dee5db2aa1ad1b2681504ea0a6e78e10e209522f42754ea7f84294832b12330c16')
+b2sums_x86_64=('5c6d37995ea2016220876beee7e609e10347219f2decfccbf46bee3a3b46714aad83b37421e7e7deee7a912275e11310ec4847220ab1aa20d9026c3e134f80c0')
 
 # https://www.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc
 
@@ -296,18 +251,21 @@ prepare() {
   esac
   echo "Using linux-rg profile: $linux_rg_profile"
 
-  local src
-  for src in "${source[@]}"; do
-    src="${src%%::*}"
-    src="${src##*/}"
-    src="${src%.zst}"
-    [[ $src = *.patch ]] || continue
-    [[ $src = ddcci-0.4.5-linux-7.0.patch ]] && continue
-    [[ $src = rtl88xxau-r1314-linux-7.0.patch ]] && continue
-    [[ $src = evdi-1.14.7-linux-7.0.patch ]] && continue
-    [[ $src = 0022-amd-znver5-rdseed.patch && $linux_rg_profile != rgam5terra ]] && continue
+  # -F0 rejects context that does not match. Stop at the first failure
+  # so a later patch cannot land on a half-applied tree.
+  local src arch_patch
+  arch_patch="linux-${_srctag}.patch"
+  echo "Applying patch $arch_patch..."
+  if ! patch -Np1 -F0 --batch --forward < "../$arch_patch"; then
+    printf 'failed to apply %s\n' "$arch_patch" >&2
+    exit 1
+  fi
+  for src in "${_patches[@]}"; do
     echo "Applying patch $src..."
-    patch -Np1 < "../$src"
+    if ! patch -Np1 -F0 --batch --forward < "../$src"; then
+      printf 'failed to apply %s\n' "$src" >&2
+      exit 1
+    fi
   done
 
   echo "Setting config..."
@@ -316,7 +274,9 @@ prepare() {
   local lsmod_snapshot="$startdir/$linux_rg_profile.lsmod"
   if [[ $localmodconfig = 1 && -s $lsmod_snapshot ]]; then
     echo "Applying $linux_rg_profile module allowlist..."
-    make LSMOD="$lsmod_snapshot" localmodconfig
+    # Its oldconfig asks for each new symbol on a terminal; at the end of the
+    # input it takes the default.
+    make LSMOD="$lsmod_snapshot" localmodconfig </dev/null
   fi
   echo "Applying $linux_rg_profile config..."
   while IFS= read -r rg_cfg; do
@@ -341,6 +301,16 @@ prepare() {
     fi
   done < "../$linux_rg_profile.config"
   make olddefconfig
+  # A line of the overlay that is not in the result means a missing tool or a
+  # changed dependency. Without pahole, for one, the schedulers of sched_ext go.
+  local dropped=0
+  while IFS= read -r rg_cfg; do
+    case "$rg_cfg" in
+      "# CONFIG_"*" is not set") rg_cfg=${rg_cfg#\# }; ! grep -q "^${rg_cfg%% *}=" .config ;;
+      CONFIG_*) grep -qxF -- "$rg_cfg" .config ;;
+    esac || { echo "$linux_rg_profile.config: olddefconfig did not take: $rg_cfg" >&2; dropped=1; }
+  done < "../$linux_rg_profile.config"
+  (( dropped == 0 )) || exit 1
   if ! grep -q '^CONFIG_SOCK_CGROUP_DATA=y' .config; then
     echo "CONFIG_SOCK_CGROUP_DATA dropped after olddefconfig" >&2
     exit 1
@@ -395,6 +365,8 @@ build() {
   _linux_rg_apply_path_remap
   make all
   make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
+  gcc $CPPFLAGS $CFLAGS $LDFLAGS -pthread \
+    -o "$srcdir/linux-rg-frame" "$startdir/bench/linux-rg-frame.c"
 }
 
 _package() {
@@ -404,15 +376,15 @@ _package() {
     initramfs
     kmod
     linux-firmware
-    patch
   )
   optdepends=(
     "$pkgbase-headers: headers and scripts for building modules"
     'ddcutil: userspace DDC/CI monitor controls'
-    'dkms: rebuild external module overlays for linux-rg'
-    'linux-firmware: AX211 Wi-Fi/BT and SOF firmware (also in depends)'
+    'dkms: build external modules for linux-rg'
+    'python: linux-rg-bench'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
+    'sof-firmware: sound on laptops whose audio DSP runs SOF'
     'v4l2loopback-utils: utilities to control v4l2loopback devices'
     'wireless-regdb: to set the correct wireless channels of your country'
   )
@@ -427,6 +399,10 @@ _package() {
   replaces=(
     virtualbox-guest-modules-arch
     wireguard-arch
+  )
+  backup=(
+    etc/dkms/ddcci.conf
+    etc/dkms/v4l2loopback.conf
   )
 
   cd $_srcname
@@ -483,7 +459,11 @@ _package() {
     "$pkgdir/usr/bin/linux-rg-grokos-tune-check"
   install -Dm755 "$startdir/scripts/linux-rg-asa-router-check" \
     "$pkgdir/usr/bin/linux-rg-asa-router-check"
+  install -Dm755 "$startdir/scripts/linux-rg-bench" "$pkgdir/usr/bin/linux-rg-bench"
+  install -Dm755 "$srcdir/linux-rg-frame" "$pkgdir/usr/lib/linux-rg/linux-rg-frame"
   install -Dm755 "$srcdir/rg-terra-power" "$pkgdir/usr/bin/rg-terra-power"
+  # The check programs source this file from their own directory.
+  install -Dm644 "$srcdir/linux-rg-check-lib" "$pkgdir/usr/bin/linux-rg-check-lib"
   install -Dm755 "$srcdir/rgam5terra-memory-check" "$pkgdir/usr/bin/rgam5terra-memory-check"
   install -Dm755 "$srcdir/rgam5terra-nvme-check" "$pkgdir/usr/bin/rgam5terra-nvme-check"
   install -Dm755 "$srcdir/rgam5terra-thermal-check" "$pkgdir/usr/bin/rgam5terra-thermal-check"
@@ -502,23 +482,27 @@ _package() {
   install -Dm755 "$srcdir/rgx1gen11-s0ix-tool-sync" "$pkgdir/usr/bin/rgx1gen11-s0ix-tool-sync"
   install -Dm755 "$srcdir/rgx1gen11-boot-check" "$pkgdir/usr/bin/rgx1gen11-boot-check"
   install -Dm755 "$srcdir/rgx1gen11-live-check" "$pkgdir/usr/bin/rgx1gen11-live-check"
-  install -Dm755 "$srcdir/rgx1gen11-dkms-overlay-apply" "$pkgdir/usr/bin/rgx1gen11-dkms-overlay-apply"
-  install -Dm755 "$srcdir/linux-rg-module-symvers" "$pkgdir/usr/bin/linux-rg-module-symvers"
-  install -Dm644 "$srcdir/69-linux-rg-dkms-overlays.hook" \
-    "$pkgdir/usr/share/libalpm/hooks/69-linux-rg-dkms-overlays.hook"
   install -Dm644 "$srcdir/rgx1gen11-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf"
   install -Dm644 "$srcdir/rgx1gen11-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rgx1gen11-btusb.conf"
   install -Dm644 "$srcdir/rgSURFLat-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rgSURFLat-iwlwifi.conf"
   install -Dm644 "$srcdir/rgSURFLat-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rgSURFLat-btusb.conf"
   install -Dm644 "$srcdir/rglat5340-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-iwlwifi.conf"
   install -Dm644 "$srcdir/rglat5340-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-btusb.conf"
-  install -Dm644 "$srcdir/rgam5terra-nvidia.conf" "$pkgdir/usr/lib/modprobe.d/rgam5terra-nvidia.conf"
-  install -Dm644 "$srcdir/ddcci-0.4.5-linux-7.0.patch" \
-    "$pkgdir/usr/share/linux-rg/dkms-overlays/ddcci-0.4.5-linux-7.0.patch"
-  install -Dm644 "$srcdir/rtl88xxau-r1314-linux-7.0.patch" \
-    "$pkgdir/usr/share/linux-rg/dkms-overlays/rtl88xxau-r1314-linux-7.0.patch"
-  install -Dm644 "$srcdir/evdi-1.14.7-linux-7.0.patch" \
-    "$pkgdir/usr/share/linux-rg/dkms-overlays/evdi-1.14.7-linux-7.0.patch"
+  # nouveau stays available on the Intel profiles. The blacklist is the
+  # rgam5terra NVIDIA install.
+  if [[ $linux_rg_net_profile == rgam5terra ]]; then
+    install -Dm644 "$srcdir/rgam5terra-nvidia.conf" \
+      "$pkgdir/usr/lib/modprobe.d/rgam5terra-nvidia.conf"
+  fi
+  # dkms reads /etc/dkms/MODULE.conf after the module's own dkms.conf. These
+  # files leave out the drivers that this kernel builds in its own tree.
+  local driver
+  for driver in DDCCI:ddcci V4L2_LOOPBACK:v4l2loopback; do
+    if grep -qE "^CONFIG_${driver%%:*}=[ym]$" .config; then
+      install -Dm644 "$srcdir/linux-rg-dkms-skip.conf" \
+        "$pkgdir/etc/dkms/${driver#*:}.conf"
+    fi
+  done
 
   # remove build link
   rm "$modulesdir"/build
@@ -550,14 +534,12 @@ _package-headers() {
   esac
 
   echo "Installing build files..."
+  # Module.symvers is the build's modversion table. CONFIG_MODVERSIONS=y
+  # stores a real CRC there. Rewriting a CRC as 0x00000000 makes a module
+  # built against this tree record that zero, and the kernel then refuses
+  # the load ("disagrees about version of symbol").
   install -Dt "$builddir" -m644 .config Makefile Module.symvers System.map \
     localversion.* version vmlinux tools/bpf/bpftool/vmlinux.h
-
-  echo "Completing Module.symvers from module export tables..."
-  "$srcdir/linux-rg-module-symvers" "$PWD" > "$builddir/Module.symvers.modules"
-  awk '!seen[$2]++' "$builddir/Module.symvers" "$builddir/Module.symvers.modules" \
-    > "$builddir/Module.symvers.merged"
-  mv "$builddir/Module.symvers.merged" "$builddir/Module.symvers"
   install -Dt "$builddir/kernel" -m644 kernel/Makefile
   install -Dt "$builddir/arch/$karch" -m644 arch/$karch/Makefile
   cp -t "$builddir" -a --no-preserve=ownership scripts

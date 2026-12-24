@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=linux-rg-718
+#SBATCH --job-name=linux-rg-build
 #SBATCH --partition=cpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1

@@ -1,0 +1,210 @@
+#+TITLE: Scheduler userspace
+#+DATE: [2026-12-23 Wed]
+
+The kernel router is =0009-asa-sched-router.patch=. Userspace is
+=asa-router=, the systemd unit, the preset, the sysctl file, and the
+session drop-in. =PKGBUILD= installs all of them into =linux-rg=.
+
+* What the kernel exposes
+
+=0009= adds =CONFIG_SCHED_ASA= and a router that recommends a sched_ext
+scheduler. The header cites arXiv:2511.11628. Userspace loads the
+scheduler; the kernel does not. The files are in
+=/sys/kernel/sched_ext/asa=, or in =/sys/kernel/asa= when sched_ext is off:
+the router needs neither sched_ext nor BTF. Every overlay sets
+=CONFIG_SCHED_CLASS_EXT=y= and =CONFIG_SCHED_ASA=y=.
+
+| File | Content |
+| =enabled= | 1 starts the sampling. The kernel does nothing while it is 0, the default. |
+| =sample_ms= | Time between two samples. The first one comes after one such period. |
+| =seat_cgroup= | The cgroup that is sampled, with everything below it. =/= is the whole machine, and so is a seat that has been removed. |
+| =perception= | The rates since the last sample and the current scores: PSI, runnable tasks per CPU, context switches, interrupt time, iowait, load. |
+| =workload= | The class that won: =interactive=, =cpu=, =io=, or =mixed=. |
+| =voting_window=, =vote_threshold_pct=, =decay_pct= | The paper's Algorithm 1. Each sample gives every class a probability. A probability up to the threshold (in 1/10000) counts as 0, and older samples weigh less. |
+| =mapping= | The scheduler of each class. |
+| =recommended_scheduler= | The scheduler of the class that won. It is =none= before the first vote, changes at most once per =cooldown_ms=, and wakes readers in =poll()=. |
+
+A new seat, and switching the sampling on, starts the rates and the vote
+again. =scripts/linux-rg-asa-guest-test= checks all of this in a virtual
+machine.
+
+* The default mapping
+
+| Class | Scheduler |
+| =interactive=, =cpu=, =io= | =scx_bpfland= |
+| =mixed= | =scx_p2dq= |
+
+The choice rests on release 1.1.5, measured on 7.3.11 with this series in a
+guest with four CPUs. Three threads start a frame 60 times a second and work 3.4
+to 5 ms on it (=bench/linux-rg-frame.c=). The table shows how long a frame took
+from its planned start, in ms (99th percentile, median of 20 runs of 20 s), and
+in brackets how many frames of 1000 took longer than 16.7 ms. The load shares
+the cgroup of the three threads or has its own of the same weight. Each row ran
+on one machine, so only cells of one row compare. The fair class has the
+settings of this package.
+
+| Load beside the frames | Cgroup | Fair class | =scx_lavd= | =scx_bpfland= | =scx_p2dq= |
+| none | | 4.0 | 3.9 | 3.9 | 4.0 |
+| two busy loops | shared | 10.9 | 10.1 | 9.1 | 10.1 |
+| two busy loops | own | 11.1 | 10.2 | 9.2 | 10.1 |
+| four busy loops | shared | 6.2 | 9.2 | 5.7 | 24.2 (363) |
+| four busy loops | own | 15.4 (5) | 9.9 | 8.5 | 25.2 (390) |
+| eight busy loops | shared | 6.9 | 8.9 | 11.6 | 5.7 |
+| eight busy loops | own | 15.0 (3) | 9.0 | 11.7 | 5.9 |
+| eight compilers | shared | 12.4 | 8.8 (1) | 6.9 | 12.4 (2) |
+| eight compilers | own | 22.2 (50) | 22.5 (107) | 13.3 (6) | 14.6 (4) |
+
+Two busy loops lose 12% of their rate under =scx_bpfland=, 13 to 14% under
+=scx_p2dq= and 3% under =scx_lavd=. In the other rows the load keeps its rate
+within 4%.
+
+=interactive= and =cpu= share one scheduler, so nothing is reloaded when a build
+starts or ends. No load of the class =io= was measured. =mixed= wins only with
+little load, where all of them are equal.
+
+=scx_bpfland= has a weak point: frames that need 5 ms. Beside eight compilers a
+thread fell 0.1 to 0.3 s behind in 3 of the 20 runs above. Beside eight busy
+loops, in a series of 8 runs that the table leaves out, it was 1 to 6 s in every
+run. =scx_p2dq= had no such run, but it leaves more than a third of the frames
+late when as many threads compute as there are CPUs. Where far more threads
+compute than that, =cpu=scx_p2dq= in =mapping= is the safer choice.
+
+=scx_lavd= is in no class because of two faults that are repaired in its
+sources but not in the release. A CPU above 4.19 GHz gets far too little
+capacity, because the product of capacity and frequency overflows 32 bits
+([[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]); the guest does not show this. Under overload its clock can stop,
+and some tasks wait for more than a second ([[https://github.com/sched-ext/scx/pull/4021][pull request 4021]]).
+
+=scx_rusty= is in no class either. Under it a task that only one CPU may run,
+such as that CPU's kworkers, can wait until the watchdog unloads the scheduler
+([[https://github.com/sched-ext/scx/issues/4077][report 4077]]). In the guest such a task waited 14.8 s. It also gives up under a
+fork storm, which a large build is ([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open.
+
+* asa-router
+
+=asa-router.service= starts =/usr/bin/asa-router --enable --seat-cgroup auto=.
+=auto= resolves to the sessiond user slice and is written to the
+=seat_cgroup= sysfs node. The unit runs only when
+=/sys/kernel/sched_ext/asa= or =/sys/kernel/asa= is a directory.
+=80-linux-rg.preset= enables the unit where presets are applied, which is
+=systemctl preset= and a first boot. On an installed system
+=systemctl enable --now asa-router.service= does it.
+
+=asa-router= loads the recommendation with =scxctl= from =scx-tools=:
+=start= when no scheduler runs, =switch= otherwise. Then it sleeps in =poll()=
+until the kernel changes the recommendation, or looks once per sample where
+there is no python. A load that was refused is tried again after at most
+=ASA_WAIT_MS= (60000). The sampling ends with the program.
+
+=scripts/linux-rg-asa-router-check= checks the unit, the preset, and
+that the binary is executable. On a live ASA sysfs it also runs
+=asa-router --probe=.
+
+* Groups under a sched_ext scheduler
+
+=cpu.weight= and =cpu.max= belong to the fair class. A sched_ext scheduler has
+to implement them itself and [[https://docs.kernel.org/scheduler/sched-ext.html][may ignore them]]. In release 1.1.5 none of
+=scx_lavd=, =scx_bpfland=, =scx_p2dq= and =scx_rusty= implements a weight. Only
+=scx_lavd= has a quota, behind =--enable-cpu-bw=, which it calls highly
+experimental. So while =asa-router= has a scheduler loaded, =CPUWeight== and
+=CPUQuota== of a systemd slice do nothing. Nice values and =SCHED_IDLE= count,
+and how much they count depends on the scheduler.
+
+Measured on 7.3.11 with this series, in a guest with four CPUs: eight busy
+loops in one group of weight 100 and eight in a second group of weight 5. The
+table shows how many of the four CPUs the second group got. For the last
+column it ran alone with a quota of two CPUs. Three runs of 10 s each.
+
+| Scheduler | Weight 5 | Weight 5 and =SCHED_IDLE= | Quota of 2 |
+| none, the fair class | 0.19 | 0.19 | 2.00 |
+| =scx_p2dq= | 2.00 | 0.32 | 4.00 |
+| =scx_lavd= | 1.98 to 2.00 | 1.36 to 1.40 | 4.00 |
+| =scx_bpfland= | 1.50 to 2.50 | 1.00 to 2.99 | 4.00 |
+
+The same for a program that has to finish its work on time. Three threads wake
+60 times a second and work for a fixed time (=bench/linux-rg-frame.c=), and the
+load runs in the group of weight 5. A cell is the 99th percentile of the time
+from the planned start of a frame to its end, in ms, and the number of frames
+in 1000 that took longer than 16.7 ms. Medians of eight runs of 20 s:
+
+| Load | Fair class with BORE | =scx_lavd= | =scx_bpfland= | =scx_p2dq= |
+| eight compilers, frames of 4 ms | 8.4, none late | 9.8, 1.7 late | 8.6, none late | 16.6, 9.7 late |
+| eight busy loops, frames of 5 ms | 7.1, none late | 16.0, 3.7 late | seconds behind in 7 of 8 runs | 7.8, none late |
+| =SCHED_IDLE= compilers, frames of 2 ms | 4.3, none late | 7.9, none late | 4.4, 0.3 late | 6.6, none late |
+| =SCHED_IDLE= busy loops, frames of 2 ms | 4.0, none late | 7.8, none late | 2.3, none late | 5.9, none late |
+| =SCHED_IDLE= messages, frames of 3 ms | 4.9, none late | 13.1, none late | 13.6, 2.4 late | 5.2, none late |
+
+In every row but one the desktop is smoothest with no sched_ext scheduler
+loaded. The exception is =scx_bpfland= beside =SCHED_IDLE= busy loops. A
+machine that holds its background work back with slices is therefore better
+off without one.
+
+* Sysctl floors
+
+=50-linux-rg-grokos.conf= is installed as
+=/usr/lib/sysctl.d/50-linux-rg-grokos.conf=.
+=scripts/linux-rg-grokos-tune-check= requires these lines and rejects a
+file that sets =yama.ptrace_scope=, =unprivileged_userfaultfd=,
+=vm.swappiness=, =vm.dirty_ratio=, or =vm.dirty_background_ratio=:
+
+| Key | Value |
+| =kernel.sched_autogroup_enabled= | 0 |
+| =vm.max_map_count= | 1048576 |
+| =kernel.pid_max= | 4194304 |
+| =fs.inotify.max_user_instances= | 1024 |
+| =fs.inotify.max_user_watches= | 524288 |
+| =net.unix.max_dgram_qlen= | 512 |
+| =kernel.sched_rt_runtime_us= | 950000 |
+| =vm.numa_balancing= | 0 |
+
+Autogroup stays compiled (=CONFIG_SCHED_AUTOGROUP=y= on every overlay)
+and the sysctl turns it off, so a cgroup =cpu.weight= is what the
+fair class sees. =max_map_count= and the inotify caps match the floors
+Arch's =10-arch.conf= already sets, so a non-Arch root still gets them.
+=pid_max= matches systemd's =50-pid-max.conf=. The file says not to
+lower =kernel.yama.ptrace_scope= and not to set
+=vm.unprivileged_userfaultfd=1=. Per-machine =/etc/sysctl.d= still owns
+swappiness, dirty ratios, and watermarks. =vm.numa_balancing=0= is
+because these seats have one memory controller (U-series, and Zen 5 in
+NPS1); the comment cites IISWC 2022 for the cost of AutoNUMA page scans
+when there is no slower node.
+
+* Session drop-in
+
+=80-linux-rg-grokos-sessiond.conf= is installed as
+=/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf=.
+It applies when that user unit exists. Agent scopes are siblings named
+=grokos-{32hex}.scope=; panes do not go in the sessiond cgroup.
+=cancelAgent= stops that process tree. =GROKOS_JAIL=auto= is the setting
+that asks =grokos-sessiond --jail-exec= to apply the jail for the tui
+and tool stages. A leaf sets =cpu.weight= and =io.prio.class=. Autogroup
+is off so =cpu.weight= is the share the fair class sees, and
+=CONFIG_BLK_CGROUP_IOPRIO=y= is what creates =io.prio.class=.
+
+| Setting | Value |
+| =Delegate= | =yes= |
+| =MemoryAccounting= | =yes= |
+| =IOAccounting= | =yes= |
+| =MemoryPressureWatch= | =on= |
+| =ManagedOOMPreference= | =omit= |
+| =Environment= | =GROKOS_JAIL=auto= |
+
+=scripts/linux-rg-grokos-sessiond-check= requires those lines. It fails
+the unit if it sets =CPUAccounting=, if it sets
+=ManagedOOMMemoryPressure=kill=, or if the text still names the goal
+prefix that =0030= removed.
+
+* Seat Kconfig
+
+=scripts/linux-rg-grokos-seat-check= reads all four overlays. The pins
+include PSI (and PSI not default-disabled), the cgroup and namespace
+set, Landlock, seccomp, =CONFIG_CHECKPOINT_RESTORE=y=,
+=CONFIG_CGROUP_FAVOR_DYNMODS=y=, =CONFIG_SCHED_CLASS_EXT=y=, uclamp,
+fair group scheduling, =CONFIG_PREEMPT=y= with =CONFIG_PREEMPT_DYNAMIC=y=,
+and the blk-cgroup I/O controllers. It fails an overlay that enables
+=CONFIG_PREEMPT_RT=, that enables =CONFIG_RT_GROUP_SCHED=, or that sets
+=CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y=. =scripts/linux-rg-criu-check= reads
+the same four overlays for the options CRIU needs: those that
+https://criu.org/Linux_kernel lists, with the diag modules, and
+=CONFIG_KCMP=y=. =CONFIG_RT_GROUP_SCHED= stays off so RT bandwidth is the global
+=sched_rt_runtime_us= cap above, not a per-cgroup runtime.

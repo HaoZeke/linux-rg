@@ -1,0 +1,100 @@
+#+TITLE: rglat5340
+#+DATE: [2026-12-23 Wed]
+
+Dell Latitude 5340. Build with =LINUX_RG_PROFILE=rglat5340=. The overlay is
+=rglat5340.config= and the snapshot is =rglat5340.lsmod=. The module cap is
+1500, the same laptop budget as the other Intel profiles. =prepare()= accepts
+this profile and =rgx1gen11= together; the ThinkPad profile is still built
+from the same package.
+
+* Hardware
+
+Read from the machine on 2026-09-25.
+
+| Item | Value |
+| CPU | Intel Core i5-1345U, Raptor Lake-P/U, 2 P-cores + 8 E-cores, 12 threads |
+| Microcode package | =intel-ucode=, family 6 model 186 |
+| iGPU | Iris Xe 8086:a7a1, bound by =i915=; =xe= loads and does not bind |
+| Panel | 1920x1080 on eDP-1, backlight =intel_backlight= |
+| Wi-Fi | AX211 CNVi on =iwlwifi=, PCI 00:14.3 |
+| Bluetooth | USB 8087:0033 on =btusb= |
+| Audio | RPL-P cAVS at PCI 00:1f.3, enumerated as HDA-Intel with Realtek ALC3254 (=snd_hda_codec_alc269=) and Raptor Lake HDMI |
+| Touchscreen | ELAN900C on LPSS I2C 00:15.0, =i2c_hid= |
+| Touchpad | ELAN 04F3:328E on 00:15.1, =i2c_hid= |
+| Keyboard | AT Translated Set 2 on i8042 |
+| Webcam | Microdia 0c45:6a20, =uvcvideo=, not an IPU6 camera |
+| Fingerprint | Broadcom ControlVault 3, USB 0a5c:5843; no open libfprint driver |
+| Storage | KIOXIA BG5, DRAM-less, =nvme= |
+| RAM | 16 GiB LPDDR5-6400 |
+| Sleep | =/sys/power/mem_sleep= is s2idle only |
+| Thunderbolt | =thunderbolt= |
+| Sensors | Integrated Sensor Hub, =intel_ishtp_hid= |
+
+The snapshot used for =localmodconfig= is the union of =lsmod= from a live
+session with the LUKS btrfs target open, and =rgx1gen11.lsmod= without
+=thinkpad_acpi= and =think_lmi=. The live session alone does not load the
+desktop network and input modules, so the ThinkPad list puts =nftables=,
+=x_tables=, =uinput=, =wireguard=, =zram=, =bnep=, and =rfcomm= back.
+=CONFIG_BTRFS_FS=y= is pinned because the live kernel had btrfs built in and
+the snapshot therefore omitted it.
+
+* Drivers and overlay
+
+The overlay is the Latitude 7430 file with the 5340 comments and these
+differences. Cubic is the TCP default and BBRv3 a module. =CONFIG_BTRFS_FS=y=,
+=CONFIG_BRIDGE=m=, and =CONFIG_DM_CRYPT=m= are pinned. The loop, USB storage,
+and UAS drivers come from the snapshot, which lists them.
+=CONFIG_SND_SOC_INTEL_AVS= is disabled. The 5340 has no AVS machine
+board, and =snd_soc_avs= still binds the cAVS device. On the X1, which has
+the same cAVS device, that probe oopsed and soft-locked while the driver was
+rebound. =snd_sof_pci_intel_tgl= stays available; SOF firmware is a userspace
+package. Dell platform drivers replace ThinkPad ACPI: =dell_laptop=,
+=dell_wmi=, =dell_smbios=, =dell_smm_hwmon=, =dell_wmi_ddv=, and the Dell
+platform profile (=cool=, =quiet=, =balanced=, =performance=). The battery
+exposes charge start and end thresholds.
+
+=rglat5340-iwlwifi.conf= sets =bt_coex_active=1=. Host networking is
+NetworkManager and wpa_supplicant. =51-linux-rg-net-rglat5340.conf= sets:
+
+| Key | Value |
+| =net.ipv4.tcp_congestion_control= | =cubic= |
+| =net.ipv4.tcp_notsent_lowat= | 131072 |
+| =net.ipv4.tcp_slow_start_after_idle= | 0 |
+| =net.core.netdev_budget= | 300 |
+| =net.core.netdev_budget_usecs= | 2000 |
+
+The overlay matches that congestion choice: =CONFIG_DEFAULT_TCP_CONG="cubic"=,
+=CONFIG_DEFAULT_CUBIC=y=, and =CONFIG_TCP_CONG_BBR3=m=. =bbr= and =bbrrg= are
+modules too. The qdisc is still =fq=. The sysctl comment records why cubic
+stays: a 7.1.8 BBRv3 build lost its init, left pacing at 0, and a path
+that had been about 2.6 MB/s fell to about 40 KB/s.
+
+Autosuspend of the two ELAN controllers freezes the touchscreen and the
+touchpad. The power settings of the machine have to keep them awake; the
+package sets nothing for them.
+
+Shared laptop pins that this overlay keeps: PSI, MGLRU, zswap zstd on, DAMON
+with stat default off, BORE, sched_ext, ASA, =CONFIG_SCHED_CACHE=y=, BFQ,
+ADIOS as a non-default module, TEO, schedutil, pstore with EFI pstore on,
+and zstd built in.
+
+* Targets
+
+Same hybrid-CPU problem as the X1, with half the RAM and a DRAM-less NVMe.
+BORE and =0013= are in the shared series. Cubic is the deliberate
+TCP default on this profile until a BBRv3 build is shown not to pin pacing.
+s2idle is the firmware sleep state that was present; do not document S3 as
+available.
+
+* Boot safety
+
+The root the snapshot was taken against is LUKS btrfs. This tree has no
+rEFInd installer for the 5340, and it does not copy the X1 =i915= initramfs
+contract. Keep the distribution =linux= package and its boot entry,
+and add linux-rg as a non-default entry. =nvme= has to be available before
+the root is mounted. Wi-Fi is not part of the unlock path.
+
+Hibernation is compiled (=CONFIG_HIBERNATION=y=) and was not validated here.
+The sleep state that was read is s2idle. The package brings
+=rgx1gen11-hibernate-image-size= and its service to every machine, and nothing
+enables the service here.

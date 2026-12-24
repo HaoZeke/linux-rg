@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Shared helpers for the machine checks.
+# A result line is: ok|FAIL|SKIP <name> found=<value> expected=<value>
+# The caller exits 0 when every line is ok, 1 when any line is FAIL,
+# and 2 when nothing failed but a line is SKIP.
+# Programs source this file. It is installed next to them.
+
+# find fails when it cannot go back to the directory it started in.
+[[ -x . ]] || cd /
+
+fails=0
+skips=0
+
+result() {
+  local status=$1
+  local name=$2
+  local found=$3
+  local expected=$4
+  found=${found//$'\n'/ }
+  expected=${expected//$'\n'/ }
+  printf '%s %s found=%s expected=%s\n' "$status" "$name" "$found" "$expected"
+  case $status in
+    FAIL) fails=$((fails + 1)) ;;
+    SKIP) skips=$((skips + 1)) ;;
+  esac
+}
+
+finish() {
+  if ((fails > 0)); then
+    exit 1
+  fi
+  if ((skips > 0)); then
+    exit 2
+  fi
+}
+
+trim() {
+  local value=$1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  printf '%s' "$value"
+}
+
+has_word() {
+  local haystack=$1
+  local needle=$2
+  local word
+  local -a words=()
+  read -r -a words <<<"$haystack" || true
+  for word in "${words[@]}"; do
+    if [[ $word == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+assignment_words() {
+  local line=$1
+  line=${line%%#*}
+  line=${line#*=}
+  line=${line//[()\"\']/ }
+  printf '%s' "$line"
+}
+
+selected_bracket() {
+  local value=$1
+  local token
+  local -a words=()
+  read -r -a words <<<"$value" || true
+  for token in "${words[@]}"; do
+    if [[ $token == \[*\] ]]; then
+      printf '%s' "$token"
+      return 0
+    fi
+  done
+  return 1
+}
+
+read_trimmed() {
+  local path=$1
+  trim "$(<"$path")"
+}
+
+want_config_file() {
+  local config_path=$1
+  local symbol=$2
+  local want=$3
+  local got
+  got=$(grep -E "^(# )?${symbol}(=| is not set)" "$config_path" | tail -n 1 || true)
+  if [[ $got == "$want" ]]; then
+    result ok "config-${symbol}" "$got" "$want"
+  elif [[ -n $got ]]; then
+    result FAIL "config-${symbol}" "$got" "$want"
+  else
+    result FAIL "config-${symbol}" "missing" "$want"
+  fi
+}
+
+# A kernel message of this boot, for a program that sets live=1 and
+# require_boot_log=1.
+# A machine may keep its kernel messages in the journal namespace "kernel",
+# which only root reads.
+want_boot_log() {
+  local pattern=$1
+  local name=$2
+  local -a log=(journalctl -k -b --no-pager -q)
+  [[ ${require_boot_log:-0} -eq 1 ]] || return 0
+  if [[ ${live:-0} -ne 1 ]]; then
+    result SKIP "boot-${name}" "not-live" "$pattern"
+    return
+  fi
+  if ! command -v journalctl >/dev/null 2>&1; then
+    result SKIP "boot-${name}" "journalctl-missing" "$pattern"
+    return
+  fi
+  [[ -n $("${log[@]}" -n 1 2>/dev/null) ]] || log+=(--namespace=kernel)
+  if [[ -n $("${log[@]}" -g "$pattern" 2>/dev/null) ]]; then
+    result ok "boot-${name}" "present" "$pattern"
+  elif [[ -n $("${log[@]}" -n 1 2>/dev/null) ]]; then
+    result FAIL "boot-${name}" "missing" "$pattern"
+  else
+    result SKIP "boot-${name}" "kernel-log-unreadable" "$pattern"
+  fi
+}
+
+# Copy the running kernel config into dest and print the path it came from.
+# A non-default proc root only accepts proc/config.gz, so a fixture cannot
+# silently fall through to the host modules tree or a package overlay.
+load_running_config() {
+  local proc_root=$1
+  local dest=$2
+  local kver path
+  if [[ -r $proc_root/config.gz ]]; then
+    if gzip -dc -- "$proc_root/config.gz" >"$dest"; then
+      printf '%s\n' "$proc_root/config.gz"
+      return 0
+    fi
+    return 1
+  fi
+  if [[ $proc_root == /proc ]]; then
+    kver=$(uname -r)
+    for path in "/usr/lib/modules/${kver}/config" "/usr/lib/modules/${kver}/build/.config"; do
+      if [[ -r $path ]]; then
+        cp -- "$path" "$dest"
+        printf '%s\n' "$path"
+        return 0
+      fi
+    done
+  fi
+  return 1
+}
+
+# rgx1gen11 is the ThinkPad X1 Carbon Gen 11, product 21HM002GUS.
+# Return 0 when the DMI directory names that machine.
+machine_gate_rgx1gen11() {
+  local root=$1
+  local blob="" file
+  if [[ ! -d $root ]]; then
+    result SKIP machine "missing" "21HM002GUS"
+    return 1
+  fi
+  for file in product_sku product_name product_version product_family board_name; do
+    if [[ -r $root/$file ]]; then
+      blob+="$(<"$root/$file") "
+    fi
+  done
+  blob=$(trim "$blob")
+  if has_word "$blob" "21HM002GUS" || [[ $blob =~ (^|[^[:alnum:]])X1\ Carbon\ Gen\ 11([^[:digit:]]|$) ]]; then
+    result ok machine "21HM002GUS" "21HM002GUS"
+    return 0
+  fi
+  result SKIP machine "${blob:-empty}" "21HM002GUS"
+  return 1
+}
+
+lspci_blocks() {
+  local output=$1
+  local pci_id=$2
+  local line block="" header
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line != [[:space:]]* ]]; then
+      if [[ -n $block ]]; then
+        header=${block%%$'\n'*}
+        if [[ $header == *"[$pci_id]"* ]]; then
+          printf '%s\0' "$block"
+        fi
+      fi
+      block=$line
+    else
+      block+=$'\n'"$line"
+    fi
+  done <<<"$output"
+  if [[ -n $block ]]; then
+    header=${block%%$'\n'*}
+    if [[ $header == *"[$pci_id]"* ]]; then
+      printf '%s\0' "$block"
+    fi
+  fi
+  return 0
+}
+
+lspci_driver() {
+  local block=$1
+  sed -nE 's/^[[:space:]]*Kernel driver in use:[[:space:]]+([^[:space:]]+).*/\1/p' <<<"$block" | head -n 1 || true
+}
+
+lspci_modules() {
+  local block=$1
+  local mods
+  mods=$(sed -nE 's/^[[:space:]]*Kernel modules:[[:space:]]+(.*)$/\1/p' <<<"$block" | head -n 1 || true)
+  mods=${mods//,/ }
+  printf '%s' "$mods"
+}
+
+# One PCI device must carry the driver and every module name.
+# Fields from different devices do not add up.
+pci_device_matches() {
+  local output=$1
+  local pci_id=$2
+  local driver_want=$3
+  shift 3
+  local block driver mods need ok found=0
+  while IFS= read -r -d '' block; do
+    driver=$(lspci_driver "$block")
+    mods=$(lspci_modules "$block")
+    [[ $driver == "$driver_want" ]] || continue
+    ok=1
+    for need in "$@"; do
+      if ! has_word "$mods" "$need"; then
+        ok=0
+      fi
+    done
+    if ((ok)); then
+      found=1
+      break
+    fi
+  done < <(lspci_blocks "$output" "$pci_id")
+  ((found))
+}
+
+# nvme get-feature output for one feature. Enabled on another line does not count.
+# Return enabled, disabled, or unknown.
+apst_state() {
+  local output=$1
+  local line hex bare
+  local saw_enabled=0 saw_disabled=0 saw_value=0 value_on=0
+  local -a words=()
+  local word
+  while IFS= read -r line || [[ -n $line ]]; do
+    local lower=${line,,}
+    if [[ $lower != *apst* && $lower != *"autonomous power state transition"* ]]; then
+      continue
+    fi
+    read -r -a words <<<"$line" || true
+    for word in "${words[@]}"; do
+      bare=${word//[^A-Za-z0-9]/}
+      case $bare in
+        Enabled|enabled) saw_enabled=1 ;;
+        Disabled|disabled) saw_disabled=1 ;;
+      esac
+    done
+    if [[ $line =~ [Cc]urrent\ value:[[:space:]]*(0x[0-9A-Fa-f]+) ]]; then
+      hex=${BASH_REMATCH[1]}
+      saw_value=1
+      if (( (16#${hex#0x}) & 1 )); then
+        value_on=1
+      else
+        value_on=0
+      fi
+    fi
+  done <<<"$output"
+  if ((saw_disabled)); then
+    printf 'disabled'
+    return 0
+  fi
+  if ((saw_enabled && saw_value)); then
+    if ((value_on)); then
+      printf 'enabled'
+    else
+      printf 'disabled'
+    fi
+    return 0
+  fi
+  if ((saw_enabled)); then
+    printf 'enabled'
+    return 0
+  fi
+  if ((saw_value && value_on)); then
+    printf 'enabled'
+    return 0
+  fi
+  printf 'unknown'
+}
+
+# Ask a drive whether APST is on. Only root can ask.
+want_apst() {
+  local device=$1
+  local output state
+  if [[ ${live:-0} -ne 1 ]]; then
+    result SKIP nvme-apst "not-live" "enabled"
+    return
+  fi
+  if ! command -v nvme >/dev/null 2>&1; then
+    result SKIP nvme-apst "nvme-cli-missing" "enabled"
+    return
+  fi
+  if ! output=$(LC_ALL=C nvme get-feature "$device" -f 0x0c -v 2>&1); then
+    if [[ $output == *"Permission denied"* ]]; then
+      result SKIP nvme-apst "needs-root" "enabled"
+    else
+      result FAIL nvme-apst "${output:-failed}" "enabled"
+    fi
+    return
+  fi
+  state=$(apst_state "$output")
+  if [[ $state == enabled ]]; then
+    result ok nvme-apst "$state" "enabled"
+  else
+    result FAIL nvme-apst "$state" "enabled"
+  fi
+}

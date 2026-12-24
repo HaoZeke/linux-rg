@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 script="$repo/scripts/rgx1gen11-reinstall-check-root"
+boot_lib="$repo/scripts/rgx1gen11-boot-lib"
 
 fail() {
   printf 'fail: %s\n' "$1" >&2
@@ -14,6 +15,8 @@ bash -n "$script"
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
+export LINUX_RG_BOOT_DIR=$tmpdir/boot
+mkdir "$LINUX_RG_BOOT_DIR"
 
 write_alpha_icon() {
   local path=$1
@@ -51,15 +54,12 @@ make_pkg() {
     "$root/usr/lib/modules/9.9.9-rg/kernel/crypto" \
     "$root/usr/lib/modules/9.9.9-rg/kernel/drivers/md" \
     "$root/usr/lib/systemd/system" \
-    "$root/usr/share/libalpm/hooks" \
-    "$root/usr/share/linux-rg/dkms-overlays" \
     "$root/usr/share/linux-rg/refind"
   : > "$root/usr/bin/rgx1gen11-boot-check"
+  : > "$root/usr/bin/rgx1gen11-hibernate-image-size"
   if (( include_live )); then
     : > "$root/usr/bin/rgx1gen11-live-check"
   fi
-  : > "$root/usr/bin/rgx1gen11-dkms-overlay-apply"
-  : > "$root/usr/bin/linux-rg-module-symvers"
   case "$icon_mode" in
     alpha) write_alpha_icon "$root/usr/share/linux-rg/refind/os_linux_rg.png" ;;
     rgb) write_rgb_icon "$root/usr/share/linux-rg/refind/os_linux_rg.png" ;;
@@ -68,6 +68,7 @@ make_pkg() {
     *) fail "unknown icon mode: $icon_mode" ;;
   esac
   : > "$root/usr/lib/modules/9.9.9-rg/vmlinuz"
+  : > "$root/usr/lib/modules/9.9.9-rg/modules.builtin"
   : > "$root/usr/lib/modules/9.9.9-rg/kernel/crypto/async_tx/async_tx.ko.zst"
   : > "$root/usr/lib/modules/9.9.9-rg/kernel/crypto/async_tx/async_xor.ko.zst"
   : > "$root/usr/lib/modules/9.9.9-rg/kernel/crypto/lz4.ko.zst"
@@ -75,10 +76,6 @@ make_pkg() {
   : > "$root/usr/lib/modules/9.9.9-rg/kernel/drivers/md/dm-bufio.ko.zst"
   : > "$root/usr/lib/modules/9.9.9-rg/kernel/drivers/md/dm-integrity.ko.zst"
   : > "$root/usr/lib/systemd/system/rgx1gen11-hibernate-image-size.service"
-  : > "$root/usr/share/libalpm/hooks/69-linux-rg-dkms-overlays.hook"
-  : > "$root/usr/share/linux-rg/dkms-overlays/ddcci-0.4.5-linux-7.0.patch"
-  : > "$root/usr/share/linux-rg/dkms-overlays/evdi-1.14.7-linux-7.0.patch"
-  : > "$root/usr/share/linux-rg/dkms-overlays/rtl88xxau-r1314-linux-7.0.patch"
   bsdtar --zstd -cf "$pkg" -C "$root" usr
 }
 
@@ -131,17 +128,14 @@ if command -v magick >/dev/null 2>&1; then
     || fail "white-matte icon rejection should name the rEFInd icon matte"
 fi
 
+touch "$LINUX_RG_BOOT_DIR/screenshot_001.bmp"
 out="$tmpdir/out"
 "$script" --dry-run --artifact-dir "$tmpdir" >"$out"
 
-rg -Fq 'ok: linux-rg package payload includes live checks, DKMS overlays, and initramfs modules' "$out" \
+rg -Fq 'ok: linux-rg package payload includes live checks and initramfs modules' "$out" \
   || fail "dry-run should validate package payload"
-rg -Fq 'usr/bin/linux-rg-module-symvers' "$script" \
-  || fail "reinstall verifier should require linux-rg-module-symvers"
 rg -Fq 'dry-run: pacman --noconfirm -U' "$out" \
   || fail "dry-run should print the noninteractive pacman reinstall command"
-rg -Fq 'dry-run: RG_DKMS_JOBS=9 rgx1gen11-dkms-overlay-apply 9.9.9-rg' "$out" \
-  || fail "dry-run should print DKMS overlay repair"
 rg -Fq 'dry-run: mkinitcpio -p linux-rg' "$out" \
   || fail "dry-run should print mkinitcpio command"
 rg -Fq 'dry-run: install ' "$out" \
@@ -151,9 +145,14 @@ rg -Fq '/boot/EFI/refind/icons/os_linux_rg.png' "$out" \
 rg -Fq 'dry-run: rgx1gen11-boot-check --installed' "$out" \
   || fail "dry-run should print installed boot check command"
 
-rg -Fq 'trash-put' "$script" \
+rg -Fq "dry-run: would trash $LINUX_RG_BOOT_DIR/screenshot_001.bmp" "$out" \
+  || fail "dry-run should name the files that the cleanup would trash"
+[[ -e $LINUX_RG_BOOT_DIR/screenshot_001.bmp ]] \
+  || fail "dry-run should leave the boot partition alone"
+
+rg -Fq 'trash-put' "$boot_lib" \
   || fail "boot cleanup should use trash-put"
-! rg -Fq -- '-delete' "$script" \
+! rg -Fq -- '-delete' "$script" "$boot_lib" \
   || fail "boot cleanup should not hard-delete files"
 
 printf 'ok\n'

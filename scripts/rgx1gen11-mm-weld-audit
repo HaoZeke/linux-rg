@@ -1,57 +1,55 @@
 #!/usr/bin/env bash
-# Static audit of the 7.2 ratio-floor carry (0018). The MGLRU dev-tree
-# weld (0019) is gone: 7.2 MGLRU reclaim reaches the floors through
-# shrink_node() and the lru_gen memcg walk, so both call sites are checked.
+# Audit the ratio-floor carry in 0018-cachy-mm-ratios.patch.
+# Patterns match added lines only. A copy of the same text in a removed
+# line or in the commit message does not count.
+# Both reclaim paths call prepare_workingset_protection().
 set -euo pipefail
 
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../linux-rg-check-lib ]]; then
+  lib=$here/../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../linux-rg-check-lib
+source "$lib"
+
 ratio_patch=${1:-0018-cachy-mm-ratios.patch}
-failures=0
 
-pass() {
-  printf 'ok: %s\n' "$1"
-}
+if [[ ! -r $ratio_patch ]]; then
+  result SKIP weld-patch "missing" "$ratio_patch"
+  finish
+fi
 
-fail() {
-  printf 'fail: %s\n' "$1" >&2
-  failures=$((failures + 1))
-}
-
-want_pattern() {
-  local pattern=$1 description=$2 failure_description=${3:-$2}
-  if rg -qU "$pattern" "$ratio_patch"; then
-    pass "$description"
+want_added() {
+  local name=$1
+  local pattern=$2
+  if rg -qU -- "$pattern" "$ratio_patch"; then
+    result ok "$name" "present" "present"
   else
-    fail "$failure_description"
+    result FAIL "$name" "missing" "present"
   fi
 }
 
-if [[ ! -r $ratio_patch ]]; then
-  fail "not readable: $ratio_patch"
-  exit 1
-fi
-
 for key in ANON_MIN_RATIO CLEAN_LOW_RATIO CLEAN_MIN_RATIO; do
-  want_pattern "config $key\b" "0018 defines $key"
+  want_added "weld-config-${key}" "^\\+config ${key}$"
 done
 for knob in workingset_protection anon_min_ratio clean_low_ratio clean_min_ratio; do
-  want_pattern "\.procname\s*=\s*\"$knob\"" "0018 registers vm.$knob"
+  want_added "weld-proc-${knob}" "^\\+[[:space:]]*\\.procname[[:space:]]*=[[:space:]]*\"${knob}\""
 done
-want_pattern 'folio_is_file_lru\(folio\) \? sc->clean_below_min' \
-  '0018 keeps folios below the floors in shrink_folio_list'
-want_pattern '\(sc->clean_below_low \|\| sc->clean_below_min\) \{\n\+\s*scan_balance = SCAN_ANON;' \
-  '0018 forces anon scanning when clean file is under its floors'
-want_pattern 'file \? sc->clean_below_min : sc->anon_below_min' \
-  '0018 zeroes per-LRU scan targets under the min floors'
-want_pattern 'prepare_workingset_protection\(pgdat, sc\)' \
-  '0018 prepares node-local ratio state'
+want_added weld-folio '^[[:space:]]*\+[[:space:]]*if \(folio_is_file_lru\(folio\) \? sc->clean_below_min'
+want_added weld-scan-anon '^[[:space:]]*\+[[:space:]]*if \(sc->clean_below_low \|\| sc->clean_below_min\) \{\n[[:space:]]*\+[[:space:]]*scan_balance = SCAN_ANON;'
+want_added weld-scan-target '^[[:space:]]*\+[[:space:]]*if \(file \? sc->clean_below_min : sc->anon_below_min\)'
+want_added weld-prepare '^[[:space:]]*\+[[:space:]]*prepare_workingset_protection\(pgdat, sc\);'
 
-calls=$(rg -c '^\+\s*prepare_workingset_protection\(pgdat, sc\);' "$ratio_patch" || true)
+calls=$(rg -c -- '^[[:space:]]*\+[[:space:]]*prepare_workingset_protection\(pgdat, sc\);' "$ratio_patch" || true)
 if [[ ${calls:-0} -ge 2 ]]; then
-  pass '0018 prepares the floors on both the MGLRU and classic paths'
+  result ok weld-paths "$calls" ">=2"
 else
-  fail "0018 prepares the floors on ${calls:-0} reclaim path(s), want MGLRU and classic"
+  result FAIL weld-paths "${calls:-0}" ">=2"
 fi
 
-if (( failures > 0 )); then
-  exit 1
-fi
+finish

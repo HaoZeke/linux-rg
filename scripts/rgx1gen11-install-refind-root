@@ -1,239 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-checkout_root=$(cd -- "$script_dir/.." && pwd)
+# shellcheck source=rgx1gen11-boot-lib
+source "$(dirname -- "${BASH_SOURCE[0]}")/rgx1gen11-boot-lib"
 
-default_refind_icon_source() {
-  if [[ -f /usr/share/linux-rg/refind/os_linux_rg.png ]]; then
-    printf '%s\n' /usr/share/linux-rg/refind/os_linux_rg.png
-  elif [[ -f $checkout_root/os_linux_rg.png ]]; then
-    printf '%s\n' "$checkout_root/os_linux_rg.png"
-  else
-    printf '%s\n' /usr/share/linux-rg/refind/os_linux_rg.png
-  fi
-}
-
-default_artifact_home() {
-  local home user
-  if [[ -n ${LINUX_RG_ARTIFACT_HOME:-} ]]; then
-    printf '%s\n' "$LINUX_RG_ARTIFACT_HOME"
-    return
-  fi
-
-  user=${SUDO_USER:-}
-  if [[ -n $user && $user != root ]] && command -v getent >/dev/null 2>&1; then
-    home=$(getent passwd "$user" | cut -d: -f6 || true)
-    if [[ -n $home ]]; then
-      printf '%s\n' "$home"
-      return
-    fi
-  fi
-
-  if [[ -n ${HOME:-} ]]; then
-    printf '%s\n' "$HOME"
-  else
-    printf '/root\n'
-  fi
-}
-
-default_artifact_dir() {
-  printf '%s/.local/share/rg-kernel/artifacts/linux-rg\n' "$(default_artifact_home)"
-}
-
-latest_package() {
-  local dir=$1 pattern=$2 description=$3
-  local candidates=() sorted=()
-  if [[ -d $dir ]]; then
-    mapfile -d '' -t candidates < <(find "$dir" -maxdepth 1 -type f -name "$pattern" -print0)
-  fi
-  if (( ${#candidates[@]} == 0 )); then
-    printf 'error: no %s found under %s\n' "$description" "$dir" >&2
-    return 1
-  fi
-  mapfile -d '' -t sorted < <(printf '%s\0' "${candidates[@]}" | sort -z)
-  printf '%s\n' "${sorted[-1]}"
-}
-
-artifact_dir=${LINUX_RG_ARTIFACT_DIR:-$(default_artifact_dir)}
-kernel_pkg=${LINUX_RG_KERNEL_PKG:-$(latest_package "$artifact_dir" 'linux-rg-[0-9]*-x86_64.pkg.tar.zst' 'linux-rg package')}
-headers_pkg=${LINUX_RG_HEADERS_PKG:-$(latest_package "$artifact_dir" 'linux-rg-headers-[0-9]*-x86_64.pkg.tar.zst' 'linux-rg-headers package')}
-refind_conf=${REFIND_CONF:-/boot/EFI/refind/refind.conf}
-refind_icon=${REFIND_ICON:-/EFI/refind/icons/os_linux_rg.png}
-refind_icon_source=${REFIND_ICON_SOURCE:-$(default_refind_icon_source)}
-refind_icon_target=${REFIND_ICON_TARGET:-/boot${refind_icon}}
 mkinitcpio_base=${MKINITCPIO_BASE:-/etc/mkinitcpio.conf}
 mkinitcpio_config=${MKINITCPIO_CONFIG:-/etc/mkinitcpio-linux-rg.conf}
 mkinitcpio_preset=${MKINITCPIO_PRESET:-/etc/mkinitcpio.d/linux-rg.preset}
-boot_kernel=${BOOT_KERNEL:-/boot/vmlinuz-linux-rg}
-boot_initramfs=${BOOT_INITRAMFS:-/boot/initramfs-linux-rg.img}
 module_list=${LINUX_RG_INITRAMFS_MODULES:-"nvme i915"}
 crypto_module_list=${LINUX_RG_CRYPTO_MODULES:-"aesni_intel cryptd essiv lz4 lz4hc"}
 console_font=${LINUX_RG_CONSOLE_FONT:-Lat2-Terminus16}
 proc_mounts=${LINUX_RG_PROC_MOUNTS:-/proc/mounts}
 vconsole_conf=${LINUX_RG_VCONSOLE_CONF:-/etc/vconsole.conf}
-boot_check=${LINUX_RG_BOOT_CHECK:-/tmp/rgx1gen11-boot-check}
-boot_check_install=${LINUX_RG_BOOT_CHECK_INSTALL:-/usr/local/bin/rgx1gen11-boot-check}
-stamp=$(date +%Y%m%d-%H%M%S)
 
 require_root() {
-  if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-    echo "error: run as root" >&2
-    exit 1
-  fi
+  ((EUID == 0)) || die "run as root"
 }
 
 need_file() {
-  local path=$1
-  if [[ ! -f $path ]]; then
-    echo "error: missing file: $path" >&2
-    exit 1
-  fi
-}
-
-backup_file() {
-  local path=$1
-  if [[ -e $path ]]; then
-    local backup="${path}.rg-linux-rg-${stamp}.bak"
-    cp -a "$path" "$backup"
-    echo "backup: $backup"
-  fi
-}
-
-package_kver() {
-  bsdtar -tf "$kernel_pkg" |
-    sed -n 's#^usr/lib/modules/\([^/]*-rg\)/vmlinuz$#\1#p' |
-    head -n 1
-}
-
-package_has_path() {
-  local pkg=$1 path=$2
-  bsdtar -tf "$pkg" | rg -qx "$path"
-}
-
-png_color_type() {
-  local path=$1
-  od -An -tu1 -j25 -N1 "$path" 2>/dev/null | tr -d '[:space:]'
-}
-
-package_png_color_type() {
-  local pkg=$1 path=$2
-  local tmp
-  tmp=$(mktemp)
-  if ! bsdtar -xOf "$pkg" "$path" >"$tmp" 2>/dev/null; then
-    rm -f "$tmp"
-    return 1
-  fi
-  png_color_type "$tmp"
-  rm -f "$tmp"
-}
-
-png_corner_matte() {
-  local path=$1
-  if ! command -v magick >/dev/null 2>&1; then
-    return 0
-  fi
-  magick "$path" -alpha off -format '%[pixel:p{0,0}]' info: 2>/dev/null || return 1
-}
-
-package_png_corner_matte() {
-  local pkg=$1 path=$2
-  local tmp
-  tmp=$(mktemp)
-  if ! bsdtar -xOf "$pkg" "$path" >"$tmp" 2>/dev/null; then
-    rm -f "$tmp"
-    return 1
-  fi
-  png_corner_matte "$tmp"
-  rm -f "$tmp"
-}
-
-want_png_alpha_color_type() {
-  local color_type=$1 description=$2
-  case "$color_type" in
-    4|6)
-      return 0
-      ;;
-    "")
-      printf 'error: %s PNG color type unreadable\n' "$description" >&2
-      exit 1
-      ;;
-    *)
-      printf 'error: %s lacks PNG alpha channel (color type %s)\n' "$description" "$color_type" >&2
-      exit 1
-      ;;
-  esac
-}
-
-want_png_nonwhite_transparent_matte() {
-  local matte=$1 description=$2
-  if [[ -z $matte ]]; then
-    return 0
-  fi
-  case "$matte" in
-    srgb\(25[0-5],25[0-5],25[0-5]\)|srgba\(25[0-5],25[0-5],25[0-5]*)
-      printf 'error: %s transparent matte is white: %s\n' "$description" "$matte" >&2
-      exit 1
-      ;;
-  esac
-}
-
-validate_package_payload() {
-  local kver path icon_path icon_color_type icon_matte
-  kver=$(package_kver)
-  if [[ -z $kver ]]; then
-    printf 'error: could not read linux-rg kernel version from %s\n' "$kernel_pkg" >&2
-    exit 1
-  fi
-  for path in \
-    usr/bin/rgx1gen11-boot-check \
-    usr/bin/rgx1gen11-dkms-overlay-apply \
-    usr/bin/rgx1gen11-hibernate-image-size \
-    usr/bin/linux-rg-module-symvers \
-    usr/bin/rgx1gen11-live-check \
-    usr/share/linux-rg/refind/os_linux_rg.png \
-    "usr/lib/modules/$kver/kernel/crypto/async_tx/async_tx.ko.zst" \
-    "usr/lib/modules/$kver/kernel/crypto/async_tx/async_xor.ko.zst" \
-    "usr/lib/modules/$kver/kernel/crypto/lz4.ko.zst" \
-    "usr/lib/modules/$kver/kernel/crypto/lz4hc.ko.zst" \
-    "usr/lib/modules/$kver/kernel/drivers/md/dm-bufio.ko.zst" \
-    "usr/lib/modules/$kver/kernel/drivers/md/dm-integrity.ko.zst" \
-    usr/lib/systemd/system/rgx1gen11-hibernate-image-size.service \
-    usr/share/libalpm/hooks/69-linux-rg-dkms-overlays.hook \
-    usr/share/linux-rg/dkms-overlays/ddcci-0.4.5-linux-7.0.patch \
-    usr/share/linux-rg/dkms-overlays/evdi-1.14.7-linux-7.0.patch \
-    usr/share/linux-rg/dkms-overlays/rtl88xxau-r1314-linux-7.0.patch; do
-    if ! package_has_path "$kernel_pkg" "$path"; then
-      printf 'error: package payload missing: %s\n' "$path" >&2
-      exit 1
-    fi
-  done
-
-  icon_path=usr/share/linux-rg/refind/os_linux_rg.png
-  icon_color_type=$(package_png_color_type "$kernel_pkg" "$icon_path")
-  case "$icon_color_type" in
-    4|6) ;;
-    "")
-      printf 'error: package rEFInd icon PNG color type unreadable: %s\n' "$icon_path" >&2
-      exit 1
-      ;;
-    *)
-      printf 'error: package rEFInd icon lacks PNG alpha channel: %s (color type %s)\n' "$icon_path" "$icon_color_type" >&2
-      exit 1
-      ;;
-  esac
-  icon_matte=$(package_png_corner_matte "$kernel_pkg" "$icon_path" || true)
-  want_png_nonwhite_transparent_matte "$icon_matte" "package rEFInd icon"
-}
-
-install_refind_icon() {
-  need_file "$refind_icon_source"
-  want_png_alpha_color_type "$(png_color_type "$refind_icon_source")" "rEFInd icon source $refind_icon_source"
-  want_png_nonwhite_transparent_matte "$(png_corner_matte "$refind_icon_source" || true)" "rEFInd icon source $refind_icon_source"
-  install -Dm644 "$refind_icon_source" "$refind_icon_target"
-  want_png_alpha_color_type "$(png_color_type "$refind_icon_target")" "rEFInd icon target $refind_icon_target"
-  want_png_nonwhite_transparent_matte "$(png_corner_matte "$refind_icon_target" || true)" "rEFInd icon target $refind_icon_target"
-  echo "wrote: $refind_icon_target"
+  [[ -f $1 ]] || die "missing file: $1"
 }
 
 module_array_literal() {
@@ -308,7 +93,7 @@ write_vconsole_font() {
     echo "unchanged: $vconsole_conf FONT=$console_font"
     return
   fi
-  tmp=$(mktemp)
+  tmp=$workdir/vconsole.conf
   if [[ -r $vconsole_conf ]]; then
     awk -v font_line="FONT=$console_font" '
       BEGIN { replaced = 0 }
@@ -325,10 +110,7 @@ write_vconsole_font() {
   else
     printf 'FONT=%s\n' "$console_font" >"$tmp"
   fi
-  backup_file "$vconsole_conf"
-  install -m 0644 "$tmp" "$vconsole_conf"
-  rm -f "$tmp"
-  echo "wrote: $vconsole_conf FONT=$console_font"
+  replace_config "$vconsole_conf" "$tmp"
 }
 
 has_word() {
@@ -338,10 +120,7 @@ has_word() {
 
 want_word() {
   local haystack=$1 needle=$2 description=$3
-  if ! has_word "$haystack" "$needle"; then
-    printf 'error: %s lacks %s: %s\n' "$description" "$needle" "$haystack" >&2
-    exit 1
-  fi
+  has_word "$haystack" "$needle" || die "$description lacks $needle: $haystack"
 }
 
 want_prefix_word() {
@@ -352,8 +131,7 @@ want_prefix_word() {
       return
     fi
   done
-  printf 'error: %s lacks %s*: %s\n' "$description" "$prefix" "$haystack" >&2
-  exit 1
+  die "$description lacks $prefix*: $haystack"
 }
 
 probe_boot_contract() {
@@ -383,21 +161,21 @@ probe_boot_contract() {
   want_word "$options" i915 "$refind_conf options"
   want_word "$options" pcie_aspm.policy=powersave "$refind_conf options"
 
+  # The installer replaces everything from the first marker to the last.
+  # Without the last one, every later entry would go as well.
+  awk '/^# linux-rg BEGIN$/ { open = 1 } /^# linux-rg END$/ { open = 0 }
+    END { exit open }' "$refind_conf" ||
+    die "$refind_conf has a # linux-rg BEGIN line without a # linux-rg END line"
+
   if [[ -n $root_line ]]; then
-    if [[ $root_source != /dev/mapper/luks ]]; then
-      printf 'error: root source is not /dev/mapper/luks: %s\n' "$root_line" >&2
-      exit 1
-    fi
-    if [[ $root_fstype != btrfs ]]; then
-      printf 'error: root filesystem is not btrfs: %s\n' "$root_line" >&2
-      exit 1
-    fi
+    [[ $root_source == /dev/mapper/luks ]] ||
+      die "root source is not /dev/mapper/luks: $root_line"
+    [[ $root_fstype == btrfs ]] || die "root filesystem is not btrfs: $root_line"
   fi
 
-  if [[ $keymap != colemak ]]; then
-    printf 'error: %s KEYMAP is not colemak: %s\n' "$vconsole_conf" "${keymap:-missing}" >&2
-    exit 1
-  fi
+  # The keymap hook copies this layout into the initramfs, where the disk
+  # passphrase is typed. The plan prints it, and the owner chooses it.
+  [[ -n $keymap ]] || die "$vconsole_conf sets no KEYMAP"
 
   printf 'boot contract: root=%s fstype=%s modules=%s hooks=%s\n' \
     "${root_source:-unknown}" "${root_fstype:-unknown}" \
@@ -410,7 +188,7 @@ probe_boot_contract() {
 
 write_mkinitcpio_config() {
   local tmp modules_line crypto_line hooks_line font_line
-  tmp=$(mktemp)
+  tmp=$workdir/mkinitcpio.conf
   modules_line=$(module_array_literal)
   crypto_line=$(crypto_modules_line)
   hooks_line=$(hook_line_with_microcode)
@@ -459,20 +237,12 @@ write_mkinitcpio_config() {
       }
     }
   ' "$mkinitcpio_base" > "$tmp"
-
-  if [[ ! -e $mkinitcpio_config ]] || ! cmp -s "$tmp" "$mkinitcpio_config"; then
-    backup_file "$mkinitcpio_config"
-    install -m 0644 "$tmp" "$mkinitcpio_config"
-    echo "wrote: $mkinitcpio_config"
-  else
-    echo "unchanged: $mkinitcpio_config"
-  fi
-  rm -f "$tmp"
+  replace_config "$mkinitcpio_config" "$tmp"
 }
 
 write_mkinitcpio_preset() {
   local tmp
-  tmp=$(mktemp)
+  tmp=$workdir/linux-rg.preset
   cat > "$tmp" <<EOF
 # mkinitcpio preset file for linux-rg
 
@@ -483,32 +253,22 @@ PRESETS=('default')
 
 default_image="$boot_initramfs"
 EOF
-
-  if [[ ! -e $mkinitcpio_preset ]] || ! cmp -s "$tmp" "$mkinitcpio_preset"; then
-    backup_file "$mkinitcpio_preset"
-    install -m 0644 "$tmp" "$mkinitcpio_preset"
-    echo "wrote: $mkinitcpio_preset"
-  else
-    echo "unchanged: $mkinitcpio_preset"
-  fi
-  rm -f "$tmp"
+  replace_config "$mkinitcpio_preset" "$tmp"
 }
 
 stock_options() {
   sed -n '/^menuentry "Arch Linux" {/,/^}/p' "$refind_conf" |
     sed -nE 's/^[[:space:]]*options[[:space:]]+"(.*)"[[:space:]]*$/\1/p' |
-    head -n 1
+    sed -n 1p
 }
 
 write_refind_entry() {
   local options block tmp
   options=$(stock_options)
-  if [[ -z $options ]]; then
-    echo "error: could not extract stock Arch Linux options from $refind_conf" >&2
-    exit 1
-  fi
+  [[ -n $options ]] ||
+    die "could not extract stock Arch Linux options from $refind_conf"
 
-  block=$(mktemp)
+  block=$workdir/refind-block
   cat > "$block" <<EOF
 # linux-rg BEGIN
 menuentry "Arch Linux linux-rg" {
@@ -523,8 +283,8 @@ menuentry "Arch Linux linux-rg" {
 # linux-rg END
 EOF
 
-  tmp=$(mktemp)
-  if rg -q '^# linux-rg BEGIN$' "$refind_conf"; then
+  tmp=$workdir/refind.conf
+  if grep -Fxq '# linux-rg BEGIN' "$refind_conf"; then
     awk -v block_file="$block" '
       BEGIN {
         while ((getline line < block_file) > 0) {
@@ -583,64 +343,17 @@ EOF
       }
     ' "$refind_conf" > "$tmp"
   fi
-
-  if ! cmp -s "$tmp" "$refind_conf"; then
-    backup_file "$refind_conf"
-    install -m 0644 "$tmp" "$refind_conf"
-    echo "wrote: $refind_conf"
-  else
-    echo "unchanged: $refind_conf"
-  fi
-  rm -f "$block" "$tmp"
-}
-
-install_boot_check() {
-  if command -v rgx1gen11-boot-check >/dev/null 2>&1; then
-    echo "boot check provided by package: $(command -v rgx1gen11-boot-check)"
-    return
-  fi
-
-  if [[ -f $boot_check ]]; then
-    install -Dm755 "$boot_check" "$boot_check_install"
-    echo "wrote: $boot_check_install"
-  else
-    echo "skipped: boot check source unavailable at $boot_check"
-  fi
+  replace_config "$refind_conf" "$tmp"
 }
 
 enable_hibernate_image_size() {
-  if ! command -v systemctl >/dev/null 2>&1; then
-    echo "error: systemctl unavailable; cannot enable hibernate image-size policy" >&2
-    exit 1
-  fi
+  command -v systemctl >/dev/null 2>&1 ||
+    die "systemctl unavailable; cannot enable hibernate image-size policy"
   systemctl daemon-reload
   systemctl enable --now rgx1gen11-hibernate-image-size.service
   if command -v rgx1gen11-hibernate-image-size >/dev/null 2>&1; then
     rgx1gen11-hibernate-image-size status
   fi
-}
-
-repair_package_ownership() {
-  pacman -Qlq linux-rg linux-rg-headers |
-    sort -u |
-    while IFS= read -r path; do
-      [[ -e $path || -L $path ]] && chown -h root:root "$path"
-    done
-}
-
-repair_dkms_overlays() {
-  local kver=$1
-  local jobs=${RG_DKMS_JOBS:-9}
-
-  if ! command -v rgx1gen11-dkms-overlay-apply >/dev/null 2>&1; then
-    echo "error: rgx1gen11-dkms-overlay-apply missing after package install" >&2
-    return 1
-  fi
-  if ! command -v linux-rg-module-symvers >/dev/null 2>&1; then
-    echo "error: linux-rg-module-symvers missing after package install" >&2
-    return 1
-  fi
-  RG_DKMS_JOBS=$jobs rgx1gen11-dkms-overlay-apply "$kver"
 }
 
 print_state() {
@@ -652,10 +365,10 @@ print_state() {
   ls -lh "$boot_kernel" "$boot_initramfs"
   echo
   echo "== rEFInd linux-rg stanza =="
-  rg -n 'linux-rg|os_linux_rg|vmlinuz-linux-rg|initramfs-linux-rg' "$refind_conf"
+  grep -nE 'linux-rg|os_linux_rg' "$refind_conf"
   echo
   echo "== disk =="
-  df -h / /boot
+  df -h / "$boot_dir"
 
   echo
   echo "== hibernate image-size policy =="
@@ -667,15 +380,7 @@ print_state() {
 
   echo
   echo "== linux-rg boot check =="
-  if command -v rgx1gen11-boot-check >/dev/null 2>&1; then
-    rgx1gen11-boot-check --installed
-  elif [[ -x $boot_check_install ]]; then
-    "$boot_check_install" --installed
-  elif [[ -f $boot_check ]]; then
-    bash "$boot_check" --installed
-  else
-    echo "skipped: rgx1gen11-boot-check unavailable"
-  fi
+  rgx1gen11-boot-check --installed
 }
 
 print_plan() {
@@ -691,15 +396,12 @@ print_plan() {
   echo "boot initramfs:  $boot_initramfs"
   echo "mkinitcpio conf: $mkinitcpio_config"
   echo "mkinitcpio preset: $mkinitcpio_preset"
-  echo "boot check:      $boot_check"
-  echo "boot check bin:  $boot_check_install"
   echo "initramfs modules: $(module_array_literal)"
-  echo "dkms overlay repair: RG_DKMS_JOBS=${RG_DKMS_JOBS:-9} rgx1gen11-dkms-overlay-apply $kver"
   echo "refind config:   $refind_conf"
   echo "refind icon:     $refind_icon_target"
   echo "refind options:  $options"
   echo
-  df -h / /boot
+  df -h / "$boot_dir"
 }
 
 main() {
@@ -716,24 +418,18 @@ main() {
   if (( ! dry_run )); then
     require_root
   fi
-  need_file "$kernel_pkg"
-  need_file "$headers_pkg"
+  resolve_packages "${LINUX_RG_ARTIFACT_DIR:-}"
   need_file "$mkinitcpio_base"
   need_file "$refind_conf"
-  validate_package_payload
 
   local kver options
   kver=$(package_kver)
-  if [[ -z $kver ]]; then
-    echo "error: could not read linux-rg kernel version from $kernel_pkg" >&2
-    exit 1
-  fi
+  validate_package_payload "$kver"
   options=$(stock_options)
-  if [[ -z $options ]]; then
-    echo "error: could not extract stock Arch Linux options from $refind_conf" >&2
-    exit 1
-  fi
+  [[ -n $options ]] ||
+    die "could not extract stock Arch Linux options from $refind_conf"
   probe_boot_contract
+  require_boot_space "$kver"
   if (( dry_run )); then
     print_plan "$kver" "$options"
     exit 0
@@ -741,19 +437,15 @@ main() {
 
   echo "== preflight =="
   pacman -Q linux linux-headers linux-firmware mkinitcpio refind
-  df -h / /boot
+  df -h / "$boot_dir"
 
   echo
   echo "== install packages =="
   pacman -U --noconfirm "$kernel_pkg" "$headers_pkg"
   repair_package_ownership
 
-  echo
-  echo "== repair dkms overlays =="
-  repair_dkms_overlays "$kver"
-
   need_file "/usr/lib/modules/$kver/vmlinuz"
-  install -m 0644 "/usr/lib/modules/$kver/vmlinuz" "$boot_kernel"
+  replace_file "$boot_kernel" "/usr/lib/modules/$kver/vmlinuz"
   depmod "$kver"
 
   echo
@@ -771,14 +463,12 @@ main() {
   write_refind_entry
 
   echo
-  echo "== boot check helper =="
-  install_boot_check
-
-  echo
   echo "== hibernate image-size policy =="
   enable_hibernate_image_size
 
   print_state
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

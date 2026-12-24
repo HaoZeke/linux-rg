@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo=${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
-checker="$repo/rgx1gen11-hibernate-check"
-image_size_helper="$repo/rgx1gen11-hibernate-image-size"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgx1gen11-hibernate-check
+image_size_helper=$repo/rgx1gen11-hibernate-image-size
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -16,67 +16,144 @@ test -r "$image_size_helper" || fail "missing image-size helper: $image_size_hel
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
 
-power="$tmpdir/sys-power"
-proc="$tmpdir/proc"
-swapdir="$tmpdir/btrfs/@swap"
-mkdir -p "$power" "$proc" "$swapdir"
+power=$tmpdir/sys-power
+proc=$tmpdir/proc
+swapdir=$tmpdir/btrfs/@swap
+dmi=$tmpdir/dmi
+mkdir -p "$power" "$proc" "$swapdir" "$dmi"
+printf '21HM002GUS\n' >"$dmi/product_name"
 
-cat >"$power/state" <<'EOF'
-freeze mem disk
-EOF
-cat >"$power/disk" <<'EOF'
-[platform] shutdown reboot suspend test_resume
-EOF
-cat >"$power/resume" <<'EOF'
-253:0
-EOF
-cat >"$power/resume_offset" <<'EOF'
-533760
-EOF
-cat >"$power/image_size" <<'EOF'
-4294967296
-EOF
+write_good() {
+  printf 'freeze mem disk\n' >"$power/state"
+  printf '[platform] shutdown reboot suspend test_resume\n' >"$power/disk"
+  printf '253:0\n' >"$power/resume"
+  printf '533760\n' >"$power/resume_offset"
+  printf '4294967296\n' >"$power/image_size"
+  printf 'cryptdevice=UUID=11111111-2222-3333-4444-555555555555:luks:allow-discards root=/dev/mapper/luks rootflags=subvol=@ rw resume=/dev/mapper/luks resume_offset=533760 i915\n' >"$proc/cmdline"
+  printf '/dev/mapper/luks / btrfs rw,relatime,ssd,space_cache=v2,subvolid=256,subvol=/@ 0 0\n' >"$proc/mounts"
+  swapfile=$swapdir/swapfile
+  truncate -s 9G "$swapfile"
+  printf 'Filename Type Size Used Priority\n%s file 9437184 0 -1\n' "$swapfile" >"$proc/swaps"
+}
 
+run_check() {
+  RGX1GEN11_DMI_ROOT="$dmi" \
+    RGX1GEN11_POWER_ROOT="$power" \
+    RGX1GEN11_PROC_ROOT="$proc" \
+    RGX1GEN11_SWAPFILE_PATH="$swapfile" \
+    bash "$checker" --live --max-image-size 8589934592 --min-swapfile-size 8589934592
+}
+
+expect_ok() {
+  local out rc
+  set +e
+  out=$(run_check 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq 0 ]] || fail "expected pass (rc=$rc): $(tail -n 20 "$tmpdir/last.out")"
+}
+
+expect_fail() {
+  local needle=$1
+  local out rc
+  set +e
+  out=$(run_check 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq 1 ]] || fail "expected exit 1 for [$needle] (rc=$rc): $(tail -n 20 "$tmpdir/last.out")"
+  rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+}
+
+write_good
 RGX1GEN11_POWER_IMAGE_SIZE="$power/image_size" \
-  bash "$image_size_helper" apply 8589934592 >/tmp/rgx1gen11-hibernate-image-size.out
+  bash "$image_size_helper" apply 8589934592 >"$tmpdir/image-size.out"
 test "$(cat "$power/image_size")" = 8589934592 \
   || fail "image-size helper should write the requested cap"
-rg -Fq 'hibernate image_size: 8589934592' /tmp/rgx1gen11-hibernate-image-size.out \
+rg -Fq 'hibernate image_size: 8589934592' "$tmpdir/image-size.out" \
   || fail "image-size helper should print the applied cap"
 
-cat >"$proc/cmdline" <<'EOF'
-cryptdevice=UUID=11111111-2222-3333-4444-555555555555:luks:allow-discards root=/dev/mapper/luks rootflags=subvol=@ rw resume=/dev/mapper/luks resume_offset=533760 i915
-EOF
-cat >"$proc/mounts" <<'EOF'
-/dev/mapper/luks / btrfs rw,relatime,ssd,space_cache=v2,subvolid=256,subvol=/@ 0 0
-EOF
-swapfile="$swapdir/swapfile"
-truncate -s 9G "$swapfile"
-cat >"$proc/swaps" <<EOF
-Filename Type Size Used Priority
-$swapfile file 9437184 0 -1
-EOF
+expect_ok
+rg -q -F 'ok power-disk found=[platform] expected=[platform]' "$tmpdir/last.out" \
+  || fail "selected platform mode should pass"
+rg -q -F 'ok machine found=21HM002GUS expected=21HM002GUS' "$tmpdir/last.out" \
+  || fail "the X1 identity should pass"
 
-RGX1GEN11_POWER_ROOT="$power" \
-  RGX1GEN11_PROC_ROOT="$proc" \
-  RGX1GEN11_SWAPFILE_PATH="$swapfile" \
-  bash "$checker" --live --max-image-size 8589934592 --min-swapfile-size 8589934592 \
-  >/tmp/rgx1gen11-hibernate-check.ok
-
-rg -Fq 'ok: /tmp' /tmp/rgx1gen11-hibernate-check.ok \
-  || fail "checker should report ok lines for fake live state"
-
-cat >"$power/image_size" <<'EOF'
-17179869184
-EOF
-if RGX1GEN11_POWER_ROOT="$power" \
-  RGX1GEN11_PROC_ROOT="$proc" \
-  RGX1GEN11_SWAPFILE_PATH="$swapfile" \
-  bash "$checker" --live --max-image-size 8589934592 --min-swapfile-size 8589934592 \
-  >/tmp/rgx1gen11-hibernate-check.bad 2>&1; then
-  fail "checker should reject an oversized hibernate image cap"
+if bash "$checker" >"$tmpdir/nolive.out" 2>&1; then
+  fail "checker without --live should not exit 0"
 fi
-rg -Fq "expected <= 8589934592" /tmp/rgx1gen11-hibernate-check.bad \
-  || fail "oversized image failure should explain the cap"
+test "$(bash "$checker" >"$tmpdir/nolive.out" 2>&1; echo $?)" = 2 \
+  || fail "checker without --live should exit 2"
+rg -q -F 'SKIP mode found=absent expected=--live' "$tmpdir/nolive.out" \
+  || fail "missing --live should be a skip"
+
+printf 'platform [shutdown] reboot suspend test_resume\n' >"$power/disk"
+expect_fail 'FAIL power-disk found=[shutdown] expected=[platform]'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf '17179869184\n' >"$power/image_size"
+expect_fail 'FAIL power-image_size found=17179869184 expected=<=8589934592'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf 'freeze mem\n' >"$power/state"
+expect_fail 'FAIL power-state found=freeze mem expected=disk'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf '0\n' >"$power/resume_offset"
+expect_fail 'FAIL power-resume_offset found=0 expected=^[1-9][0-9]*$'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf '5933370\n' >"$power/resume_offset"
+expect_fail 'FAIL cmdline-resume_offset=5933370 found=missing'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf '/dev/sda1 / ext4 rw 0 0\n' >"$proc/mounts"
+expect_fail 'FAIL root-mount found=/dev/sda1 ext4 expected=/dev/mapper/luks btrfs'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf 'Filename Type Size Used Priority\n/other/swap file 1 0 -1\n' >"$proc/swaps"
+expect_fail "FAIL swapfile-active found=missing expected=$swapfile"
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+# Without a path the check takes the largest swap file in use.
+larger=$swapdir/swapfile.24G
+truncate -s 24G "$larger"
+printf 'Filename Type Size Used Priority\n/dev/zram0 partition 99999999 0 100\n%s file 9437184 0 20\n%s file 25165820 0 10\n' \
+  "$swapfile" "$larger" >"$proc/swaps"
+swapfile=
+expect_ok
+rg -q -F "ok swapfile-active found=$larger expected=$larger" "$tmpdir/last.out" \
+  || fail "the larger swap file should be found: $(<"$tmpdir/last.out")"
+printf 'Filename Type Size Used Priority\n/dev/zram0 partition 99999999 0 100\n' >"$proc/swaps"
+expect_fail 'FAIL swapfile-active found=missing expected=a swap file'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+truncate -s 1M "$swapfile"
+expect_fail 'FAIL swapfile-size found=1048576 expected=>=8589934592'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf 'root=/dev/mapper/luks rootflags=subvol=@ rw resume=/dev/mapper/luks resume_offset=533760\n' >"$proc/cmdline"
+expect_fail 'FAIL cmdline-cryptdevice= found=missing expected=cryptdevice=*'
+write_good
+printf '8589934592\n' >"$power/image_size"
+
+printf 'Other\n' >"$dmi/product_name"
+set +e
+out=$(run_check 2>&1)
+rc=$?
+set -e
+[[ $rc -eq 2 ]] || fail "wrong machine should exit 2 (rc=$rc): $out"
+rg -q -F 'SKIP machine' <<<"$out" || fail "wrong machine should skip: $out"
+printf '21HM002GUS\n' >"$dmi/product_name"
 
 printf 'ok\n'

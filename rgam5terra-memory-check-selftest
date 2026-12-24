@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgam5terra-memory-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable rgam5terra memory checker"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 20 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+expect_rc 0 'ok config-CONFIG_LRU_GEN_ENABLED found=CONFIG_LRU_GEN_ENABLED=y expected=CONFIG_LRU_GEN_ENABLED=y' \
+  "$checker" --config "$repo/rgam5terra.config"
+
+symbols=()
+while IFS= read -r line; do
+  [[ $line == ok\ config-CONFIG_* ]] || continue
+  name=${line#ok config-}
+  name=${name%% *}
+  symbols+=("$name")
+done <"$tmpdir/last.out"
+[[ ${#symbols[@]} -ge 20 ]] || fail "expected the memory config checks, got ${#symbols[@]}"
+
+for symbol in "${symbols[@]}"; do
+  grep -Ev "^(# )?${symbol}(=| is not set)" "$repo/rgam5terra.config" >"$tmpdir/bad.config"
+  expect_rc 1 "FAIL config-${symbol} found=missing expected=" \
+    "$checker" --config "$tmpdir/bad.config"
+done
+
+expect_rc 2 'SKIP config-source found=missing expected=' \
+  "$checker" --config "$tmpdir/missing.config"
+
+proc=$tmpdir/proc
+sys=$tmpdir/sys
+mkdir -p "$proc/pressure" "$proc/sys/vm" "$sys/kernel/mm/lru_gen" \
+  "$sys/module/zswap/parameters" "$sys/kernel/mm/ksm" "$tmpdir/bin"
+for name in memory cpu io; do
+  printf 'some avg10=0.00\n' >"$proc/pressure/$name"
+done
+printf '1\n' >"$proc/sys/vm/workingset_protection"
+printf '1\n' >"$proc/sys/vm/anon_min_ratio"
+printf '15\n' >"$proc/sys/vm/clean_low_ratio"
+printf '4\n' >"$proc/sys/vm/clean_min_ratio"
+printf '0x0007\n' >"$sys/kernel/mm/lru_gen/enabled"
+printf 'Y\n' >"$sys/module/zswap/parameters/enabled"
+printf '1\n' >"$sys/kernel/mm/ksm/run"
+cat >"$tmpdir/bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${OOMD_STATE:-active}"
+[[ ${OOMD_STATE:-active} == active ]]
+SH
+chmod +x "$tmpdir/bin/systemctl"
+
+live() {
+  PATH="$tmpdir/bin:$PATH" "$checker" --config "$repo/rgam5terra.config" \
+    --proc-root "$proc" --sys-root "$sys" --live "$@"
+}
+
+expect_rc 0 'ok lru_gen-enabled found=0x0007 expected=0x0007' live
+for bad in 0x0000 0x0001 0 0007 0x00070; do
+  printf '%s\n' "$bad" >"$sys/kernel/mm/lru_gen/enabled"
+  expect_rc 1 "FAIL lru_gen-enabled found=${bad} expected=0x0007" live
+done
+printf '0x0007\n' >"$sys/kernel/mm/lru_gen/enabled"
+
+printf '14\n' >"$proc/sys/vm/clean_low_ratio"
+expect_rc 1 'FAIL vm-clean_low_ratio found=14 expected=15' live
+printf '15\n' >"$proc/sys/vm/clean_low_ratio"
+
+printf 'N\n' >"$sys/module/zswap/parameters/enabled"
+expect_rc 1 'FAIL zswap-enabled found=N expected=Y' live
+printf '1\n' >"$sys/module/zswap/parameters/enabled"
+expect_rc 0 'ok zswap-enabled found=1 expected=Y' live
+printf 'Y\n' >"$sys/module/zswap/parameters/enabled"
+
+OOMD_STATE=inactive expect_rc 1 'FAIL systemd-oomd found=inactive expected=active' \
+  live --require-oomd
+OOMD_STATE=active expect_rc 0 'ok systemd-oomd found=active expected=active' \
+  live --require-oomd
+
+mkdir -p "$tmpdir/decoy"
+gzip -c "$repo/rgam5terra.config" >"$proc/config.gz"
+printf 'CONFIG_PSI=n\n' >"$tmpdir/decoy/rgam5terra.config"
+(
+  cd "$tmpdir/decoy"
+  expect_rc 0 "ok config-source found=$proc/config.gz expected=running-kernel" \
+    "$checker" --live --proc-root "$proc" --sys-root "$sys"
+)
+printf 'CONFIG_LRU_GEN_ENABLED=n\n' | gzip -c >"$proc/config.gz"
+(
+  cd "$tmpdir/decoy"
+  expect_rc 1 'FAIL config-CONFIG_LRU_GEN_ENABLED found=CONFIG_LRU_GEN_ENABLED=n expected=CONFIG_LRU_GEN_ENABLED=y' \
+    "$checker" --live --proc-root "$proc" --sys-root "$sys"
+)
+(
+  cd "$tmpdir/decoy"
+  expect_rc 0 "ok config-source found=$repo/rgam5terra.config expected=given-file" \
+    "$checker" --live --config "$repo/rgam5terra.config" --proc-root "$proc" --sys-root "$sys"
+)
+
+printf 'ok\n'

@@ -28,16 +28,26 @@ fail() {
   exit 1
 }
 
-if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-  usage
-  exit 0
-fi
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  '') ;;
+  *) printf 'unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+esac
+
+# The checkout runs as root later. A directory under /tmp that another user
+# prepared must not hold it.
+own_dir() {
+  mkdir -p -- "$1" || fail "cannot create $1"
+  [[ ! -L $1 && -O $1 ]] || fail "not this user's directory: $1"
+  chmod 700 -- "$1"
+}
 
 if [[ -z $tool_dir ]]; then
   cache_root=$cache_home/rg-kernel
-  if mkdir -p "$cache_root" 2>/dev/null; then
+  if mkdir -p "$cache_root" 2>/dev/null && [[ -w $cache_root ]]; then
     tool_dir=$cache_root/S0ixSelftestTool
   else
+    own_dir "$fallback_root"
     tool_dir=$fallback_root/S0ixSelftestTool
   fi
 fi

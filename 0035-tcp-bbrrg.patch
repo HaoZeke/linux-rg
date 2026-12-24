@@ -1,50 +1,103 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: linux-rg <linux-rg@local>
 Date: Sun, 27 Sep 2026 00:00:00 +0000
-Subject: [PATCH] tcp_bbrrg: BBRv3 tuned for the linux-rg workflow
+Subject: [PATCH] tcp_bbrrg: BBRv3 for lines with random loss
 
-A congestion control module derived from zen's tcp_bbr3.c (with 0034):
+A module made from tcp_bbr3.c of 0003 that does not take every lost
+packet for a full queue.
 
-- the lower-bound loss response (30% cut of bw_lo and inflight_lo after
-  any lossy round) runs only when the round's loss fraction exceeds
-  lossgate_permille, so random radio loss does not throttle the flow;
-- the inflight_hi check needs at least min_loss_pkts losses, so one loss
-  in a small window no longer reads as a >2% loss rate;
-- the BBRv3 constants are module parameters, with defaults from an Optuna
-  TPE search (192 trials) over emulated rg paths, taken as the median of
-  the top six trials and validated with 3 x 12 s runs against cubic and
-  bbr3: +39% over bbr3 on lossy Wi-Fi at the same RTT, the same goodput
-  with 156 ms instead of 268 ms RTT on a 150 ms tunnel, +28% on 2.5 GbE
-  with a near-fair share against cubic (48% vs 22%).
+On Wi-Fi a packet can get lost on the radio while the line is free, and
+BBRv3 lowers its rate for it. This module differs from it in four
+defaults:
 
-Built as a module and not a default; it registers as "bbrrg" with its own
-kfunc names, so it loads beside bbr and bbr3.
+- lossgate_permille 100: the lower bounds of rate and inflight are cut by
+  30% only after a loss round that lost more than a tenth of its packets.
+  BBRv3 cuts them after every round with a loss.
+- loss_thresh 18 of 256 instead of 5: up to this share of lost packets
+  inflight does not count as too high, and the start phase goes on.
+- queue_permille 300: while a queue stands, loss_thresh is the 5 of BBRv3
+  again. The losses then come from the full queue, and the flow makes room
+  for the others in it. A queue stands when every RTT sample of a loss
+  round lies 30% and at least 5 ms above the minimum RTT. The lower limit
+  needs three lost packets: in a small window one is more than 2%.
+- pacing_margin_percent 4 instead of 1: the flow sends 4% less than its
+  estimate, so its queue on such a line stays short.
+
+Medians of seven runs of 20 s in a virtual machine, Mbit/s:
+
+  line                                       cubic   bbr3  bbrrg
+  100 Mbit/s,  20 ms, 1% loss                  6.3   81.7   92.5
+  the same, ACKs in bundles of 5 to 10 ms      4.6   55.5   93.2
+  100 Mbit/s,  20 ms, 3% loss                  3.3   20.3   89.6
+  100 Mbit/s,   5 ms, 1% loss, bundles         9.9   18.2   93.1
+  the same with 3% loss                        5.0    6.0   45.9
+  5 Mbit/s,    20 ms, 1% loss                  4.5    4.6    4.6
+  1 Gbit/s,    60 ms, 3% loss                  1.1   17.8    861
+  2.5 Gbit/s,  60 ms, 0.05% loss              13.1   2050   2080
+  50 Mbit/s,  150 ms, 0.1% loss                5.1   45.1   45.1
+  100 Mbit/s,  40 ms, queue of 0.1 BDP        71.2   90.4   91.2
+
+The 95th percentile of the round trip on the 150 ms line is 240 ms, and
+267 ms with bbr3.
+
+What a cubic flow keeps beside one such flow, Mbit/s. The last column is
+bbrrg with queue_permille 0:
+
+  line                                        bbr3  bbrrg    off
+  500 Mbit/s,  30 ms, queue of 1 BDP           162    175   80.3
+  500 Mbit/s,  30 ms, queue of 0.5 BDP         218    194   67.5
+  500 Mbit/s,  30 ms, queue of 0.1 BDP        31.4   21.4   21.9
+  100 Mbit/s,  20 ms, queue of 1 BDP, bundles 36.4   29.3   13.4
+
+On one line the test costs the flow more than 2% of its rate: at 5 ms and
+3% loss bbrrg reaches 46 Mbit/s with it and 90 without.
+
+It is a module and not a default. All of these are emulated lines, and
+on a queue of a tenth of the BDP it leaves others less than bbr3 does.
+docs/literature.org has the other lines and what each value does alone.
+
+Eleven other values had come from a search over emulated lines (Optuna,
+192 trials). They have the values of BBRv3 again. Set back one group at a
+time, an inflight_headroom of 90 cost a tenth of the rate on a short
+queue, and the others brought no gain.
+
+It registers as "bbrrg" with its own kfunc names, so it loads beside bbr
+and bbr3.
+
+Each parameter has a range, and a value outside it is refused. Without
+that loss_thresh=256 divides by zero, bw_probe_rand_us=0 waits a random
+time of up to 71 minutes, and a gain above 1023 does not fit its 10 bit
+field. Writers use WRITE_ONCE() and readers READ_ONCE().
+
+The gate compares the lost packets with the delivered ones of one loss
+round, which starts at the first loss and lasts one round trip.
+
 ---
- net/ipv4/Kconfig     |    9 +
- net/ipv4/Makefile    |    1 +
- net/ipv4/tcp_bbrrg.c | 2470 +++++++++++++++++++++++++++++++++++++++++++
- 3 files changed
-
+diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig
+index b7476c55f..5d9444bbe 100644
 --- a/net/ipv4/Kconfig
 +++ b/net/ipv4/Kconfig
-@@ -678,6 +678,14 @@
+@@ -678,6 +678,15 @@ config TCP_CONG_BBR
           AQM schemes that do not provide a delay signal. It requires the fq
           ("Fair Queue") pacing packet scheduler.
  
 +config TCP_CONG_BBRRG
-+	tristate "BBRRG TCP (BBRv3 tuned for linux-rg)"
++	tristate "BBRRG TCP (BBRv3 with a loss gate)"
 +	default n
 +	help
-+	  BBRv3 with a loss-rate gate on its lower-bound response, a minimum
-+	  loss count for its inflight_hi check, and defaults fitted to the
-+	  linux-rg workflow paths. Tunables are module parameters.
++	  BBRv3 that does not take every lost packet for a full queue: a
++	  loss-rate gate on its lower-bound response, a higher loss limit
++	  while no queue stands, and a larger pacing margin. Tunables are
++	  module parameters with ranges.
 +
  config TCP_CONG_BBR3
  	tristate "BBR3 TCP"
  	default n
+diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile
+index 21598216d..99b64fde6 100644
 --- a/net/ipv4/Makefile
 +++ b/net/ipv4/Makefile
-@@ -46,6 +46,7 @@
+@@ -46,6 +46,7 @@ obj-$(CONFIG_INET_UDP_DIAG) += udp_diag.o
  obj-$(CONFIG_INET_RAW_DIAG) += raw_diag.o
  obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o
  obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o
@@ -52,20 +105,25 @@ kfunc names, so it loads beside bbr and bbr3.
  obj-$(CONFIG_TCP_CONG_BIC) += tcp_bic.o
  obj-$(CONFIG_TCP_CONG_CDG) += tcp_cdg.o
  obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o
+diff --git a/net/ipv4/tcp_bbrrg.c b/net/ipv4/tcp_bbrrg.c
+new file mode 100644
+index 000000000..79b840cb9
 --- /dev/null
 +++ b/net/ipv4/tcp_bbrrg.c
-@@ -0,0 +1,2466 @@
-+/* tcp_bbrrg: BBRv3 (zen-kernel 7.2/bbr3) tuned for the linux-rg workflow.
-+ *
-+ * Changes against BBRv3: the lower-bound loss response is gated on the
-+ * round's loss rate (lossgate_permille), the inflight_hi check needs at
-+ * least min_loss_pkts losses, and the constants carry defaults from an
-+ * Optuna TPE search over emulated rg paths (Wi-Fi upload to B2, a 150 ms
-+ * tunnel, lossy Wi-Fi, a shallow buffer, 2.5 GbE), validated as the median
-+ * of the top trials. Every tunable is a module parameter under
-+ * /sys/module/tcp_bbrrg/parameters.
-+ */
+@@ -0,0 +1,2647 @@
 +// SPDX-License-Identifier: GPL-2.0
++/* tcp_bbrrg is the BBRv3 module with a loss-rate gate on its lower-bound
++ * response, a higher loss limit for its inflight_hi check and a larger pacing
++ * margin. The loss limit is the one of BBRv3 while a queue stands. Every other
++ * default is the one of BBRv3.
++ * Each tunable is a module parameter. A write outside its range is rejected,
++ * and every read is a READ_ONCE so a store cannot tear.
++ *
++ * Derived from the BBRv3 module carried by this package. The algorithm is
++ * the v3 branch of https://github.com/google/bbr at 90210de4b779, as ported
++ * by https://github.com/zen-kernel/zen-kernel branch 7.3/bbr3 at
++ * 290831ab47f6.
++ */
 +/* BBR (Bottleneck Bandwidth and RTT) congestion control
 + *
 + * BBR is a model-based congestion control algorithm that aims for low queues,
@@ -137,9 +195,60 @@ kfunc names, so it loads beside bbr and bbr3.
 +#include <trace/events/tcp.h>
 +#include "tcp_dctcp.h"
 +
++#include <linux/sysfs.h>
++
++/* A parameter write stores one aligned unsigned int with WRITE_ONCE.
++ * Readers load it with READ_ONCE, so the store cannot tear. The ranges
++ * keep every divisor away from zero and keep the 100 Gbit/s, 500 ms
++ * products inside a u64.
++ */
++struct bbrrg_param {
++	unsigned int *value;
++	unsigned int min;
++	unsigned int max;
++};
++
++static int bbrrg_param_set(const char *buf, const struct kernel_param *kp)
++{
++	const struct bbrrg_param *p = kp->arg;
++	unsigned int v;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &v);
++	if (ret)
++		return ret;
++	if (v < p->min || v > p->max)
++		return -EINVAL;
++	WRITE_ONCE(*p->value, v);
++	return 0;
++}
++
++static int bbrrg_param_get(char *buf, const struct kernel_param *kp)
++{
++	const struct bbrrg_param *p = kp->arg;
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(*p->value));
++}
++
++static const struct kernel_param_ops bbrrg_param_ops = {
++	.set = bbrrg_param_set,
++	.get = bbrrg_param_get,
++};
++
++/* The invocation supplies the semicolon of MODULE_PARM_DESC. */
++#define BBRRG_PARAM(name, var, lo, hi, desc)				\
++	static struct bbrrg_param bbrrg_lim_##name = {			\
++		.value = &(var),					\
++		.min = (lo),						\
++		.max = (hi),						\
++	};								\
++	module_param_cb(name, &bbrrg_param_ops, &bbrrg_lim_##name, 0644);\
++	MODULE_PARM_DESC(name, desc)
++
++
 +#define BBR_VERSION		3
 +
-+#define bbr_param(sk,name)	(bbr_ ## name)
++#define bbr_param(sk, name)	READ_ONCE(bbr_ ## name)
 +
 +/* Scale factor for rate in pkt/uSec unit to avoid truncation in bandwidth
 + * estimation. The rate unit ~= (1500 bytes / 1 usec / 2^24) ~= 715 bps.
@@ -188,7 +297,10 @@ kfunc names, so it loads beside bbr and bbr3.
 +		idle_restart:1,	     /* restarting after idle? */
 +		probe_rtt_round_done:1,  /* a BBR_PROBE_RTT round at 4 pkts? */
 +		init_cwnd:7,         /* initial cwnd */
-+		unused_1:10;
++		rg_rtt_seen:1,	     /* RTT sample in this loss round? */
++		rg_rtt_low:1,	     /* one of them below the queue mark? */
++		rg_queue:1,	     /* queue stood for the last loss round? */
++		unused_1:7;
 +	u32	pacing_gain:10,	/* current gain for setting pacing rate */
 +		cwnd_gain:10,	/* current gain for setting cwnd */
 +		full_bw_reached:1,   /* reached full bw in Startup? */
@@ -240,13 +352,13 @@ kfunc names, so it loads beside bbr and bbr3.
 +	u32	alpha_last_delivered;	 /* tp->delivered    at alpha update */
 +	u32	alpha_last_delivered_ce; /* tp->delivered_ce at alpha update */
 +
-+	u8	rg_round_lost;		/* packets lost this round, saturating */
++	u16	rg_round_lost;		/* packets lost in this loss round */
 +	struct tcp_plb_state plb;
-+	u8	rg_last_round_loss;	/* last full round's loss fraction, /255 */
 +};
 +
 +struct bbr_context {
 +	u32 sample_bw;
++	u32 round_packets;	/* delivered in the loss round just ended */
 +};
 +
 +/* Window length of min_rtt filter (in sec): */
@@ -274,26 +386,41 @@ kfunc names, so it loads beside bbr and bbr3.
 + * lower than the estimated bandwidth. This is an important aspect of the
 + * design.
 + */
-+static int bbr_pacing_margin_percent __read_mostly = 4;	/* BBRv3: 1 */
-+module_param_named(pacing_margin_percent, bbr_pacing_margin_percent, int, 0644);
++/* BBRv3 uses 1. With 4 the queue on a lossy line stays short, for up to three
++ * percent of the rate. Values above 90 invert the rate cut into a large
++ * multiplier.
++ */
++static unsigned int bbr_pacing_margin_percent __read_mostly = 4;
++BBRRG_PARAM(pacing_margin_percent, bbr_pacing_margin_percent, 0, 90,
++	    "percent cut from the pacing rate (0-90)");
 +
 +/* We use a startup_pacing_gain of 4*ln(2) because it's the smallest value
 + * that will allow a smoothly increasing pacing rate that will double each RTT
 + * and send the same number of packets per RTT that an un-paced, slow-starting
 + * Reno or CUBIC flow would:
 + */
-+static int bbr_startup_pacing_gain __read_mostly = 720;	/* BBRv3: BBR_UNIT * 277 / 100 + 1 */
-+module_param_named(startup_pacing_gain, bbr_startup_pacing_gain, int, 0644);
++/* The value of BBRv3 (710). The pacing_gain field is 10 bits. */
++static unsigned int bbr_startup_pacing_gain __read_mostly =
++	BBR_UNIT * 277 / 100 + 1;
++BBRRG_PARAM(startup_pacing_gain, bbr_startup_pacing_gain, 1, 1023,
++	    "STARTUP pacing gain, units of 1/256 (1-1023)");
 +/* The gain for deriving startup cwnd: */
-+static int bbr_startup_cwnd_gain __read_mostly = 690;	/* BBRv3: BBR_UNIT * 2 */
-+module_param_named(startup_cwnd_gain, bbr_startup_cwnd_gain, int, 0644);
++/* The value of BBRv3 (512). The cwnd_gain field is 10 bits. */
++static unsigned int bbr_startup_cwnd_gain __read_mostly = BBR_UNIT * 2;
++BBRRG_PARAM(startup_cwnd_gain, bbr_startup_cwnd_gain, 1, 1023,
++	    "STARTUP cwnd gain, units of 1/256 (1-1023)");
 +/* The pacing gain in BBR_DRAIN is calculated to typically drain
 + * the queue created in BBR_STARTUP in a single round:
 + */
 +static const int bbr_drain_gain = BBR_UNIT * 1000 / 2885;
 +/* The gain for deriving steady-state cwnd tolerates delayed/stretched ACKs: */
-+static int bbr_cwnd_gain __read_mostly = 460;	/* BBRv3: BBR_UNIT * 2 */
-+module_param_named(cwnd_gain, bbr_cwnd_gain, int, 0644);
++/* The value of BBRv3 (512).
++ * PROBE_UP adds BBR_UNIT * bw_probe_cwnd_gain / 4, which is 64 at the
++ * built-in probe gain of 1, so 959 keeps the sum inside the 10-bit field.
++ */
++static unsigned int bbr_cwnd_gain __read_mostly = BBR_UNIT * 2;
++BBRRG_PARAM(cwnd_gain, bbr_cwnd_gain, 1, 959,
++	    "steady-state cwnd gain, units of 1/256 (1-959)");
 +/* The pacing_gain values for the PROBE_BW gain cycle, to discover/share bw: */
 +static const int bbr_pacing_gain[] = {
 +	BBR_UNIT * 5 / 4,	/* UP: probe for more available bw */
@@ -321,11 +448,17 @@ kfunc names, so it loads beside bbr and bbr3.
 +static const u32 bbr_full_bw_cnt = 3;
 +
 +/* Gain factor for adding extra_acked to target cwnd: */
-+static int bbr_extra_acked_gain __read_mostly = 450;	/* BBRv3: BBR_UNIT */
-+module_param_named(extra_acked_gain, bbr_extra_acked_gain, int, 0644);
++/* The value of BBRv3. Zero disables the extra-acked addition. 1023 * the
++ * 16-bit extra_acked field fits in a signed 32-bit product.
++ */
++static unsigned int bbr_extra_acked_gain __read_mostly = BBR_UNIT;
++BBRRG_PARAM(extra_acked_gain, bbr_extra_acked_gain, 0, 1023,
++	    "extra-acked gain, units of 1/256 (0-1023)");
 +/* Window length of extra_acked window. */
-+static unsigned int bbr_extra_acked_win_rtts __read_mostly = 15;	/* BBRv3: 5 */
-+module_param_named(extra_acked_win_rtts, bbr_extra_acked_win_rtts, uint, 0644);
++/* The value of BBRv3. The epoch counter saturates at 31. */
++static unsigned int bbr_extra_acked_win_rtts __read_mostly = 5;
++BBRRG_PARAM(extra_acked_win_rtts, bbr_extra_acked_win_rtts, 1, 31,
++	    "extra-acked window in round trips (1-31)");
 +/* Max allowed val for ack_epoch_acked, after which sampling epoch is reset */
 +static const u32 bbr_ack_epoch_acked_reset_thresh = 1U << 20;
 +/* Time period for clamping cwnd increment due to ack aggregation */
@@ -344,8 +477,12 @@ kfunc names, so it loads beside bbr and bbr3.
 +/* On losses, scale down inflight and pacing rate by beta scaled by BBR_SCALE.
 + * No loss response when 0.
 + */
-+static unsigned int bbr_beta __read_mostly = 124;	/* BBRv3: BBR_UNIT * 30 / 100 */
-+module_param_named(beta, bbr_beta, uint, 0644);
++/* The value of BBRv3 (76). The bounds are multiplied by BBR_UNIT - beta, so
++ * beta must stay below BBR_UNIT.
++ */
++static unsigned int bbr_beta __read_mostly = BBR_UNIT * 30 / 100;
++BBRRG_PARAM(beta, bbr_beta, 0, 255,
++	    "loss cut, units of 1/256 (0-255)");
 +
 +/* Gain factor for ECN mark ratio samples, scaled by BBR_SCALE (1/16 = 6.25%) */
 +static const u32 bbr_ecn_alpha_gain = BBR_UNIT * 1 / 16;
@@ -372,22 +509,47 @@ kfunc names, so it loads beside bbr and bbr3.
 +static const u32 bbr_ecn_reprobe_gain = BBR_UNIT * 1 / 2;
 +
 +/* Estimate bw probing has gone too far if loss rate exceeds this level. */
-+static unsigned int bbr_loss_thresh __read_mostly = 23;	/* BBRv3: BBR_UNIT * 2 / 100 */
-+module_param_named(loss_thresh, bbr_loss_thresh, uint, 0644);  /* 2% loss */
++/* BBRv3 uses BBR_UNIT * 2 / 100 (5). At 3 percent random loss a limit of 13
++ * costs a little rate and one of 8 most of it. On a short queue 18 sends
++ * less data twice than 23.
++ * The inflight_hi divisor is BBR_UNIT - loss_thresh, so 256 is excluded.
++ */
++static unsigned int bbr_loss_thresh __read_mostly = 18;
++BBRRG_PARAM(loss_thresh, bbr_loss_thresh, 0, 255,
++	    "loss rate that is too high, units of 1/256 (0-255)");
 +
-+/* bbrrg: the lower-bound loss response needs a round loss rate above this. */
-+static unsigned int lossgate_permille = 23;	/* BBRv3 has no gate: 0, any loss cuts */
-+/* bbrrg v2: inflight_hi is "too high" only with at least this many losses. */
-+static unsigned int min_loss_pkts = 2;	/* BBRv3: 1, any single loss */
-+module_param(min_loss_pkts, uint, 0644);
-+MODULE_PARM_DESC(min_loss_pkts, "losses a sample needs before loss can call inflight too high");
-+module_param(lossgate_permille, uint, 0644);
-+MODULE_PARM_DESC(lossgate_permille, "round loss rate (per mille) that cuts bw_lo and inflight_lo");
++/* Losses below this count do not mark inflight too high. 1 leaves the check
++ * to the loss rate alone, as in BBRv3.
++ */
++static unsigned int bbr_min_loss_pkts __read_mostly = 1;
++BBRRG_PARAM(min_loss_pkts, bbr_min_loss_pkts, 1, 10000,
++	    "minimum losses before inflight is too high (1-10000)");
 +
-+static u32 bbr_rg_frac(u32 lost, u32 deliv)
-+{
-+	return min_t(u32, lost * 255 / max(lost + deliv, 1U), 255);
-+}
++/* A loss round keeps the lower bounds while its lost packets are at most this
++ * per-mille of its lost and delivered packets. 0 cuts them after any loss, as
++ * BBRv3 does. 1000 never cuts them, and two flows on one line then keep a
++ * longer queue. At 3 percent random loss a gate of 60 still costs rate and
++ * one of 100 does not.
++ */
++static unsigned int bbr_lossgate_permille __read_mostly = 100;
++BBRRG_PARAM(lossgate_permille, bbr_lossgate_permille, 0, 1000,
++	    "loss fraction that opens the lower-bound cut, per-mille (0-1000)");
++
++/* A queue stands when every RTT sample of a loss round lies this per-mille
++ * and 5 ms or more above min_rtt_us. Losses then come from the full queue and
++ * not from the radio, and from three lost packets on the loss limit is the
++ * one of BBRv3. One sample below the mark is enough for the higher limit, so
++ * late or bundled ACKs do not look like a queue. On a short path the flow's
++ * own probing adds some ms, and one lost packet of a small window is more
++ * than 2 percent: the 5 ms and the three packets keep these apart from a
++ * queue. 0 turns the test off.
++ */
++static unsigned int bbr_queue_permille __read_mostly = 300;
++BBRRG_PARAM(queue_permille, bbr_queue_permille, 0, 1000,
++	    "delay above the minimum RTT that counts as a queue, per-mille (0-1000)");
++static const u32 bbr_queue_min_us = 5 * USEC_PER_MSEC;
++static const u32 bbr_queue_min_loss = 3;
++static const u32 bbr_queue_loss_thresh = BBR_UNIT * 2 / 100;
 +
 +/* Slow down for a packet loss recovered by TLP? */
 +static const bool bbr_loss_probe_recovery = true;
@@ -396,8 +558,12 @@ kfunc names, so it loads beside bbr and bbr3.
 + * and loss rate is higher than bbr_loss_thresh.
 + * Disabled if 0.
 + */
-+static unsigned int bbr_full_loss_cnt __read_mostly = 2;	/* BBRv3: 6 */
-+module_param_named(full_loss_cnt, bbr_full_loss_cnt, uint, 0644);
++/* The value of BBRv3. Zero disables the check. loss_events_in_round is a
++ * 4-bit counter.
++ */
++static unsigned int bbr_full_loss_cnt __read_mostly = 6;
++BBRRG_PARAM(full_loss_cnt, bbr_full_loss_cnt, 0, 15,
++	    "STARTUP loss events that exit STARTUP (0-15, 0 disables)");
 +
 +/* Exit STARTUP if number of round trips with ECN mark rate above ecn_thresh
 + * meets this count.
@@ -405,8 +571,14 @@ kfunc names, so it loads beside bbr and bbr3.
 +static const u32 bbr_full_ecn_cnt = 2;
 +
 +/* Fraction of unutilized headroom to try to leave in path upon high loss. */
-+static unsigned int bbr_inflight_headroom __read_mostly = 90;	/* BBRv3: BBR_UNIT * 15 / 100 */
-+module_param_named(inflight_headroom, bbr_inflight_headroom, uint, 0644);
++/* The value of BBRv3 (38). One of 90 costs a tenth of the rate on a short
++ * queue.
++ * The headroom fraction is shifted by 8, and a value of 256 wraps the
++ * subtraction that follows.
++ */
++static unsigned int bbr_inflight_headroom __read_mostly = BBR_UNIT * 15 / 100;
++BBRRG_PARAM(inflight_headroom, bbr_inflight_headroom, 0, 255,
++	    "unused headroom to leave after high loss, units of 1/256 (0-255)");
 +
 +/* How much do we increase cwnd_gain when probing for bandwidth in
 + * BBR_BW_PROBE_UP? This specifies the increment in units of
@@ -422,8 +594,12 @@ kfunc names, so it loads beside bbr and bbr3.
 + * We aim to be fair with Reno/CUBIC up to a BDP of at least:
 + *  BDP = 25Mbps * .030sec /(1514bytes) = 61.9 packets
 + */
-+static unsigned int bbr_bw_probe_max_rounds __read_mostly = 48;	/* BBRv3: 63 */
-+module_param_named(bw_probe_max_rounds, bbr_bw_probe_max_rounds, uint, 0644);
++/* The value of BBRv3. rounds_since_probe is an 8-bit counter, and zero would
++ * make every round a probe.
++ */
++static unsigned int bbr_bw_probe_max_rounds __read_mostly = 63;
++BBRRG_PARAM(bw_probe_max_rounds, bbr_bw_probe_max_rounds, 1, 255,
++	    "rounds between bandwidth probes (1-255)");
 +
 +/* Max amount of randomness to inject in round counting for Reno-coexistence.
 + */
@@ -433,12 +609,20 @@ kfunc names, so it loads beside bbr and bbr3.
 + * We aim to be fair with Reno/CUBIC up to an inter-loss time epoch of at least:
 + *  BDP*RTT = 25Mbps * .030sec /(1514bytes) * 0.030sec = 1.9 secs
 + */
-+static unsigned int bbr_bw_probe_base_us __read_mostly = 2300000;	/* BBRv3: 2 * USEC_PER_SEC */
-+module_param_named(bw_probe_base_us, bbr_bw_probe_base_us, uint, 0644);  /* 2 secs */
++/* The value of BBRv3. The sum of the base and the random wait fits in a u32
++ * at the top of both ranges.
++ */
++static unsigned int bbr_bw_probe_base_us __read_mostly = 2 * USEC_PER_SEC;
++BBRRG_PARAM(bw_probe_base_us, bbr_bw_probe_base_us, 0, 60000000,
++	    "base wait before a bandwidth probe, usec (0-60000000)");
 +
 +/* Use BBR-native probes spread over this many usec: */
-+static unsigned int bbr_bw_probe_rand_us __read_mostly = 630000;	/* BBRv3: 1 * USEC_PER_SEC */
-+module_param_named(bw_probe_rand_us, bbr_bw_probe_rand_us, uint, 0644);  /* 1 secs */
++/* The value of BBRv3. Zero would draw a full 32-bit random wait from
++ * get_random_u32_below().
++ */
++static unsigned int bbr_bw_probe_rand_us __read_mostly = 1 * USEC_PER_SEC;
++BBRRG_PARAM(bw_probe_rand_us, bbr_bw_probe_rand_us, 1, 60000000,
++	    "random extra probe wait, usec (1-60000000)");
 +
 +/* Use fast path if app-limited, no loss/ECN, and target cwnd was reached? */
 +static const bool bbr_fast_path = true;
@@ -532,7 +716,7 @@ kfunc names, so it loads beside bbr and bbr3.
 +	u64 rate = bw;
 +
 +	rate = bbr_rate_bytes_per_sec(sk, rate, gain,
-+				      bbr_pacing_margin_percent);
++				      bbr_param(sk, pacing_margin_percent));
 +	rate = min_t(u64, rate, READ_ONCE(sk->sk_max_pacing_rate));
 +	return rate;
 +}
@@ -858,8 +1042,6 @@ kfunc names, so it loads beside bbr and bbr3.
 +	if (rs->interval_us > 0 &&
 +	    !before(rs->prior_delivered, bbr->next_rtt_delivered)) {
 +		round_delivered = tp->delivered - bbr->next_rtt_delivered;
-+		bbr->rg_last_round_loss = bbr_rg_frac(bbr->rg_round_lost, round_delivered);
-+		bbr->rg_round_lost = 0;
 +		bbr->next_rtt_delivered = tp->delivered;
 +		bbr->round_start = 1;
 +	}
@@ -1270,6 +1452,44 @@ kfunc names, so it loads beside bbr and bbr3.
 +		bbr_raise_inflight_hi_slope(sk);
 +}
 +
++/* Compare each RTT sample with the queue mark. The end of a loss round decides
++ * whether a queue stands; a round without a sample keeps the last decision.
++ * Before the first sample min_rtt_us is ~0U, which is no queue.
++ */
++static void bbr_update_queue_signal(struct sock *sk,
++				    const struct rate_sample *rs)
++{
++	struct bbr *bbr = inet_csk_ca(sk);
++	u64 permille = bbr_param(sk, queue_permille);
++
++	if (rs->rtt_us >= 0) {
++		u64 rtt_us = rs->rtt_us;
++		u64 min_us = bbr->min_rtt_us;
++
++		bbr->rg_rtt_seen = 1;
++		if (!permille || rtt_us < min_us + bbr_queue_min_us ||
++		    rtt_us * 1000 < min_us * (1000 + permille))
++			bbr->rg_rtt_low = 1;
++	}
++	if (!bbr->loss_round_start)
++		return;
++	if (bbr->rg_rtt_seen)
++		bbr->rg_queue = !bbr->rg_rtt_low;
++	bbr->rg_rtt_seen = 0;
++	bbr->rg_rtt_low = 0;
++}
++
++/* The loss limit for a flight that lost this many packets. */
++static u32 bbr_loss_limit(const struct sock *sk, u32 lost)
++{
++	const struct bbr *bbr = inet_csk_ca(sk);
++	u32 limit = bbr_param(sk, loss_thresh);
++
++	if (bbr->rg_queue && lost >= bbr_queue_min_loss)
++		limit = min(limit, bbr_queue_loss_thresh);
++	return limit;
++}
++
 +/* Does loss/ECN rate for this sample say inflight is "too high"?
 + * This is used by both the bbr_check_loss_too_high_in_startup() function,
 + * and in PROBE_UP.
@@ -1281,9 +1501,10 @@ kfunc names, so it loads beside bbr and bbr3.
 +	u32 loss_thresh, ecn_thresh;
 +
 +	if (rs->lost > 0 && rs->tx_in_flight) {
-+		loss_thresh = (u64)rs->tx_in_flight * bbr_param(sk, loss_thresh) >>
-+				BBR_SCALE;
-+		if (rs->lost > loss_thresh && rs->lost >= min_loss_pkts) {
++		loss_thresh = (u64)rs->tx_in_flight *
++				bbr_loss_limit(sk, rs->lost) >> BBR_SCALE;
++		if (rs->lost > loss_thresh &&
++		    (unsigned int)rs->lost >= bbr_param(sk, min_loss_pkts)) {
 +			return true;
 +		}
 +	}
@@ -1313,7 +1534,7 @@ kfunc names, so it loads beside bbr and bbr3.
 +					  const struct sk_buff *skb)
 +{
 +	const struct tcp_sock *tp = tcp_sk(sk);
-+	u32 loss_thresh  = bbr_param(sk, loss_thresh);
++	u32 loss_thresh  = bbr_loss_limit(sk, rs->lost);
 +	u32 pcount, divisor, inflight_hi;
 +	s32 inflight_prev, lost_prev;
 +	u64 loss_budget, lost_prefix;
@@ -1475,7 +1696,8 @@ kfunc names, so it loads beside bbr and bbr3.
 + * request/response flows using any congestion control.
 + */
 +static void bbr_adapt_lower_bounds(struct sock *sk,
-+				    const struct rate_sample *rs)
++				    const struct rate_sample *rs,
++				    struct bbr_context *ctx)
 +{
 +	struct bbr *bbr = inet_csk_ca(sk);
 +	u32 ecn_inflight_lo = ~0U;
@@ -1492,14 +1714,15 @@ kfunc names, so it loads beside bbr and bbr3.
 +		bbr_ecn_lower_bounds(sk, &ecn_inflight_lo);
 +	}
 +
-+	/* Loss response, gated on the round's loss rate (bbrrg). */
-+	if (bbr->loss_in_round &&
-+	    max_t(u32, bbr->rg_last_round_loss,
-+		  bbr_rg_frac(bbr->rg_round_lost,
-+			      tcp_sk(sk)->delivered - bbr->next_rtt_delivered)) * 1000 >
-+	    lossgate_permille * 255) {
-+		bbr_init_lower_bounds(sk, true);
-+		bbr_loss_lower_bounds(sk, &bbr->bw_lo, &bbr->inflight_lo);
++	/* Loss response, when the losses of this round exceed the gate. */
++	if (bbr->loss_in_round) {
++		u64 gate = bbr_param(sk, lossgate_permille);
++		u32 lost = bbr->rg_round_lost;
++
++		if (lost * 1000ULL > gate * (lost + ctx->round_packets)) {
++			bbr_init_lower_bounds(sk, true);
++			bbr_loss_lower_bounds(sk, &bbr->bw_lo, &bbr->inflight_lo);
++		}
 +	}
 +
 +	/* Adjust to the lower of the levels implied by loss/ECN. */
@@ -1557,6 +1780,7 @@ kfunc names, so it loads beside bbr and bbr3.
 +	bbr->inflight_latest = max_t(u32, bbr->inflight_latest, rs->delivered);
 +
 +	if (!before(rs->prior_delivered, bbr->loss_round_delivered)) {
++		ctx->round_packets = tp->delivered - bbr->loss_round_delivered;
 +		bbr->loss_round_delivered = tp->delivered;
 +		bbr->loss_round_start = 1;  /* mark start of new round trip */
 +	}
@@ -1595,13 +1819,11 @@ kfunc names, so it loads beside bbr and bbr3.
 +		bbr_take_max_bw_sample(sk, bw);
 +
 +	bbr->loss_in_round |= (rs->losses > 0);
-+	if (rs->losses > 0)
-+		bbr->rg_round_lost = min_t(u32, bbr->rg_round_lost + rs->losses, 255);
 +
 +	if (!bbr->loss_round_start)
 +		return;		/* skip the per-round-trip updates */
 +	/* Now do per-round-trip updates. */
-+	bbr_adapt_lower_bounds(sk, rs);
++	bbr_adapt_lower_bounds(sk, rs, ctx);
 +
 +	bbr->loss_in_round = 0;
 +	bbr->ecn_in_round  = 0;
@@ -2151,10 +2373,13 @@ kfunc names, so it loads beside bbr and bbr3.
 +	struct bbr *bbr = inet_csk_ca(sk);
 +	struct bbr_context ctx = { 0 };
 +	bool update_model = true;
-+	u32 bw, round_delivered;
++	u32 bw;
 +	int ce_ratio = -1;
 +
-+	round_delivered = bbr_update_round_start(sk, rs, &ctx);
++	/* The round boundary is recorded on bbr->round_start. The returned
++	 * packet count has no reader in this function.
++	 */
++	bbr_update_round_start(sk, rs, &ctx);
 +	if (bbr->round_start) {
 +		bbr->rounds_since_probe =
 +			min_t(s32, bbr->rounds_since_probe + 1, 0xFF);
@@ -2165,6 +2390,7 @@ kfunc names, so it loads beside bbr and bbr3.
 +	bbr->ecn_in_round  |= (bbr->ecn_eligible && rs->is_ece);
 +	bbr_calculate_bw_sample(sk, rs, &ctx);
 +	bbr_update_latest_delivery_signals(sk, rs, &ctx);
++	bbr_update_queue_signal(sk, rs);
 +
 +	if (bbr_run_fast_path(sk, &update_model, rs, &ctx))
 +		goto out;
@@ -2262,7 +2488,9 @@ kfunc names, so it loads beside bbr and bbr3.
 +	bbr->alpha_last_delivered_ce = 0;
 +	bbr->plb.pause_until = 0;
 +	bbr->rg_round_lost = 0;
-+	bbr->rg_last_round_loss = 0;
++	bbr->rg_rtt_seen = 0;
++	bbr->rg_rtt_low = 0;
++	bbr->rg_queue = 0;
 +
 +	tp->fast_ack_mode = bbr_fast_ack_mode ? 1 : 0;
 +
@@ -2271,7 +2499,7 @@ kfunc names, so it loads beside bbr and bbr3.
 +}
 +
 +/* BBR marks the current round trip as a loss round. */
-+static void bbr_note_loss(struct sock *sk)
++static void bbr_note_loss(struct sock *sk, u32 packets)
 +{
 +	struct tcp_sock *tp = tcp_sk(sk);
 +	struct bbr *bbr = inet_csk_ca(sk);
@@ -2279,8 +2507,11 @@ kfunc names, so it loads beside bbr and bbr3.
 +	/* Capture "current" data over the full round trip of loss, to
 +	 * have a better chance of observing the full capacity of the path.
 +	 */
-+	if (!bbr->loss_in_round)  /* first loss in this round trip? */
++	if (!bbr->loss_in_round) {  /* first loss in this round trip? */
 +		bbr->loss_round_delivered = tp->delivered;  /* set round trip */
++		bbr->rg_round_lost = 0;
++	}
++	bbr->rg_round_lost = min_t(u32, bbr->rg_round_lost + packets, U16_MAX);
 +	bbr->loss_in_round = 1;
 +	bbr->loss_in_cycle = 1;
 +}
@@ -2294,7 +2525,7 @@ kfunc names, so it loads beside bbr and bbr3.
 +	struct tcp_skb_cb *scb = TCP_SKB_CB(skb);
 +	struct rate_sample rs = {};
 +
-+	bbr_note_loss(sk);
++	bbr_note_loss(sk, tcp_skb_pcount(skb));
 +
 +	if (!bbr->bw_probe_samples)
 +		return;  /* not an skb sent while probing for bandwidth */
@@ -2318,8 +2549,10 @@ kfunc names, so it loads beside bbr and bbr3.
 +	struct tcp_sock *tp = tcp_sk(sk);
 +	struct bbr *bbr = inet_csk_ca(sk);
 +	struct rate_sample rs = {0};
++	bool counted = inet_csk(sk)->icsk_ca_state == TCP_CA_Recovery;
 +
-+	bbr_note_loss(sk);
++	/* In recovery the stack has marked the segment lost already. */
++	bbr_note_loss(sk, counted ? 0 : 1);
 +
 +	if (!bbr->bw_probe_samples)
 +		return;  /* not sent while probing for bandwidth */
@@ -2470,6 +2703,10 @@ kfunc names, so it loads beside bbr and bbr3.
 +	.set_state	= bbrrg_set_state,
 +};
 +
++/* The exported struct_ops kfuncs use a bbrrg_ prefix. resolve_btfids looks
++ * a kfunc up by name, and tcp_bbr and tcp_bbr3 already export their own
++ * sets. Distinct names let all three be built in, all be modules, or mixed.
++ */
 +BTF_KFUNCS_START(tcp_bbrrg_check_kfunc_ids)
 +BTF_ID_FLAGS(func, bbrrg_init)
 +BTF_ID_FLAGS(func, bbrrg_main)
@@ -2519,7 +2756,5 @@ kfunc names, so it loads beside bbr and bbr3.
 +MODULE_AUTHOR("David Morley <morleyd@google.com>");
 +
 +MODULE_LICENSE("Dual BSD/GPL");
-+MODULE_DESCRIPTION("TCP BBR (Bottleneck Bandwidth and RTT)");
++MODULE_DESCRIPTION("TCP BBRRG (BBRv3 with a loss gate)");
 +MODULE_VERSION(__stringify(BBR_VERSION));
--- 
-2.45.0

@@ -1,5 +1,25 @@
 #!/usr/bin/env bash
+# Run the rgx1gen11 checks after a boot.
+# --dry-run prints the commands and does not run them.
+# A missing command is SKIP. A child exit of 2 is SKIP. Any other child
+# failure is FAIL. The process exits 1 when a check failed, and 2 when the
+# only problems were checks that could not run.
 set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../linux-rg-check-lib ]]; then
+  lib=$here/../linux-rg-check-lib
+elif [[ -r /usr/bin/linux-rg-check-lib ]]; then
+  # A copy of this program in ~/.local/bin uses the library of the package.
+  lib=/usr/bin/linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=linux-rg-check-lib
+source "$lib"
 
 dry_run=0
 require_boot_log=1
@@ -19,24 +39,12 @@ Options:
 USAGE
 }
 
-while (($#)); do
+while [[ $# -gt 0 ]]; do
   case "$1" in
-    --dry-run)
-      dry_run=1
-      shift
-      ;;
-    --no-boot-log)
-      require_boot_log=0
-      shift
-      ;;
-    --with-userspace)
-      with_userspace=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
+    --dry-run) dry_run=1; shift ;;
+    --no-boot-log) require_boot_log=0; shift ;;
+    --with-userspace) with_userspace=1; shift ;;
+    -h|--help) usage; exit 0 ;;
     *)
       printf 'unknown option: %s\n' "$1" >&2
       usage >&2
@@ -45,15 +53,12 @@ while (($#)); do
   esac
 done
 
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-failures=0
-
 resolve_cmd() {
   local name=$1
-  if [[ -x $script_dir/$name ]]; then
-    printf '%s\n' "$script_dir/$name"
-  elif [[ -x $script_dir/scripts/$name ]]; then
-    printf '%s\n' "$script_dir/scripts/$name"
+  if [[ -x $here/$name ]]; then
+    printf '%s\n' "$here/$name"
+  elif [[ -x $here/scripts/$name ]]; then
+    printf '%s\n' "$here/scripts/$name"
   elif command -v "$name" >/dev/null 2>&1; then
     command -v "$name"
   else
@@ -64,31 +69,38 @@ resolve_cmd() {
 run_check() {
   local name=$1
   shift
-  local cmd
-
-  if (( dry_run )); then
+  local cmd rc output
+  if [[ $dry_run -eq 1 ]]; then
     printf '%s' "$name"
-    if (($#)); then
+    if [[ $# -gt 0 ]]; then
       printf ' %q' "$@"
     fi
     printf '\n'
     return
   fi
-
   if ! cmd=$(resolve_cmd "$name"); then
-    printf 'fail: command unavailable: %s\n' "$name" >&2
-    failures=$((failures + 1))
+    result SKIP "check-${name}" "missing" "$name"
     return
   fi
-
-  printf '\n== %s ==\n' "$name"
-  if ! "$cmd" "$@"; then
-    failures=$((failures + 1))
-  fi
+  set +e
+  output=$("$cmd" "$@" 2>&1)
+  rc=$?
+  set -e
+  case $rc in
+    0) result ok "check-${name}" "exit-0" "exit-0" ;;
+    2)
+      result SKIP "check-${name}" "exit-2" "exit-0"
+      printf '%s\n' "$output" >&2
+      ;;
+    *)
+      result FAIL "check-${name}" "exit-${rc}" "exit-0"
+      printf '%s\n' "$output" >&2
+      ;;
+  esac
 }
 
 boot_args=(--live)
-if (( require_boot_log )); then
+if [[ $require_boot_log -eq 1 ]]; then
   boot_args+=(--require-boot-log)
 fi
 
@@ -104,7 +116,7 @@ run_check rgx1gen11-nvme-check --live --require-feature
 run_check rgx1gen11-idle-check --live
 run_check rgx1gen11-s0ix-preflight
 
-if (( with_userspace )); then
+if [[ $with_userspace -eq 1 ]]; then
   run_check rg-memory-sysctl-check
   run_check rg-pipewire-rt-check --check
   run_check rg-oomd-policy-check --check
@@ -115,6 +127,7 @@ if (( with_userspace )); then
   run_check rg-x1gen11-profile doctor --check
 fi
 
-if (( failures > 0 )); then
-  exit 1
+if [[ $dry_run -eq 1 ]]; then
+  exit 0
 fi
+finish
