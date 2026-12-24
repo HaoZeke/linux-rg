@@ -49,6 +49,7 @@ _patches=(
   0009-asa-sched-router.patch
   0013-sched-migration-cost.patch
   0016-cpuidle-teo-default.patch
+  0017-cpuidle-teo-keep-tick.patch
   0018-cachy-mm-ratios.patch
   0035-tcp-bbrrg.patch
   0036-fuse-passthrough-unpriv-ro.patch
