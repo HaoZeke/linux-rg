@@ -36,13 +36,15 @@ machine.
 | =mixed= | =scx_p2dq= |
 
 The choice rests on release 1.1.5, measured on 7.3.11 with this series in a
-guest with four CPUs. Three threads start a frame 60 times a second and work 3.4
-to 5 ms on it (=bench/linux-rg-frame.c=). The table shows how long a frame took
-from its planned start, in ms (99th percentile, median of 20 runs of 20 s), and
-in brackets how many frames of 1000 took longer than 16.7 ms. The load shares
-the cgroup of the three threads or has its own of the same weight. Each row ran
-on one machine, so only cells of one row compare. The fair class has the
-settings of this package.
+guest with four CPUs, before =0002-bore-group-weight.patch= kept the BORE
+penalty inside of the task's cgroup. Three threads start a frame 60 times a
+second and work 3.4 to 5 ms on it (=bench/linux-rg-frame.c=). The table shows
+how long a frame took from its planned start, in ms (99th percentile, median of
+20 runs of 20 s), and in brackets how many frames of 1000 took longer than
+16.7 ms. The load shares the cgroup of the three threads or has its own of the
+same weight. Each row ran on one machine, so only cells of one row compare. The
+fair class has the settings of this package without =0002=;
+=docs/literature.org= has the separate-cgroup measurements with =0002=.
 
 | Load beside the frames | Cgroup | Fair class | =scx_lavd= | =scx_bpfland= | =scx_p2dq= |
 | none | | 4.0 | 3.9 | 3.9 | 4.0 |
@@ -64,22 +66,50 @@ starts or ends. No load of the class =io= was measured. =mixed= wins only with
 little load, where all of them are equal.
 
 =scx_bpfland= has a weak point: frames that need 5 ms. Beside eight compilers a
-thread fell 0.1 to 0.3 s behind in 3 of the 20 runs above. Beside eight busy
-loops, in a series of 8 runs that the table leaves out, it was 1 to 6 s in every
-run. =scx_p2dq= had no such run, but it leaves more than a third of the frames
-late when as many threads compute as there are CPUs. Where far more threads
-compute than that, =cpu=scx_p2dq= in =mapping= is the safer choice.
+thread fell 0.1 to 0.3 s behind in 3 of the 20 runs above; across three later
+8-run workflow campaigns (the third had all four loads complete and only its
+no-load job refused), two had no run above 100 ms and the third had 522 and
+644 ms in one cgroup (median 32.0 ms, 15.4 late), 148 and 267 ms in separate
+cgroups (median 29.2 ms, 15.3 late), and 4 of 8 runs above 100 ms up to 533 ms
+at weight 5 (median 74.4 ms, 33.3 late). Beside eight busy loops, stalls recur
+intermittently in both shared and separate cgroups: 1 to 6 s in every run of an
+earlier 8-run shared-cgroup series; across the three workflow campaigns, 1.8 to
+6.4 s in 4 of 8 shared-cgroup runs (median 896.7 ms) plus 2.4 and 0.29 s in
+separate cgroups in the first, 1.95 s in 1 of 8 shared-cgroup runs (median
+7.6 ms) in the second, and 1.46 s in 1 of 8 shared-cgroup runs (median 6.6 ms)
+in the third. =scx_p2dq= had no such run, but it leaves about a third of the
+frames late (296 to 390 of 1000 across four campaigns) when as many threads
+compute as there are CPUs. Where far more threads compute than that,
+=cpu=scx_p2dq= in =mapping= is the safer choice.
 
 =scx_lavd= is in no class because of two faults that are repaired in its
 sources but not in the release. A CPU above 4.19 GHz gets far too little
 capacity, because the product of capacity and frequency overflows 32 bits
-([[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]); the guest does not show this. Under overload its clock can stop,
-and some tasks wait for more than a second ([[https://github.com/sched-ext/scx/pull/4021][pull request 4021]]).
+([[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]). Under overload its clock can stop, and some tasks wait for
+more than a second ([[https://github.com/sched-ext/scx/pull/4021][pull request 4021]]). Neither fault appeared in these guest
+runs.
 
 =scx_rusty= is in no class either. Under it a task that only one CPU may run,
 such as that CPU's kworkers, can wait until the watchdog unloads the scheduler
-([[https://github.com/sched-ext/scx/issues/4077][report 4077]]). In the guest such a task waited 14.8 s. It also gives up under a
-fork storm, which a large build is ([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open.
+([[https://github.com/sched-ext/scx/issues/4077][report 4077]]). In the guest, the pinned-thread test triggers a
+=runnable task stall= unload (in an earlier run the pinned task waited 14.8 s;
+in the three workflow runs its wait was 107 us, 1.1 ms, and 12.8 s while the
+watchdog still unloaded the scheduler). It also gives up under a fork storm,
+which a large build is ([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open.
+
+A new release of =scx-scheds= or a change to the fair-class patches is the
+occasion to repeat the measurement. The defaults above were taken on 1.1.5, and
+a newer package or kernel series can change the answer. Start
+=.github/workflows/schedulers.yml= by hand (driven by =ci/schedulers/=). It
+builds this series, boots a guest with four CPUs and KVM, and uses the
+scheduler options of =config.x86_64= and the =rgx1gen11= profile
+(=generic.config=, =config.seat=, and =rgx1gen11.config=) without lockdep or
+the other debug checkers. The root installs the =scx-scheds= Arch ships that
+day. =runs= is 8 and =steps= is 4400000, the work inside one frame. The run
+checks survival and writes one frame table per placement (shared cgroup,
+separate cgroups of equal weight, and a load group of weight 5), keeping the
+record of every run. CPU share, =SCHED_IDLE=, and message loads are outside
+that workflow.
 
 * asa-router
 
@@ -135,10 +165,23 @@ in 1000 that took longer than 16.7 ms. Medians of eight runs of 20 s:
 | =SCHED_IDLE= busy loops, frames of 2 ms | 4.0, none late | 7.8, none late | 2.3, none late | 5.9, none late |
 | =SCHED_IDLE= messages, frames of 3 ms | 4.9, none late | 13.1, none late | 13.6, 2.4 late | 5.2, none late |
 
-In every row but one the desktop is smoothest with no sched_ext scheduler
-loaded. The exception is =scx_bpfland= beside =SCHED_IDLE= busy loops. A
-machine that holds its background work back with slices is therefore better
-off without one.
+In that series, the desktop is smoothest with no sched_ext scheduler loaded in
+every row except =scx_bpfland= beside =SCHED_IDLE= busy loops. In three later
+8-run workflow campaigns at weight 5 (before =0002=, without =SCHED_IDLE=), the
+fair class had no late frames (7.1, 5.9, and 5.7 ms beside eight busy loops;
+9.1, 7.4, and 7.1 ms beside eight compilers). =scx_lavd= left frames late in
+all six cells, and =scx_p2dq= left frames late beside eight compilers (5.5,
+0.7, and 1.2 per 1000) while having none late beside eight busy loops (7.2,
+5.6, and 5.9 ms). =scx_bpfland= had stalls above 100 ms in two of the three
+campaigns (1.2 to 3.1 s in 3 of 8 runs beside busy loops in the first, median
+34.9 ms and 8.4 late; 4 of 8 runs up to 533 ms beside compilers in the third,
+median 74.4 ms and 33.3 late), while in other cells =scx_bpfland= (8.9 vs
+9.1 ms beside compilers; 4.4 vs 5.9 and 5.0 vs 5.7 ms beside busy loops) and
+=scx_p2dq= (5.6 vs 5.9 ms beside busy loops) had medians at or below the fair
+class with none late (none starred, p >= 0.01). Because release 1.1.5
+schedulers ignore =cpu.weight= and =scx_bpfland= stalls intermittently, a
+machine that holds its background work back with slices is better off without
+one.
 
 * Sysctl floors
 
