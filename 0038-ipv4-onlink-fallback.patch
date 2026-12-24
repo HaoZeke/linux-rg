@@ -1,0 +1,127 @@
+From 67de0b38f68ae3fb6880f61c1e99faae484d8d7c Mon Sep 17 00:00:00 2001
+From: Liam Smith <liamsmith827@proton.me>
+Date: Mon, 16 Nov 2026 20:27:39 +0000
+Subject: [PATCH] ipv4: restrict on-link fallback to lookup misses
+
+Backport of the upstream commits ebcfb8e24044 ("ipv4: add
+FIB_LOOKUP_REPORT_MISS") and 67de0b38f68a ("ipv4: restrict on-link fallback
+to lookup misses"). For a packet with an output device, IPv4 takes every
+error of the route lookup for a destination on the link of that device,
+also when a rule or a route forbids the destination. SO_BINDTODEVICE,
+IP_UNICAST_IF and IP_PKTINFO set that device without any privilege, so
+every program can send past "ip rule add ... unreachable", also when that
+rule is the kill switch of a VPN.
+
+The first commit gives fib_lookup() a flag that tells a miss (-ESRCH) from
+a refusal. The second one falls back only after a miss and returns
+-ENETUNREACH for it as before when there is no output device. A program
+that names a device without a route still sends.
+
+Two cases stay as they are, here and upstream: multicast with an output
+device, and MSG_DONTROUTE with an unreachable route in place of a rule.
+
+Mainline has both commits after v7.4. They are not in 7.3.y, and the
+series did not ask for a stable backport. Drop this patch when the base
+kernel has them. The two commits are one patch here, and the added and
+removed lines are the same as upstream. Only line numbers differ.
+
+Fixes: 1da177e4c3f4 ("Linux-2.6.12-rc2")
+Link: https://patch.msgid.link/20261116202741.13106-2-liamsmith827@grapheneos.org
+Link: https://patch.msgid.link/20261116202741.13106-3-liamsmith827@grapheneos.org
+Signed-off-by: Liam Smith <liamsmith827@proton.me>
+Reviewed-by: Ido Schimmel <idosch@nvidia.com>
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ include/net/fib_rules.h | 1 +
+ include/net/ip_fib.h    | 6 +++---
+ net/ipv4/fib_rules.c    | 2 +-
+ net/ipv4/route.c        | 7 +++++--
+ 4 files changed, 10 insertions(+), 6 deletions(-)
+
+diff --git a/include/net/fib_rules.h b/include/net/fib_rules.h
+index c6b9479..df1cb39 100644
+--- a/include/net/fib_rules.h
++++ b/include/net/fib_rules.h
+@@ -59,6 +59,7 @@ struct fib_lookup_arg {
+ 	int			flags;
+ #define FIB_LOOKUP_NOREF		1
+ #define FIB_LOOKUP_IGNORE_LINKSTATE	2
++#define FIB_LOOKUP_REPORT_MISS		4
+ };
+ 
+ struct fib_rules_ops {
+diff --git a/include/net/ip_fib.h b/include/net/ip_fib.h
+index 0a35355..d256e4b 100644
+--- a/include/net/ip_fib.h
++++ b/include/net/ip_fib.h
+@@ -317,7 +317,7 @@ static inline int fib_lookup(struct net *net, const struct flowi4 *flp,
+ 			     struct fib_result *res, unsigned int flags)
+ {
+ 	struct fib_table *tb;
+-	int err = -ENETUNREACH;
++	int err = -EAGAIN;
+ 
+ 	rcu_read_lock();
+ 
+@@ -326,7 +326,7 @@ static inline int fib_lookup(struct net *net, const struct flowi4 *flp,
+ 		err = fib_table_lookup(tb, flp, res, flags | FIB_LOOKUP_NOREF);
+ 
+ 	if (err == -EAGAIN)
+-		err = -ENETUNREACH;
++		err = (flags & FIB_LOOKUP_REPORT_MISS) ? -ESRCH : -ENETUNREACH;
+ 
+ 	rcu_read_unlock();
+ 
+@@ -397,7 +397,7 @@ static inline int fib_lookup(struct net *net, struct flowi4 *flp,
+ 		err = fib_table_lookup(tb, flp, res, flags);
+ 
+ 	if (err == -EAGAIN)
+-		err = -ENETUNREACH;
++		err = (flags & FIB_LOOKUP_REPORT_MISS) ? -ESRCH : -ENETUNREACH;
+ out:
+ 	rcu_read_unlock();
+ 
+diff --git a/net/ipv4/fib_rules.c b/net/ipv4/fib_rules.c
+index 060501b..3d7dcb8 100644
+--- a/net/ipv4/fib_rules.c
++++ b/net/ipv4/fib_rules.c
+@@ -101,7 +101,7 @@ int __fib_lookup(struct net *net, struct flowi4 *flp,
+ 		res->tclassid = 0;
+ #endif
+ 
+-	if (err == -ESRCH)
++	if (err == -ESRCH && !(flags & FIB_LOOKUP_REPORT_MISS))
+ 		err = -ENETUNREACH;
+ 
+ 	return err;
+diff --git a/net/ipv4/route.c b/net/ipv4/route.c
+index 7c43ca0..0880dc4 100644
+--- a/net/ipv4/route.c
++++ b/net/ipv4/route.c
+@@ -2859,12 +2859,13 @@ struct rtable *ip_route_output_key_hash_rcu(struct net *net, struct flowi4 *fl4,
+ 		goto make_route;
+ 	}
+ 
+-	err = fib_lookup(net, fl4, res, 0);
++	err = fib_lookup(net, fl4, res, FIB_LOOKUP_REPORT_MISS);
+ 	if (err) {
+ 		res->fi = NULL;
+ 		res->table = NULL;
+ 		if (fl4->flowi4_oif &&
+-		    (ipv4_is_multicast(fl4->daddr) || !fl4->flowi4_l3mdev)) {
++		    (ipv4_is_multicast(fl4->daddr) ||
++		     (!fl4->flowi4_l3mdev && err == -ESRCH))) {
+ 			/* Apparently, routing tables are wrong. Assume,
+ 			 * that the destination is on link.
+ 			 *
+@@ -2889,6 +2890,8 @@ struct rtable *ip_route_output_key_hash_rcu(struct net *net, struct flowi4 *fl4,
+ 			res->type = RTN_UNICAST;
+ 			goto make_route;
+ 		}
++		/* Reverse the mapping induced by FIB_LOOKUP_REPORT_MISS. */
++		err = err == -ESRCH ? -ENETUNREACH : err;
+ 		rth = ERR_PTR(err);
+ 		goto out;
+ 	}
+-- 
+2.53.0

@@ -16,6 +16,11 @@ reason for each patch.
   files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
   It is off by default. `user.max_fuse_backing_files` limits the files of one
   user.
+- `0038` makes an IPv4 routing rule hold for a program that names the output
+  device. With `SO_BINDTODEVICE`, `IP_UNICAST_IF` or `IP_PKTINFO` any program
+  could send past `ip rule add ... unreachable`, also past the kill switch of a
+  VPN. It is a fix of mainline after 7.4. Multicast with an output device still
+  passes such a rule.
 - `0013` is not applied. 400 us of migration cost showed no difference, so
   the default stays 500 us.
 
