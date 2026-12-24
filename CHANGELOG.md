@@ -16,9 +16,11 @@ and other package contents.
 - The laptop kernels have the options back that a build from a module list had
   dropped with the driver above them: long file names on CD images, compressed
   files on NTFS, ACLs over NFSv3, and force feedback of Logitech devices.
-- `rgam5terra` leaves `CONFIG_CGROUP_FAVOR_DYNMODS` off. A build is forks
+- `rgam5terra` leaves `CONFIG_CGROUP_FAVOR_DYNMODS` off. Builds are forks
   and exits, and that option makes them slower. EFI pstore stays enabled
   so a crash leaves its last messages in firmware variables.
+- `rgam5terra` leaves the DDC/CI drivers off, because no monitor is
+  attached. Its network file names the MT7922 radio on `mt7921e`.
 - The three laptop overlays pin soft and hard lockup detection. The buddy
   hard-lockup detector stays the preferred one, and a lockup still does not
   panic.
@@ -36,10 +38,14 @@ and other package contents.
 
 - `generic` is a profile for any x86-64 machine: Arch's configuration with 15
   options changed. A build takes it when the machine has no overlay of its own.
+- `generic` leaves the queue in front of a network device to Arch. systemd
+  sets `fq_codel` at boot, and BBRv3 paces by itself. The machine overlays
+  keep `fq` as the kernel default.
 - What the overlays share stands in `generic.config` and `config.seat`, and an
   overlay holds only what its machine needs.
 - A package holds the programs and settings of its own profile. Until now it
   held those of all four machines.
+- The package names this repository and the schedulers it carries.
 - `provides` names a module only when the profile builds it.
 - The 5340 package installs a udev rule that keeps the ELAN touchscreen
   and touchpad controllers awake.
@@ -50,6 +56,27 @@ and other package contents.
 - `rgam5terra` does not install `80-linux-rg.preset`, so `asa-router.service`
   stays disabled. The NVMe check expects the `none` queue. The Slurm makepkg
   script builds `rgam5terra` when `LINUX_RG_PROFILE` is unset.
+- That script compiles through ccache where it is installed, so the next
+  build of a profile compiles only what changed.
+
+### Installation and checks
+
+- Two packages install the EESSI client on Arch: CernVM-FS 2.14.2, and the
+  address, key, mount units, and check. CI builds them, boots a guest with
+  Arch's kernel, loads a program, and removes both packages. The guest keeps
+  pacman's configuration, which the image would otherwise omit, and the
+  removal runs through a pipe so terminal cursor sequences stay off the
+  result line.
+- Workflows started by hand repeat four measurements in a virtual machine:
+  congestion control on emulated lines, five I/O schedulers beside a heavy
+  write, fair-class and sched_ext schedulers by frame time, and transparent
+  huge pages on EESSI programs.
+- One guest compares this kernel with Arch's on the same EESSI programs, by
+  turns: a simulation alone and beside frames, and the time to start Python
+  with the page cache full and empty.
+- The measured tables have figures, and CI refuses a figure that does not
+  match its table.
+- The workflows run for a branch. A tag no longer starts them a second time.
 
 ## 7.3.11.arch1-1
 
