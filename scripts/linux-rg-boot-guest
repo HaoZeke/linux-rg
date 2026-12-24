@@ -27,9 +27,11 @@ check_asa() {
 	linux-rg-asa-guest-test
 }
 
-# BPF LSM is active and the main image has type information. A fixture that
-# drops bpf from the LSM list, or omits that file, has to be rejected. The
-# same program makes the check on a host.
+# BPF LSM is active, the main image has type information, and the booted
+# configuration keeps the pinned security options. A fixture that drops bpf,
+# hides that file, or breaks the configuration has to be rejected. The same
+# program makes the check on a host. Root can read a mode of 000, so those
+# fixtures run as an unprivileged uid.
 check_bpf() {
 	mkdir -p /sys/kernel/security
 	if [ ! -r /sys/kernel/security/lsm ]; then
@@ -49,29 +51,112 @@ check_bpf() {
 	awk -F '\t' '$1 == "ok" && $2 == "btf" && $3 == "present" { found = 1 }
 		END { exit !found }' /tmp/bpf-live || fail "the guard did not accept BTF"
 
+	gzip -dc /proc/config.gz >/tmp/bpf-running ||
+		fail "the booted configuration is not readable"
+	linux-rg-bpf-lsm-guard --config /tmp/bpf-running --label config-booted \
+		--require-lsm >/tmp/bpf-cfg
+	awk -F '\t' '$1 == "ok" {
+		printf "ok bpf %s found=%s expected=%s\n", $2, $3, $4
+	}' /tmp/bpf-cfg
+	for key in CONFIG_BPF_LSM CONFIG_CGROUP_BPF CONFIG_DEBUG_INFO_BTF \
+		CONFIG_SECURITY_LANDLOCK CONFIG_NETFILTER_EGRESS CONFIG_NET_VRF; do
+		awk -F '\t' -v key="$key" '
+			$1 == "ok" && $2 == "config-booted-" key && $3 == key "=y" { hit = 1 }
+			END { exit !hit }
+		' /tmp/bpf-cfg || fail "$key is not enabled"
+	done
+	awk -F '\t' '$1 == "ok" && $2 == "config-booted-CONFIG_LSM" && $3 == "bpf" { hit = 1 }
+		END { exit !hit }' /tmp/bpf-cfg || fail "bpf is not in the booted LSM list"
+
+	reject() {
+		out=$1
+		name=$2
+		found=$3
+		shift 3
+		if "$@" >"$out"; then
+			fail "fixture $name was accepted"
+		fi
+		awk -F '\t' '$1 == "FAIL" {
+			printf "reason: fixture FAIL %s found=%s expected=%s\n", $2, $3, $4
+		}' "$out"
+		awk -F '\t' -v name="$name" -v found="$found" '
+			$1 == "FAIL" && $2 == name && $3 == found { hit = 1 }
+			END { exit !hit }
+		' "$out" || fail "fixture $name did not report $found"
+	}
+
 	rm -rf /tmp/bpf-fix
 	mkdir -p /tmp/bpf-fix/kernel/security /tmp/bpf-fix/kernel/btf
 	printf '%s\n' 'lockdown,yama,integrity' >/tmp/bpf-fix/kernel/security/lsm
 	printf 'x\n' >/tmp/bpf-fix/kernel/btf/vmlinux
-	if linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix >/tmp/bpf-fix-lsm; then
-		fail "a fixture without bpf was accepted"
-	fi
-	awk -F '\t' '$1 == "FAIL" {
-		printf "reason: fixture FAIL %s found=%s expected=%s\n", $2, $3, $4
-	}' /tmp/bpf-fix-lsm
-	awk -F '\t' '$1 == "FAIL" && $2 == "bpf-lsm" { found = 1 }
-		END { exit !found }' /tmp/bpf-fix-lsm || fail "the fixture did not fail bpf"
+	reject /tmp/bpf-fix-lsm bpf-lsm lockdown,yama,integrity \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	printf '%s\n' 'foobar_bpf,bpf_foo' >/tmp/bpf-fix/kernel/security/lsm
+	reject /tmp/bpf-fix-sub bpf-lsm 'foobar_bpf,bpf_foo' \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
 
 	printf '%s\n' 'lockdown,yama,integrity,bpf' >/tmp/bpf-fix/kernel/security/lsm
 	rm -f /tmp/bpf-fix/kernel/btf/vmlinux
-	if linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix >/tmp/bpf-fix-btf; then
-		fail "a fixture without BTF was accepted"
-	fi
-	awk -F '\t' '$1 == "FAIL" {
-		printf "reason: fixture FAIL %s found=%s expected=%s\n", $2, $3, $4
-	}' /tmp/bpf-fix-btf
-	awk -F '\t' '$1 == "FAIL" && $2 == "btf" && $3 == "missing" { found = 1 }
-		END { exit !found }' /tmp/bpf-fix-btf || fail "the fixture did not fail BTF"
+	reject /tmp/bpf-fix-btf btf missing \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	mkdir /tmp/bpf-fix/kernel/btf/vmlinux
+	reject /tmp/bpf-fix-dir btf not-file \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	rmdir /tmp/bpf-fix/kernel/btf/vmlinux
+	printf 'x\n' >/tmp/bpf-fix/kernel/btf/vmlinux
+	chmod 000 /tmp/bpf-fix/kernel/btf/vmlinux
+	reject /tmp/bpf-fix-un btf unreadable \
+		guest-helper drop linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	cat >/tmp/bpf-nolsm <<'EOF'
+CONFIG_DEFAULT_TCP_CONG="cubic"
+CONFIG_BPF_LSM=y
+CONFIG_CGROUP_BPF=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_NETFILTER_EGRESS=y
+CONFIG_NET_VRF=y
+EOF
+	reject /tmp/bpf-nolsm-out config-nolsm-CONFIG_LSM missing \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-nolsm --label config-nolsm \
+		--require-lsm
+
+	printf '%s\n' '# CONFIG_LSM is not set' >>/tmp/bpf-nolsm
+	reject /tmp/bpf-unset-out config-nolsm-CONFIG_LSM '# CONFIG_LSM is not set' \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-nolsm --label config-nolsm \
+		--require-lsm
+
+	cat >/tmp/bpf-subcfg <<'EOF'
+CONFIG_DEFAULT_TCP_CONG="cubic"
+CONFIG_BPF_LSM=y
+CONFIG_CGROUP_BPF=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_NETFILTER_EGRESS=y
+CONFIG_NET_VRF=y
+CONFIG_LSM="foobar_bpf,bpf_foo"
+EOF
+	reject /tmp/bpf-subcfg-out config-sub-CONFIG_LSM 'foobar_bpf,bpf_foo' \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-subcfg --label config-sub \
+		--require-lsm
+
+	mkdir -p /tmp/bpf-dir
+	reject /tmp/bpf-dir-out config-dir not-file \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-dir --label config-dir \
+		--require-lsm
+
+	printf 'x\n' >/tmp/bpf-mode
+	chmod 000 /tmp/bpf-mode
+	reject /tmp/bpf-mode-out config-mode unreadable \
+		guest-helper drop linux-rg-bpf-lsm-guard --config /tmp/bpf-mode \
+		--label config-mode --require-lsm
+
+	reject /tmp/bpf-miss-out config-missing missing \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-missing --label config-missing \
+		--require-lsm
 }
 
 # How long a process has run, in 1/100 s.

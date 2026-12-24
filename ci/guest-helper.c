@@ -13,9 +13,12 @@
  *   guest-helper send ADDRESS PORT
  *	Copy the standard input to a TCP connection. The listener has five
  *	seconds to appear.
+ *   guest-helper drop COMMAND [ARG]...
+ *	Run COMMAND as a uid that cannot read a mode of 000.
  */
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -103,6 +106,20 @@ static int transmit(const char *address, int port)
 	return 1;
 }
 
+static int drop(char **argv)
+{
+	gid_t unused = 0;
+
+	if (setgroups(0, &unused) != 0)
+		return 1;
+	if (setregid(65534, 65534) != 0)
+		return 1;
+	if (setreuid(65534, 65534) != 0)
+		return 1;
+	execvp(argv[0], argv);
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 4 && !strcmp(argv[1], "waitfor"))
@@ -113,5 +130,7 @@ int main(int argc, char **argv)
 		return receive(atoi(argv[2]));
 	if (argc == 4 && !strcmp(argv[1], "send"))
 		return transmit(argv[2], atoi(argv[3]));
+	if (argc >= 3 && !strcmp(argv[1], "drop"))
+		return drop(argv + 2);
 	return 2;
 }

@@ -1,16 +1,20 @@
 #!/bin/sh
 # BPF LSM and the type information of the main kernel image.
-# A profile overlay pins the two options. A full configuration also keeps
-# bpf in CONFIG_LSM. A running kernel is read from sysfs, because a boot
-# argument can drop bpf after the build. Module type information is not
-# required.
+# A profile overlay pins the security options below. A full configuration
+# also keeps bpf in CONFIG_LSM, and --require-lsm makes a missing list fail.
+# A running kernel is read from sysfs, because a boot argument can drop bpf
+# after the build. Module type information is not required.
 #
-#   linux-rg-bpf-lsm-guard --config FILE --label NAME [--skip-btf]
+#   linux-rg-bpf-lsm-guard --config FILE --label NAME [--skip-btf] [--require-lsm]
 #   linux-rg-bpf-lsm-guard --sys-root DIR
 #
 # Each line is tab-separated: status, name, found, expected.
 # Exit 0 when every line is ok, 1 when a line is FAIL, 2 on usage.
-# A short fixture with no TCP default and no CONFIG_LSM prints nothing.
+# A short fixture with no TCP default and no CONFIG_LSM prints nothing,
+# unless --require-lsm is set.
+#
+# The Arch base ships VRF as a module. A check labeled config-x86_64 accepts
+# that. Every other label requires VRF built in.
 set -eu
 
 failed=0
@@ -18,20 +22,27 @@ config=
 label=
 sysroot=
 skip_btf=0
+require_lsm=0
 
 usage() {
-	echo "usage: linux-rg-bpf-lsm-guard --config FILE --label NAME [--skip-btf] | --sys-root DIR" >&2
+	echo "usage: linux-rg-bpf-lsm-guard --config FILE --label NAME [--skip-btf] [--require-lsm] | --sys-root DIR" >&2
 	exit 2
 }
 
+# A tab or a newline would split the record. Spaces and quotes stay.
+field() {
+	printf '%s' "$1" | tr '\t\r\n' ' '
+}
+
 emit() {
-	printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
+	printf '%s\t%s\t%s\t%s\n' "$(field "$1")" "$(field "$2")" "$(field "$3")" "$(field "$4")"
 	if [ "$1" = FAIL ]; then
 		failed=1
 	fi
 }
 
-# $1 is a comma-separated list, $2 is one entry.
+# $1 is a comma-separated list, $2 is one entry. Interior spaces stay part
+# of the entry, so a broken token does not match.
 token_in_commas() {
 	rest=$1
 	want=$2
@@ -47,22 +58,46 @@ token_in_commas() {
 	done
 }
 
+# missing, not-file, unreadable, empty, or ok. A directory is not a file.
+# A mode of 000 is unreadable for a uid that is not root.
+file_state() {
+	path=$1
+	if [ -f "$path" ] && [ -r "$path" ] && [ -s "$path" ]; then
+		printf 'ok\n'
+	elif [ -f "$path" ] && [ -r "$path" ]; then
+		printf 'empty\n'
+	elif [ -f "$path" ]; then
+		printf 'unreadable\n'
+	elif [ -e "$path" ] || [ -L "$path" ]; then
+		printf 'not-file\n'
+	else
+		printf 'missing\n'
+	fi
+}
+
 while [ $# -gt 0 ]; do
 	case $1 in
 	--config)
-		config=${2:?}
+		[ $# -ge 2 ] || usage
+		config=$2
 		shift 2
 		;;
 	--label)
-		label=${2:?}
+		[ $# -ge 2 ] || usage
+		label=$2
 		shift 2
 		;;
 	--sys-root)
-		sysroot=${2:?}
+		[ $# -ge 2 ] || usage
+		sysroot=$2
 		shift 2
 		;;
 	--skip-btf)
 		skip_btf=1
+		shift
+		;;
+	--require-lsm)
+		require_lsm=1
 		shift
 		;;
 	*)
@@ -78,40 +113,56 @@ fi
 if [ -n "$sysroot" ]; then
 	lsmfile=$sysroot/kernel/security/lsm
 	btffile=$sysroot/kernel/btf/vmlinux
-	if [ -r "$lsmfile" ]; then
-		lsm=$(tr -d ' \n\r"' <"$lsmfile")
+	state=$(file_state "$lsmfile")
+	if [ "$state" = ok ] || [ "$state" = empty ]; then
+		# Trailing CR and LF only. Spaces and quotes stay in the token.
+		lsm=$(tr -d '\r' <"$lsmfile")
 		if token_in_commas "$lsm" bpf; then
 			emit ok bpf-lsm bpf bpf
 		else
 			emit FAIL bpf-lsm "${lsm:-empty}" bpf
 		fi
 	else
-		emit FAIL bpf-lsm missing bpf
+		emit FAIL bpf-lsm "$state" bpf
 	fi
-	if [ -s "$btffile" ]; then
+	state=$(file_state "$btffile")
+	if [ "$state" = ok ]; then
 		emit ok btf present present
-	elif [ -e "$btffile" ]; then
-		emit FAIL btf empty present
 	else
-		emit FAIL btf missing present
+		emit FAIL btf "$state" present
 	fi
 fi
 
 if [ -n "$config" ]; then
 	[ -n "$label" ] || usage
-	if [ ! -r "$config" ]; then
-		emit FAIL "$label" missing "$config"
-		exit 1
+	state=$(file_state "$config")
+	if [ "$state" != ok ] && [ "$state" != empty ]; then
+		emit FAIL "$label" "$state" readable
+		exit "$failed"
 	fi
 	# Profile overlays name a TCP default. Full configurations name the
-	# LSM list. A three-symbol fixture has neither.
-	if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$config" || grep -q '^CONFIG_LSM=' "$config"; then
-		for key in CONFIG_BPF_LSM CONFIG_DEBUG_INFO_BTF; do
+	# LSM list. A three-symbol fixture has neither, and stays quiet.
+	scope=0
+	if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$config"; then
+		scope=1
+	fi
+	lsm_line=$(grep -E '^(# )?CONFIG_LSM(=| is not set)' "$config" | tail -n 1 || true)
+	if [ -n "$lsm_line" ] || [ "$require_lsm" -eq 1 ]; then
+		scope=1
+	fi
+	if [ "$scope" -eq 1 ]; then
+		for key in CONFIG_BPF_LSM CONFIG_CGROUP_BPF CONFIG_DEBUG_INFO_BTF \
+			CONFIG_SECURITY_LANDLOCK CONFIG_NETFILTER_EGRESS CONFIG_NET_VRF; do
 			if [ "$key" = CONFIG_DEBUG_INFO_BTF ] && [ "$skip_btf" -eq 1 ]; then
 				continue
 			fi
 			got=$(grep -E "^(# )?${key}(=| is not set)" "$config" | tail -n 1 || true)
 			want="${key}=y"
+			if [ "$key" = CONFIG_NET_VRF ] && [ "$label" = config-x86_64 ]; then
+				if [ "$got" = CONFIG_NET_VRF=y ] || [ "$got" = CONFIG_NET_VRF=m ]; then
+					want=$got
+				fi
+			fi
 			if [ "$got" = "$want" ]; then
 				emit ok "${label}-${key}" "$got" "$want"
 			elif [ -n "$got" ]; then
@@ -120,15 +171,31 @@ if [ -n "$config" ]; then
 				emit FAIL "${label}-${key}" missing "$want"
 			fi
 		done
-	fi
-	if grep -q '^CONFIG_LSM=' "$config"; then
-		raw=$(grep '^CONFIG_LSM=' "$config" | tail -n 1)
-		raw=${raw#*=}
-		raw=$(printf '%s' "$raw" | tr -d '" \n\r')
-		if token_in_commas "$raw" bpf; then
-			emit ok "${label}-CONFIG_LSM" bpf bpf
+		if [ -z "$lsm_line" ]; then
+			if [ "$require_lsm" -eq 1 ]; then
+				emit FAIL "${label}-CONFIG_LSM" missing bpf
+			fi
 		else
-			emit FAIL "${label}-CONFIG_LSM" "${raw:-empty}" bpf
+			case $lsm_line in
+			'# CONFIG_LSM is not set')
+				emit FAIL "${label}-CONFIG_LSM" "$lsm_line" bpf
+				;;
+			CONFIG_LSM=*)
+				val=${lsm_line#CONFIG_LSM=}
+				val=$(printf '%s' "$val" | tr -d '\r')
+				case $val in
+				\"*\") val=${val#\"}; val=${val%\"} ;;
+				esac
+				if token_in_commas "$val" bpf; then
+					emit ok "${label}-CONFIG_LSM" bpf bpf
+				else
+					emit FAIL "${label}-CONFIG_LSM" "${val:-empty}" bpf
+				fi
+				;;
+			*)
+				emit FAIL "${label}-CONFIG_LSM" "$lsm_line" bpf
+				;;
+			esac
 		fi
 	fi
 fi
