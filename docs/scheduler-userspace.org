@@ -1,0 +1,136 @@
+#+TITLE: Scheduler userspace
+#+DATE: [2026-12-23 Wed]
+
+The kernel router is =0009-asa-sched-router.patch=. Userspace is
+=asa-router=, the systemd unit, the preset, the sysctl file, and the
+session drop-in. =PKGBUILD= installs all of them into =linux-rg=.
+
+* What the kernel exposes
+
+=0009= adds =CONFIG_SCHED_ASA= and a router that recommends a sched_ext
+scheduler. The header cites arXiv:2511.11628. Userspace loads the
+scheduler; the kernel does not. The files are in
+=/sys/kernel/sched_ext/asa=, or in =/sys/kernel/asa= when sched_ext is off:
+the router needs neither sched_ext nor BTF. Every overlay sets
+=CONFIG_SCHED_CLASS_EXT=y= and =CONFIG_SCHED_ASA=y=.
+
+| File | Content |
+| =enabled= | 1 starts the sampling. The kernel does nothing while it is 0, the default. |
+| =sample_ms= | Time between two samples. The first one comes after one such period. |
+| =seat_cgroup= | The cgroup that is sampled, with everything below it. =/= is the whole machine, and so is a seat that has been removed. |
+| =perception= | The rates since the last sample and the current scores: PSI, runnable tasks per CPU, context switches, interrupt time, iowait, load. |
+| =workload= | The class that won: =interactive=, =cpu=, =io=, or =mixed=. |
+| =voting_window=, =vote_threshold_pct=, =decay_pct= | The paper's Algorithm 1. Each sample gives every class a probability. A probability up to the threshold (in 1/10000) counts as 0, and older samples weigh less. |
+| =mapping= | The scheduler of each class. |
+| =recommended_scheduler= | The scheduler of the class that won. It is =none= before the first vote, changes at most once per =cooldown_ms=, and wakes readers in =poll()=. |
+
+A new seat, and switching the sampling on, starts the rates and the vote
+again. =scripts/linux-rg-asa-guest-test= checks all of this in a virtual
+machine.
+
+* The default mapping
+
+| Class | Scheduler |
+| =interactive= | =scx_lavd= |
+| =cpu=, =io= | =scx_bpfland= |
+| =mixed= | =scx_p2dq= |
+
+=scx_rusty= is in no class. Under it a task that only one CPU may run, such as
+that CPU's kworkers, can wait until the watchdog unloads the scheduler
+([[https://github.com/sched-ext/scx/issues/4077][report 4077]]), and it gives up under a fork storm, which a large build is
+([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open for release 1.1.5.
+
+=scx_lavd= 1.1.5 gives a CPU above 4.19 GHz far too little capacity, because
+the product of capacity and frequency overflows 32 bits. Commit [[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]
+repairs it and is newer than the release. Until the next release, writing
+=interactive=scx_bpfland= to =mapping= avoids it.
+
+* asa-router
+
+=asa-router.service= starts =/usr/bin/asa-router --enable --seat-cgroup auto=.
+=auto= resolves to the sessiond user slice and is written to the
+=seat_cgroup= sysfs node. The unit runs only when
+=/sys/kernel/sched_ext/asa= or =/sys/kernel/asa= is a directory.
+=80-linux-rg.preset= enables the unit where presets are applied, which is
+=systemctl preset= and a first boot. On an installed system
+=systemctl enable --now asa-router.service= does it.
+
+=asa-router= loads the recommendation with =scxctl= from =scx-tools=:
+=start= when no scheduler runs, =switch= otherwise. Then it sleeps in =poll()=
+until the kernel changes the recommendation, or looks once per sample where
+there is no python. A load that was refused is tried again after at most
+=ASA_WAIT_MS= (60000). The sampling ends with the program.
+
+=scripts/linux-rg-asa-router-check= checks the unit, the preset, and
+that the binary is executable. On a live ASA sysfs it also runs
+=asa-router --probe=.
+
+* Sysctl floors
+
+=50-linux-rg-grokos.conf= is installed as
+=/usr/lib/sysctl.d/50-linux-rg-grokos.conf=.
+=scripts/linux-rg-grokos-tune-check= requires these lines and rejects a
+file that sets =yama.ptrace_scope=, =unprivileged_userfaultfd=,
+=vm.swappiness=, =vm.dirty_ratio=, or =vm.dirty_background_ratio=:
+
+| Key | Value |
+| =kernel.sched_autogroup_enabled= | 0 |
+| =vm.max_map_count= | 1048576 |
+| =kernel.pid_max= | 4194304 |
+| =fs.inotify.max_user_instances= | 1024 |
+| =fs.inotify.max_user_watches= | 524288 |
+| =net.unix.max_dgram_qlen= | 512 |
+| =kernel.sched_rt_runtime_us= | 950000 |
+| =vm.numa_balancing= | 0 |
+
+Autogroup stays compiled (=CONFIG_SCHED_AUTOGROUP=y= on every overlay)
+and the sysctl turns it off, so a cgroup =cpu.weight= is what the
+scheduler sees. =max_map_count= and the inotify caps match the floors
+Arch's =10-arch.conf= already sets, so a non-Arch root still gets them.
+=pid_max= matches systemd's =50-pid-max.conf=. The file says not to
+lower =kernel.yama.ptrace_scope= and not to set
+=vm.unprivileged_userfaultfd=1=. Per-machine =/etc/sysctl.d= still owns
+swappiness, dirty ratios, and watermarks. =vm.numa_balancing=0= is
+because these seats have one memory controller (U-series, and Zen 5 in
+NPS1); the comment cites IISWC 2022 for the cost of AutoNUMA page scans
+when there is no slower node.
+
+* Session drop-in
+
+=80-linux-rg-grokos-sessiond.conf= is installed as
+=/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf=.
+It applies when that user unit exists. Agent scopes are siblings named
+=grokos-{32hex}.scope=; panes do not go in the sessiond cgroup.
+=cancelAgent= stops that process tree. =GROKOS_JAIL=auto= is the setting
+that asks =grokos-sessiond --jail-exec= to apply the jail for the tui
+and tool stages. A leaf sets =cpu.weight= and =io.prio.class=. Autogroup
+is off so =cpu.weight= is the share the scheduler sees, and
+=CONFIG_BLK_CGROUP_IOPRIO=y= is what creates =io.prio.class=.
+
+| Setting | Value |
+| =Delegate= | =yes= |
+| =MemoryAccounting= | =yes= |
+| =IOAccounting= | =yes= |
+| =MemoryPressureWatch= | =on= |
+| =ManagedOOMPreference= | =omit= |
+| =Environment= | =GROKOS_JAIL=auto= |
+
+=scripts/linux-rg-grokos-sessiond-check= requires those lines. It fails
+the unit if it sets =CPUAccounting=, if it sets
+=ManagedOOMMemoryPressure=kill=, or if the text still names the goal
+prefix that =0030= removed.
+
+* Seat Kconfig
+
+=scripts/linux-rg-grokos-seat-check= reads all four overlays. The pins
+include PSI (and PSI not default-disabled), the cgroup and namespace
+set, Landlock, seccomp, =CONFIG_CHECKPOINT_RESTORE=y=,
+=CONFIG_CGROUP_FAVOR_DYNMODS=y=, =CONFIG_SCHED_CLASS_EXT=y=, uclamp,
+fair group scheduling, =CONFIG_PREEMPT=y= with =CONFIG_PREEMPT_DYNAMIC=y=,
+and the blk-cgroup I/O controllers. It fails an overlay that enables
+=CONFIG_PREEMPT_RT=, that enables =CONFIG_RT_GROUP_SCHED=, or that sets
+=CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y=. =scripts/linux-rg-criu-check= reads
+the same four overlays for the options CRIU needs: those that
+https://criu.org/Linux_kernel lists, with the diag modules, and
+=CONFIG_KCMP=y=. =CONFIG_RT_GROUP_SCHED= stays off so RT bandwidth is the global
+=sched_rt_runtime_us= cap above, not a per-cgroup runtime.

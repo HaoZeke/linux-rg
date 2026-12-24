@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Fetch the kernel tarball and Arch patch that .SRCINFO names, check
 # them against .SRCINFO's sha256sums, then replay the carry series with
-# linux-rg-reject-audit. Fails when the audit prints anything: a reject,
-# a fuzzy hunk, or a hunk whose context is not unique.
+# linux-rg-reject-audit. The series order is _patches in PKGBUILD.
+# Fails when the audit prints anything: a reject, a fuzzy hunk, or a
+# hunk whose context is not unique.
 #
 #   scripts/linux-rg-ci-replay [SRCDEST [WORKDIR]]
 set -euo pipefail
@@ -11,6 +12,32 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 srcdest=${1:-${TMPDIR:-/tmp}/linux-rg-srcdest}
 mkdir -p "$srcdest"
 cd -- "$repo"
+
+# shellcheck disable=SC1091
+source "$repo/PKGBUILD"
+mapfile -t listed < <(sed -n 's/^\tsource = //p' .SRCINFO)
+series=()
+for listed_src in "${listed[@]}"; do
+  listed_base=${listed_src##*/}
+  for patch in "${_patches[@]}"; do
+    if [[ $listed_base == "$patch" ]]; then
+      series+=("$listed_base")
+      break
+    fi
+  done
+done
+if [[ ${#series[@]} -ne ${#_patches[@]} ]]; then
+  printf 'carry series length: PKGBUILD %s, .SRCINFO %s\n' \
+    "${#_patches[@]}" "${#series[@]}" >&2
+  exit 1
+fi
+for i in "${!_patches[@]}"; do
+  if [[ ${series[$i]} != "${_patches[$i]}" ]]; then
+    printf 'carry series order mismatch at %s: PKGBUILD %s, .SRCINFO %s\n' \
+      "$i" "${_patches[$i]}" "${series[$i]}" >&2
+    exit 1
+  fi
+done
 
 mapfile -t sources < <(sed -n 's/^\tsource = //p' .SRCINFO)
 mapfile -t sums < <(sed -n 's/^\tsha256sums = //p' .SRCINFO)

@@ -2,10 +2,42 @@
 # Configure a patched kernel tree for each profile the way PKGBUILD's
 # prepare() does, then report every overlay line that olddefconfig did
 # not honour: a dead or renamed symbol, a hidden symbol nothing selects,
-# a value a select or a module dependency overrides. Fails on any.
+# a value a select or a module dependency overrides. Fails on any, and on
+# a line that turns off an option this kernel does not have.
+# A laptop profile also fails when a network-policy symbol is neither
+# built in nor a module. Every profile prints its module count.
 #
 #   scripts/linux-rg-overlay-check TREE [PROFILE...]
 set -euo pipefail
+
+# Options a laptop keeps for nftables, shaping, and multi-table routing.
+# localmodconfig drops them when the capture did not load them.
+policy_symbols=(
+  NFT_SOCKET
+  NFT_TPROXY
+  NFT_FIB
+  NFT_FIB_INET
+  NFT_FIB_IPV4
+  NFT_FIB_IPV6
+  NFT_CT
+  NFT_NAT
+  NFT_MASQ
+  NFT_REJECT
+  NFT_REJECT_INET
+  NFT_REJECT_IPV4
+  NFT_REJECT_IPV6
+  NETFILTER_XT_MATCH_CGROUP
+  NETFILTER_XT_MATCH_SOCKET
+  WIREGUARD
+  NET_SCH_CAKE
+  NET_SCH_FQ
+  NET_CLS_BPF
+  NET_ACT_BPF
+  NET_ACT_MIRRED
+  IFB
+  IP_MULTIPLE_TABLES
+  IPV6_MULTIPLE_TABLES
+)
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 tree=${1:?usage: linux-rg-overlay-check TREE [PROFILE...]}
@@ -13,6 +45,8 @@ shift
 (($# > 0)) || set -- rgx1gen11 rgam5terra rgSURFLat rglat5340
 cd -- "$tree"
 
+options=$(grep -rhoE --include='Kconfig*' '^[[:space:]]*(menu)?config[[:space:]]+[A-Za-z0-9_]+' . |
+  awk '{ print "CONFIG_" $2 }' | sort -u)
 total=0
 for profile in "$@"; do
   cp "$repo/config.x86_64" .config
@@ -45,6 +79,9 @@ for profile in "$@"; do
         if grep -qE "^$key=" .config; then
           printf '%s: wanted off, got %s\n' "$profile" "$(grep -E "^$key=" .config)"
           dropped=$((dropped + 1))
+        elif ! grep -qxF -- "$key" <<<"$options"; then
+          printf '%s: %s is no option of this kernel\n' "$profile" "$key"
+          dropped=$((dropped + 1))
         fi
         ;;
       CONFIG_*=*)
@@ -56,7 +93,19 @@ for profile in "$@"; do
         ;;
     esac
   done <"$repo/$profile.config"
-  printf '%s: %d overlay line(s) not honoured\n' "$profile" "$dropped"
-  total=$((total + dropped))
+  modules=$(grep -c '^CONFIG_.*=m$' .config || true)
+  policy=0
+  case "$profile" in
+    rgx1gen11|rglat5340|rgSURFLat)
+      for key in "${policy_symbols[@]}"; do
+        if ! grep -qE "^CONFIG_${key}=(y|m)$" .config; then
+          printf '%s: network policy CONFIG_%s is missing\n' "$profile" "$key"
+          policy=$((policy + 1))
+        fi
+      done
+      ;;
+  esac
+  printf '%s: %d overlay line(s) not honoured, %d modules\n' "$profile" "$dropped" "$modules"
+  total=$((total + dropped + policy))
 done
 ((total == 0))

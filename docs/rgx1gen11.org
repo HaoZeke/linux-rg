@@ -1,0 +1,142 @@
+#+TITLE: rgx1gen11
+#+DATE: [2026-12-23 Wed]
+
+ThinkPad X1 Carbon Gen 11. The profile name in =PKGBUILD= is =rgx1gen11=.
+Build with =LINUX_RG_PROFILE=rgx1gen11= (that is also the default). The
+overlay is =rgx1gen11.config=, the module snapshot is =rgx1gen11.lsmod=, and
+the module cap is 1500.
+
+* Hardware
+
+Lenovo product 21HM002GUS. The inventory below was read on the machine on
+2026-06-18 while it was still running the distribution kernel. It is not a
+measurement of a linux-rg boot.
+
+| Item | Recorded value |
+| Model | ThinkPad X1 Carbon Gen 11, 21HM002GUS |
+| BIOS | N3XET64W (1.39) |
+| CPU | Intel Core i7-1365U, 10 cores / 12 threads, 2 P-cores + 8 E-cores |
+| Frequency | intel_pstate active; P-core max 5.2 GHz; E-core max 3.9 GHz |
+| Governor at probe | =performance= on every CPU; ACPI platform profile =balanced= |
+| RAM | 32 GiB installed, about 30 GiB visible |
+| iGPU | Iris Xe, PCI 8086:a7a1, bound to =i915= |
+| Graphics cmdline | =i915=, =i915.force_probe=!9a49=, =xe.force_probe=9a49= |
+| Wi-Fi | CNVi 8086:51f1, =iwlwifi= + =iwlmvm= |
+| Bluetooth | USB 8087:0033 |
+| NVMe | KIOXIA XG8 KXG8AZNV1T02 LA, 1.02 TB, firmware 5108APLA |
+| NVMe temperature | composite 49.9 C |
+| Audio | cAVS 8086:51ca, =snd_sof_pci_intel_tgl= |
+| Thunderbolt | NHI 8086:a73e and 8086:a76d |
+| Fingerprint | Synaptics Prometheus USB 06cb:00fc |
+| Webcam | Chicony 04f2:b751, =uvcvideo= |
+| TPM | =/dev/tpm0= present |
+| Microcode | revision 0x00006134 |
+| Root | btrfs on =/dev/mapper/luks= |
+| Hibernate cmdline | =resume=/dev/mapper/luks= =resume_offset=533760= |
+| ASPM cmdline | =pcie_aspm.policy=powersave= |
+| cpuidle governor | =menu= on that stock boot |
+
+Memory policy recorded the same day, on the host rather than in this package:
+
+| Knob | Value |
+| zram | about 15.5 GiB, zstd, roughly half of RAM |
+| zram =mm_stat= | about 3.68x (4.9 GiB uncompressed, 1.33 GiB stored) |
+| zswap | enabled, zstd |
+| swappiness | 100 |
+| dirty writeback | ratio 10/5, expire 30 s, writeback 15 s |
+| browser.slice | MemoryHigh 6G |
+| build.slice | MemoryHigh 12G, MemoryMax 20G |
+| rust-analyzer.slice | MemoryHigh 10G, MemoryMax 14G |
+
+* Drivers and overlay
+
+=nvme=, =i915=, =xe=, and =iwlwifi= stay modular. =CONFIG_EXTRA_FIRMWARE= is
+empty, so AX211 firmware stays in =linux-firmware= and SOF firmware in
+=sof-firmware=. The overlay pins =CONFIG_IWLMLD=m=,
+=CONFIG_SND_SOC_SOF_INTEL_TGL=m=, =CONFIG_INTEL_IDLE=y=, and
+=CONFIG_CPU_IDLE_GOV_TEO=y=. =CONFIG_THINKPAD_ACPI=m=,
+=CONFIG_X86_INTEL_PSTATE=y=, and =CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y=
+come from Arch's configuration.
+=0016-cpuidle-teo-default.patch= is what changes the cpuidle default; the
+stock probe above still showed =menu=.
+
+=rgx1gen11-iwlwifi.conf= sets =bt_coex_active=1= for the CNVi plus USB
+Bluetooth combo. There is no =51-linux-rg-net-rgx1gen11.conf=; =PKGBUILD=
+installs a network sysctl only for the other three profiles. The built-in
+TCP default on this overlay is =bbr3=, and the qdisc is =fq=. =bbr= and
+=bbrrg= are modules.
+
+zstd compress and decompress are built in (=CONFIG_ZSTD_COMPRESS=y=), not
+modules. zswap defaults on, with the zstd compressor and the shrinker.
+=CONFIG_ZRAM=m= with writeback and memory tracking. MGLRU is on
+(=CONFIG_LRU_GEN_ENABLED=y=). =0018-cachy-mm-ratios.patch= adds
+=vm.anon_min_ratio=, =vm.clean_low_ratio=, =vm.clean_min_ratio=, and
+=vm.workingset_protection=; the overlay sets the first three to 1, 15, and 4.
+DAMON is built and =CONFIG_DAMON_STAT_ENABLED_DEFAULT= is off. KSM is on.
+Transparent hugepages are =madvise=.
+
+=CONFIG_PSTORE=y= with compression. EFI pstore is built and on
+(=CONFIG_EFI_VARS_PSTORE_DEFAULT_DISABLE= is not set), so a crash leaves its
+last messages in the firmware variables. =systemd-pstore.service= moves them to
+=/var/lib/systemd/pstore= at the next boot. =ramoops= and =pstore-blk= are
+modules. ADIOS is a module and =CONFIG_MQ_IOSCHED_DEFAULT_ADIOS= is off. BFQ
+and BFQ cgroup scheduling are on. =CONFIG_V4L2_LOOPBACK=m=, =CONFIG_DDCCI=m=,
+and =CONFIG_BACKLIGHT_DDCCI=m=. dkms leaves both drivers out for this kernel.
+=CONFIG_RTW88_8812AU=m=, =CONFIG_RTW88_8814AU=m= and =CONFIG_RTW88_8821AU=m=
+drive the Realtek USB sticks. =CONFIG_SCHED_CACHE=y= turns on the cache-aware
+placement already present in the base tree; there is no separate patch for it.
+=CONFIG_PCIEASPM_POWER_SUPERSAVE=y=.
+
+Checks that ship for this machine: =rgx1gen11-ax211-check=,
+=rgx1gen11-memory-check=, =rgx1gen11-pstore-check=, =rgx1gen11-idle-check=,
+=rgx1gen11-gpu-check=, =rgx1gen11-sof-check=, =rgx1gen11-nvme-check=,
+=rgx1gen11-hibernate-check=, =rgx1gen11-hibernate-image-size=,
+=rgx1gen11-boot-check=, =rgx1gen11-live-check=, =rgx1gen11-s0ix-preflight=,
+=rgx1gen11-s0ix-tool-sync=, and =scripts/rgx1gen11-network-policy-check=.
+
+With =--require-boot-log= the graphics and the sound check look for kernel
+messages of this boot, first in the system journal and then in the journal
+namespace =kernel=. Only root reads that namespace. A check that can read
+neither reports =SKIP=.
+
+* Targets
+
+The machine is one NVMe, a 12-thread hybrid CPU, and a 32 GiB laptop that
+already uses a large zram device. The carried scheduler pieces that match
+that shape are BORE (=0001=) and the 400 us migration cost (=0013=).
+Hot-path inlines and the sched_ext SMT-idle patch are not in the source array. ADIOS stays off the default so a mixed
+desktop workload keeps BFQ until someone measures a win on this XG8. The
+recorded zram size stays the working point; nothing in the package resizes it.
+
+* Boot safety
+
+linux-rg must boot the same root as the distribution kernel. =scripts/rgx1gen11-install-refind-root=
+keeps the stock rEFInd entry and inserts the linux-rg stanza after it. The
+initramfs it writes loads =nvme= and =i915= early and names =aesni_intel cryptd
+essiv lz4 lz4hc= in =CRYPTO_MODULES=. The console font in =/etc/vconsole.conf=
+becomes =Lat2-Terminus16=. Wi-Fi, Bluetooth, SOF, and Thunderbolt are not
+required to unlock the disk.
+
+The dry-run refuses to continue unless all of the following hold:
+
+- the kernel package and the headers package of the same version are there, and the kernel package holds the files the installer uses
+- =/boot/EFI/refind/refind.conf= has the entry =menuentry "Arch Linux"=
+- =/etc/mkinitcpio.conf= hooks include =block=, =encrypt=, =btrfs=, =resume=, =keyboard=, =keymap=, and =consolefont=
+- the stock rEFInd command line has =cryptdevice==, =root=/dev/mapper/luks=, =rootflags=subvol=@=, =resume=/dev/mapper/luks=, =resume_offset==, =i915=, and =pcie_aspm.policy=powersave=
+- the mounted root is btrfs on =/dev/mapper/luks=
+- =/etc/vconsole.conf= sets =KEYMAP=. The =keymap= hook copies it into the
+  initramfs, so the disk passphrase is typed on that layout. The dry-run prints it.
+- =/boot= has room for the new kernel and for an initramfs as large as the largest one there
+- a =# linux-rg BEGIN= line in =refind.conf= has its =# linux-rg END= line
+
+The installation itself also stops when =linux=, =linux-headers=,
+=linux-firmware=, =mkinitcpio=, or =refind= is not installed.
+
+=rgx1gen11-hibernate-image-size= writes =/sys/power/image_size=. The default
+is 8589934592 bytes (8 GiB). The installer enables
+=rgx1gen11-hibernate-image-size.service=.
+
+Rollback is the stock Arch menu entry. Do not remove the =linux= package to
+recover. =rgx1gen11-boot-check --installed= is the installed-tree check. It
+fails when the kernel in =/boot= or the modules in the initramfs are not those
+of the newest linux-rg tree.

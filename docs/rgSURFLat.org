@@ -1,0 +1,86 @@
+#+TITLE: rgSURFLat
+#+DATE: [2026-12-23 Wed]
+
+Dell Latitude 7430. Build with =LINUX_RG_PROFILE=rgSURFLat=. The overlay is
+=rgSURFLat.config= and the snapshot is =rgSURFLat.lsmod=. The module cap is
+1500.
+
+The CPU, RAM, and PCI IDs of this particular unit are not recorded in the
+tree. The tables below are the Dell family specification, not a probe.
+
+* Hardware
+
+14 inch Intel Alder Lake business laptop, Iris Xe, no discrete GPU. Dell's
+Setup and Specifications list these CPUs, all with Iris Xe:
+
+| Processor | Class |
+| Core i5-1235U | U15, 10 cores / 12 threads |
+| Core i7-1255U | U15, 10 cores / 12 threads |
+| Core i5-1245U | U15, vPro Enterprise |
+| Core i7-1265U | U15, vPro Enterprise |
+| Core i5-1240P | P28, 12 cores / 16 threads |
+| Core i5-1250P | P28, vPro Enterprise |
+| Core i7-1270P | P28, vPro Enterprise, 18 MB cache |
+
+Family ports, from the same specification: two Thunderbolt 4 USB-C ports
+with power delivery and DisplayPort 1.4 alt mode, one USB 3.2 Gen 1 Type-A
+with PowerShare, HDMI 2.0, a headset jack, microSD, and a wedge lock. The
+usual wireless option is Intel Wi-Fi 6E AX211. WWAN, a smart card, a
+fingerprint reader, and an IR camera are optional.
+
+The recorded install layout is systemd-boot, LUKS2, and btrfs subvolumes,
+with =intel-ucode= in the early initramfs. Nothing in this repository checks
+that layout on boot.
+
+* Drivers and overlay
+
+The overlay starts from the same Intel laptop pins as =rgx1gen11.config=
+(i915 and xe modular, iwlwifi, SOF, PSI, zswap, BORE, sched_ext, ASA) and
+replaces ThinkPad ACPI with Dell drivers: =CONFIG_DELL_LAPTOP=m=,
+=CONFIG_DELL_SMBIOS=m=, =CONFIG_DELL_WMI=m=, =CONFIG_DELL_RBTN=m=,
+=CONFIG_SENSORS_DELL_SMM=m=,
+and the WMI privacy, descriptor, and DDV options. SOF is pinned at
+=CONFIG_SND_SOC_SOF_INTEL_TGL=m=, which the Alder Lake driver selects too. The
+overlay leaves =CONFIG_SND_SOC_INTEL_AVS= as the distribution has it; the 5340
+overlay disables it. =CONFIG_DRM_AMDGPU= is off.
+
+=rgSURFLat-iwlwifi.conf= sets =bt_coex_active=1=.
+=51-linux-rg-net-rgSURFLat.conf= does not change the congestion control. The
+overlay selects =bbr3= and =fq= (=CONFIG_TCP_CONG_BBR3=y=,
+=CONFIG_DEFAULT_TCP_CONG="bbr3"=, =CONFIG_DEFAULT_NET_SCH="fq"=). The sysctl
+file sets:
+
+| Key | Value |
+| =net.ipv4.tcp_notsent_lowat= | 131072 |
+| =net.ipv4.tcp_slow_start_after_idle= | 0 |
+| =net.core.netdev_budget= | 300 |
+| =net.core.netdev_budget_usecs= | 2000 |
+
+zstd is built in. ADIOS is a module and not the default. TEO is selected.
+=CONFIG_SCHED_CACHE=y=. EFI pstore is on, so a crash leaves its last messages
+in the firmware variables. PCIe ASPM supersave is on, as on the X1.
+
+A Broadcom fingerprint reader on some 7430 SKUs needs a proprietary userspace
+library. That library is not part of this package, and the kernel does not
+carry a fingerprint driver for it.
+
+* Targets
+
+Hybrid Alder Lake-U, Intel CNVi, one SSD, Dell firmware that commonly
+exposes modern standby rather than S3. The shared Intel series applies:
+BORE, =0013=, BBRv3 as the built-in default, BFQ, and modular ADIOS.
+Do not treat the X1's KIOXIA XG8 numbers or its rEFInd contract as
+measurements of this machine.
+
+* Boot safety
+
+Keep =linux= (and =linux-lts= if it is installed) in the boot menu. linux-rg
+is an additional entry, not a replacement of the stock image. Early
+=intel-ucode= belongs in the initramfs the installer already builds.
+
+Suspend-to-idle is the sleep state to try first. Hibernation stays
+best-effort until resume from suspend is stable on the installed firmware
+and a hibernation image fits in swap. The package brings
+=rgx1gen11-hibernate-image-size= and its service to every machine, and nothing
+enables the service here. Profile modprobe files under
+=/usr/lib/modprobe.d/rgSURFLat-*.conf= can be overridden from =/etc/modprobe.d/=.

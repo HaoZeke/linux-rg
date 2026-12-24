@@ -1,55 +1,26 @@
 #!/usr/bin/env bash
-# Apply the linux-rg carry series onto an unpacked Arch kernel tree.
-# No compile. Prints a reject report.
+# Apply PKGBUILD's _patches onto TREE in that order. patch -F0 rejects
+# context that does not match, and the first failure stops the script.
+# The reject census lives in linux-rg-ci-replay.
+#
+#   linux-rg-rebase-apply TREE
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 tree=${1:-}
 if [[ -z $tree || ! -d $tree ]]; then
-  printf 'usage: %s /path/to/linux-X.Y.Z\n' "$0" >&2
+  printf 'usage: %s TREE\n' "$0" >&2
   exit 2
 fi
+
+# shellcheck disable=SC1091
+source "$repo/PKGBUILD"
+
 cd -- "$tree"
-
-fail=0
-applied=0
-skipped=0
-
-skip_src() {
-  case "$1" in
-    ddcci-0.4.5-linux-7.0.patch|rtl88xxau-r1314-linux-7.0.patch|evdi-1.14.7-linux-7.0.patch) return 0 ;;
-    0022-amd-znver5-rdseed.patch) return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-apply_one() {
-  local src=$1
-  local rc=0
-  echo "Applying $src..."
-  patch -Np1 --batch --forward < "$repo/$src" || rc=$?
-  if (( rc == 0 )); then
-    applied=$((applied + 1))
-  else
-    fail=$((fail + 1))
-    printf 'FAIL: %s\n' "$src" >&2
+for src in "${_patches[@]}"; do
+  echo "Applying patch $src..."
+  if ! patch -Np1 -F0 --batch --forward < "$repo/$src"; then
+    printf 'failed to apply %s\n' "$src" >&2
+    exit 1
   fi
-}
-
-for src in "$repo"/00*.patch; do
-  base=${src##*/}
-  if skip_src "$base"; then
-    echo "skip $base"
-    skipped=$((skipped + 1))
-    continue
-  fi
-  apply_one "$base"
 done
-
-echo
-echo "applied=$applied skipped=$skipped fail=$fail"
-echo '===== leftover rejects ====='
-find . -name '*.rej' -print | sort
-echo '===== leftover orig ====='
-find . -name '*.orig' -print | sort | wc -l
-exit "$fail"

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-checker="$repo/rgx1gen11-pstore-check"
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgx1gen11-pstore-check
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -12,82 +12,149 @@ fail() {
 test -x "$checker" || fail "missing executable pstore checker"
 
 tmpdir=$(mktemp -d)
-trap 'rm -rf "$tmpdir"' EXIT
+trap 'chmod -R u+rwx "$tmpdir" 2>/dev/null || true; rm -rf "$tmpdir"' EXIT
 
-mkdir -p "$tmpdir/sys/fs/pstore" "$tmpdir/sys/module/efi_pstore/parameters" "$tmpdir/bin"
-printf 'Y\n' >"$tmpdir/sys/module/efi_pstore/parameters/pstore_disable"
+sys=$tmpdir/sys
+bin=$tmpdir/bin
+mkdir -p "$sys/fs/pstore" "$sys/module/efi_pstore/parameters" "$sys/module/pstore/parameters" "$bin"
+printf 'N\n' >"$sys/module/efi_pstore/parameters/pstore_disable"
+printf 'efi_pstore\n' >"$sys/module/pstore/parameters/backend"
 
-cat >"$tmpdir/bin/systemctl" <<'SH'
+write_systemctl() {
+  local active=$1
+  local enabled=$2
+  local active_rc=$3
+  local enabled_rc=$4
+  cat >"$bin/systemctl" <<SH
 #!/usr/bin/env bash
 set -euo pipefail
-case "$*" in
+case "\$*" in
   'is-active systemd-pstore.service')
-    printf 'active\n'
+    printf '%s\n' '$active'
+    exit $active_rc
     ;;
   'is-enabled systemd-pstore.service')
-    printf 'static\n'
+    printf '%s\n' '$enabled'
+    exit $enabled_rc
     ;;
   *)
-    printf 'unexpected systemctl call: %s\n' "$*" >&2
+    printf 'unexpected systemctl call: %s\n' "\$*" >&2
     exit 2
     ;;
 esac
 SH
-chmod +x "$tmpdir/bin/systemctl"
+  chmod +x "$bin/systemctl"
+}
 
-output=$(
-  RGX1GEN11_SYS_ROOT="$tmpdir/sys" \
-    PATH="$tmpdir/bin:$PATH" \
-    "$checker"
-)
+run_check() {
+  RGX1GEN11_SYS_ROOT="$sys" PATH="$bin:$PATH" "$checker" --sys-root "$sys"
+}
 
-rg -q 'pstore mount: readable' <<<"$output" \
-  || fail "checker should report a readable pstore mount"
-rg -q 'pstore files: 0' <<<"$output" \
-  || fail "checker should report empty pstore state"
-rg -q 'efi_pstore disabled: Y' <<<"$output" \
-  || fail "checker should report disabled EFI pstore"
-rg -q 'ramoops: not active' <<<"$output" \
-  || fail "checker should keep ramoops inactive without reservation"
-rg -q 'systemd-pstore active: active' <<<"$output" \
-  || fail "checker should report systemd-pstore active state"
+expect_ok() {
+  local out rc
+  set +e
+  out=$(run_check 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq 0 ]] || fail "expected pass (rc=$rc): $(tail -n 30 "$tmpdir/last.out")"
+}
 
-printf 'dmesg-pstore sample\n' >"$tmpdir/sys/fs/pstore/dmesg-efi-1"
-output=$(
-  RGX1GEN11_SYS_ROOT="$tmpdir/sys" \
-    PATH="$tmpdir/bin:$PATH" \
-    "$checker"
-)
+expect_status() {
+  local want=$1
+  local needle=$2
+  local out rc
+  set +e
+  out=$(run_check 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want for [$needle] (rc=$rc): $out"
+  rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+}
 
-rg -q 'pstore files: 1' <<<"$output" \
+write_systemctl active static 0 0
+expect_ok
+rg -q -F 'ok efi-pstore-disable found=N expected=N' "$tmpdir/last.out" \
+  || fail "the EFI store should be on"
+rg -q -F 'ok pstore-backend found=efi_pstore expected=efi_pstore' "$tmpdir/last.out" \
+  || fail "the EFI store should be the registered backend"
+rg -q -F 'ok ramoops found=absent expected=absent-or-real' "$tmpdir/last.out" \
+  || fail "ramoops should be inactive"
+rg -q -F 'ok pstore-blk found=absent expected=absent-or-real' "$tmpdir/last.out" \
+  || fail "pstore-blk should be inactive"
+rg -q -F 'ok pstore-mount found=readable expected=readable' "$tmpdir/last.out" \
+  || fail "readable pstore mount should pass"
+rg -q -F 'ok pstore-files found=0 expected=listed' "$tmpdir/last.out" \
+  || fail "empty pstore should report zero files"
+rg -q -F 'ok systemd-pstore-active found=active expected=active-or-inactive' "$tmpdir/last.out" \
+  || fail "systemd-pstore should be active"
+
+printf 'dmesg-pstore sample\n' >"$sys/fs/pstore/dmesg-efi-1"
+expect_ok
+rg -q -F 'ok pstore-files found=1 expected=listed' "$tmpdir/last.out" \
   || fail "checker should count pstore records"
-rg -q 'dmesg-efi-1' <<<"$output" \
+rg -q -F 'ok pstore-records found=dmesg-efi-1 expected=listed' "$tmpdir/last.out" \
   || fail "checker should list pstore record names"
+write_systemctl inactive static 3 0
+expect_status 1 'FAIL systemd-pstore-active found=inactive-with-records expected=active-or-inactive'
+write_systemctl active static 0 0
+rm -f "$sys/fs/pstore/dmesg-efi-1"
 
-rm -rf "$tmpdir/sys/fs/pstore"
-output=$(
-  RGX1GEN11_SYS_ROOT="$tmpdir/sys" \
-    PATH="$tmpdir/bin:$PATH" \
-    "$checker"
-)
+printf 'Y\n' >"$sys/module/efi_pstore/parameters/pstore_disable"
+expect_status 1 'FAIL efi-pstore-disable found=Y expected=N'
+printf 'N\n' >"$sys/module/efi_pstore/parameters/pstore_disable"
 
-rg -q 'pstore mount: unavailable' <<<"$output" \
-  || fail "checker should report missing pstore mount"
-rg -q 'systemd-pstore active: active' <<<"$output" \
-  || fail "checker should continue after missing pstore mount"
+rm -f "$sys/module/efi_pstore/parameters/pstore_disable"
+expect_status 1 'FAIL efi-pstore-disable found=missing expected=N'
+printf 'N\n' >"$sys/module/efi_pstore/parameters/pstore_disable"
 
-mkdir -p "$tmpdir/sys/fs/pstore"
-chmod 000 "$tmpdir/sys/fs/pstore"
-output=$(
-  RGX1GEN11_SYS_ROOT="$tmpdir/sys" \
-    PATH="$tmpdir/bin:$PATH" \
-    "$checker"
-)
-chmod 700 "$tmpdir/sys/fs/pstore"
+# The kernel prints (null) while no backend is registered.
+printf '(null)\n' >"$sys/module/pstore/parameters/backend"
+expect_status 1 'FAIL pstore-backend found=(null) expected=efi_pstore'
+printf 'efi_pstore\n' >"$sys/module/pstore/parameters/backend"
 
-rg -q 'pstore mount: present but not readable' <<<"$output" \
-  || fail "checker should report unreadable pstore mount distinctly"
-rg -q 'systemd-pstore active: active' <<<"$output" \
-  || fail "checker should continue after unreadable pstore mount"
+# The unit has ConditionDirectoryNotEmpty=/sys/fs/pstore. A boot without
+# records leaves it inactive.
+write_systemctl inactive enabled 3 0
+expect_ok
+rg -q -F 'ok systemd-pstore-active found=inactive expected=active-or-inactive' "$tmpdir/last.out" \
+  || fail "a boot without records should pass"
+write_systemctl failed enabled 3 0
+expect_status 1 'FAIL systemd-pstore-active found=failed expected=active-or-inactive'
+write_systemctl inactive disabled 3 1
+expect_status 1 'FAIL systemd-pstore-enabled found=disabled expected=enabled-or-static'
+write_systemctl active static 0 0
+
+mkdir -p "$sys/module/ramoops/parameters"
+printf '0\n' >"$sys/module/ramoops/parameters/mem_size"
+printf '0\n' >"$sys/module/ramoops/parameters/record_size"
+expect_status 1 'FAIL ramoops found=mem_size=0 expected=positive'
+rm -rf "$sys/module/ramoops"
+
+mkdir -p "$sys/module/ramoops/parameters"
+printf '1048576\n' >"$sys/module/ramoops/parameters/mem_size"
+printf '4096\n' >"$sys/module/ramoops/parameters/record_size"
+expect_ok
+rg -q -F 'ok ramoops found=reserved expected=absent-or-real' "$tmpdir/last.out" \
+  || fail "a real ramoops reservation should pass"
+rm -rf "$sys/module/ramoops"
+
+mkdir -p "$sys/module/pstore_blk/parameters"
+printf '""\n' >"$sys/module/pstore_blk/parameters/blkdev"
+expect_status 1 'FAIL pstore-blk found="" expected=non-empty'
+rm -rf "$sys/module/pstore_blk"
+
+rm -rf "$sys/fs/pstore"
+expect_status 1 'FAIL pstore-mount found=missing expected=readable'
+rg -q -F 'ok systemd-pstore-active found=active expected=active-or-inactive' "$tmpdir/last.out" \
+  || fail "systemd state should still be reported when pstore is absent"
+
+mkdir -p "$sys/fs/pstore"
+chmod 000 "$sys/fs/pstore"
+expect_status 2 'SKIP pstore-mount found=unreadable expected=readable'
+rg -q -F 'ok efi-pstore-disable found=N expected=N' "$tmpdir/last.out" \
+  || fail "efi check should still run when the pstore mount is unreadable"
+chmod 700 "$sys/fs/pstore"
 
 printf 'ok\n'

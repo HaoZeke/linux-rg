@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Compare two settings of this machine by what a desktop feels beside a load.
+
+One run is a frame model (three threads that wake 60 times a second, read a
+mapped file and do a fixed amount of work), the load beside it, and counters
+before and after.
+
+  linux-rg-bench ab --a CMD --b CMD [--load CMD]    two settings, by turns
+  linux-rg-bench run --out FILE [--load CMD]        one side, for example on
+                                                    each of two kernels
+  linux-rg-bench compare FILE [FILE]                the table of recorded runs
+
+ab runs the command of A or of B before each run, in the order A B, B A, A B
+and so on; the first pair warms up and does not count. A is the setting that
+stays: its command runs again at the end, also after an error or Ctrl-C.
+Commands run in sh as the user who calls; put sudo into one that needs it.
+
+  linux-rg-bench ab \\
+    --a 'echo teo | sudo tee /sys/devices/system/cpu/cpuidle/current_governor' \\
+    --b 'echo menu | sudo tee /sys/devices/system/cpu/cpuidle/current_governor' \\
+    --load 'systemd-run --user --scope -q -p MemoryHigh=2G make -C ~/tree -j12'
+
+Only root may read the energy counter of the processor: run sudo -v before.
+The gauge of a battery moves in steps: measure idle power for ten minutes.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from statistics import median
+
+# The self-test puts files of its own in place of these.
+ROOT = os.environ.get("LINUX_RG_BENCH_ROOT", "")
+FRAME = os.environ.get("LINUX_RG_FRAME", "/usr/lib/linux-rg/linux-rg-frame")
+
+RAPL = "/sys/class/powercap/intel-rapl:0"
+VMSTAT = ("workingset_refault_file", "workingset_refault_anon", "pgmajfault", "pswpin", "zswpin")
+# Whether less is better. No other measure is good or bad by itself.
+JUDGED = {
+    "wake_us_p99": True,
+    "frame_us_p99": True,
+    "late_per_1000": True,
+    "load_s": True,
+    "package_j": True,
+    "battery_j": True,
+    "deepest_idle_percent": False,
+}
+
+
+def find(pattern):
+    return [path[len(ROOT) :] for path in glob.glob(ROOT + pattern)]
+
+
+def read(path):
+    try:
+        with open(ROOT + path) as file:
+            return file.read().strip()
+    except OSError:
+        return ""
+
+
+def on_battery():
+    return any(read(path) == "Discharging" for path in find("/sys/class/power_supply/BAT*/status"))
+
+
+def counters():
+    now = {}
+    if on_battery():
+        # What the battery still holds falls, so the sign turns.
+        left = [read(path) for path in find("/sys/class/power_supply/BAT*/energy_now")]
+        now["battery_uj"] = -3600 * sum(int(uwh) for uwh in left if uwh)
+    used = read(RAPL + "/energy_uj")
+    if not used and os.path.exists(ROOT + RAPL):
+        used = subprocess.run(["sudo", "-n", "cat", RAPL + "/energy_uj"], capture_output=True, text=True).stdout
+    if used:
+        now["package_uj"] = int(used)
+    # The state with the highest number is the deepest one of a processor.
+    deepest = {}
+    for path in sorted(find("/sys/devices/system/cpu/cpu[0-9]*/cpuidle/state?/time")):
+        deepest[path.split("/")[5]] = int(read(path) or 0)
+    if deepest:
+        now["deepest_idle_us"] = sum(deepest.values()) / len(deepest)
+    for line in read("/proc/vmstat").splitlines():
+        name, value = line.split()
+        if name in VMSTAT:
+            now[name] = int(value)
+    for what in ("cpu", "memory", "io"):
+        some = re.search(r"some .*total=(\d+)", read("/proc/pressure/" + what))
+        if some:
+            now[what + "_pressure_us"] = int(some[1])
+    now["time"] = time.monotonic()
+    return now
+
+
+def differences(readings):
+    before, after = readings[0], readings[-1]
+    values = {name: after[name] - before[name] for name in after if name in before}
+    seconds = values.pop("time")
+    if "deepest_idle_us" in values:
+        values["deepest_idle_percent"] = values.pop("deepest_idle_us") / (seconds * 1e4)
+    # The energy counter starts again at the end of its range.
+    energy = [reading["package_uj"] for reading in readings if "package_uj" in reading]
+    turns = sum(later < earlier for earlier, later in zip(energy, energy[1:]))
+    if turns and "package_uj" in values:
+        values["package_uj"] += turns * int(read(RAPL + "/max_energy_range_uj"))
+    for name in ("package", "battery"):
+        if name + "_uj" in values:
+            values[name + "_j"] = values.pop(name + "_uj") / 1e6
+    return values
+
+
+def end(load):
+    """End the load with everything it started."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(load.pid, sig)
+            load.wait(5)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
+
+
+def one_run(args, mapped_file):
+    seconds = args.seconds or (None if args.load else 30)
+    values = {}
+    frame = load = status = None
+    readings = [counters()]
+    start = time.monotonic()
+    try:
+        if not args.no_frame:
+            frame = subprocess.Popen([FRAME, mapped_file], stdout=subprocess.PIPE, text=True)
+        if args.load:
+            load = subprocess.Popen(["sh", "-c", args.load], stdout=subprocess.DEVNULL, start_new_session=True)
+            limit = start + seconds if seconds else float("inf")
+            while status is None and (left := limit - time.monotonic()) > 0:
+                try:
+                    status = load.wait(min(60, left))
+                except subprocess.TimeoutExpired:
+                    # A desktop at 200 W starts its energy counter again every five minutes.
+                    readings.append(counters())
+            if status is not None:
+                values["load_s"] = time.monotonic() - start
+                if status:
+                    sys.exit(f"linux-rg-bench: the load ended with status {status}")
+        if seconds:
+            time.sleep(max(0, start + seconds - time.monotonic()))
+        values.update(differences([*readings, counters()]))
+    finally:
+        if load:
+            end(load)
+        if frame:
+            frame.terminate()
+            printed = frame.communicate()[0]
+    if frame:
+        if frame.returncode:
+            sys.exit(f"linux-rg-bench: the frame model ended with status {frame.returncode}")
+        values.update(json.loads(printed))
+    return values
+
+
+def switch(command):
+    status = subprocess.run(["sh", "-c", command], stdout=subprocess.DEVNULL).returncode
+    if status:
+        sys.exit(f"linux-rg-bench: status {status} from: {command}")
+
+
+def measure(args, sides, warm_up):
+    """Return a record for each side in turn, after the command of that side."""
+    records = []
+    out = open(args.out, "w") if args.out else None
+    # A file on a disk, with bytes that no file system can compress.
+    with tempfile.NamedTemporaryFile(dir="/var/tmp", prefix="linux-rg-bench.") as mapped:
+        block = os.urandom(1 << 20)
+        for _ in range(256):
+            mapped.write(block)
+        mapped.flush()
+        os.fsync(mapped.fileno())
+        for number, (side, command) in enumerate(sides):
+            print(f"run {number + 1} of {len(sides)}", side or "", file=sys.stderr)
+            if command:
+                switch(command)
+            record = {
+                "side": side,
+                "warm_up": number < warm_up,
+                "command": command,
+                "load": args.load,
+                "kernel": os.uname().release,
+                "on_battery": on_battery(),
+                "values": one_run(args, mapped.name),
+            }
+            records.append(record)
+            if out:
+                print(json.dumps(record), file=out, flush=True)
+    return records
+
+
+def rank_p(a, b):
+    """Two-sided p of the exact rank sum test; equal values share their rank."""
+    values = sorted(a + b)
+    # Twice the rank is a whole number.
+    rank = {v: 2 * values.index(v) + values.count(v) + 1 for v in values}
+    ways = [Counter() for _ in range(len(a) + 1)]
+    ways[0][0] = 1
+    for v in values:
+        for chosen in reversed(range(len(a))):
+            for total, count in ways[chosen].items():
+                ways[chosen + 1][total + rank[v]] += count
+    seen = sum(rank[v] for v in a)
+    low = sum(count for total, count in ways[-1].items() if total <= seen)
+    high = sum(count for total, count in ways[-1].items() if total >= seen)
+    return min(1.0, 2 * min(low, high) / sum(ways[-1].values()))
+
+
+def verdict(name, a, b):
+    if min(len(a), len(b)) < 5:
+        return "too few runs"
+    p = rank_p(a, b)
+    if p >= 0.01 or abs(median(b) - median(a)) <= 0.02 * median(a):
+        return f"no difference shown (p {p:.2g})"
+    winner = "B" if (median(b) < median(a)) == JUDGED[name] else "A"
+    return f"{winner} better (p {p:.2g})"
+
+
+def compare(a, b):
+    """Print the table of two lists of records."""
+    a = [record for record in a if not record["warm_up"]]
+    b = [record for record in b if not record["warm_up"]]
+    if not a or not b:
+        sys.exit("linux-rg-bench: one side has no runs")
+    for label, side in (("A", a), ("B", b)):
+        print(f"{label}: {len(side)} runs on {side[0]['kernel']}: {side[0]['command'] or 'as it was'}")
+    if len({record["on_battery"] for record in a + b}) > 1:
+        print("The charger came or went between the runs: do not trust this table.")
+    print(f"\n{'':24}{'A':>11}{'B':>11}{'change':>9}  {'':34}{'range of A':26}range of B")
+    measured = {name for record in a + b for name in record["values"]}
+    for name in [n for n in JUDGED if n in measured] + sorted(measured - set(JUDGED)):
+        of_a = [record["values"][name] for record in a if name in record["values"]]
+        of_b = [record["values"][name] for record in b if name in record["values"]]
+        if not of_a or not of_b:
+            print(f"{name:24}measured on one side only")
+            continue
+        change = f"{100 * (median(of_b) / median(of_a) - 1):+.1f}%" if median(of_a) else ""
+        words = verdict(name, of_a, of_b) if name in JUDGED else ""
+        ranges = [f"{min(side):.5g} .. {max(side):.5g}" for side in (of_a, of_b)]
+        print(f"{name:24}{median(of_a):11.5g}{median(of_b):11.5g}{change:>9}  {words:34}{ranges[0]:26}{ranges[1]}")
+
+
+def recorded(path):
+    with open(path) as file:
+        return [json.loads(line) for line in file]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    ab = commands.add_parser("ab", help="two settings, by turns")
+    ab.add_argument("--a", required=True, metavar="CMD", help="switches to A, the setting that stays")
+    ab.add_argument("--b", required=True, metavar="CMD", help="switches to B")
+    run = commands.add_parser("run", help="one side")
+    for sub in (ab, run):
+        sub.add_argument("--load", metavar="CMD", help="runs beside the frame model")
+        sub.add_argument("--seconds", type=float, help="length of a run; default: until the load ends, or 30")
+        sub.add_argument("--runs", type=int, default=7, help="runs of each side that count; default: 7")
+        sub.add_argument("--no-frame", action="store_true", help="without the frame model, for idle power")
+        sub.add_argument("--out", metavar="FILE", required=sub is run, help="records each run as a line of JSON")
+    old = commands.add_parser("compare", help="the table of one file of ab, or of two files of run")
+    old.add_argument("a", metavar="FILE")
+    old.add_argument("b", metavar="FILE", nargs="?")
+    args = parser.parse_args()
+
+    if args.command == "compare":
+        a = recorded(args.a)
+        if args.b:
+            compare(a, recorded(args.b))
+        else:
+            compare(*([record for record in a if record["side"] == side] for side in "AB"))
+        return
+    if not args.no_frame and not os.access(FRAME, os.X_OK):
+        parser.error(FRAME + " is not installed")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(1))
+    if args.command == "run":
+        measure(args, [(None, None)] * (args.runs + 1), warm_up=1)
+        return
+    a, b = ("A", args.a), ("B", args.b)
+    sides = [side for pair in range(args.runs + 1) for side in ((b, a) if pair % 2 else (a, b))]
+    try:
+        records = measure(args, sides, warm_up=2)
+    finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        switch(args.a)
+    compare(*([record for record in records if record["side"] == side] for side in "AB"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

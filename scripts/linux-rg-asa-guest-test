@@ -1,0 +1,176 @@
+#!/bin/sh
+# Exercises the ASA router. Runs once, as root under busybox, in a guest that has
+# just booted, with /proc, /sys, /dev, /tmp and /sys/fs/cgroup mounted and
+# ci/guest-helper.c built as guest-helper on PATH. Prints "ok asa-guest" or
+# "FAIL asa-guest REASON". What the kernel logs meanwhile is for the caller.
+set -eu
+
+seat=/sys/fs/cgroup/asa-seat
+poll_out=/tmp/asa-poll
+pids=
+trap '[ -z "$pids" ] || kill $pids 2>/dev/null || :' EXIT
+
+fail() {
+	printf 'FAIL asa-guest %s\n' "$*"
+	exit 1
+}
+
+asa=/sys/kernel/sched_ext/asa
+[ -d "$asa" ] || asa=/sys/kernel/asa
+[ -d "$asa" ] || fail "no asa directory in sysfs"
+
+put() {
+	printf '%s\n' "$2" >"$asa/$1" || fail "$1 refused '$2'"
+}
+
+is() {
+	[ "$(cat "$asa/$1")" = "$2" ] || fail "$1 is '$(cat "$asa/$1")', not '$2': $3"
+}
+
+seen() {
+	sed -n "s/^$1=//p" "$asa/perception"
+}
+
+eventually() {
+	what=$1 tries=0
+	shift
+	until "$@"; do
+		tries=$((tries + 1))
+		[ "$tries" -le 100 ] || fail "$what"
+		usleep 100000
+	done
+}
+
+# Without a vote there is no recommendation, and a new mapping makes none.
+is recommended_scheduler none "before the first sample"
+put mapping mixed=scx_early
+is recommended_scheduler none "after a mapping without a sample"
+put mapping mixed=scx_p2dq
+
+# What the parser refuses leaves the attribute as it was.
+long=$(printf '%040d' 0)
+while read -r name value; do
+	before=$(cat "$asa/$name")
+	if printf '%s\n' "$value" >"$asa/$name" 2>/dev/null; then
+		fail "$name took '$value'"
+	fi
+	is "$name" "$before" "after the refused '$value'"
+done <<EOF
+mapping nope=scx_rusty
+mapping cpu
+mapping cpu=two words
+mapping cpu=$long
+mapping cpu=$long$long
+seat_cgroup
+seat_cgroup relative
+seat_cgroup /two words
+seat_cgroup /no-such-cgroup
+seat_cgroup /$long$long$long$long
+enabled 2
+sample_ms 49
+sample_ms 60001
+voting_window
+voting_window 0
+voting_window 65
+vote_threshold_pct 10001
+decay_pct 100
+cooldown_ms 600001
+EOF
+
+# Switching on and off races with samples and with readers of every file.
+put cooldown_ms 0
+put sample_ms 50
+put voting_window 64
+for _ in 1 2 3 4; do
+	(while :; do cat "$asa"/* >/dev/null; done) &
+	pids="$pids $!"
+done
+cycle=0
+while [ "$cycle" -lt 200 ]; do
+	put enabled 1
+	put enabled 0
+	cycle=$((cycle + 1))
+done
+put enabled 1
+recommended() { [ "$(cat "$asa/recommended_scheduler")" != none ]; }
+eventually "no recommendation in 10 s of sampling" recommended
+grep -q "=$(cat "$asa/recommended_scheduler")\$" "$asa/mapping" \
+	|| fail "$(cat "$asa/recommended_scheduler") is not in the mapping"
+is voting_window 64 "after sampling"
+
+# Two busy loops per CPU, half of them in a child of the seat.
+mkdir -p "$seat/child"
+cpus=$(nproc)
+readers=$pids
+burners=
+for group in "$seat" "$seat/child"; do
+	cpu=0
+	while [ "$cpu" -lt "$cpus" ]; do
+		(while :; do :; done) &
+		burners="$burners $!"
+		echo $! >"$group/cgroup.procs"
+		cpu=$((cpu + 1))
+	done
+done
+pids="$readers$burners"
+put seat_cgroup /asa-seat/
+is seat_cgroup /asa-seat "the slash at the end belongs to no path"
+tasks=$(seen seat_tasks) children=$(seen seat_descendants) load=$(seen rq_avg_pct)
+[ "$tasks" -eq $((2 * cpus)) ] || fail "$tasks tasks in the seat, not $((2 * cpus))"
+[ "$children" -eq 1 ] || fail "$children groups below the seat, not 1"
+[ "$load" -ge 150 ] || fail "$load percent runnable with two busy loops per CPU"
+
+# The counters of one seat are no base for the rates of the next one. The first
+# base is that of an empty group, after the burners have run for a while. A new
+# seat that keeps this base counts all their switches at once.
+switches() { awk '/^ctxt/ { print $2 }' /proc/stat; }
+sleep 3
+mkdir /sys/fs/cgroup/asa-quiet
+put enabled 0
+put sample_ms 60000
+put seat_cgroup /asa-quiet
+put enabled 1
+put seat_cgroup /
+before=$(switches)
+sleep 2
+rate=$(seen ctxsw_per_sec)
+real=$((($(switches) - before) / 2))
+if [ "$rate" -lt $((real / 2)) ] || [ "$rate" -gt $((real * 2)) ]; then
+	fail "$rate context switches per second, but $real in /proc/stat"
+fi
+rmdir /sys/fs/cgroup/asa-quiet
+
+# The pressure of a seat falls once its tasks have ended, although psi no longer
+# updates the averages of an idle group.
+put sample_ms 50
+put seat_cgroup /asa-seat
+busy=$(seen cpu_psi_pct)
+# shellcheck disable=SC2086 # a list of process ids
+{ kill $burners; wait $burners || :; }
+pids=$readers
+sleep 15
+idle=$(seen cpu_psi_pct)
+[ "$idle" -lt $((busy / 2)) ] || fail "$idle percent pressure in the idle seat, $busy before"
+
+# The seat does not keep a cgroup from being removed.
+eventually "the child group stays" rmdir "$seat/child"
+eventually "the seat pins its cgroup" rmdir "$seat"
+is seat_cgroup / "after the seat was removed"
+
+# poll() sleeps without a change and returns with one. Without samples the class
+# stays, so its new name is the only change.
+put enabled 0
+if guest-helper waitfor "$asa/recommended_scheduler" 300 >"$poll_out"; then
+	fail "poll returned without a change"
+fi
+: >"$poll_out"
+guest-helper waitfor "$asa/recommended_scheduler" 10000 >"$poll_out" &
+waiter=$!
+pids="$pids $waiter"
+eventually "guest-helper reads nothing" test -s "$poll_out"
+put mapping "$(cat "$asa/workload")=scx_changed"
+wait "$waiter" || fail "poll slept through a change"
+[ "$(tail -n 1 "$poll_out")" = scx_changed ] \
+	|| fail "after the change poll read $(tail -n 1 "$poll_out")"
+
+echo "ok asa-guest"

@@ -4,11 +4,26 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 check=$repo/scripts/rgx1gen11-network-policy-check
 tmp=$(mktemp -d)
-trap 'rtrash -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"' EXIT
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
   exit 1
+}
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(printf '%s\n' "$out" | tail -n 20)"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $(printf '%s\n' "$out" | tail -n 20)"
+  fi
 }
 
 cat >"$tmp/good.config" <<'EOF'
@@ -18,45 +33,81 @@ CONFIG_NETFILTER_XT_MATCH_CGROUP=m
 EOF
 
 test -x "$check" || fail "missing rgx1gen11 network-policy config checker"
-"$check" "$tmp/good.config" >/dev/null
+expect_rc 0 'ok config-source-good.config found=' "$check" "$tmp/good.config"
 
 for key in CONFIG_SOCK_CGROUP_DATA CONFIG_NFT_SOCKET CONFIG_NETFILTER_XT_MATCH_CGROUP; do
   sed "/^${key}=/d" "$tmp/good.config" >"$tmp/bad.config"
-  if "$check" "$tmp/bad.config" >/dev/null 2>&1; then
-    fail "checker accepted a config without $key"
-  fi
+  expect_rc 1 "FAIL config-bad-${key} found=missing" "$check" "$tmp/bad.config"
 done
 
-"$check" "$repo/rgx1gen11.config" >/dev/null \
-  || fail "rgx1gen11 overlay lacks the protected-process classifier contract"
-"$check" "$repo/rgam5terra.config" >/dev/null \
-  || fail "rgam5terra overlay lacks the protected-process classifier contract"
-"$check" "$repo/rgSURFLat.config" >/dev/null \
-  || fail "rgSURFLat overlay lacks the protected-process classifier contract"
-"$check" >/dev/null \
-  || fail "default check must accept every profile overlay"
+expect_rc 0 'ok config-source-rgx1gen11.config' "$check" "$repo/rgx1gen11.config"
+expect_rc 0 'ok config-source-rgam5terra.config' "$check" "$repo/rgam5terra.config"
+expect_rc 0 'ok config-source-rgSURFLat.config' "$check" "$repo/rgSURFLat.config"
+expect_rc 0 'ok sysctl-rglat5340-networkmanager found=NetworkManager expected=NetworkManager' "$check"
 
-sed '/^CONFIG_NFT_REJECT=/d' "$repo/rglat5340.config" >"$tmp/noreject.config"
-if "$check" "$tmp/noreject.config" >/dev/null 2>&1; then
-  fail "checker accepted an overlay missing CONFIG_NFT_REJECT"
-fi
+cp "$repo/rglat5340.config" "$tmp/rglat5340.config"
+expect_rc 0 'ok config-rglat5340-CONFIG_DEFAULT_TCP_CONG found=cubic expected=cubic' \
+  "$check" "$tmp/rglat5340.config"
+sed '/^CONFIG_NFT_REJECT=/d' "$tmp/rglat5340.config" >"$tmp/rglat5340.config.bad"
+mv "$tmp/rglat5340.config.bad" "$tmp/rglat5340.config"
+expect_rc 1 'FAIL config-rglat5340-CONFIG_NFT_REJECT found=missing expected=y|m' \
+  "$check" "$tmp/rglat5340.config"
+
 mkdir -p "$tmp/hw"
 sed 's/^# CONFIG_IWLWIFI is not set$/CONFIG_IWLWIFI=m/' "$repo/rgam5terra.config" >"$tmp/hw/rgam5terra.config"
-if "$check" "$tmp/hw/rgam5terra.config" >/dev/null 2>&1; then
-  fail "checker accepted iwlwifi on rgam5terra"
-fi
-grep -q 'NetworkManager' "$repo/51-linux-rg-net-rglat5340.conf" \
-  || fail "rglat5340 sysctl must name NetworkManager"
-if grep -q '^net.ipv4.tcp_notsent_lowat' "$repo/51-linux-rg-net-rgam5terra.conf"; then
-  fail "terra sysctl must not carry the laptop lowat"
-fi
+expect_rc 1 'FAIL config-rgam5terra-CONFIG_IWLWIFI found=CONFIG_IWLWIFI=m expected=# CONFIG_IWLWIFI is not set' \
+  "$check" "$tmp/hw/rgam5terra.config"
+
+mkdir -p "$tmp/sys"
+cp "$repo"/51-linux-rg-net-*.conf "$tmp/sys/"
+cp "$repo/rglat5340.config" "$tmp/sys/rglat5340.config"
+sed -i 's/NetworkManager/NotNetworkManager/g' "$tmp/sys/51-linux-rg-net-rglat5340.conf"
+expect_rc 1 'FAIL sysctl-rglat5340-networkmanager found=missing expected=NetworkManager' \
+  "$check" "$tmp/sys/rglat5340.config"
+
+mkdir -p "$tmp/partial"
+cp "$repo/51-linux-rg-net-rglat5340.conf" "$tmp/partial/"
+printf 'CONFIG_SOCK_CGROUP_DATA=y\nCONFIG_NFT_SOCKET=m\nCONFIG_NETFILTER_XT_MATCH_CGROUP=m\n' >"$tmp/partial/only.config"
+expect_rc 1 'FAIL sysctl-51-linux-rg-net-rgSURFLat.conf found=missing expected=present' \
+  "$check" "$tmp/partial/only.config"
 
 mkdir -p "$tmp/empty/kernel/net/netfilter"
-if "$check" --modules "$tmp/empty" "$tmp/good.config" >/dev/null 2>&1; then
-  fail "checker accepted a module tree without nft_socket"
-fi
-touch "$tmp/empty/kernel/net/netfilter/nft_socket.ko"
-"$check" --modules "$tmp/empty" "$tmp/good.config" >/dev/null \
-  || fail "checker rejected a module tree that contains nft_socket"
+expect_rc 1 'FAIL nft-socket found=missing expected=nft_socket.ko' \
+  "$check" --modules "$tmp/empty" "$tmp/good.config"
+: >"$tmp/empty/kernel/net/netfilter/nft_socket_extra.ko"
+expect_rc 1 'FAIL nft-socket found=missing expected=nft_socket.ko' \
+  "$check" --modules "$tmp/empty" "$tmp/good.config"
+: >"$tmp/empty/kernel/net/netfilter/nft_socket.ko"
+expect_rc 0 'ok nft-socket found=kernel/net/netfilter/nft_socket.ko expected=nft_socket.ko' \
+  "$check" --modules "$tmp/empty" "$tmp/good.config"
+
+# An overlay must not pin the option. A full configuration may contain it.
+mkdir -p "$tmp/pin"
+{ cat "$repo/rgx1gen11.config"; printf 'CONFIG_IP_ROUTE_CLASSID=y\n'; } >"$tmp/pin/rgx1gen11.config"
+expect_rc 1 'FAIL config-rgx1gen11-CONFIG_IP_ROUTE_CLASSID found=pinned expected=unset' \
+  "$check" "$tmp/pin/rgx1gen11.config"
+mkdir -p "$tmp/proc"
+gzip -c "$tmp/pin/rgx1gen11.config" >"$tmp/proc/config.gz"
+expect_rc 0 'ok config-source found='"$tmp/proc/config.gz"' expected=running-kernel' \
+  "$check" --live --proc-root "$tmp/proc" --modules "$tmp/empty"
+
+gzip -c "$repo/rgx1gen11.config" >"$tmp/proc/config.gz"
+printf 'CONFIG_DEFAULT_TCP_CONG="cubic"\n' >"$tmp/decoy-overlay"
+mkdir -p "$tmp/decoy"
+printf 'CONFIG_IWLWIFI=n\n' >"$tmp/decoy/rgx1gen11.config"
+(
+  cd "$tmp/decoy"
+  expect_rc 0 'ok config-source found='"$tmp/proc/config.gz"' expected=running-kernel' \
+    "$check" --live --proc-root "$tmp/proc" --modules "$tmp/empty"
+)
+sed 's/^CONFIG_IWLWIFI=m$/CONFIG_IWLWIFI=n/' "$repo/rgx1gen11.config" | gzip -c >"$tmp/proc/config.gz"
+(
+  cd "$tmp/decoy"
+  expect_rc 1 'FAIL config-rgx1gen11-CONFIG_IWLWIFI found=CONFIG_IWLWIFI=n expected=y|m' \
+    "$check" --live --proc-root "$tmp/proc" --modules "$tmp/empty"
+)
+
+expect_rc 2 'SKIP config-source-missing.config found=missing' \
+  "$check" "$tmp/missing.config"
 
 printf 'ok\n'

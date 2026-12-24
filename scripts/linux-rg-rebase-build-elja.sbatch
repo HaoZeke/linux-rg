@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=linux-rg-718
+#SBATCH --job-name=linux-rg-build
 #SBATCH --account=chem-ui
 #SBATCH --partition=64cpu_256mem
 #SBATCH --nodes=1
