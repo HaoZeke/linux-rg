@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""One boot of the comparison, as root in the guest: guest SIDE OUT.
+
+OUT has the frame model and gets one line of JSON in records.jsonl for each of
+
+  boot      what the kernel chose for this machine
+  alone     GROMACS on all four CPUs
+  together  the same beside three threads that draw 60 frames a second
+  apart     GROMACS and the frames in two cgroups of the same weight, which is
+            how systemd starts two programs
+  hot       the start of Python with SciPy and pandas
+  warm      the same after the page cache was emptied
+"""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from statistics import median
+
+side, out = sys.argv[1], Path(sys.argv[2])
+scripts = Path(__file__).resolve().parents[2] / "scripts"
+load = f"{scripts}/linux-rg-eessi-load"
+STEPS = 10000
+
+
+def shell(command):
+    subprocess.run(["sh", "-ec", command], check=True, stdout=sys.stderr)
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def processor_time():
+    """All ticks since the boot, and those that the host kept for itself."""
+    ticks = [int(n) for n in read("/proc/stat").splitlines()[0].split()[1:9]]
+    return sum(ticks), ticks[7]
+
+
+def record(kind, values, steal=0):
+    line = {"side": side, "kind": kind, "steal": steal, "values": values}
+    with open(out / "records.jsonl", "a") as file:
+        print(json.dumps(line), file=file)
+    print(line, file=sys.stderr)
+
+
+def measured(work):
+    all_before, stolen_before = processor_time()
+    values = work()
+    all_after, stolen_after = processor_time()
+    return values, (stolen_after - stolen_before) / (all_after - all_before)
+
+
+def bench(before_load="", options=""):
+    """The first run warms up, the second one counts."""
+    shell(
+        "echo $$ >/sys/fs/cgroup/desktop/cgroup.procs; exec "
+        f"{scripts}/linux-rg-bench run --runs 1 --out /tmp/runs {options}"
+        f" --load '{before_load} exec {load} gromacs {STEPS}'"
+    )
+    return json.loads(read("/tmp/runs").splitlines()[-1])["values"]
+
+
+def starts(before):
+    seconds = []
+    for _ in range(3):
+        shell(before)
+        begin = time.monotonic()
+        shell(f"{load} import")
+        seconds.append(time.monotonic() - begin)
+    return {"load_s": median(seconds)}
+
+
+os.environ.update(
+    XDG_CACHE_HOME=f"{out}/home",
+    LINUX_RG_FRAME=f"{out}/frame",
+    EESSI_ARCHDETECT_OPTIONS_OVERRIDE="x86_64/intel/haswell:x86_64/generic",
+)
+# The guest has no network. The client takes what the cache holds.
+Path("/etc/cvmfs/default.local").write_text(
+    "CVMFS_CLIENT_PROFILE=single\nCVMFS_HTTP_PROXY=http://127.0.0.1:9\n"
+    "CVMFS_CACHE_BASE=/mnt/cvmfs-cache\nCVMFS_QUOTA_LIMIT=7000\n"
+    "CVMFS_TIMEOUT=2\nCVMFS_TIMEOUT_DIRECT=2\nCVMFS_MAX_RETRIES=0\n"
+)
+shell(
+    """
+    mount -t ext4 /dev/vda /mnt/cvmfs-cache
+    mount -t tmpfs tmpfs /cvmfs
+    mkdir /cvmfs/software.eessi.io
+    mount -t cvmfs software.eessi.io /cvmfs/software.eessi.io
+    cd /sys/fs/cgroup
+    mkdir desktop work
+    echo +cpu >cgroup.subtree_control
+    """
+)
+record(
+    "boot",
+    {
+        "kernel": os.uname().release,
+        "processor": next(
+            line.split(": ")[1]
+            for line in read("/proc/cpuinfo").splitlines()
+            if line.startswith("model name")
+        ),
+        "idle driver": read("/sys/devices/system/cpu/cpuidle/current_driver"),
+        "idle governor": read("/sys/devices/system/cpu/cpuidle/current_governor"),
+        "disk scheduler": read("/sys/block/vda/queue/scheduler"),
+        "huge pages": read("/sys/kernel/mm/transparent_hugepage/enabled"),
+    },
+)
+record("alone", *measured(lambda: bench(options="--no-frame")))
+record("together", *measured(bench))
+apart = "echo $$ >/sys/fs/cgroup/work/cgroup.procs;"
+record("apart", *measured(lambda: bench(apart)))
+shell(f"{load} import")
+record("hot", *measured(lambda: starts("true")))
+record("warm", *measured(lambda: starts("sync; echo 3 >/proc/sys/vm/drop_caches")))
