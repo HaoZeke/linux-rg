@@ -150,20 +150,63 @@ static int visible(const struct dirent *entry)
 	return entry->d_name[0] != '.';
 }
 
+/* The program behind a pinned link, or 0. */
+static __u32 program_of(const char *pin)
+{
+	struct bpf_link_info info = {};
+	__u32 size = sizeof(info), id = 0;
+	int fd = bpf_obj_get(pin);
+
+	if (fd < 0)
+		return 0;
+	if (!bpf_link_get_info_by_fd(fd, &info, &size))
+		id = info.prog_id;
+	close(fd);
+	return id;
+}
+
+/*
+ * The kernel detaches a link some time after its pin is gone, and lets go of
+ * the program after that. Without the wait, the command would end while the
+ * old mode still holds.
+ */
+static void wait_gone(__u32 program)
+{
+	int tries, fd;
+
+	for (tries = 0; tries < 1000; tries++) {
+		fd = bpf_prog_get_fd_by_id(program);
+		if (fd < 0 && errno == ENOENT)
+			return;
+		if (fd >= 0)
+			close(fd);
+		usleep(10000);
+	}
+	fprintf(stderr, "linux-rg-fence: the old program %u is still there\n", program);
+}
+
 /* Unpins what one load left. The links let go of their programs. */
-static void drop(const char *dir)
+static void drop(const char *dir, bool wait)
 {
 	struct dirent **list;
-	int n = scandir(dir, &list, visible, alphasort), i;
+	int n = scandir(dir, &list, visible, alphasort), i, programs = 0;
+	__u32 program[16];
 
 	for (i = 0; i < n; i++) {
 		char *pin = path("%s/%s", dir, list[i]->d_name);
 
+		if (wait && !strncmp(list[i]->d_name, "link_", 5) &&
+		    programs < (int)(sizeof(program) / sizeof(*program))) {
+			program[programs] = program_of(pin);
+			programs += !!program[programs];
+		}
 		if (unlink(pin))
 			die("cannot remove %s: %s", pin, strerror(errno));
 	}
 	if (n < 0 || rmdir(dir))
 		die("cannot remove %s: %s", dir, strerror(errno));
+	for (i = 0; i < programs; i++)
+		wait_gone(program[i]);
 }
 
 static void drop_generations(const char *name, const char *keep)
@@ -176,7 +219,7 @@ static void drop_generations(const char *name, const char *keep)
 		die("there is no fence %s", name);
 	for (i = 0; i < n; i++)
 		if (!keep || strcmp(list[i]->d_name, keep))
-			drop(path("%s/%s", dir, list[i]->d_name));
+			drop(path("%s/%s", dir, list[i]->d_name), true);
 	if (!keep && rmdir(dir))
 		die("cannot remove %s: %s", dir, strerror(errno));
 }
@@ -207,7 +250,8 @@ static void __attribute__((noreturn)) give_up(const char *name, const char *dir,
 {
 	int error = errno;
 
-	drop(dir);
+	/* This process still holds the programs, so there is nothing to wait for. */
+	drop(dir, false);
 	rmdir(path(ROOT "/%s", name));
 	die("%s: %s: %s", name, why, strerror(error));
 }
