@@ -23,7 +23,8 @@ with a tag.
 - The ASA router is one patch instead of nine. Its rates begin again when it is
   switched on or gets another seat, a walk covers 65536 tasks instead of 4096,
   and the pressure of an idle seat falls. `scx_bpfland` takes the place of
-  `scx_rusty`, which can starve tasks that are bound to one CPU.
+  `scx_rusty`, which can starve tasks that are bound to one CPU, and of
+  `scx_lavd`, which ranks a CPU above 4.19 GHz far too low.
 - v4l2loopback 0.15.4 and ddcci 0.4.5 no longer touch a camera or a monitor
   that has been freed.
 - Four patches are gone. 7.3 has made `0011`, `0015` and `0022` unnecessary,

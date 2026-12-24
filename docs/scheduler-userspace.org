@@ -31,19 +31,49 @@ machine.
 * The default mapping
 
 | Class | Scheduler |
-| =interactive= | =scx_lavd= |
-| =cpu=, =io= | =scx_bpfland= |
+| =interactive=, =cpu=, =io= | =scx_bpfland= |
 | =mixed= | =scx_p2dq= |
 
-=scx_rusty= is in no class. Under it a task that only one CPU may run, such as
-that CPU's kworkers, can wait until the watchdog unloads the scheduler
-([[https://github.com/sched-ext/scx/issues/4077][report 4077]]), and it gives up under a fork storm, which a large build is
-([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open for release 1.1.5.
+The choice rests on release 1.1.5, measured on 7.3.11 with this series in a
+guest with four CPUs. Three threads start a frame 60 times a second and work 3.4
+to 5 ms on it (=bench/linux-rg-frame.c=). The table shows how long a frame took
+from its planned start, in ms (99th percentile, median of 20 runs of 20 s), and
+in brackets how many frames of 1000 took longer than 16.7 ms. The load shares
+the cgroup of the three threads or has its own of the same weight. Each row ran
+on one machine, so only cells of one row compare. The fair class has the
+settings of this package.
 
-=scx_lavd= 1.1.5 gives a CPU above 4.19 GHz far too little capacity, because
-the product of capacity and frequency overflows 32 bits. Commit [[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]
-repairs it and is newer than the release. Until the next release, writing
-=interactive=scx_bpfland= to =mapping= avoids it.
+| Load beside the frames | Cgroup | Fair class | =scx_lavd= | =scx_bpfland= | =scx_p2dq= |
+| none | | 4.0 | 3.9 | 3.9 | 4.0 |
+| two busy loops | own | 11.1 | 10.2 | 9.2 | 10.1 |
+| four busy loops | shared | 6.2 | 9.2 | 5.7 | 24.2 (363) |
+| four busy loops | own | 15.4 (5) | 9.9 | 8.5 | 25.2 (390) |
+| eight busy loops | shared | 6.9 | 8.9 | 11.6 | 5.7 |
+| eight busy loops | own | 15.0 (3) | 9.0 | 11.7 | 5.9 |
+| eight compilers | shared | 12.4 | 8.8 (1) | 6.9 | 12.4 (2) |
+| eight compilers | own | 22.2 (50) | 22.5 (107) | 13.3 (6) | 14.6 (4) |
+
+=interactive= and =cpu= share one scheduler, so nothing is reloaded when a build
+starts or ends. No load of the class =io= was measured. =mixed= wins only with
+little load, where all of them are equal.
+
+=scx_bpfland= has a weak point: frames that need 5 ms. Beside eight compilers a
+thread fell 0.1 to 0.3 s behind in 3 of the 20 runs above. Beside eight busy
+loops, in a series of 8 runs that the table leaves out, it was 1 to 6 s in every
+run. =scx_p2dq= had no such run, but it leaves more than a third of the frames
+late when as many threads compute as there are CPUs. Where far more threads
+compute than that, =cpu=scx_p2dq= in =mapping= is the safer choice.
+
+=scx_lavd= is in no class because of two faults that are repaired in its
+sources but not in the release. A CPU above 4.19 GHz gets far too little
+capacity, because the product of capacity and frequency overflows 32 bits
+([[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]); the guest does not show this. Under overload its clock can stop,
+and some tasks wait for more than a second ([[https://github.com/sched-ext/scx/pull/4021][pull request 4021]]).
+
+=scx_rusty= is in no class either. Under it a task that only one CPU may run,
+such as that CPU's kworkers, can wait until the watchdog unloads the scheduler
+([[https://github.com/sched-ext/scx/issues/4077][report 4077]]). In the guest such a task waited 14.8 s. It also gives up under a
+fork storm, which a large build is ([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open.
 
 * asa-router
 
