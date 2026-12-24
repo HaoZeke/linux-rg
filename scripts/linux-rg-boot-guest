@@ -297,6 +297,38 @@ check_tcp() {
 	done
 }
 
+# A routing rule that forbids an address holds for a program that names the
+# output device. 198.51.100.7 is behind the other end of a veth pair, which has
+# that address itself, so that it also answers when no route leads there.
+check_rules() {
+	ip netns add client
+	ip netns add peer
+	ip -n client link add rule0 type veth peer name rule1 netns peer
+	ip -n client addr add 198.18.0.1/24 dev rule0
+	ip -n client link set rule0 up
+	ip -n peer addr add 198.18.0.2/24 dev rule1
+	ip -n peer addr add 198.51.100.7/32 dev rule1
+	ip -n peer link set rule1 up
+	ip -n client route add default via 198.18.0.2
+	send_past none
+	ip -n client route del default
+	send_past miss
+	ip -n client route add default via 198.18.0.2
+	ip -n client rule add pref 90 to 198.18.0.0/24 lookup main
+	for action in unreachable prohibit blackhole; do
+		ip -n client rule add pref 100 "$action"
+		send_past "$action"
+		ip -n client rule del pref 100
+	done
+}
+
+# The client knows no neighbour before each run, so a leak needs ARP first.
+send_past() {
+	ip -n client neigh flush dev rule0
+	ip netns exec client unreachable-rule-test "$1" rule0 198.51.100.7 \
+		198.18.0.2 peer rule1 || fail "a send with the rule $1 went wrong"
+}
+
 # Fills the page cache from the disk, then takes as much memory as there is.
 # Prints how many percent of the memory the page cache still holds.
 cache_after_pressure() {
@@ -388,7 +420,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
 failed=0
-for part in bpf asa bore adios tcp memory loopback fuse idle; do
+for part in bpf asa bore adios tcp rules memory loopback fuse idle; do
 	(
 		set -eu
 		"check_$part"

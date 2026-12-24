@@ -45,6 +45,8 @@ reason for each patch.
   programs without privilege, and pin the traffic of a cgroup to an interface.
   `CONFIG_CFG80211_WEXT` stays on. `docs/net-fence.org` describes both. The
   packages do not hold it yet.
+- The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
+  without privilege and fails when a frame reaches the other end of the link.
 
 ## 7.3.11.arch1-2
 
