@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# The pictures in docs/figures match their tables, and a bad picture fails.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+fig="$repo/scripts/linux-rg-figures"
+dir="$repo/docs/figures"
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+backup=$(mktemp -d)
+cp -a "$dir/." "$backup/"
+restore() {
+  find "$dir" -mindepth 1 -delete
+  cp -a "$backup/." "$dir/"
+  rm -rf "$backup"
+}
+trap restore EXIT
+
+stamp() {
+  find "$dir" -type f -printf '%P %T@\n' | sort
+}
+
+before=$(stamp)
+python3 "$fig" --check
+after=$(stamp)
+[[ "$before" == "$after" ]] || fail "--check changed a file"
+
+for needle in \
+  '18.4 ms' '57.0 ms' '22.2 ms' '50 of 1000 late' '6.1 Mbit/s' '831 Mbit/s' \
+  '22.2 Mbit/s' '16.7 ms' 'class="span"' 'role="img"'
+do
+  grep -q -F -e "$needle" "$dir"/*.svg || fail "picture lacks: $needle"
+done
+# The namespace is the one address an SVG needs. Anything else is a fetch.
+if grep -E -n -e '<script|@import|<image|url\(|://' "$dir"/*.svg \
+  | grep -v -F -e 'xmlns="http://www.w3.org/2000/svg"'; then
+  fail "picture is not plain"
+fi
+
+expect_fail() {
+  local want=$1
+  local out rc
+  set +e
+  out=$(python3 "$fig" --check 2>&1)
+  rc=$?
+  set -e
+  [[ "$rc" -eq 1 ]] || fail "$want exited $rc: $out"
+  printf '%s\n' "$out" | grep -q -F -e "$want" || fail "$want not in: $out"
+}
+
+# A changed number, a missing picture, and a picture with no data each fail.
+python3 - "$dir/frames.tsv" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+old = "fair class\t22.2\t"
+if old not in text:
+    raise SystemExit("cell not found")
+path.write_text(text.replace(old, "fair class\t22.3\t", 1))
+PY
+svg_stamp=$(stat -c '%Y.%N' "$dir/frames.svg")
+expect_fail "differs: frames.svg"
+[[ "$(stat -c '%Y.%N' "$dir/frames.svg")" == "$svg_stamp" ]] || fail "--check wrote the picture"
+cp -a "$backup/frames.tsv" "$dir/frames.tsv"
+
+rm -f "$dir/frames.svg"
+expect_fail "missing: frames.svg"
+cp -a "$backup/frames.svg" "$dir/frames.svg"
+
+printf '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n' >"$dir/extra.svg"
+expect_fail "no data: extra.svg"
+rm -f "$dir/extra.svg"
+
+# A range is a thin line from inside one bar past its end.
+# The same rows give the same bytes. One side of a range is refused.
+python3 - "$fig" <<'PY'
+import importlib.util
+import re
+import sys
+import tempfile
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+loader = SourceFileLoader("figures", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+
+good = (
+    "# title\tRange\n"
+    "# unit\tms\n"
+    "group\tlabel\tvalue\tlow\thigh\tmark\tremark\n"
+    "one\tfair class\t10\t4\t16\tbase\t\n"
+    "one\tscx_bpfland\t16\t\t\tours\t\n"
+)
+with tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / "range.tsv"
+    path.write_text(good)
+    first = mod.picture(*mod.load(path))
+    second = mod.picture(*mod.load(path))
+    if first != second:
+        raise SystemExit("two renders differ")
+    rect = re.search(r'<rect class="base" x="([0-9.]+)" y="[0-9.]+" width="([0-9.]+)"', first)
+    span = re.search(r'<line class="span" x1="([0-9.]+)" y1="[0-9.]+" x2="([0-9.]+)"', first)
+    if rect is None or span is None:
+        raise SystemExit("range marks missing")
+    left, width = float(rect.group(1)), float(rect.group(2))
+    x1, x2 = float(span.group(1)), float(span.group(2))
+    if not (left < x1 < left + width):
+        raise SystemExit(f"low is outside the bar: {left} {x1} {width}")
+    if x2 < left + width - 0.05:
+        raise SystemExit(f"high does not pass the bar: {x2} {left + width}")
+    path.write_text(
+        "# title\tRange\n# unit\tms\n"
+        "group\tlabel\tvalue\tlow\thigh\tmark\tremark\n"
+        "one\tfair class\t10\t4\t\tbase\t\n"
+    )
+    try:
+        mod.load(path)
+    except SystemExit:
+        pass
+    else:
+        raise SystemExit("one-sided range was accepted")
+PY
+
+printf 'pass\n'

@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Draw docs/figures/*.svg from the TSV beside each one.
+Rows are group, label, value, low, high, mark, remark. mark is base or ours.
+--check exits 1 when a picture differs, is missing, or has no data file.
+"""
+from __future__ import annotations
+import sys
+from collections import namedtuple
+from pathlib import Path
+WIDTH, PAD, ROW_H, BAR_H = 760, 16, 24, 12
+LABEL_GAP, VALUE_GAP, REMARK_GAP = 10, 6, 8
+ASC, DES = 1.069, 0.293  # Noto Sans ascender and descender, in ems.
+# Glyph widths are thousandths of an em, regular then bold. Weight 600 draws
+# as bold, and each width is multiplied by 1.10 so a wider face still fits.
+CHARS = " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:%/-_"
+REG = "260561615480615564344615618258258534258935618605615615413479361618508786529510470639650632730556519728741339273619524907760781605781622549556731600930586566572572572572572572572572572572572268268268831372322444"
+BOLD = "260604633514633591387633657305305620305982657619633633454497434657569856578569488690672637740560549724765389331664565943813796628796660551579756650967667624579572572572572572572572572572572285285285901413322411"
+ROOT = Path(__file__).resolve().parent.parent / "docs" / "figures"
+HEAD = ("group", "label", "value", "low", "high", "mark", "remark")
+Row = namedtuple("Row", "group label value low high mark remark v lo hi")
+STYLE = "\n".join([
+    "svg { color-scheme: light dark; }",
+    'text { font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif; fill: #1f2328; }',
+    ".muted { fill: #656d76; } .base { fill: #afb8c1; } .ours { fill: #0969da; }",
+    ".title { font-size: 16px; font-weight: 600; } .group { font-size: 13px; font-weight: 600; }",
+    ".note, .caption { font-size: 12px; } .label { font-size: 13px; } .value { font-size: 12px; } .remark { font-size: 11px; }",
+    ".rule { fill: none; stroke: #656d76; stroke-width: 1; stroke-dasharray: 3 3; }",
+    ".span { fill: none; stroke: #1f2328; stroke-width: 1.5; }",
+    "@media (prefers-color-scheme: dark) { text { fill: #e6edf3; } .muted { fill: #8d96a0; }",
+    "  .base { fill: #6e7681; } .ours { fill: #4493f8; } .rule { stroke: #8d96a0; } .span { stroke: #e6edf3; } }",
+])
+
+def die(msg): raise SystemExit(msg)
+def px(n): return f"{n:.1f}"
+def xml(text): return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def wide(text, size, bold):
+    table, total = (BOLD if bold else REG), 0
+    for ch in text:
+        slot = CHARS.find(ch)
+        if slot < 0: die(f"no width for {ch!r}")
+        total += int(table[slot * 3:slot * 3 + 3])
+    return total / 1000 * size * 1.10
+
+def wrap(text, size, bold):
+    lines, cur, limit = [], "", WIDTH - 2 * PAD
+    for word in text.split(" "):
+        nxt = word if not cur else f"{cur} {word}"
+        # A sentence that already fills most of the line ends there.
+        done = wide(nxt, size, bold) > limit or (cur.endswith(".") and wide(cur, size, bold) > limit * 0.62)
+        if cur and done:
+            lines.append(cur)
+            cur = word
+        else: cur = nxt
+    return lines + ([cur] if cur else [])
+
+def load(path):
+    meta = {"title": "", "note": "", "unit": "", "line": None, "source": ""}
+    seen, rows, header = set(), [], False
+    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip(): continue
+        at, parts = f"{path.name}:{n}", [p.strip() for p in raw.split("\t")]
+        if raw.startswith("#"):
+            key, vals = parts[0][1:].strip(), parts[1:]
+            if not key or key in seen or key not in meta: die(f"{at}: {key or 'key'}")
+            seen.add(key)
+            if key == "line":
+                if len(vals) != 2 or not all(vals): die(f"{at}: line")
+                try: float(vals[0])
+                except ValueError: die(f"{at}: line")
+                meta["line"] = tuple(vals)
+            elif len(vals) == 1 and vals[0]: meta[key] = vals[0]
+            else: die(f"{at}: {key}")
+            continue
+        if not header:
+            if tuple(parts) != HEAD: die(f"{at}: header")
+            header = True
+            continue
+        if len(parts) > 7: die(f"{at}: columns")
+        parts += [""] * (7 - len(parts))
+        group, label, value, low, high, mark, remark = parts
+        if not group or not label or value == "" or mark not in ("base", "ours") or (low == "") != (high == ""):
+            die(f"{at}: row")
+        try:
+            v, lo, hi = float(value), None, None
+            if low: lo, hi = float(low), float(high)
+        except ValueError: die(f"{at}: number")
+        if v < 0 or (lo is not None and (lo < 0 or hi < lo)): die(f"{at}: range")
+        rows.append(Row(group, label, value, low, high, mark, remark, v, lo, hi))
+    if not header or not rows or not meta["title"] or not meta["unit"]:
+        die(f"{path.name}: title, unit, and rows are required")
+    return meta, rows
+
+def words(meta, groups):
+    # One paragraph of the picture. Numbers stay as the file writes them.
+    bits = [meta["title"] + "."]
+    if meta["note"]:
+        bits.append(meta["note"] if meta["note"].endswith(".") else meta["note"] + ".")
+    if meta["line"]:
+        bits.append(f"A line at {meta['line'][0]} {meta['unit']} marks {meta['line'][1]}.")
+    for name, group_rows in groups:
+        cells = []
+        for row in group_rows:
+            cell = f"{row.label} {row.value} {meta['unit']}"
+            if row.lo is not None: cell += f", from {row.low} to {row.high}"
+            if row.remark: cell += ", " + row.remark
+            cells.append(cell)
+        bits.append(name + ": " + "; ".join(cells) + ".")
+    if meta["source"]:
+        bits.append("Source: " + meta["source"] + ".")
+    return " ".join(bits)
+def openings(x, y0, y1, boxes):
+    """Gaps in the vertical rule where it would cross text."""
+    cuts = sorted(
+        (max(y0, top - 3), min(y1, bot + 3))
+        for left, right, top, bot in boxes
+        if left - 3 <= x <= right + 3 and bot > y0 and top < y1)
+    spans, cur = [], y0
+    for top, bot in cuts:
+        if top - cur >= 6:
+            spans.append((cur, top))
+        cur = max(cur, bot)
+    if y1 - cur >= 6:
+        spans.append((cur, y1))
+    return spans
+
+def picture(meta, rows):
+    groups, unit = [], meta["unit"]
+    for row in rows:
+        if not groups or groups[-1][0] != row.group:
+            groups.append((row.group, []))
+        groups[-1][1].append(row)
+    scale = max(max(row.v, row.hi or 0) for row in rows)
+    if meta["line"]: scale = max(scale, float(meta["line"][0]))
+    if scale <= 0: die(meta["title"] + ": scale")
+    bar_x = PAD + max(wide(row.label, 13, False) for row in rows) + LABEL_GAP
+    span = WIDTH
+    for row in rows:
+        end = max(row.v, row.hi or 0)
+        tail = VALUE_GAP + wide(f"{row.value} {unit}", 12, False)
+        if row.remark: tail += REMARK_GAP + wide(row.remark, 11, False)
+        if end: span = min(span, (WIDTH - PAD - bar_x - tail) * scale / end)
+    if span < 24: die(meta["title"] + ": no room for the bars")
+    x_of = lambda value: bar_x + span * value / scale
+    shapes, labels, boxes = [], [], []
+    def text(cls, x, y, body, size, bold, end=False):
+        w = wide(body, size, bold)
+        left = x - w if end else x
+        boxes.append((left, left + w, y - ASC * size, y + DES * size))
+        anchor = ' text-anchor="end"' if end else ""
+        labels.append(f'<text class="{cls}" x="{px(x)}" y="{px(y)}"{anchor}>{xml(body)}</text>')
+        return w
+    def block(body, size, bold, cls, gap):
+        nonlocal y
+        lines = wrap(body, size, bold) if body else []
+        for i, line in enumerate(lines):
+            base = y + ASC * size
+            text(cls, PAD, base, line, size, bold)
+            y = base + DES * size + (3 if i + 1 < len(lines) else gap)
+    y, rule_x = 8.0, None
+    block(meta["title"], 16, True, "title", 6)
+    block(meta["note"], 12, False, "note muted", 8)
+    if meta["line"]:
+        token, caption = meta["line"]
+        rule_x, caption = x_of(float(token)), f"{token} {unit}, {caption}"
+        cap_w, y = wide(caption, 12, False), y + 4
+        cap_x = min(max(PAD, rule_x - cap_w / 2), WIDTH - PAD - cap_w)
+        text("caption muted", cap_x, y + ASC * 12, caption, 12, False)
+        y += ASC * 12 + DES * 12 + 8
+    plot_top = y
+    for index, (name, grows) in enumerate(groups):
+        y += 8 if index else 0
+        block(name, 13, True, "group", 3)
+        for row in grows:
+            top, base, bar_y = y, y + 16.5, y + (ROW_H - BAR_H) / 2
+            bar_w, end = x_of(row.v) - bar_x, max(row.v, row.hi or 0)
+            if bar_w > 0.05:
+                rx = px(min(2.0, bar_w / 2))
+                shapes.append(
+                    f'<rect class="{row.mark}" x="{px(bar_x)}" y="{px(bar_y)}" width="{px(bar_w)}" height="{BAR_H}" rx="{rx}"/>')
+            if row.lo is not None and x_of(row.hi) - x_of(row.lo) > 0.05:
+                mid = px(bar_y + BAR_H / 2)
+                shapes.append(f'<line class="span" x1="{px(x_of(row.lo))}" y1="{mid}" x2="{px(x_of(row.hi))}" y2="{mid}"/>')
+            text("label", bar_x - LABEL_GAP, base, row.label, 13, False, True)
+            value_x = x_of(end) + VALUE_GAP
+            value_w = text("value", value_x, base, f"{row.value} {unit}", 12, False)
+            if row.remark: text("remark muted", value_x + value_w + REMARK_GAP, base, row.remark, 11, False)
+            y = top + ROW_H
+    if rule_x is not None:
+        for y0, y1 in openings(rule_x, plot_top, y, boxes):
+            shapes.append(f'<line class="rule" x1="{px(rule_x)}" y1="{px(y0)}" x2="{px(rule_x)}" y2="{px(y1)}"/>')
+    spoken, height = xml(words(meta, groups)), px(y + 8)
+    head = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" '
+            f'viewBox="0 0 {WIDTH} {height}" role="img">')
+    return "\n".join([head, f"<title>{spoken}</title>", f"<desc>{spoken}</desc>",
+                      "<style>", STYLE, "</style>", *shapes, *labels, "</svg>", ""])
+
+def main(argv):
+    if argv not in ([], ["--check"]):
+        die("usage: linux-rg-figures [--check]")
+    if not ROOT.is_dir(): die("no docs/figures")
+    tsvs = sorted(ROOT.glob("*.tsv"))
+    if not tsvs: die("no figures")
+    made = [(path.with_suffix(".svg"), picture(*load(path)).encode()) for path in tsvs]
+    if argv != ["--check"]:
+        for svg, data in made:
+            svg.write_bytes(data)
+        return
+    bad, stems = [], {path.stem for path in tsvs}
+    for svg, data in made:
+        bad.append(f"missing: {svg.name}" if not svg.is_file() else "" if svg.read_bytes() == data else f"differs: {svg.name}")
+    bad = [item for item in bad if item]
+    for svg in sorted(ROOT.glob("*.svg")):
+        if svg.stem not in stems:
+            bad.append(f"no data: {svg.name}")
+    if bad:
+        print("\n".join(bad), file=sys.stderr)
+        raise SystemExit(1)
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
