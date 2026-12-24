@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""One boot of the transparent huge pages study, as root in the guest.
+
+Usage: guest MODE OUT
+
+MODE is one of:
+  always         transparent_hugepage=always, GLIBC_TUNABLES unset
+  madvise        transparent_hugepage=madvise, GLIBC_TUNABLES unset
+  madvise-glibc  transparent_hugepage=madvise, GLIBC_TUNABLES=glibc.malloc.hugetlb=1
+
+Appends one JSON line to OUT/records.jsonl per workload:
+  boot                kernel, processor, THP sysfs state, EESSI glibc info
+  gromacs             GROMACS alone on all four CPUs
+  gromacs_frames      GROMACS in work cgroup beside desktop frames
+  scipy_import        median of 3 hot Python imports (SciPy + pandas)
+  scipy_sparse        large random-access CSR SpMV (~480 MiB working set)
+  scipy_fft           3D FFT on 256^3 float64 array on all four CPUs
+  pandas_join         4M-row DataFrame groupby and merge
+  frag_sparse_frames  scipy_sparse beside desktop frames in fragmented RAM
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from statistics import median
+
+mode, out = sys.argv[1], Path(sys.argv[2])
+here = Path(__file__).resolve().parent
+load = str(here / "load.sh")
+GROMACS_STEPS = 2500
+VMSTAT_KEYS = (
+    "thp_fault_alloc",
+    "thp_collapse_alloc",
+    "thp_fault_fallback",
+    "thp_split_page",
+    "compact_stall",
+    "compact_success",
+    "compact_fail",
+    "compact_daemon_wake",
+    "pgmajfault",
+)
+
+
+def shell(command):
+    subprocess.run(["sh", "-ec", command], check=True, stdout=sys.stderr)
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def processor_time():
+    """All ticks since boot, and ticks stolen by the host."""
+    ticks = [int(n) for n in read("/proc/stat").splitlines()[0].split()[1:9]]
+    return sum(ticks), ticks[7]
+
+
+def read_vmstat():
+    values = {}
+    for line in read("/proc/vmstat").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in VMSTAT_KEYS:
+            values[parts[0]] = int(parts[1])
+    return values
+
+
+def read_meminfo_kb(field):
+    prefix = field + ":"
+    for line in read("/proc/meminfo").splitlines():
+        if line.startswith(prefix):
+            return int(line.split()[1])
+    return 0
+
+
+def order9_free_blocks():
+    """Count free contiguous 2 MiB blocks (order >= 9) across all zones."""
+    total = 0
+    for line in read("/proc/buddyinfo").splitlines():
+        parts = line.split()
+        if len(parts) <= 4:
+            continue
+        counts = [int(x) for x in parts[4:]]
+        for order, count in enumerate(counts):
+            if order >= 9:
+                total += count << (order - 9)
+    return total
+
+
+def record(kind, values, steal=0.0):
+    line = {"mode": mode, "kind": kind, "steal": steal, "values": values}
+    with open(out / "records.jsonl", "a") as file:
+        print(json.dumps(line), file=file)
+    print(line, file=sys.stderr)
+
+
+def enter_cgroup(name):
+    def _enter():
+        Path(f"/sys/fs/cgroup/{name}/cgroup.procs").write_text(f"{os.getpid()}\n")
+
+    return _enter
+
+
+def run_workload(
+    args,
+    cgroup=None,
+    with_frame=False,
+    mapped_file=None,
+    parse_json=False,
+    extra_env=None,
+):
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
+
+    stop_sample = threading.Event()
+    anon_before_kb = read_meminfo_kb("AnonHugePages")
+    peak = [anon_before_kb]
+
+    def sample_anon_huge():
+        while not stop_sample.is_set():
+            cur = read_meminfo_kb("AnonHugePages")
+            if cur > peak[0]:
+                peak[0] = cur
+            stop_sample.wait(0.05)
+
+    sampler = threading.Thread(target=sample_anon_huge, daemon=True)
+    vm_before = read_vmstat()
+    all_before, stolen_before = processor_time()
+
+    frame = None
+    if with_frame:
+        frame = subprocess.Popen(
+            [str(out / "frame"), mapped_file],
+            stdout=subprocess.PIPE,
+            text=True,
+            preexec_fn=enter_cgroup("desktop"),
+        )
+
+    sampler.start()
+    start = time.monotonic()
+    stdout_dest = subprocess.PIPE if parse_json else sys.stderr
+    proc = subprocess.Popen(
+        args,
+        stdout=stdout_dest,
+        stderr=sys.stderr,
+        text=True,
+        env=env,
+        preexec_fn=enter_cgroup(cgroup) if cgroup else None,
+    )
+    stdout_data = proc.stdout.read() if parse_json else ""
+    if proc.stdout is not None:
+        proc.stdout.close()
+    _, status, rusage = os.wait4(proc.pid, 0)
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    elapsed = time.monotonic() - start
+    stop_sample.set()
+    sampler.join(timeout=2)
+
+    all_after, stolen_after = processor_time()
+    vm_after = read_vmstat()
+
+    frame_values = {}
+    if frame is not None:
+        frame.terminate()
+        printed = frame.communicate(timeout=30)[0]
+        if frame.returncode != 0:
+            sys.exit(f"frame model failed with status {frame.returncode}")
+        frame_values = json.loads(printed)
+
+    if status != 0:
+        sys.exit(f"workload {args!r} failed with wait status {status}")
+
+    steal = (stolen_after - stolen_before) / max(1, all_after - all_before)
+    values = {
+        "load_s": elapsed,
+        "max_rss_mb": rusage.ru_maxrss / 1024.0,
+        "anon_huge_peak_mb": peak[0] / 1024.0,
+        "anon_huge_delta_mb": max(0, peak[0] - anon_before_kb) / 1024.0,
+    }
+    for key in VMSTAT_KEYS:
+        if key in vm_before and key in vm_after:
+            values[key] = vm_after[key] - vm_before[key]
+    values.update(frame_values)
+
+    if parse_json:
+        lines = [line for line in stdout_data.splitlines() if line.strip()]
+        if not lines:
+            sys.exit(f"workload {args!r} produced no JSON output")
+        parsed = json.loads(lines[-1])
+        if "compute_s" in parsed:
+            values["compute_s"] = parsed["compute_s"]
+
+    return values, steal
+
+
+def run_gromacs(cgroup=None, with_frame=False, mapped_file=None):
+    workdir = tempfile.mkdtemp(prefix="thp-gmx.")
+    try:
+        return run_workload(
+            [load, "gromacs", str(GROMACS_STEPS)],
+            cgroup=cgroup,
+            with_frame=with_frame,
+            mapped_file=mapped_file,
+            extra_env={"THP_WORKDIR": workdir},
+        )
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def run_scipy_imports():
+    # One warm-up call fills the page cache, then three timed runs count.
+    run_workload([load, "scipy", "import"])
+    samples = []
+    steals = []
+    for _ in range(3):
+        values, steal = run_workload([load, "scipy", "import"])
+        samples.append(values)
+        steals.append(steal)
+    agg = {}
+    for key in samples[0]:
+        agg[key] = median([sample[key] for sample in samples])
+    return agg, max(steals)
+
+
+def run_fragmented_sparse(mapped_file):
+    ready = Path("/tmp/thp-frag.ready")
+    ready.unlink(missing_ok=True)
+    before_o9 = order9_free_blocks()
+    frag = subprocess.Popen([str(out / "frag"), str(ready), "512"], stderr=sys.stderr)
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            if frag.poll() is not None:
+                sys.exit(f"frag helper exited early with {frag.returncode}")
+            if time.monotonic() > deadline:
+                sys.exit("frag helper timed out")
+            time.sleep(0.05)
+        after_o9 = order9_free_blocks()
+        values, steal = run_workload(
+            [load, "scipy", "sparse"],
+            cgroup="work",
+            with_frame=True,
+            mapped_file=mapped_file,
+            parse_json=True,
+        )
+        values["order9_free_before"] = before_o9
+        values["order9_free_after"] = after_o9
+        return values, steal
+    finally:
+        frag.terminate()
+        try:
+            frag.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            frag.kill()
+            frag.wait()
+        ready.unlink(missing_ok=True)
+
+
+def make_mapped_file(path):
+    block = os.urandom(1 << 20)
+    with open(path, "wb") as file:
+        for _ in range(256):
+            file.write(block)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def main():
+    if mode not in ("always", "madvise", "madvise-glibc"):
+        sys.exit(f"unknown mode: {mode}")
+
+    os.environ.update(
+        XDG_CACHE_HOME=f"{out}/home",
+        EESSI_ARCHDETECT_OPTIONS_OVERRIDE="x86_64/intel/haswell:x86_64/generic",
+        THP_GLIBC_HUGETLB="1" if mode == "madvise-glibc" else "0",
+    )
+
+    # The guest has no network and reads EESSI strictly from the cache image.
+    Path("/etc/cvmfs/default.local").write_text(
+        "CVMFS_CLIENT_PROFILE=single\nCVMFS_HTTP_PROXY=http://127.0.0.1:9\n"
+        "CVMFS_CACHE_BASE=/mnt/cvmfs-cache\nCVMFS_QUOTA_LIMIT=7000\n"
+        "CVMFS_TIMEOUT=2\nCVMFS_TIMEOUT_DIRECT=2\nCVMFS_MAX_RETRIES=0\n"
+    )
+    shell(
+        """
+        mount -t ext4 /dev/vda /mnt/cvmfs-cache
+        mount -t tmpfs tmpfs /cvmfs
+        mkdir /cvmfs/software.eessi.io
+        mount -t cvmfs software.eessi.io /cvmfs/software.eessi.io
+        cd /sys/fs/cgroup
+        mkdir desktop work
+        echo +cpu >cgroup.subtree_control
+        """
+    )
+
+    thp_enabled = read("/sys/kernel/mm/transparent_hugepage/enabled")
+    want_token = "[always]" if mode == "always" else "[madvise]"
+    if want_token not in thp_enabled:
+        sys.exit(f"expected {want_token} in transparent_hugepage/enabled, got: {thp_enabled}")
+
+    glibc_info = subprocess.run(
+        [load, "glibc"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    record(
+        "boot",
+        {
+            "kernel": os.uname().release,
+            "processor": next(
+                line.split(": ")[1]
+                for line in read("/proc/cpuinfo").splitlines()
+                if line.startswith("model name")
+            ),
+            "thp_enabled": thp_enabled,
+            "thp_defrag": read("/sys/kernel/mm/transparent_hugepage/defrag"),
+            "thp_shmem": read("/sys/kernel/mm/transparent_hugepage/shmem_enabled"),
+            "eessi_glibc": glibc_info,
+            "mem_total_mb": round(read_meminfo_kb("MemTotal") / 1024.0),
+        },
+    )
+
+    mapped_file = "/var/tmp/thp-frame.bin"
+    make_mapped_file(mapped_file)
+
+    record("gromacs", *run_gromacs())
+    record(
+        "gromacs_frames",
+        *run_gromacs(cgroup="work", with_frame=True, mapped_file=mapped_file),
+    )
+    record("scipy_import", *run_scipy_imports())
+    record("scipy_sparse", *run_workload([load, "scipy", "sparse"], parse_json=True))
+    record("scipy_fft", *run_workload([load, "scipy", "fft"], parse_json=True))
+    record("pandas_join", *run_workload([load, "scipy", "pandas"], parse_json=True))
+    record("frag_sparse_frames", *run_fragmented_sparse(mapped_file))
+
+
+if __name__ == "__main__":
+    main()

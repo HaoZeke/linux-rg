@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Self-test for ci/thp/report.py using synthetic records.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+mkdir -p "$tmp/records/machine-1"
+
+python3 - "$tmp/records/machine-1/records.jsonl" <<'PY'
+import json, sys
+
+path = sys.argv[1]
+modes = ["always", "madvise", "madvise-glibc"]
+scale = {"always": 1.0, "madvise": 1.20, "madvise-glibc": 1.02}
+rss = {"always": 520.0, "madvise": 480.0, "madvise-glibc": 500.0}
+thp = {"always": 240, "madvise": 0, "madvise-glibc": 210}
+
+with open(path, "w") as fp:
+    for r in range(6):
+        for m in modes:
+            s = scale[m] + r * 0.002
+            fp.write(json.dumps({
+                "mode": m,
+                "kind": "boot",
+                "steal": 0.0,
+                "values": {
+                    "kernel": "7.3.11-thp",
+                    "thp_enabled": "[always]" if m == "always" else "[madvise]",
+                },
+            }) + "\n")
+            for kind in (
+                "gromacs",
+                "gromacs_frames",
+                "scipy_import",
+                "scipy_sparse",
+                "scipy_fft",
+                "pandas_join",
+                "frag_sparse_frames",
+            ):
+                vals = {
+                    "load_s": 10.0 * s,
+                    "compute_s": 8.0 * s,
+                    "max_rss_mb": rss[m] + r,
+                    "anon_huge_peak_mb": float(thp[m] * 2),
+                    "thp_fault_alloc": thp[m],
+                    "thp_collapse_alloc": 0,
+                    "thp_fault_fallback": 1 if m == "always" else 0,
+                    "compact_stall": 5 if m == "madvise-glibc" else 0,
+                    "compact_daemon_wake": 2 if m != "madvise" else 0,
+                    "frame_us_p99": 8000.0 * s,
+                    "frame_us_max": 12000.0 * s,
+                    "late_per_1000": 0.0,
+                    "order9_free_before": 3000,
+                    "order9_free_after": 4,
+                }
+                fp.write(json.dumps({
+                    "mode": m,
+                    "kind": kind,
+                    "steal": 0.0,
+                    "values": vals,
+                }) + "\n")
+    # High-steal outlier must be ignored.
+    fp.write(json.dumps({
+        "mode": "always",
+        "kind": "scipy_sparse",
+        "steal": 0.15,
+        "values": {"load_s": 999.0, "compute_s": 999.0, "max_rss_mb": 9999.0},
+    }) + "\n")
+PY
+
+out=$(python3 "$repo/ci/thp/report.py" "$tmp/records" 6)
+grep -q 'SciPy sparse compute, s' <<<"$out"
+grep -q '+19\.9% \*' <<<"$out"
+grep -q -- '-14\.9% \*' <<<"$out"
+grep -q -- '-7\.7% \*' <<<"$out"
+grep -q '1 workload runs excluded' <<<"$out"
+grep -q 'order9 after: 4 / 4 / 4' <<<"$out"
+! grep -q '999' <<<"$out"
+
+# Requesting more boots than recorded must fail.
+if python3 "$repo/ci/thp/report.py" "$tmp/records" 7 >/dev/null; then
+  echo "FAIL: report.py accepted incomplete boot count" >&2
+  exit 1
+fi
+
+printf 'ok\n'
