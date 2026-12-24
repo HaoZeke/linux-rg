@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Self-test for ci/disk/report.py. Synthetic records, no guest and no KVM.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+python3 - "$repo" "$tmp/records" <<'PY'
+import json, sys
+from pathlib import Path
+
+repo, folder = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(repo / "ci" / "disk"))
+import report
+
+pct = {"50.000000": 1_000_000, "99.000000": 2_000_000, "99.900000": 3_000_000}
+
+def sched_fio(situation):
+    copy = {"jobname": "copy", "error": 0, "write": {"bw_bytes": 100_000_000}}
+    if situation == "build":
+        jobs = [{"jobname": "build", "error": 0, "mixed": {"iops": 1000.0, "clat_ns": {"percentile": pct}}}]
+    elif situation == "read":
+        jobs = [{"jobname": "short", "error": 0, "read": {"clat_ns": {"percentile": pct}}}, copy]
+    elif situation == "alone":
+        jobs = [copy]
+    else:
+        jobs = [
+            {"jobname": "short", "error": 0,
+             "write": {"clat_ns": {"percentile": pct}},
+             "sync": {"lat_ns": {"percentile": pct}}},
+            copy,
+        ]
+    return {"jobs": jobs}
+
+def crypt_fio(save_ns, copy_bw):
+    half = save_ns // 2
+    one = {"50.000000": half, "99.000000": half, "99.900000": half}
+    return {"jobs": [
+        {"jobname": "save", "error": 0,
+         "write": {"clat_ns": {"percentile": one}},
+         "sync": {"lat_ns": {"percentile": one}}},
+        {"jobname": "copya", "error": 0, "write": {"bw_bytes": copy_bw // 2}},
+        {"jobname": "copyb", "error": 0, "write": {"bw_bytes": copy_bw - copy_bw // 2}},
+    ]}
+
+runs = 7
+for disk, spec in report.DISKS.items():
+    queues, depth, nsec, mbps, _bw, _title = spec
+    rate = round(report.quantum(mbps))
+    probe = {
+        "kind": "probe",
+        "queues": queues,
+        "depth": depth,
+        "scheduler": report.reference(queues),
+        "lat_ns": nsec,
+        "bw": rate,
+    }
+    situations = list(dict.fromkeys(row[0] for row in report.ROWS))
+    for situation in situations:
+        path = folder / f"{disk}-{situation}" / "records.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [probe]
+        for _round in range(runs):
+            for name in report.SCHEDULERS:
+                lines.append({"kind": "run", "scheduler": name, "fio": sched_fio(situation)})
+        lines.append({"kind": "end"})
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    crypt_probe = dict(probe)
+    crypt_probe.update({
+        "cipher": "aes-xts-plain64",
+        "sector_size": 4096,
+        "no_write_workqueue": 0,
+        "no_read_workqueue": 0,
+    })
+    path = folder / f"{disk}-crypt" / "records.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [crypt_probe]
+    for _round in range(runs):
+        for fs, save_ns, copy_bw, other_ns, other_bw in (
+            ("btrfs", 100_000_000, 100_000_000, 40_000_000, 98_000_000),
+            ("ext4", 10_000_000, 80_000_000, 10_000_000, 80_000_000),
+        ):
+            lines.append({"kind": "run", "filesystem": fs, "arm": "default", "fio": crypt_fio(save_ns, copy_bw)})
+            lines.append({"kind": "run", "filesystem": fs, "arm": "no_write_workqueue", "fio": crypt_fio(other_ns, other_bw)})
+    lines.append({"kind": "end"})
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+PY
+
+out=$(python3 "$repo/ci/disk/report.py" "$tmp/records" 7)
+[[ $? -eq 0 ]]
+
+grep -Fq '| | none | mq-deadline | kyber | bfq | adios |' <<<"$out"
+grep -Fq '| | default | no_write_workqueue | p |' <<<"$out"
+grep -Fq 'no_read_workqueue is not an arm' <<<"$out"
+grep -Fq 'Buffered writers can still be writing warm-up pages.' <<<"$out"
+# Only the save job fsyncs. The crypt header must not call that warm-up drained.
+awk '
+  index($0, "dm-crypt aes-xts-plain64") { on = 1 }
+  on && index($0, "drained") {
+    print "crypt warm-up is called drained" > "/dev/stderr"
+    exit 1
+  }
+  on && index($0, "no_read_workqueue is not an arm") { exit 0 }
+  END {
+    if (!on) {
+      print "crypt header missing" > "/dev/stderr"
+      exit 1
+    }
+  }
+' <<<"$out"
+grep -Fq '| save 99th ms | 100 (100 to 100) | 40.0 (40.0 to 40.0) * | 0.0006 |' <<<"$out"
+grep -Fq '| writer MB/s | 100 (100 to 100) | 98.0 (98.0 to 98.0) | 0.0006 |' <<<"$out"
+grep -Fq '| save median ms | 10.0 (10.0 to 10.0) | 10.0 (10.0 to 10.0) | 1.0000 |' <<<"$out"
+# The read-workqueue flag is explained, and it is not a column.
+grep -Fq '| | default | no_write_workqueue | no_read_workqueue |' <<<"$out" && {
+  echo "no_read_workqueue was reported as an arm" >&2
+  exit 1
+}
+
+words=$(python3 "$repo/ci/disk/report.py" words sata)
+[[ $words == "disk.queues=1 disk.depth=32 disk.nsec=100000 disk.mbps=501 disk.bw=500000000" ]]
+if python3 "$repo/ci/disk/report.py" words tape >/dev/null 2>&1; then
+  echo "an unknown disk was accepted" >&2
+  exit 1
+fi
+
+if python3 "$repo/ci/disk/report.py" "$tmp/records" 8 >"$tmp/short.out" 2>"$tmp/short.err"; then
+  echo "a short campaign was accepted" >&2
+  exit 1
+fi
+grep -Fq 'runs with' "$tmp/short.out"
+
+python3 - "$tmp/records/sata-crypt/records.jsonl" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+lines = path.read_text().splitlines()
+path.write_text("\n".join(lines[:-1]) + "\n")
+PY
+if python3 "$repo/ci/disk/report.py" "$tmp/records" 7 >"$tmp/open.out"; then
+  echo "a guest that did not finish was accepted" >&2
+  exit 1
+fi
+grep -Fq 'the guest did not finish' "$tmp/open.out"
+
+python3 - "$tmp/records/sata-crypt/records.jsonl" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+lines[0]["cipher"] = "cipher-null"
+lines.append({"kind": "end"})
+path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+PY
+if python3 "$repo/ci/disk/report.py" "$tmp/records" 7 >"$tmp/cipher.out"; then
+  echo "a probe with the wrong cipher was accepted" >&2
+  exit 1
+fi
+grep -Fq 'cipher cipher-null' "$tmp/cipher.out"
+
+printf 'ok\n'
