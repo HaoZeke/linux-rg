@@ -19,6 +19,18 @@ and other package contents.
 - `rgam5terra` leaves `CONFIG_CGROUP_FAVOR_DYNMODS` off. A build is forks
   and exits, and that option makes them slower. EFI pstore stays enabled
   so a crash leaves its last messages in firmware variables.
+- The three laptop overlays pin soft and hard lockup detection. The buddy
+  hard-lockup detector stays the preferred one, and a lockup still does not
+  panic.
+- The Latitude overlays pin the Dell drivers those machines load (laptop
+  extras, platform profile, SMBIOS, WMI, the airplane-mode switch, SMM
+  hwmon, DDV, and the BIOS settings driver) and leave the Lenovo hotkey
+  driver off. The IPU6 camera driver is off on the laptops; the webcams
+  that were recorded are UVC.
+- The Latitude 7430 overlay follows the probed devices: Iris Xe 8086:46a8,
+  DTT/IPF 8086:461d, Thunderbolt 4, sensor hub 8086:51fc, AX211 8086:51f0,
+  HD Audio 8086:51c8, and the KIOXIA XG7. AVS is off there, as on the other
+  laptops. Kernel IBT, HFI, and intel_pstate stay on for that CPU.
 
 ### Package
 
@@ -29,6 +41,10 @@ and other package contents.
 - A package holds the programs and settings of its own profile. Until now it
   held those of all four machines.
 - `provides` names a module only when the profile builds it.
+- The 5340 package installs a udev rule that keeps the ELAN touchscreen
+  and touchpad controllers awake.
+- The network policy check reads the running kernel as the installed seat
+  profile. Callers of the existing command name are unchanged.
 - `source=()` lists the four files that are downloaded. Patches and programs
   come from the checkout, where git has their checksums.
 - `rgam5terra` does not install `80-linux-rg.preset`, so `asa-router.service`
