@@ -50,7 +50,7 @@ block does not match.
 <!-- linux-rg-patch-table:begin -->
 | Number | What it does | Origin |
 | --- | --- | --- |
-| 0001 | sched/bore: BORE 7.0.6 for Linux 7.3.10 | Masahito Suzuki <firelzrd@gmail.com>: The stable release from https://github.com/firelzrd/bore-scheduler, commit 84da188d86c5, file patches/stable/0001-linux7.3.10-bore-7.0.6.patch. |
+| 0001 | sched/bore: BORE 7.0.6 for Linux 7.4 | Masahito S <firelzrd@gmail.com>: The stable release from https://github.com/firelzrd/bore-scheduler, commit 84da188d86c5, file patches/stable/0001-linux7.4-rc7-bore-7.0.6.patch. commit a67bbe6714b5 |
 | 0003 | tcp/bbr3: add BBRv3 congestion control | Oleksandr Natalenko <oleksandr@natalenko.name>: [ naim: Split bbr3 into its own module ] commit 8cf22fefe701 |
 | 0005 | media: add v4l2loopback 0.15.4 | IOhannes m zmoelnig <zmoelnig@iem.at>: The loopback video device of https://github.com/v4l2loopback/v4l2loopback at release 0.15.4, built as part of the media core. commit 0f9ee86760b7 |
 | 0006 | ddcci: add the DDC/CI bus and monitor backlight 0.4.5 | Christoph Grenz <christophg+gitorious@grenz-bonn.de>: The bus driver and the backlight driver of https://gitlab.com/ddcci-driver-linux/ddcci-driver-linux, built as part of the kernel: release 0.4.5 and the build fixes after it, up to the commit above. commit bbb7553373f8 |
