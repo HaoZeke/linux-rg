@@ -81,7 +81,7 @@ desk_read_boot() {
     window=2
   fi
   case $load in
-    alone|build|hogs|messaging) ;;
+    alone|build|hogs|hogs4|messaging) ;;
     *) desk_abort "bad load $load"; return 1 ;;
   esac
   case $place in
@@ -89,8 +89,10 @@ desk_read_boot() {
     *) desk_abort "bad place $place"; return 1 ;;
   esac
   if [[ -n $only ]]; then
-    desk_item_spec "$only" >/dev/null || { desk_abort "bad item $only"; return 1; }
-    desk_items=("$only")
+    IFS=, read -r -a desk_items <<< "$only"
+    for tok in "${desk_items[@]}"; do
+      desk_item_spec "$tok" >/dev/null || { desk_abort "bad item $tok"; return 1; }
+    done
   fi
   [[ $steps =~ ^[0-9]+$ && $steps -gt 0 ]] || { desk_abort "bad steps"; return 1; }
   [[ $reps =~ ^[0-9]+$ && $reps -gt 0 ]] || { desk_abort "bad reps"; return 1; }
@@ -180,6 +182,16 @@ desk_cgroups() {
   fi
 }
 
+# asa only looks here. Nothing in this guest follows its advice.
+desk_start_asa() {
+  local on=/sys/kernel/sched_ext/asa/enabled
+  printf '%s\n' 1 > "$on"
+  if [[ $(tr -d '[:space:]' < "$on") != 1 ]]; then
+    desk_abort "asa is not there"
+    return 1
+  fi
+}
+
 desk_quiet_warn() {
   # The latency warning prints a stack trace once a run holds need_resched
   # for 100 ms. That trace is not a scheduler failure, and it would throw
@@ -210,7 +222,9 @@ desk_compile_tools() {
 #include <time.h>
 #include <unistd.h>
 
+#ifndef N
 #define N 8
+#endif
 
 static unsigned long long published[N];
 
@@ -261,10 +275,12 @@ int main(void)
 	}
 }
 EOS
-  gcc -O2 -Wall -Werror -pthread -o /tmp/hogs /tmp/hogs.c || {
+  # Two threads for each CPU, and one.
+  if ! gcc -O2 -Wall -Werror -pthread -o /tmp/hogs /tmp/hogs.c ||
+      ! gcc -O2 -Wall -Werror -pthread -DN=4 -o /tmp/hogs4 /tmp/hogs.c; then
     desk_abort "hogs compile failed"
     return 1
-  }
+  fi
   cat > /tmp/hold.c << 'EOS'
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -500,7 +516,7 @@ desk_load_count() {
   local sum=0 id n
   case $load in
     alone) printf '0' ;;
-    hogs) desk_read_count /tmp/hogs.count ;;
+    hogs|hogs4) desk_read_count /tmp/hogs.count ;;
     build)
       for id in $(seq 1 "$builders"); do
         n=$(desk_read_count "/tmp/build/count.${id}")
@@ -539,10 +555,10 @@ desk_start_load() {
   load_pid=
   case $load in
     alone) return 0 ;;
-    hogs)
+    hogs|hogs4)
       rm -f /tmp/hogs.count
       "${load_cls[@]}" bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2"' \
-        bash "$load_cg" /tmp/hogs >/tmp/hogs.out 2>&1 &
+        bash "$load_cg" "/tmp/$load" >/tmp/hogs.out 2>&1 &
       load_pid=$!
       ;;
     build)
@@ -714,6 +730,7 @@ desk_attempt() {
   u1=$(awk '{print $1}' /proc/uptime)
   run_steal=$(desk_steal_pct "$s0" "$t0" "$s1" "$t1")
   window_s=$(awk -v a="$u0" -v b="$u1" 'BEGIN {printf "%.3f", b - a}')
+  desk_log_state
   if ! desk_stop_frame "$frame_pid"; then
     run_reason=frame-stop
     desk_stop_load
@@ -761,6 +778,16 @@ desk_attempt() {
   fi
   run_ok=1
   run_reason=-
+}
+
+# The class that asa gives this load, and the priority steps that BORE takes
+# from each frame thread. Read after the counters, while everything still runs.
+desk_log_state() {
+  local asa=/sys/kernel/sched_ext/asa seen score
+  seen=$(grep -E '^(rq_avg|ctxsw|cpu_psi|irq|vote)_' $asa/perception | tr '\n' ' ')
+  score=$(awk '/^bore.score/ {printf "%s%s", sep, $NF; sep=","}' \
+    /proc/"$frame_pid"/task/*/sched)
+  log "STATE item=$item load=$load place=$place rep=$rep attempt=$attempt class=$(cat $asa/workload) ${seen}score=$score"
 }
 
 desk_settings_hold() {
@@ -1012,6 +1039,7 @@ desk_guest() {
   desk_require_topology || return 0
   desk_require_memory || return 0
   desk_require_autogroup || return 0
+  desk_start_asa || return 0
   desk_cgroups || return 0
   desk_quiet_warn || return 0
   desk_compile_tools || return 0
