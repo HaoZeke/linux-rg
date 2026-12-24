@@ -470,7 +470,7 @@ def mode_verify(out_dir):
     assert data_active == data_refused, "data mismatch between passthrough off and on"
     assert fd_while_open["fuse_backing_opens"] >= 1, f"passthrough did not open backing file: {fd_while_open}"
     assert fd_while_open["fuse_backing_files"] >= 1, f"no active backing file while open: {fd_while_open}"
-    assert any(line.endswith(" ro") for line in fd_while_open["backing_lines"]), (
+    assert any(line.split()[-1] == "ro" for line in fd_while_open["backing_lines"]), (
         f"fdinfo missing ro backing entry: {fd_while_open}"
     )
     assert fd_after_close["fuse_backing_files"] == 0, f"backing file leaked on close: {fd_after_close}"
