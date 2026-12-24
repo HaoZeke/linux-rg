@@ -11,7 +11,7 @@ not repeat the version number.
 | --- | --- |
 | rgx1gen11 | ThinkPad X1 Carbon Gen 11, Intel i7-1365U, Iris Xe |
 | rglat5340 | Dell Latitude 5340, Intel i5-1345U, Iris Xe |
-| rgSURFLat | Dell Latitude 7430, Intel Alder Lake-U, Iris Xe |
+| rgSURFLat | Dell Latitude 7430, Intel i7-1255U, Iris Xe |
 | rgam5terra | Fractal Terra, Ryzen 9 9950X, NVIDIA RTX 5070 |
 
 Hardware, drivers, targets, and boot safety: `docs/rgx1gen11.org`,

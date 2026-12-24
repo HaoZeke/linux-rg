@@ -3,8 +3,11 @@
 # sit next to that config, on those files.
 # A three-symbol fixture has no TCP default, so routing and hardware stay
 # unchecked. Sysctl files are read only from the config's directory.
-# --live reads the running kernel as the rgx1gen11 profile. The temp copy's
-# file name is not the profile name.
+# --live reads the running kernel. --profile names that kernel. With no
+# --profile, one installed profile is that name, and rgx1gen11 remains
+# the name when the install is missing or not unique. The command name
+# stays, so an existing caller still finds it. The temp copy's file name
+# is not the profile name.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -23,6 +26,8 @@ repo=$(cd -- "$here/.." && pwd)
 live=0
 module_root=
 proc_root=/proc
+profile=
+profiles_dir=/usr/share/linux-rg/profiles
 configs=()
 sysctl_seen=
 
@@ -31,16 +36,24 @@ usage() {
 usage: rgx1gen11-network-policy-check [options] [config...]
 
 Options:
-  --live             Check the running kernel as the rgx1gen11 profile
+  --live             Check the running kernel
+  --profile NAME     Profile of that kernel: rgx1gen11, rglat5340,
+                     rgSURFLat, rgam5terra, or generic
+  --profiles-dir DIR Installed profiles (default: /usr/share/linux-rg/profiles)
   --modules DIR      Require nft_socket.ko under DIR
   --proc-root PATH   procfs root for the running kernel config (default: /proc)
   -h, --help         Show this help
+
+With no --profile, --live uses the one installed profile. It uses
+rgx1gen11 when that directory is missing or holds more than one.
 USAGE
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --live) live=1; shift ;;
+    --profile) profile=${2:?--profile requires a name}; shift 2 ;;
+    --profiles-dir) profiles_dir=${2:?--profiles-dir requires a directory}; shift 2 ;;
     --modules) module_root=${2:?--modules requires a directory}; shift 2 ;;
     --proc-root) proc_root=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -58,8 +71,33 @@ while [[ $# -gt 0 ]]; do
       configs+=("$1")
       shift
       ;;
-  esac
+    esac
 done
+
+case $profile in
+  ''|rgx1gen11|rglat5340|rgSURFLat|rgam5terra|generic) ;;
+  *)
+    printf 'unknown profile: %s\n' "$profile" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+# The package installs one profile. Several files, or none, leave the
+# historical default in place so an older caller stays on rgx1gen11.
+installed_seat_profile() {
+  local dir=$1 name
+  local -a found=()
+  [[ -d $dir ]] || return 0
+  for name in rgx1gen11 rglat5340 rgSURFLat rgam5terra generic; do
+    if [[ -f $dir/$name.config ]]; then
+      found+=("$name")
+    fi
+  done
+  if [[ ${#found[@]} -eq 1 ]]; then
+    printf '%s\n' "${found[0]}"
+  fi
+}
 
 if [[ ${#configs[@]} -eq 0 && $live -eq 0 ]]; then
   if [[ -r $repo/generic.config ]]; then
@@ -363,7 +401,14 @@ done
 if [[ $live -eq 1 ]]; then
   if source_path=$(load_running_config "$proc_root" "$tmp/running"); then
     result ok config-source "$source_path" "running-kernel"
-    check_config "$tmp/running" rgx1gen11 running
+    live_slug=$profile
+    if [[ -z $live_slug ]]; then
+      live_slug=$(installed_seat_profile "$profiles_dir")
+    fi
+    if [[ -z $live_slug ]]; then
+      live_slug=rgx1gen11
+    fi
+    check_config "$tmp/running" "$live_slug" running
   else
     result SKIP config-source "missing" "running-kernel"
   fi
