@@ -63,7 +63,10 @@ if [[ ! -f $repo/PKGBUILD ]]; then
   exit 2
 fi
 
-export PATH="$HOME/.cargo/bin:/usr/bin:$PATH"
+# With ccache in front of gcc the next build of a profile compiles only what
+# has changed. The laptop profiles need 1.2 GB in it and rgam5terra 5 GB.
+export PATH="$HOME/.cargo/bin:/usr/lib/ccache/bin:/usr/bin:$PATH"
+export CCACHE_DIR=${CCACHE_DIR:-/var/cache/ccache} CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-30G}
 export RUSTUP_TOOLCHAIN="$toolchain"
 if command -v rustup >/dev/null 2>&1; then
   rustup component add rust-src --toolchain "$toolchain"
