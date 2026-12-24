@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""words DISK prints guest arguments. FOLDER RUNS prints the tables.
-
-A probe that misses the disk, or a short run, gets no numbers. The status
-is 1 when any situation does.
-"""
+"""words DISK prints guest arguments. FOLDER RUNS prints the tables."""
 
 import itertools
 import json
@@ -14,7 +10,7 @@ from statistics import median
 DISKS = {
     "sata": (1, 32, 100_000, 501, 500_000_000, "SATA SSD"),
     "nvme": (4, 256, 80_000, 2851, 3_000_000_000, "NVMe"),
-    "slow": (1, 1, 5_000_000, 151, 150_000_000, "slow card"),
+    "slow": (1, 4, 5_000_000, 151, 150_000_000, "slow card"),
 }
 SCHEDULERS = ["none", "mq-deadline", "kyber", "bfq", "adios"]
 _PCT = (("50.000000", "median ms"), ("99.000000", "99th ms"), ("99.900000", "99.9th ms"))
@@ -134,7 +130,7 @@ def main():
                 found[(disk, situation)] = load(folder, disk, situation, runs)
             except (ValueError, KeyError, IndexError, TypeError) as fault:
                 faults.append(f"{disk} {situation}: {fault}")
-    print(f"Medians and ranges of {runs} runs of 20 seconds after 3 seconds of warm-up.")
+    print(f"Medians and ranges of {runs} runs of 20 seconds after a drained 3 second warm-up.")
     print("One 4 KiB read, or one 4 KiB write and fdatasync, beside 1 MiB writes of depth")
     print("256. A build is eight mixed 4 KiB threads. MB/s is 10^6 bytes. The reference")
     print("is mq-deadline on one queue and none on several (elevator_set_default). A star")

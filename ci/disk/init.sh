@@ -25,9 +25,9 @@ done
 # null_blk (drivers/block/null_blk/main.c), irqmode timer: one hrtimer of
 # completion_nsec per accepted request, and the wait does not grow with size.
 # Every 20 ms the budget is set to floor(2^20/50)*mbps bytes. The request
-# that would make it negative is requeued and blk_mq_stop_hw_queues stops
-# every queue. Requests accepted together finish together. Depth 1 holds one.
-# A hard disk is not this: a larger transfer there takes longer.
+# that would make it negative is requeued and every queue stops. max_segments
+# is 128, so a 1 MiB write is two 512 KiB requests. Depth 1 at 5 ms fits four
+# of those in a tick, about 105 MB/s, so the slow card has depth 4.
 d=/sys/kernel/config/nullb/disk0
 mkdir "$d"
 set -- size 1024 blocksize 4096 max_sectors 2048 memory_backed 0 poll_queues 0 \
@@ -41,12 +41,16 @@ have=$(cat /sys/block/disk0/queue/scheduler)
 nq=$(($(ls -d /sys/block/disk0/mq/[0-9]* | wc -l)))
 nd=$(cat /sys/block/disk0/mq/0/nr_tags)
 echo none >/sys/block/disk0/queue/scheduler
-# OUT RAMP SECONDS, then the fio jobs. The ramp is not in the result.
+# OUT RAMP SECONDS, then the fio jobs. The warm-up is its own fio: a request
+# still in flight at the end of ramp_time is counted when it completes.
 fio_run() {
 	outf=$1; shift; ramp=$1; shift; secs=$1; shift
+	[ "$ramp" -eq 0 ] || fio --output=/dev/null --eta=never --direct=1 \
+		--ioengine=libaio --filename="$dev" --time_based=1 \
+		--runtime="$ramp" "$@" >/dev/null
 	fio --output-format=json --output="$outf" --eta=never --direct=1 \
 		--ioengine=libaio --filename="$dev" --time_based=1 \
-		--percentile_list=50:99:99.9 --ramp_time="$ramp" --runtime="$secs" "$@"
+		--percentile_list=50:99:99.9 --runtime="$secs" "$@"
 }
 fio_run /tmp/lat.json 1 2 --name=lat --rw=randread --bs=4k --iodepth=1
 fio_run /tmp/bw.json 1 5 --name=bw --rw=write --bs=1m --iodepth=256
