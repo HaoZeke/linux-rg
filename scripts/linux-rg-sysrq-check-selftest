@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Selftest for linux-rg-sysrq-check.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+check=$repo/scripts/linux-rg-sysrq-check
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+out=$("$check") || fail "packaged SysRq settings must pass"
+grep -qx 'CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x100' <<<"$out" \
+	|| fail "check did not report the kernel mask: $out"
+grep -qx 'kernel.sysrq = 256' <<<"$out" \
+	|| fail "check did not report the sysctl: $out"
+grep -qx 'bit 0x100 enabled' <<<"$out" \
+	|| fail "check did not report bit 0x100: $out"
+grep -qx 'CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x100' "$repo/generic.config" \
+	|| fail "generic.config lost the SysRq mask"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+good=$repo/50-linux-rg-sysrq.conf
+
+refuse() {
+	local label=$1
+	shift
+	if "$@" >"$tmp/out" 2>"$tmp/err"; then
+		fail "$label was accepted"
+	fi
+}
+
+printf 'kernel.sysrq = 16\n' >"$tmp/sync-only.conf"
+refuse "systemd's sync-only mask" "$check" "$tmp/sync-only.conf"
+printf 'kernel.sysrq = 272\n' >"$tmp/extra.conf"
+refuse "bit 0x100 with the sync bit" "$check" "$tmp/extra.conf"
+printf 'kernel.sysrq = 0\n' >"$tmp/zero.conf"
+refuse "a clear mask" "$check" "$tmp/zero.conf"
+printf 'kernel.sysrq = 256\nkernel.sysrq = 16\n' >"$tmp/twice.conf"
+refuse "two assignments" "$check" "$tmp/twice.conf"
+refuse "a missing sysctl file" "$check" "$tmp/missing.conf"
+
+printf 'CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x0\n' >"$tmp/arch.conf"
+refuse "Arch's compiled-in mask" "$check" "$good" "$tmp/arch.conf"
+printf 'CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x110\n' >"$tmp/both.conf"
+refuse "a mask with another bit" "$check" "$good" "$tmp/both.conf"
+printf 'CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x100\nCONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x1\n' \
+	>"$tmp/two-config.conf"
+refuse "two kernel masks" "$check" "$good" "$tmp/two-config.conf"
+: >"$tmp/empty.conf"
+refuse "a config with no mask" "$check" "$good" "$tmp/empty.conf"
+
+# 256 is only bit 0x100. 272 is that bit plus the sync bit.
+dec=256
+(( (dec & 256) == 256 && (dec & ~256) == 0 )) || fail "256 is not only bit 0x100"
+dec=272
+(( (dec & ~256) == 0 )) && fail "272 was treated as only bit 0x100" || true
+
+echo ok
