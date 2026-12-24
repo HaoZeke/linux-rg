@@ -3,6 +3,8 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## 7.3.11.arch1-3
+
 ## 7.3.11.arch1-2
 
 Linux 7.3.11 as in 7.3.11.arch1-1, with one more patch, other configurations
