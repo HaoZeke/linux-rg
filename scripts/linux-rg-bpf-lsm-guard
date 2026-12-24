@@ -1,0 +1,136 @@
+#!/bin/sh
+# BPF LSM and the type information of the main kernel image.
+# A profile overlay pins the two options. A full configuration also keeps
+# bpf in CONFIG_LSM. A running kernel is read from sysfs, because a boot
+# argument can drop bpf after the build. Module type information is not
+# required.
+#
+#   linux-rg-bpf-lsm-guard --config FILE --label NAME [--skip-btf]
+#   linux-rg-bpf-lsm-guard --sys-root DIR
+#
+# Each line is tab-separated: status, name, found, expected.
+# Exit 0 when every line is ok, 1 when a line is FAIL, 2 on usage.
+# A short fixture with no TCP default and no CONFIG_LSM prints nothing.
+set -eu
+
+failed=0
+config=
+label=
+sysroot=
+skip_btf=0
+
+usage() {
+	echo "usage: linux-rg-bpf-lsm-guard --config FILE --label NAME [--skip-btf] | --sys-root DIR" >&2
+	exit 2
+}
+
+emit() {
+	printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4"
+	if [ "$1" = FAIL ]; then
+		failed=1
+	fi
+}
+
+# $1 is a comma-separated list, $2 is one entry.
+token_in_commas() {
+	rest=$1
+	want=$2
+	while :; do
+		tok=${rest%%,*}
+		if [ "$tok" = "$want" ]; then
+			return 0
+		fi
+		case $rest in
+		*,*) rest=${rest#*,} ;;
+		*) return 1 ;;
+		esac
+	done
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--config)
+		config=${2:?}
+		shift 2
+		;;
+	--label)
+		label=${2:?}
+		shift 2
+		;;
+	--sys-root)
+		sysroot=${2:?}
+		shift 2
+		;;
+	--skip-btf)
+		skip_btf=1
+		shift
+		;;
+	*)
+		usage
+		;;
+	esac
+done
+
+if [ -z "$sysroot" ] && [ -z "$config" ]; then
+	usage
+fi
+
+if [ -n "$sysroot" ]; then
+	lsmfile=$sysroot/kernel/security/lsm
+	btffile=$sysroot/kernel/btf/vmlinux
+	if [ -r "$lsmfile" ]; then
+		lsm=$(tr -d ' \n\r"' <"$lsmfile")
+		if token_in_commas "$lsm" bpf; then
+			emit ok bpf-lsm bpf bpf
+		else
+			emit FAIL bpf-lsm "${lsm:-empty}" bpf
+		fi
+	else
+		emit FAIL bpf-lsm missing bpf
+	fi
+	if [ -s "$btffile" ]; then
+		emit ok btf present present
+	elif [ -e "$btffile" ]; then
+		emit FAIL btf empty present
+	else
+		emit FAIL btf missing present
+	fi
+fi
+
+if [ -n "$config" ]; then
+	[ -n "$label" ] || usage
+	if [ ! -r "$config" ]; then
+		emit FAIL "$label" missing "$config"
+		exit 1
+	fi
+	# Profile overlays name a TCP default. Full configurations name the
+	# LSM list. A three-symbol fixture has neither.
+	if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$config" || grep -q '^CONFIG_LSM=' "$config"; then
+		for key in CONFIG_BPF_LSM CONFIG_DEBUG_INFO_BTF; do
+			if [ "$key" = CONFIG_DEBUG_INFO_BTF ] && [ "$skip_btf" -eq 1 ]; then
+				continue
+			fi
+			got=$(grep -E "^(# )?${key}(=| is not set)" "$config" | tail -n 1 || true)
+			want="${key}=y"
+			if [ "$got" = "$want" ]; then
+				emit ok "${label}-${key}" "$got" "$want"
+			elif [ -n "$got" ]; then
+				emit FAIL "${label}-${key}" "$got" "$want"
+			else
+				emit FAIL "${label}-${key}" missing "$want"
+			fi
+		done
+	fi
+	if grep -q '^CONFIG_LSM=' "$config"; then
+		raw=$(grep '^CONFIG_LSM=' "$config" | tail -n 1)
+		raw=${raw#*=}
+		raw=$(printf '%s' "$raw" | tr -d '" \n\r')
+		if token_in_commas "$raw" bpf; then
+			emit ok "${label}-CONFIG_LSM" bpf bpf
+		else
+			emit FAIL "${label}-CONFIG_LSM" "${raw:-empty}" bpf
+		fi
+	fi
+fi
+
+exit "$failed"

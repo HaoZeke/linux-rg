@@ -187,4 +187,79 @@ expect_rc 0 'ok config-rgSURFLat-CONFIG_DEFAULT_TCP_CONG found=bbr3 expected=bbr
 expect_rc 2 'unknown profile: not-a-profile' \
   "$check" --profile not-a-profile "$tmp/good.config"
 
+# BPF LSM and vmlinux BTF. Every profile pins both. The base configuration
+# also keeps bpf in the LSM list. A running kernel is read from sysfs.
+guard=$repo/scripts/linux-rg-bpf-lsm-guard
+test -x "$guard" || fail "missing BPF LSM guard"
+for profile in generic rgx1gen11 rglat5340 rgam5terra rgSURFLat; do
+  expect_rc 0 "ok config-${profile}-CONFIG_BPF_LSM found=CONFIG_BPF_LSM=y expected=CONFIG_BPF_LSM=y" \
+    "$check" "$repo/$profile.config"
+  expect_rc 0 "ok config-${profile}-CONFIG_DEBUG_INFO_BTF found=CONFIG_DEBUG_INFO_BTF=y expected=CONFIG_DEBUG_INFO_BTF=y" \
+    "$check" "$repo/$profile.config"
+done
+expect_rc 0 'ok config-x86_64-CONFIG_BPF_LSM found=CONFIG_BPF_LSM=y expected=CONFIG_BPF_LSM=y' \
+  "$check" "$repo/config.x86_64"
+expect_rc 0 'ok config-x86_64-CONFIG_DEBUG_INFO_BTF found=CONFIG_DEBUG_INFO_BTF=y expected=CONFIG_DEBUG_INFO_BTF=y' \
+  "$check" "$repo/config.x86_64"
+expect_rc 0 'ok config-x86_64-CONFIG_LSM found=bpf expected=bpf' \
+  "$check" "$repo/config.x86_64"
+expect_rc 0 'ok config-x86_64-CONFIG_LSM found=bpf expected=bpf' "$check"
+
+mkdir -p "$tmp/bpf"
+"$repo/scripts/linux-rg-configure" --print generic | sed '/^CONFIG_BPF_LSM=y$/d' >"$tmp/bpf/generic.config"
+expect_rc 1 'FAIL config-generic-CONFIG_BPF_LSM found=missing expected=CONFIG_BPF_LSM=y' \
+  "$check" "$tmp/bpf/generic.config"
+"$repo/scripts/linux-rg-configure" --print rglat5340 | sed '/^CONFIG_DEBUG_INFO_BTF=y$/d' >"$tmp/bpf/rglat5340.config"
+expect_rc 1 'FAIL config-rglat5340-CONFIG_DEBUG_INFO_BTF found=missing expected=CONFIG_DEBUG_INFO_BTF=y' \
+  "$check" "$tmp/bpf/rglat5340.config"
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | sed 's/^CONFIG_BPF_LSM=y$/# CONFIG_BPF_LSM is not set/' >"$tmp/bpf/rgx1gen11.config"
+expect_rc 1 'FAIL config-rgx1gen11-CONFIG_BPF_LSM found=# CONFIG_BPF_LSM is not set expected=CONFIG_BPF_LSM=y' \
+  "$check" "$tmp/bpf/rgx1gen11.config"
+
+# The file name selects the qdisc rules, so this stays a generic overlay.
+{ "$repo/scripts/linux-rg-configure" --print generic; printf 'CONFIG_LSM="landlock,lockdown,yama,integrity,bpf"\n'; } >"$tmp/bpf/generic.config"
+expect_rc 0 'ok config-generic-CONFIG_LSM found=bpf expected=bpf' \
+  "$check" "$tmp/bpf/generic.config"
+{ "$repo/scripts/linux-rg-configure" --print generic; printf 'CONFIG_LSM="landlock,lockdown,yama,integrity"\n'; } >"$tmp/bpf/generic.config"
+expect_rc 1 'FAIL config-generic-CONFIG_LSM found=landlock,lockdown,yama,integrity expected=bpf' \
+  "$check" "$tmp/bpf/generic.config"
+sed 's/,bpf"/"/' "$repo/config.x86_64" >"$tmp/bpf/config.x86_64"
+expect_rc 1 'FAIL config-x86_64-CONFIG_LSM found=landlock,lockdown,yama,integrity expected=bpf' \
+  "$check" "$tmp/bpf/config.x86_64"
+sed '/^CONFIG_DEBUG_INFO_BTF=y$/d' "$repo/config.x86_64" >"$tmp/bpf/config.x86_64"
+expect_rc 1 'FAIL config-x86_64-CONFIG_DEBUG_INFO_BTF found=missing expected=CONFIG_DEBUG_INFO_BTF=y' \
+  "$check" "$tmp/bpf/config.x86_64"
+
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | gzip -c >"$tmp/proc/config.gz"
+mkdir -p "$tmp/sysok/kernel/security" "$tmp/sysok/kernel/btf"
+printf 'landlock,lockdown,yama,integrity,bpf\n' >"$tmp/sysok/kernel/security/lsm"
+printf 'btf\n' >"$tmp/sysok/kernel/btf/vmlinux"
+expect_rc 0 'ok bpf-lsm found=bpf expected=bpf' \
+  "$check" --live --sys-root "$tmp/sysok" --proc-root "$tmp/proc" --modules "$tmp/empty" --profile rgx1gen11
+expect_rc 0 'ok btf found=present expected=present' \
+  "$check" --live --sys-root "$tmp/sysok" --proc-root "$tmp/proc" --modules "$tmp/empty" --profile rgx1gen11
+
+mkdir -p "$tmp/syslsm/kernel/security" "$tmp/syslsm/kernel/btf"
+printf 'lockdown,yama,integrity\n' >"$tmp/syslsm/kernel/security/lsm"
+printf 'btf\n' >"$tmp/syslsm/kernel/btf/vmlinux"
+expect_rc 1 'FAIL bpf-lsm found=lockdown,yama,integrity expected=bpf' \
+  "$check" --live --sys-root "$tmp/syslsm" --proc-root "$tmp/proc" --modules "$tmp/empty" --profile rgx1gen11
+
+mkdir -p "$tmp/sysbtf/kernel/security" "$tmp/sysbtf/kernel/btf"
+printf 'lockdown,yama,integrity,bpf\n' >"$tmp/sysbtf/kernel/security/lsm"
+expect_rc 1 'FAIL btf found=missing expected=present' \
+  "$check" --live --sys-root "$tmp/sysbtf" --proc-root "$tmp/proc" --modules "$tmp/empty" --profile rgx1gen11
+: >"$tmp/sysbtf/kernel/btf/vmlinux"
+expect_rc 1 'FAIL btf found=empty expected=present' \
+  "$check" --live --sys-root "$tmp/sysbtf" --proc-root "$tmp/proc" --modules "$tmp/empty" --profile rgx1gen11
+
+grep -q 'check_bpf' "$repo/scripts/linux-rg-boot-guest" || fail "boot guest has no BPF check"
+grep -q 'linux-rg-bpf-lsm-guard' "$repo/scripts/linux-rg-boot-test" || fail "boot test does not pack the guard"
+grep -qx 'CONFIG_BPF_LSM=y' "$repo/ci/boot.config" || fail "boot config lost BPF_LSM"
+grep -qx 'CONFIG_DEBUG_INFO_BTF=y' "$repo/ci/boot.config" || fail "boot config lost BTF"
+grep -qx 'CONFIG_LSM="landlock,lockdown,yama,integrity,selinux,bpf"' "$repo/ci/boot.config" \
+  || fail "boot config lost bpf in the LSM list"
+grep -q 'linux-rg-bpf-lsm-guard' "$repo/scripts/linux-rg-rebase-build" || fail "farm build does not check BPF LSM"
+grep -q 'linux-rg-bpf-lsm-guard' "$repo/PKGBUILD" || fail "package does not install the guard"
+
 printf 'ok\n'

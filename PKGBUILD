@@ -253,6 +253,7 @@ _package() {
       "$startdir/scripts/linux-rg-grokos-seat-check" \
       "$startdir/scripts/linux-rg-grokos-sessiond-check" \
       "$startdir/scripts/linux-rg-grokos-tune-check" \
+      "$startdir/scripts/linux-rg-bpf-lsm-guard" \
       "$startdir/scripts/rgx1gen11-network-policy-check"
   fi
 

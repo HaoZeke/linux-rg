@@ -12,8 +12,11 @@ if [[ -z $tree || ! -d $tree ]]; then
 fi
 "$repo/scripts/linux-rg-configure" "$tree" "$profile"
 cd -- "$tree"
-# Farm builds turn BTF off after the profile has been checked. The
-# extended scheduler class needs BTF, so it goes off with it. ASA stays.
+# The profile has already required BPF LSM, vmlinux BTF, and bpf in the
+# LSM list. Farm builds turn BTF off after that check. The extended
+# scheduler class needs BTF, so it goes off with it. ASA stays. The
+# measurement guests that never load those programs leave BTF off too.
+"$repo/scripts/linux-rg-bpf-lsm-guard" --config .config --label config-built
 scripts/config --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
 scripts/config --enable SCHED_ASA
 make olddefconfig
@@ -35,6 +38,14 @@ if ! grep -qE '^CONFIG_NETFILTER_XT_MATCH_CGROUP=[ym]$' .config; then
 fi
 if ! grep -qE '^CONFIG_CRYPTO_CRYPTD=[ym]$' .config; then
   printf 'CONFIG_CRYPTO_CRYPTD dropped after olddefconfig\n' >&2
+  exit 2
+fi
+if ! "$repo/scripts/linux-rg-bpf-lsm-guard" --config .config --label config-farm --skip-btf; then
+  printf 'BPF LSM or bpf in the LSM list dropped after the farm build turned BTF off\n' >&2
+  exit 2
+fi
+if grep -q '^CONFIG_DEBUG_INFO_BTF=y' .config; then
+  printf 'CONFIG_DEBUG_INFO_BTF stayed on for a farm build\n' >&2
   exit 2
 fi
 # SCHED_CLASS_EXT depends on DEBUG_INFO_BTF. Farm builds turn BTF off, so
