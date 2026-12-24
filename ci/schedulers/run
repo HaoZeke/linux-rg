@@ -3,7 +3,7 @@
 #   ci/schedulers/run kernel SRCDEST DEST OBJ
 #   ci/schedulers/run rootfs OUT
 #   ci/schedulers/run boot --kernel K --rootfs R --out DIR --mode frames|survive \
-#       [--load none|hogs2|hogs4|hogs8|compilers] [--runs 8] [--steps 4400000] [--kill]
+#       [--load none|hogs2|hogs4|hogs8|compilers] [--runs 8] [--steps 4400000]
 # The guest reads every knob back. A run whose scheduler leaves, or whose steal
 # time is over two percent, is repeated once and then counted failed. A frame
 # alone that needs more than a third of 16.7 ms refuses the runner.
@@ -38,7 +38,6 @@ read_cmd() {
       schedtest.load=*) load=${tok#*=} ;;
       schedtest.runs=*) runs=${tok#*=} ;;
       schedtest.steps=*) steps=${tok#*=} ;;
-      schedtest.kill=*) do_kill=${tok#*=} ;;
     esac
   done
   case $mode in survive|frames) ;; *) abort "bad mode" ;; esac
@@ -216,7 +215,7 @@ attempt() {
   read -r s0 t0 <<< "$(cpu_ticks)"
   if ! start_frame; then fail start; return; fi
   half=$((window / 2)); sleep "$half"
-  # Off unless the command line asks. It kills the scheduler mid-run so a record shows the fault.
+  # Nothing in this guest sets do_kill. The line kills the scheduler mid-run so a record shows the fault.
   if [[ $do_kill == 1 ]]; then kp=$(pgrep -x "scx_$item" || true); if [[ -n ${kp:-} ]]; then printf 'SCHEDTEST KILLED item=%s pid=%s\n' "$item" "$kp"; kill -KILL "$kp" || true; fi; fi
   sleep $((window - half))
   read -r s1 t1 <<< "$(cpu_ticks)"
@@ -374,7 +373,7 @@ EOS
   sudo rm -rf "$stage"; trap - RETURN; zstd -T0 -3 -f -o "$out/root.img.zst" "$image"; rm -f "$image"; "${docker[@]}" rm -f schedulers-root >/dev/null; echo "rootfs: $out/root.img.zst"
 }
 host_boot() {
-  local kernel="" rootfs="" out="" mode="" load="" runs=8 steps=4400000 do_kill=0
+  local kernel="" rootfs="" out="" mode="" load="" runs=8 steps=4400000
   while [[ $# -gt 0 ]]; do
     case $1 in
       --kernel) kernel=$2; shift 2 ;;
@@ -384,7 +383,6 @@ host_boot() {
       --load) load=$2; shift 2 ;;
       --runs) runs=$2; shift 2 ;;
       --steps) steps=$2; shift 2 ;;
-      --kill) do_kill=1; shift ;;
       *) echo "unknown argument $1" >&2; return 2 ;;
     esac
   done
@@ -393,7 +391,7 @@ host_boot() {
   case $load in hogs2|hogs4) nplaces=2 ;; hogs8|compilers) nplaces=3 ;; esac
   if [[ $mode == survive ]]; then limit=7200; else limit=$((nplaces * runs * 5 * 120 + 1800)); fi
   append="console=ttyS0,115200 loglevel=3 panic=1 oops=panic root=/dev/vda rootwait rw init=/init"; append+=" schedtest.mode=${mode} schedtest.load=${load:-none} schedtest.runs=${runs} schedtest.steps=${steps}"
-  [[ $do_kill == 1 ]] && append+=" schedtest.kill=1"; sudo -n renice -n -20 -p $$ >/dev/null 2>&1 || true; tail -f "$log" & tailpid=$!; set +e
+  sudo -n renice -n -20 -p $$ >/dev/null 2>&1 || true; tail -f "$log" & tailpid=$!; set +e
   timeout --foreground "$limit" qemu-system-x86_64 -kernel "$kernel" -machine q35,hpet=off -accel kvm \
     -cpu max,l3-cache=on -smp 4,sockets=1,dies=1,cores=4,threads=1 -m 4G -display none -monitor none -no-reboot \
     -serial "file:${log}" -drive "file=${rootfs},if=virtio,format=raw,snapshot=on" -append "$append"
