@@ -40,10 +40,45 @@ for key in CONFIG_SOCK_CGROUP_DATA CONFIG_NFT_SOCKET CONFIG_NETFILTER_XT_MATCH_C
   expect_rc 1 "FAIL config-bad-${key} found=missing" "$check" "$tmp/bad.config"
 done
 
+expect_rc 0 'ok config-source-generic.config' "$check" "$repo/generic.config"
+expect_rc 0 'ok config-generic-CONFIG_DEFAULT_NET_SCH found=unset expected=unset' "$check" "$repo/generic.config"
+expect_rc 0 'ok config-generic-CONFIG_NET_SCH_FQ found=unset expected=unset' "$check" "$repo/generic.config"
+expect_rc 0 'ok config-generic-CONFIG_DEFAULT_FQ found=unset expected=unset' "$check" "$repo/generic.config"
+expect_rc 0 'ok config-generic-CONFIG_DEFAULT_FQ_CODEL found=unset expected=unset' "$check" "$repo/generic.config"
 expect_rc 0 'ok config-source-rgx1gen11.config' "$check" "$repo/rgx1gen11.config"
+expect_rc 0 'ok config-rgx1gen11-CONFIG_DEFAULT_NET_SCH found=fq expected=fq' "$check" "$repo/rgx1gen11.config"
+expect_rc 0 'ok config-rgx1gen11-CONFIG_NET_SCH_FQ found=CONFIG_NET_SCH_FQ=y expected=CONFIG_NET_SCH_FQ=y' "$check" "$repo/rgx1gen11.config"
+expect_rc 0 'ok config-rgx1gen11-CONFIG_DEFAULT_FQ found=CONFIG_DEFAULT_FQ=y expected=CONFIG_DEFAULT_FQ=y' "$check" "$repo/rgx1gen11.config"
+expect_rc 0 'ok config-rgx1gen11-CONFIG_DEFAULT_FQ_CODEL found=# CONFIG_DEFAULT_FQ_CODEL is not set expected=# CONFIG_DEFAULT_FQ_CODEL is not set' "$check" "$repo/rgx1gen11.config"
 expect_rc 0 'ok config-source-rgam5terra.config' "$check" "$repo/rgam5terra.config"
 expect_rc 0 'ok config-source-rgSURFLat.config' "$check" "$repo/rgSURFLat.config"
 expect_rc 0 'ok sysctl-rglat5340-networkmanager found=NetworkManager expected=NetworkManager' "$check"
+
+# generic refuses any qdisc pin; seat overlays require fq.
+mkdir -p "$tmp/qdisc"
+while IFS='|' read -r key line; do
+  { "$repo/scripts/linux-rg-configure" --print generic; printf '%s\n' "$line"; } >"$tmp/qdisc/generic.config"
+  expect_rc 1 "FAIL config-generic-${key} found=${line} expected=unset" \
+    "$check" "$tmp/qdisc/generic.config"
+done <<'EOF'
+CONFIG_DEFAULT_NET_SCH|CONFIG_DEFAULT_NET_SCH="fq"
+CONFIG_NET_SCH_FQ|CONFIG_NET_SCH_FQ=y
+CONFIG_DEFAULT_FQ|CONFIG_DEFAULT_FQ=y
+CONFIG_DEFAULT_FQ_CODEL|# CONFIG_DEFAULT_FQ_CODEL is not set
+EOF
+
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | sed '/^CONFIG_DEFAULT_NET_SCH=/d' >"$tmp/qdisc/rgx1gen11.config"
+expect_rc 1 'FAIL config-rgx1gen11-CONFIG_DEFAULT_NET_SCH found=missing expected=fq' \
+  "$check" "$tmp/qdisc/rgx1gen11.config"
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | sed 's/^CONFIG_NET_SCH_FQ=y$/CONFIG_NET_SCH_FQ=m/' >"$tmp/qdisc/rgx1gen11.config"
+expect_rc 1 'FAIL config-rgx1gen11-CONFIG_NET_SCH_FQ found=CONFIG_NET_SCH_FQ=m expected=CONFIG_NET_SCH_FQ=y' \
+  "$check" "$tmp/qdisc/rgx1gen11.config"
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | sed '/^CONFIG_DEFAULT_FQ=/d' >"$tmp/qdisc/rgx1gen11.config"
+expect_rc 1 'FAIL config-rgx1gen11-CONFIG_DEFAULT_FQ found=missing expected=CONFIG_DEFAULT_FQ=y' \
+  "$check" "$tmp/qdisc/rgx1gen11.config"
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | sed 's/^# CONFIG_DEFAULT_FQ_CODEL is not set$/CONFIG_DEFAULT_FQ_CODEL=y/' >"$tmp/qdisc/rgx1gen11.config"
+expect_rc 1 'FAIL config-rgx1gen11-CONFIG_DEFAULT_FQ_CODEL found=CONFIG_DEFAULT_FQ_CODEL=y expected=# CONFIG_DEFAULT_FQ_CODEL is not set' \
+  "$check" "$tmp/qdisc/rgx1gen11.config"
 
 "$repo/scripts/linux-rg-configure" --print rglat5340 >"$tmp/rglat5340.config"
 expect_rc 0 'ok config-rglat5340-CONFIG_DEFAULT_TCP_CONG found=cubic expected=cubic' \
