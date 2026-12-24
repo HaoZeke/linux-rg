@@ -1,0 +1,1176 @@
+#!/usr/bin/env bash
+# Desktop frame measurement.
+#
+# The host boots the guest once per load and placement. Inside that boot the
+# nine scheduler settings run by turns, first to last and then last to first,
+# eight times each. A run is three seconds that do not count and then twenty
+# seconds. The frame program is started again for the twenty seconds, and the
+# load's counter is read at both ends of that window.
+#
+# A setting that does not read back, or a sched_ext scheduler that is gone at
+# the end of the window, is a failed run and not a sample. A run whose steal
+# time is over two percent is repeated, up to five attempts, and is not a
+# sample either. Autogroup is turned off, which is how this package ships it,
+# and both placements use a non-root cgroup, which is the only place autogroup
+# applies.
+#
+#   sched-test/desk cal  --kernel BZ --rootfs IMG --out DIR [--smoke] [--accel kvm|tcg]
+#   sched-test/desk run  --kernel BZ --rootfs IMG --out DIR --load NAME --place NAME \
+#       --steps N [--reps 8] [--warmup 3] [--window 20] [--campaign 1] [--smoke]
+#
+# The guest path is sourced by init and is not a program of its own.
+
+# A third of the 16.7 ms frame period, in microseconds.
+desk_frame_limit=5567
+
+desk_items=(eevdf eevdf400 bore ship ship2 lazy lavd bpfland p2dq)
+
+desk_item_spec() {
+  case $1 in
+    eevdf) printf '%s\n' "0 500000 full none" ;;
+    eevdf400) printf '%s\n' "0 400000 full none" ;;
+    bore) printf '%s\n' "1 500000 full none" ;;
+    ship|ship2) printf '%s\n' "1 400000 full none" ;;
+    lazy) printf '%s\n' "1 400000 lazy none" ;;
+    lavd) printf '%s\n' "1 400000 full scx_lavd" ;;
+    bpfland) printf '%s\n' "1 400000 full scx_bpfland" ;;
+    p2dq) printf '%s\n' "1 400000 full scx_p2dq" ;;
+    *) return 1 ;;
+  esac
+}
+
+# --- guest -----------------------------------------------------------------
+
+desk_abort() {
+  log "ABORT $*"
+  fault=1
+  passed=0
+  total=1
+  return 1
+}
+
+desk_read_boot() {
+  local tok
+  local -a toks=()
+  steps=4400000
+  reps=8
+  warmup=3
+  window=20
+  load=alone
+  place=flat
+  campaign=0
+  only=""
+  read -r -a toks < /proc/cmdline
+  for tok in "${toks[@]}"; do
+    case $tok in
+      schedtest.steps=*) steps=${tok#*=} ;;
+      schedtest.reps=*) reps=${tok#*=} ;;
+      schedtest.warmup=*) warmup=${tok#*=} ;;
+      schedtest.window=*) window=${tok#*=} ;;
+      schedtest.load=*) load=${tok#*=} ;;
+      schedtest.place=*) place=${tok#*=} ;;
+      schedtest.campaign=*) campaign=${tok#*=} ;;
+      schedtest.only=*) only=${tok#*=} ;;
+    esac
+  done
+  # schedtest.smoke is already in the shell from init. It is the short
+  # path used to check the scripts under emulation, not a measurement.
+  if [[ ${smoke:-0} == 1 ]]; then
+    reps=1
+    warmup=1
+    window=2
+  fi
+  case $load in
+    alone|build|hogs|messaging) ;;
+    *) desk_abort "bad load $load"; return 1 ;;
+  esac
+  case $place in
+    flat|grouped|weighted) ;;
+    *) desk_abort "bad place $place"; return 1 ;;
+  esac
+  if [[ -n $only ]]; then
+    desk_item_spec "$only" >/dev/null || { desk_abort "bad item $only"; return 1; }
+    desk_items=("$only")
+  fi
+  [[ $steps =~ ^[0-9]+$ && $steps -gt 0 ]] || { desk_abort "bad steps"; return 1; }
+  [[ $reps =~ ^[0-9]+$ && $reps -gt 0 ]] || { desk_abort "bad reps"; return 1; }
+}
+
+desk_require_topology() {
+  local d level best=-1 llc="" smt=missing cpus
+  cpus=$(nproc)
+  if [[ -r /sys/devices/system/cpu/smt/active ]]; then
+    smt=$(tr -d '[:space:]' < /sys/devices/system/cpu/smt/active)
+  fi
+  for d in /sys/devices/system/cpu/cpu0/cache/index*; do
+    [[ -r $d/level && -r $d/shared_cpu_list ]] || continue
+    level=$(tr -d '[:space:]' < "$d/level")
+    if (( level > best )); then
+      best=$level
+      llc=$(tr -d '[:space:]' < "$d/shared_cpu_list")
+    fi
+  done
+  topo_llc=$llc
+  topo_smt=$smt
+  topo_cpus=$cpus
+  if [[ $cpus != 4 || $smt != 0 || ( $llc != 0-3 && $llc != "0,1,2,3" ) ]]; then
+    desk_abort "topology cpus=$cpus smt=$smt llc=$llc"
+    return 1
+  fi
+}
+
+desk_require_memory() {
+  swapoff -a 2>/dev/null || true
+  swap_kb=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+  if [[ ${swap_kb:-1} != 0 ]]; then
+    desk_abort "swap_kb=$swap_kb"
+    return 1
+  fi
+  ulimit -l unlimited || true
+  ulimit -n 16384 || true
+}
+
+desk_require_autogroup() {
+  if [[ ! -w /proc/sys/kernel/sched_autogroup_enabled ]]; then
+    desk_abort "autogroup sysctl missing"
+    return 1
+  fi
+  printf '%s\n' 0 > /proc/sys/kernel/sched_autogroup_enabled
+  autogroup=$(tr -d '[:space:]' < /proc/sys/kernel/sched_autogroup_enabled)
+  if [[ $autogroup != 0 ]]; then
+    desk_abort "autogroup=$autogroup"
+    return 1
+  fi
+}
+
+desk_cgroups() {
+  if ! grep -qw cpu /sys/fs/cgroup/cgroup.controllers; then
+    desk_abort "cpu controller missing"
+    return 1
+  fi
+  if ! grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control; then
+    printf '%s\n' '+cpu' > /sys/fs/cgroup/cgroup.subtree_control || {
+      desk_abort "cannot enable cpu controller"
+      return 1
+    }
+  fi
+  if [[ $place == flat ]]; then
+    frame_cg=/sys/fs/cgroup/desk
+    load_cg=/sys/fs/cgroup/desk
+  else
+    frame_cg=/sys/fs/cgroup/frame
+    load_cg=/sys/fs/cgroup/load
+  fi
+  mkdir -p "$frame_cg" "$load_cg"
+  # weighted: the load runs in a group that is meant to stay behind.
+  local want=100
+  [[ $place != weighted ]] || want=5
+  printf '%s\n' 100 > "$frame_cg/cpu.weight"
+  printf '%s\n' "$want" > "$load_cg/cpu.weight"
+  frame_weight=$(tr -d '[:space:]' < "$frame_cg/cpu.weight")
+  load_weight=$(tr -d '[:space:]' < "$load_cg/cpu.weight")
+  if [[ $frame_weight != 100 || $load_weight != "$want" ]]; then
+    desk_abort "cpu.weight frame=$frame_weight load=$load_weight"
+    return 1
+  fi
+}
+
+desk_quiet_warn() {
+  # The latency warning prints a stack trace once a run holds need_resched
+  # for 100 ms. That trace is not a scheduler failure, and it would throw
+  # the run out. The knob does not change who runs.
+  warn_ms=-
+  if [[ -w /sys/kernel/debug/sched/latency_warn_ms ]]; then
+    printf '%s\n' 0 > /sys/kernel/debug/sched/latency_warn_ms
+    warn_ms=$(tr -d '[:space:]' < /sys/kernel/debug/sched/latency_warn_ms)
+  fi
+}
+
+desk_compile_frame() {
+  local n=$1
+  sed "s/^#define STEPS [0-9][0-9]*/#define STEPS ${n}/" \
+    /usr/local/src/linux-rg-frame.c > /tmp/frame.c
+  grep -q "^#define STEPS ${n}$" /tmp/frame.c || return 1
+  gcc -O2 -Wall -Werror -pthread -o /tmp/linux-rg-frame /tmp/frame.c
+}
+
+desk_compile_tools() {
+  desk_compile_frame "$steps" || { desk_abort "frame compile failed"; return 1; }
+  cat > /tmp/hogs.c << 'EOS'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+#define N 8
+
+static unsigned long long published[N];
+
+static void *spin(void *arg)
+{
+	unsigned long i = (unsigned long)arg;
+	unsigned long long n = 0;
+
+	for (;;) {
+		n++;
+		__asm__ volatile("" : "+r"(n));
+		if ((n & 65535ull) == 0)
+			__atomic_store_n(&published[i], n, __ATOMIC_RELAXED);
+	}
+	return NULL;
+}
+
+int main(void)
+{
+	pthread_t th[N];
+	unsigned long i;
+	struct timespec pause = { .tv_sec = 0, .tv_nsec = 10000000 };
+	char buf[64];
+	int len;
+
+	for (i = 0; i < N; i++) {
+		if (pthread_create(&th[i], NULL, spin, (void *)i))
+			return 1;
+	}
+	for (;;) {
+		unsigned long long sum = 0;
+
+		for (i = 0; i < N; i++)
+			sum += __atomic_load_n(&published[i], __ATOMIC_RELAXED);
+		len = snprintf(buf, sizeof buf, "%llu\n", sum);
+		if (len > 0) {
+			int out = open("/tmp/hogs.count.tmp",
+				       O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+			if (out >= 0 && write(out, buf, (size_t)len) == len) {
+				close(out);
+				rename("/tmp/hogs.count.tmp", "/tmp/hogs.count");
+			} else if (out >= 0) {
+				close(out);
+			}
+		}
+		nanosleep(&pause, NULL);
+	}
+}
+EOS
+  gcc -O2 -Wall -Werror -pthread -o /tmp/hogs /tmp/hogs.c || {
+    desk_abort "hogs compile failed"
+    return 1
+  }
+  cat > /tmp/hold.c << 'EOS'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int main(int argc, char **argv)
+{
+	int fd;
+	struct stat st;
+	void *p;
+
+	if (argc != 2)
+		return 2;
+	fd = open(argv[1], O_RDONLY);
+	if (fd < 0 || fstat(fd, &st) || !st.st_size)
+		return 1;
+	p = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED || mlock(p, st.st_size))
+		return 1;
+	for (;;)
+		pause();
+}
+EOS
+  gcc -O2 -Wall -Werror -o /tmp/hold /tmp/hold.c || {
+    desk_abort "hold compile failed"
+    return 1
+  }
+}
+
+desk_make_file() {
+  mkdir -p /tmp/frame
+  # The bytes are not compressible and the pages are locked, so a frame
+  # that faults them in again is a failed run rather than a disk read.
+  dd if=/dev/urandom of=/tmp/frame/map bs=1048576 count=32 status=none
+  /tmp/hold /tmp/frame/map &
+  hold_pid=$!
+  sleep 0.2
+  if ! kill -0 "$hold_pid" 2>/dev/null; then
+    desk_abort "frame file was not locked"
+    return 1
+  fi
+}
+
+desk_gen_build() {
+  local nfiles=$1 nfn=$2 i fn
+  mkdir -p /tmp/build/src /tmp/build/obj
+  rm -f /tmp/build/src/*.c /tmp/build/fail /tmp/build/count.*
+  for i in $(seq 0 $((nfiles - 1))); do
+    {
+      printf 'int sink_%s;\n' "$i"
+      for fn in $(seq 0 $((nfn - 1))); do
+        printf 'static int f_%s_%s(int x){x=x*%s+%s;x^=x>>3;return x;}\n' \
+          "$i" "$fn" "$((fn + 3))" "$i"
+      done
+      printf 'int work_%s(int x){\n' "$i"
+      for fn in $(seq 0 $((nfn - 1))); do
+        printf 'x=f_%s_%s(x);\n' "$i" "$fn"
+      done
+      printf 'sink_%s=x;return x;}\n' "$i"
+    } > "/tmp/build/src/f${i}.c"
+  done
+  cat > /tmp/build/worker << 'EOS'
+#!/bin/bash
+id=$1
+n=0
+files=(/tmp/build/src/*.c)
+count=${#files[@]}
+while [[ -f /tmp/build/go ]]; do
+  src=${files[$((n % count))]}
+  if ! gcc -O2 -std=c11 -c "$src" -o "/tmp/build/obj/${id}.o"; then
+    echo fail >> /tmp/build/fail
+    exit 1
+  fi
+  n=$((n + 1))
+  printf '%s\n' "$n" > "/tmp/build/count.${id}.tmp"
+  mv "/tmp/build/count.${id}.tmp" "/tmp/build/count.${id}"
+done
+EOS
+  chmod +x /tmp/build/worker
+  cat > /tmp/build/run << 'EOS'
+#!/bin/bash
+cg=$1
+n=$(cat /tmp/build/nworkers)
+printf '%s\n' "$BASHPID" > "$cg/cgroup.procs"
+for id in $(seq 1 "$n"); do
+  bash /tmp/build/worker "$id" &
+done
+wait
+EOS
+  chmod +x /tmp/build/run
+}
+
+desk_gen_msg() {
+  local flags=$1
+  mkdir -p /tmp/msg
+  cat > /tmp/msg/run << EOS
+#!/bin/bash
+cg=\$1
+printf '%s\\n' "\$BASHPID" > "\$cg/cgroup.procs"
+n=0
+while [[ -f /tmp/msg/go ]]; do
+  if ! perf bench sched messaging ${flags} >/tmp/msg/last 2>&1; then
+    echo fail >> /tmp/msg/fail
+    exit 1
+  fi
+  n=\$((n + 1))
+  printf '%s\\n' "\$n" > /tmp/msg/count.tmp
+  mv /tmp/msg/count.tmp /tmp/msg/count
+done
+EOS
+  chmod +x /tmp/msg/run
+}
+
+desk_prepare_loads() {
+  # Smoke uses a tiny build and one spray so emulation can finish a loop.
+  # The real build is eight compilers. The real messages are one group,
+  # twenty senders and twenty receivers, ten sprays: the default of ten
+  # groups and a hundred sprays is one long burst, and twenty seconds
+  # then holds too few outer loops to show a five percent change.
+  if [[ ${smoke:-0} == 1 ]]; then
+    builders=2
+    desk_gen_build 2 4
+    msg_cmd="perf bench sched messaging -g 1 -l 1"
+    desk_gen_msg "-g 1 -l 1"
+  else
+    builders=8
+    desk_gen_build 16 80
+    msg_cmd="perf bench sched messaging -g 1 -l 10"
+    desk_gen_msg "-g 1 -l 10"
+  fi
+  printf '%s\n' "$builders" > /tmp/build/nworkers
+}
+
+desk_cpu_model() {
+  local raw
+  raw=$(awk -F: '/^model name/ {gsub(/^ /, "", $2); print $2; exit}' /proc/cpuinfo)
+  raw=${raw// /_}
+  printf '%s' "${raw:-unknown}"
+}
+
+desk_log_setup() {
+  local cg_name
+  cg_name=${frame_cg#/sys/fs/cgroup}
+  log "SETUP campaign=$campaign load=$load place=$place steps=$steps reps=$reps warmup=$warmup window=$window autogroup=$autogroup swap_kb=$swap_kb frame_weight=$frame_weight load_weight=$load_weight llc=$topo_llc smt=$topo_smt cpus=$topo_cpus warn_ms=$warn_ms builders=$builders msg=${msg_cmd// /_} model=$(desk_cpu_model) cgroup=$cg_name"
+}
+
+desk_ops_now() {
+  local f=/sys/kernel/sched_ext/root/ops
+  if [[ -r $f ]]; then
+    tr -d '[:space:]' < "$f"
+  fi
+}
+
+desk_preempt_now() {
+  local raw
+  raw=$(tr -d '\n' < /sys/kernel/debug/sched/preempt)
+  if [[ $raw == *'('* ]]; then
+    raw=${raw#*\(}
+    raw=${raw%%\)*}
+  fi
+  printf '%s' "$raw"
+}
+
+desk_fair_ok() {
+  local want_b=$1 want_m=$2 want_p=$3
+  local got_b got_m got_p
+  got_b=$(tr -d '[:space:]' < /proc/sys/kernel/sched_bore)
+  got_m=$(tr -d '[:space:]' < /sys/kernel/debug/sched/migration_cost_ns)
+  got_p=$(desk_preempt_now)
+  bore_now=$got_b
+  mig_now=$got_m
+  preempt_now=$got_p
+  [[ $got_b == "$want_b" && $got_m == "$want_m" && $got_p == "$want_p" ]]
+}
+
+desk_ops_ok() {
+  local want=$1 got
+  got=$(desk_ops_now)
+  ops_now=${got:--}
+  if [[ $want == none ]]; then
+    [[ -z $got ]]
+  else
+    [[ $got == *$(short_name "$want")* ]]
+  fi
+}
+
+desk_stop_ext() {
+  local name
+  for name in scx_lavd scx_bpfland scx_p2dq; do
+    if [[ -n $(sched_pid "$name") ]]; then
+      stop_sched "$name" || return 1
+    fi
+  done
+  # The process can exit before the class releases the root. One more wait
+  # covers that, and a root that stays taken fails the run.
+  if [[ -n $(desk_ops_now) ]]; then
+    stop_sched scx_lavd || return 1
+  fi
+  if [[ -n $(desk_ops_now) ]]; then
+    log "ops-remain $(desk_ops_now)"
+    return 1
+  fi
+}
+
+desk_engage() {
+  local spec
+  spec=$(desk_item_spec "$1") || return 1
+  read -r bore mig pre ext <<< "$spec"
+  desk_stop_ext || return 1
+  printf '%s\n' "$bore" > /proc/sys/kernel/sched_bore || return 1
+  printf '%s\n' "$mig" > /sys/kernel/debug/sched/migration_cost_ns || return 1
+  printf '%s\n' "$pre" > /sys/kernel/debug/sched/preempt || return 1
+  desk_fair_ok "$bore" "$mig" "$pre" || return 1
+  if [[ $ext != none ]]; then
+    start_sched "$ext" 90 || return 1
+    desk_ops_ok "$ext" || return 1
+  fi
+}
+
+desk_read_count() {
+  local line
+  line=$(tr -d '[:space:]' < "$1" 2>/dev/null || true)
+  if [[ $line =~ ^[0-9]+$ ]]; then
+    printf '%s' "$line"
+  else
+    printf '0'
+  fi
+}
+
+desk_load_count() {
+  local sum=0 id n
+  case $load in
+    alone) printf '0' ;;
+    hogs) desk_read_count /tmp/hogs.count ;;
+    build)
+      for id in $(seq 1 "$builders"); do
+        n=$(desk_read_count "/tmp/build/count.${id}")
+        sum=$((sum + n))
+      done
+      printf '%s' "$sum"
+      ;;
+    messaging) desk_read_count /tmp/msg/count ;;
+  esac
+}
+
+desk_kill_tree() {
+  local pid=$1 sig=$2 child
+  [[ -n $pid && -d /proc/$pid ]] || return 0
+  for child in $(ps -o pid= --ppid "$pid" 2>/dev/null); do
+    desk_kill_tree "$child" "$sig"
+  done
+  kill "-$sig" "$pid" 2>/dev/null || true
+}
+
+desk_stop_pid() {
+  local pid=$1 i
+  [[ -n $pid ]] || return 0
+  desk_kill_tree "$pid" TERM
+  for i in $(seq 1 30); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    desk_kill_tree "$pid" KILL
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+desk_start_load() {
+  load_pid=
+  case $load in
+    alone) return 0 ;;
+    hogs)
+      rm -f /tmp/hogs.count
+      bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2"' \
+        bash "$load_cg" /tmp/hogs >/tmp/hogs.out 2>&1 &
+      load_pid=$!
+      ;;
+    build)
+      rm -f /tmp/build/go /tmp/build/fail /tmp/build/count.*
+      local id
+      for id in $(seq 1 "$builders"); do
+        printf '0\n' > "/tmp/build/count.${id}"
+      done
+      : > /tmp/build/go
+      bash /tmp/build/run "$load_cg" >/tmp/build/out 2>&1 &
+      load_pid=$!
+      ;;
+    messaging)
+      rm -f /tmp/msg/go /tmp/msg/fail
+      printf '0\n' > /tmp/msg/count
+      : > /tmp/msg/go
+      bash /tmp/msg/run "$load_cg" >/tmp/msg/out 2>&1 &
+      load_pid=$!
+      ;;
+  esac
+  sleep 0.2
+  if ! kill -0 "$load_pid" 2>/dev/null; then
+    return 1
+  fi
+  local cg
+  cg=$(awk -F: '{print $3}' /proc/"$load_pid"/cgroup)
+  [[ $cg == "${load_cg#/sys/fs/cgroup}" ]]
+}
+
+desk_stop_load() {
+  rm -f /tmp/build/go /tmp/msg/go
+  desk_stop_pid "${load_pid:-}"
+  load_pid=
+}
+
+desk_start_frame() {
+  : > /tmp/frame.out
+  bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2" "$3"' \
+    bash "$frame_cg" /tmp/linux-rg-frame /tmp/frame/map \
+    >/tmp/frame.out 2>/tmp/frame.err &
+  frame_pid=$!
+  sleep 0.1
+  kill -0 "$frame_pid" 2>/dev/null || return 1
+  local cg
+  cg=$(awk -F: '{print $3}' /proc/"$frame_pid"/cgroup)
+  [[ $cg == "${frame_cg#/sys/fs/cgroup}" ]]
+}
+
+desk_stop_frame() {
+  local pid=$1 i
+  [[ -n $pid ]] || return 1
+  kill -TERM "$pid" 2>/dev/null || true
+  for i in $(seq 1 50); do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  return 1
+}
+
+desk_json_field() {
+  local key=$1
+  awk -v k="$key" '
+    {
+      needle = "\"" k "\":"
+      n = index($0, needle)
+      if (!n) next
+      s = substr($0, n + length(needle))
+      gsub(/^[^0-9.]*/, "", s)
+      if (match(s, /^[0-9.]+/)) {
+        print substr(s, 1, RLENGTH)
+        exit
+      }
+    }
+  ' /tmp/frame.out
+}
+
+desk_ticks() {
+  # guest and guest_nice are already inside user and nice. Summing them
+  # again would shrink the steal share.
+  awk '/^cpu / { s=$9; t=0; for (i=2; i<=9 && i<=NF; i++) t+=$i; print s, t }' /proc/stat
+}
+
+desk_rate() {
+  awk -v a="$1" -v b="$2" -v t="$3" 'BEGIN {
+    if (t <= 0) print "0"
+    else printf "%.6f", (b - a) / t
+  }'
+}
+
+desk_steal_pct() {
+  awk -v s0="$1" -v t0="$2" -v s1="$3" -v t1="$4" 'BEGIN {
+    ds = s1 - s0; dt = t1 - t0
+    if (dt <= 0) print "0"
+    else printf "%.4f", 100 * ds / dt
+  }'
+}
+
+desk_steal_high() {
+  awk -v p="$1" 'BEGIN { exit !(p+0 > 2) }'
+}
+
+desk_fault_new() {
+  local chunk
+  chunk=$(since_dmesg || true)
+  if printf '%s\n' "$chunk" | grep -qE "$FAULT_RE"; then
+    log "FAULTLINE $(printf '%s\n' "$chunk" | grep -E "$FAULT_RE" | head -n 1)"
+    return 0
+  fi
+  return 1
+}
+
+# One attempt. Prints nothing. Sets run_ok, run_reason, run_steal, and the
+# sample fields. The caller decides whether it counts.
+desk_attempt() {
+  local t0 t1 s0 s1 u0 u1 c0 c1
+  run_ok=0
+  run_reason=unknown
+  run_steal=0
+  wake_p99=-
+  frame_p99=-
+  late=-
+  throughput=-
+  window_s=-
+  major=-
+  bore_now=-
+  mig_now=-
+  preempt_now=-
+  ops_now=-
+  mark_dmesg
+  if ! desk_engage "$item"; then
+    run_reason=setting
+    desk_fair_ok "${bore:-0}" "${mig:-0}" "${pre:-full}" || true
+    desk_ops_ok "${ext:-none}" || true
+    return 0
+  fi
+  if ! desk_start_load; then
+    run_reason=load-start
+    desk_stop_load
+    return 0
+  fi
+  if ! desk_start_frame; then
+    run_reason=frame-start
+    desk_stop_load
+    return 0
+  fi
+  sleep "$warmup"
+  desk_stop_frame "$frame_pid" || true
+  : > /tmp/frame.out
+  if ! desk_settings_hold; then
+    run_reason=setting
+    desk_stop_load
+    return 0
+  fi
+  read -r s0 t0 <<< "$(desk_ticks)"
+  c0=$(desk_load_count)
+  u0=$(awk '{print $1}' /proc/uptime)
+  if ! desk_start_frame; then
+    run_reason=frame-start
+    desk_stop_load
+    return 0
+  fi
+  sleep "$window"
+  read -r s1 t1 <<< "$(desk_ticks)"
+  c1=$(desk_load_count)
+  u1=$(awk '{print $1}' /proc/uptime)
+  run_steal=$(desk_steal_pct "$s0" "$t0" "$s1" "$t1")
+  window_s=$(awk -v a="$u0" -v b="$u1" 'BEGIN {printf "%.3f", b - a}')
+  if ! desk_stop_frame "$frame_pid"; then
+    run_reason=frame-stop
+    desk_stop_load
+    return 0
+  fi
+  if ! desk_settings_hold; then
+    run_reason=left
+    desk_stop_load
+    return 0
+  fi
+  if desk_fault_new; then
+    run_reason=fault
+    desk_stop_load
+    return 0
+  fi
+  if [[ $load != alone ]]; then
+    if [[ -f /tmp/build/fail || -f /tmp/msg/fail ]]; then
+      run_reason=load-failed
+      desk_stop_load
+      return 0
+    fi
+    if ! kill -0 "$load_pid" 2>/dev/null; then
+      run_reason=load-died
+      desk_stop_load
+      return 0
+    fi
+  fi
+  wake_p99=$(desk_json_field wake_us_p99)
+  frame_p99=$(desk_json_field frame_us_p99)
+  late=$(desk_json_field late_per_1000)
+  major=$(desk_json_field frame_major_faults)
+  desk_stop_load
+  if [[ -z $wake_p99 || -z $frame_p99 || -z $late || -z $major ]]; then
+    run_reason=frame-output
+    return 0
+  fi
+  if [[ $major != 0 ]]; then
+    run_reason=reclaim
+    return 0
+  fi
+  if [[ $load == alone ]]; then
+    throughput=-
+  else
+    throughput=$(desk_rate "$c0" "$c1" "$window_s")
+  fi
+  run_ok=1
+  run_reason=-
+}
+
+desk_settings_hold() {
+  desk_fair_ok "$bore" "$mig" "$pre" && desk_ops_ok "$ext"
+}
+
+desk_log_desk() {
+  local ok=$1
+  log "DESK item=$item load=$load place=$place rep=$rep ok=$ok reason=$run_reason steal_pct=$run_steal bore=${bore_now:-$bore} mig=${mig_now:-$mig} preempt=${preempt_now:-$pre} ops=${ops_now:--} wake_us_p99=$wake_p99 frame_us_p99=$frame_p99 late_per_1000=$late throughput=$throughput window_s=$window_s steps=$steps major=$major attempt=$attempt"
+}
+
+desk_one_slot() {
+  local again=0 hard_tries=0
+  attempt=0
+  while true; do
+    attempt=$((attempt + 1))
+    desk_attempt
+    # Steal and a major fault are not samples. Both are retried the same
+    # number of times, and the failed attempt is not kept.
+    if [[ $run_ok == 1 ]] && desk_steal_high "$run_steal"; then
+      again=$((again + 1))
+      log "STEAL item=$item load=$load place=$place rep=$rep steal_pct=$run_steal action=repeat"
+      if (( again >= 5 )); then
+        run_ok=0
+        run_reason=steal
+        desk_log_desk 0
+        return 1
+      fi
+      continue
+    fi
+    if [[ $run_ok == 0 && $run_reason == reclaim ]]; then
+      again=$((again + 1))
+      log "RECLAIM item=$item load=$load place=$place rep=$rep major=${major:-missing} action=repeat"
+      if (( again >= 5 )); then
+        desk_log_desk 0
+        return 1
+      fi
+      continue
+    fi
+    if [[ $run_ok == 1 ]]; then
+      desk_log_desk 1
+      return 0
+    fi
+    hard_tries=$((hard_tries + 1))
+    if (( hard_tries >= 2 )); then
+      desk_log_desk 0
+      return 1
+    fi
+  done
+}
+
+desk_run_matrix() {
+  local pass i item_count hard_left
+  local -A hard=()
+  total=$((reps * ${#desk_items[@]}))
+  passed=0
+  item_count=${#desk_items[@]}
+  for pass in $(seq 0 $((reps - 1))); do
+    if (( pass % 2 == 0 )); then
+      order=("${desk_items[@]}")
+    else
+      order=()
+      for ((i = item_count - 1; i >= 0; i--)); do
+        order+=("${desk_items[i]}")
+      done
+    fi
+    for item in "${order[@]}"; do
+      rep=$pass
+      hard_left=${hard[$item]:-0}
+      if (( hard_left >= 3 )); then
+        run_ok=0
+        run_reason=abandoned
+        run_steal=-
+        wake_p99=- frame_p99=- late=- throughput=- window_s=- major=-
+        bore_now=- mig_now=- preempt_now=- ops_now=-
+        attempt=0
+        desk_log_desk 0
+        continue
+      fi
+      if desk_one_slot; then
+        passed=$((passed + 1))
+        hard[$item]=0
+      else
+        hard[$item]=$((hard_left + 1))
+      fi
+    done
+  done
+}
+
+desk_alone_sample() {
+  local save_load=$load save_warm=$warmup save_win=$window
+  load=alone
+  warmup=$1
+  window=$2
+  item=ship
+  rep=0
+  attempt=1
+  desk_attempt
+  load=$save_load
+  warmup=$save_warm
+  window=$save_win
+  [[ $run_ok == 1 ]]
+}
+
+desk_sample_window() {
+  if [[ ${smoke:-0} == 1 ]]; then
+    printf '2'
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# Repeats a sample whose steal time is over two percent. The frame time of
+# that sample is not used to choose the work size.
+desk_clean_alone() {
+  local seconds=$1 try
+  for try in 1 2 3 4 5; do
+    if ! desk_alone_sample 1 "$seconds"; then
+      if [[ $run_reason == reclaim ]]; then
+        log "RECLAIM item=ship load=alone place=$place rep=0 major=${major:-missing} action=repeat"
+        continue
+      fi
+      return 1
+    fi
+    if desk_steal_high "$run_steal"; then
+      log "STEAL item=ship load=alone place=$place rep=0 steal_pct=$run_steal action=repeat"
+      continue
+    fi
+    return 0
+  done
+  if [[ $run_reason != reclaim ]]; then
+    run_reason=steal
+  fi
+  return 1
+}
+
+desk_calibrate() {
+  local pass p50 p99 ok seconds
+  steps=${steps:-4400000}
+  seconds=$(desk_sample_window 10)
+  for pass in 1 2 3; do
+    desk_compile_frame "$steps" || { desk_abort "frame compile failed"; return 1; }
+    if ! desk_clean_alone "$seconds"; then
+      desk_abort "calibration sample failed reason=$run_reason"
+      return 1
+    fi
+    p50=$(desk_json_field frame_us_p50)
+    p99=$(desk_json_field frame_us_p99)
+    ok=0
+    if [[ $p50 =~ ^[0-9]+$ && $p50 -gt 0 && $p50 -le $desk_frame_limit ]]; then
+      ok=1
+    fi
+    log "CAL pass=$pass steps=$steps frame_us_p50=$p50 frame_us_p99=$p99 steal_pct=$run_steal ok=$ok"
+    [[ $ok == 1 ]] && return 0
+    if [[ ! $p50 =~ ^[0-9]+$ || $p50 -eq 0 ]]; then
+      desk_abort "calibration p50=$p50"
+      return 1
+    fi
+    steps=$((steps * 2500 / p50))
+    if (( steps < 100000 )); then
+      steps=100000
+    fi
+  done
+  desk_abort "frame still over ${desk_frame_limit}us"
+  return 1
+}
+
+desk_probe() {
+  local p50 p99 ok seconds
+  # Same steps on every runner. A guest whose alone frame is still over a
+  # third of the period stops, instead of quietly doing less work.
+  seconds=$(desk_sample_window 8)
+  if ! desk_clean_alone "$seconds"; then
+    desk_abort "probe failed reason=$run_reason"
+    return 1
+  fi
+  p50=$(desk_json_field frame_us_p50)
+  p99=$(desk_json_field frame_us_p99)
+  ok=1
+  if [[ ! $p50 =~ ^[0-9]+$ || $p50 -eq 0 || $p50 -gt $desk_frame_limit ]]; then
+    ok=0
+  fi
+  log "PROBE frame_us_p50=${p50:-missing} frame_us_p99=${p99:-missing} steps=$steps steal_pct=$run_steal ok=$ok"
+  if [[ $ok != 1 ]]; then
+    desk_abort "alone frame_us_p50=${p50:-missing} over $desk_frame_limit"
+    return 1
+  fi
+}
+
+desk_hogs_in() {
+  bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2"' \
+    bash "$1" /tmp/hogs >/dev/null 2>&1 &
+}
+
+# CPUs that the frame group and the load group used in ten seconds.
+desk_cpus_used() {
+  local a0 a1 b0 b1 u0 u1
+  u0=$(awk '{print $1}' /proc/uptime)
+  a0=$(awk '/^usage_usec/ {print $2}' "$frame_cg/cpu.stat")
+  b0=$(awk '/^usage_usec/ {print $2}' "$load_cg/cpu.stat")
+  sleep 10
+  u1=$(awk '{print $1}' /proc/uptime)
+  a1=$(awk '/^usage_usec/ {print $2}' "$frame_cg/cpu.stat")
+  b1=$(awk '/^usage_usec/ {print $2}' "$load_cg/cpu.stat")
+  awk -v t="$u0" -v u="$u1" -v a="$a0" -v b="$a1" -v c="$b0" -v d="$b1" \
+    'BEGIN { s = (u - t) * 1e6; printf "frame_cpus=%.2f load_cpus=%.2f", (b - a) / s, (d - c) / s }'
+}
+
+# Does cpu.weight decide who runs, and does cpu.max hold? Both groups are
+# full of hogs first. Then the load group is alone and may use two CPUs.
+desk_share() {
+  local pa pb used
+  for rep in 0 1 2; do
+    for item in eevdf ship lavd bpfland p2dq; do
+      if ! desk_engage "$item"; then
+        log "SHARE item=$item rep=$rep ok=0"
+        continue
+      fi
+      desk_hogs_in "$frame_cg"
+      pa=$!
+      desk_hogs_in "$load_cg"
+      pb=$!
+      sleep 2
+      used=$(desk_cpus_used)
+      desk_stop_pid "$pa"
+      log "SHARE item=$item rep=$rep ok=1 ops=$(desk_ops_now) frame_weight=$frame_weight load_weight=$load_weight $used"
+      printf '200000 100000\n' > "$load_cg/cpu.max"
+      sleep 1
+      used=$(desk_cpus_used)
+      log "QUOTA item=$item rep=$rep ok=1 ops=$(desk_ops_now) limit=2 $used"
+      printf 'max 100000\n' > "$load_cg/cpu.max"
+      desk_stop_pid "$pb"
+    done
+  done
+}
+
+desk_guest() {
+  set +e
+  sched=matrix
+  fault=0
+  passed=0
+  total=1
+  builders=0
+  msg_cmd=-
+  hold_pid=
+  desk_read_boot || return 0
+  desk_require_topology || return 0
+  desk_require_memory || return 0
+  desk_require_autogroup || return 0
+  desk_cgroups || return 0
+  desk_quiet_warn || return 0
+  desk_compile_tools || return 0
+  desk_make_file || return 0
+  desk_prepare_loads || return 0
+  desk_log_setup
+  if [[ $test == cal ]]; then
+    desk_calibrate || return 0
+    passed=1
+    total=1
+    fault=0
+    return 0
+  fi
+  desk_probe || return 0
+  desk_run_matrix
+  [[ $place != weighted || $load != hogs ]] || desk_share
+  fault=0
+}
+
+# --- host ------------------------------------------------------------------
+
+desk_parse_host() {
+  kernel=""
+  rootfs=""
+  outdir=""
+  accel=""
+  smoke_flag=()
+  campaign=${DESK_CAMPAIGN:-1}
+  load=""
+  place=""
+  steps=""
+  reps=${DESK_REPS:-8}
+  warmup=3
+  window=20
+  only=""
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --kernel) kernel=$2; shift 2 ;;
+      --rootfs) rootfs=$2; shift 2 ;;
+      --out) outdir=$2; shift 2 ;;
+      --accel) accel=$2; shift 2 ;;
+      --campaign) campaign=$2; shift 2 ;;
+      --load) load=$2; shift 2 ;;
+      --place) place=$2; shift 2 ;;
+      --steps) steps=$2; shift 2 ;;
+      --reps) reps=$2; shift 2 ;;
+      --warmup) warmup=$2; shift 2 ;;
+      --window) window=$2; shift 2 ;;
+      --only) only=$2; shift 2 ;;
+      --smoke) smoke_flag=(--smoke); shift ;;
+      *) printf 'unknown argument %s\n' "$1" >&2; return 2 ;;
+    esac
+  done
+  if [[ -z $kernel || -z $rootfs || -z $outdir ]]; then
+    printf 'desk needs --kernel --rootfs --out\n' >&2
+    return 2
+  fi
+  here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+}
+
+desk_host_boot() {
+  local label=$1 testname=$2 extra=$3
+  local -a accel_arg=()
+  if [[ -n $accel ]]; then
+    accel_arg=(--accel "$accel")
+  fi
+  "$here/run-guest" --kernel "$kernel" --rootfs "$rootfs" --out "$outdir" \
+    --label "$label" --sched none --test "$testname" \
+    "${accel_arg[@]}" "${smoke_flag[@]}" --append "$extra"
+}
+
+desk_host_log() {
+  local label=$1 testname=$2
+  printf '%s/%s-none-%s.log' "$outdir" "$label" "$testname"
+}
+
+desk_cal_steps() {
+  local log=$1
+  python3 - "$log" << 'PY'
+import sys
+steps = ""
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    if not line.startswith("SCHEDTEST CAL "):
+        continue
+    fields = {}
+    for tok in line.split():
+        if "=" in tok:
+            key, value = tok.split("=", 1)
+            fields[key] = value
+    if fields.get("ok") == "1" and fields.get("steps", "").isdigit():
+        steps = fields["steps"]
+if not steps:
+    sys.exit(1)
+print(steps)
+PY
+}
+
+desk_host_cal() {
+  local label log steps rc
+  desk_parse_host "$@" || return $?
+  label="c${campaign}-cal"
+  set +e
+  desk_host_boot "$label" cal "schedtest.campaign=${campaign} schedtest.steps=4400000"
+  rc=$?
+  set -e
+  log=$(desk_host_log "$label" cal)
+  if [[ ! -s $log ]]; then
+    printf 'no calibration log\n' >&2
+    return 1
+  fi
+  if ! steps=$(desk_cal_steps "$log"); then
+    printf 'calibration did not find a frame under the limit\n' >&2
+    grep '^SCHEDTEST CAL \|^SCHEDTEST ABORT ' "$log" >&2 || true
+    return 1
+  fi
+  printf '%s\n' "$steps" > "$outdir/steps"
+  printf 'steps %s\n' "$steps"
+  [[ $rc -eq 0 ]]
+}
+
+desk_host_run() {
+  local label extra rc log
+  desk_parse_host "$@" || return $?
+  if [[ -z $load || -z $place || -z $steps ]]; then
+    printf 'desk run needs --load --place --steps\n' >&2
+    return 2
+  fi
+  label="c${campaign}-${load}-${place}"
+  extra="schedtest.campaign=${campaign} schedtest.load=${load} schedtest.place=${place}"
+  extra+=" schedtest.steps=${steps} schedtest.reps=${reps} schedtest.warmup=${warmup}"
+  extra+=" schedtest.window=${window}"
+  if [[ -n $only ]]; then
+    extra+=" schedtest.only=${only}"
+  fi
+  set +e
+  desk_host_boot "$label" desk "$extra"
+  rc=$?
+  set -e
+  log=$(desk_host_log "$label" desk)
+  if [[ ! -s $log ]] || ! grep -q '^SCHEDTEST_RESULT ' "$log"; then
+    printf 'guest did not finish\n' >&2
+    return 1
+  fi
+  if grep -q '^SCHEDTEST ABORT ' "$log"; then
+    grep '^SCHEDTEST ABORT ' "$log" >&2
+    return 1
+  fi
+  if grep -q '^SCHEDTEST DESK .* ok=0 ' "$log"; then
+    printf 'a slot failed and is not a sample\n' >&2
+    return 1
+  fi
+  [[ $rc -eq 0 ]]
+}
+
+desk_main() {
+  local cmd=${1:-}
+  shift || true
+  case $cmd in
+    cal) desk_host_cal "$@" ;;
+    run) desk_host_run "$@" ;;
+    *)
+      printf 'usage: desk cal|run --kernel --rootfs --out ...\n' >&2
+      return 2
+      ;;
+  esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  set -euo pipefail
+  desk_main "$@"
+fi

@@ -32,8 +32,9 @@ mount_basics() {
   mountpoint -q /tmp || mount -t tmpfs tmpfs /tmp
   mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf || true
   # The schedulers read kernel feature flags from debugfs.
-  mkdir -p /sys/kernel/debug
+  mkdir -p /sys/kernel/debug /sys/kernel/tracing
   mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug || true
+  mountpoint -q /sys/kernel/tracing || mount -t tracefs tracefs /sys/kernel/tracing || true
   mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup || true
   if [[ ! -e /dev/fd ]]; then
     ln -s /proc/self/fd /dev/fd
@@ -136,7 +137,7 @@ sched_pid() {
 }
 
 start_sched() {
-  local name=$1 short got pid started now
+  local name=$1 short got pid started now limit=${2:-1200}
   if [[ $name == none || $name == cycle ]]; then
     return 0
   fi
@@ -168,7 +169,7 @@ start_sched() {
       tail -n 80 /tmp/sched.out || true
       return 1
     fi
-    if ((now - started >= 1200)); then
+    if ((now - started >= limit)); then
       break
     fi
     sleep 1
@@ -700,6 +701,11 @@ case $test in
   freeze) run_freeze ;;
   hibernate) run_hibernate ;;
   switch) run_switch ;;
+  desk|cal)
+    # shellcheck disable=SC1091
+    source /usr/local/bin/desk
+    desk_guest
+    ;;
   *)
     log "unknown test $test"
     fault=1

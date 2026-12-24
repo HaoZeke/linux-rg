@@ -13,6 +13,7 @@ test=""
 label=guest
 smoke=0
 accel=""
+append_extra=""
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -24,6 +25,7 @@ while [[ $# -gt 0 ]]; do
     --smoke) smoke=1; shift ;;
     --accel) accel=$2; shift 2 ;;
     --label) label=$2; shift 2 ;;
+    --append) append_extra=$2; shift 2 ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -53,33 +55,58 @@ mkdir -p "$outdir"
 log=$outdir/${label}-${sched}-${test}.log
 rm -f "$log"
 
-if [[ $smoke == 1 ]]; then
-  host=1200
+if [[ $test == desk || $test == cal ]]; then
+  if [[ $smoke == 1 ]]; then
+    host=2400
+  elif [[ $test == cal ]]; then
+    host=900
+  else
+    host=9000
+  fi
+  # A kernel line on the serial port stalls the guest and splits a result
+  # line. The measurement prints its own records and keeps the console quiet.
+  append="console=ttyS0,115200n8 loglevel=3"
+  append+=" panic=1 oops=panic softlockup_panic=1 hung_task_panic=1"
+  append+=" root=/dev/vda rw init=/init"
 else
-  case $test in
-    # One KASAN verifier pass of scx_lavd can take many minutes, and load
-    # and switch repeat that pass.
-    probe) host=300 ;;
-    load) host=15000 ;;
-    fork) host=2400 ;;
-    pinned) host=2400 ;;
-    kworkers) host=2400 ;;
-    # The device stage finishes in a few minutes. The alarm stage can
-    # stay in suspend-to-idle, and the host then records the hang.
-    freeze) host=1800 ;;
-    hibernate) host=2400 ;;
-    switch) host=15000 ;;
-    *) echo "unknown test $test" >&2; exit 2 ;;
-  esac
+  if [[ $smoke == 1 ]]; then
+    host=1200
+  else
+    case $test in
+      # One KASAN verifier pass of scx_lavd can take many minutes, and load
+      # and switch repeat that pass.
+      probe) host=300 ;;
+      load) host=15000 ;;
+      fork) host=2400 ;;
+      pinned) host=2400 ;;
+      kworkers) host=2400 ;;
+      # The device stage finishes in a few minutes. The alarm stage can
+      # stay in suspend-to-idle, and the host then records the hang.
+      freeze) host=1800 ;;
+      hibernate) host=2400 ;;
+      switch) host=15000 ;;
+      *) echo "unknown test $test" >&2; exit 2 ;;
+    esac
+  fi
+  # no_console_suspend keeps the suspend and hibernate messages in the log.
+  append="console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 loglevel=7 ignore_loglevel"
+  append+=" no_console_suspend"
+  append+=" panic=1 oops=panic softlockup_panic=1 hung_task_panic=1"
+  append+=" root=/dev/vda rw init=/init brd.rd_nr=1 brd.rd_size=524288"
 fi
-
-# no_console_suspend keeps the suspend and hibernate messages in the log.
-append="console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 loglevel=7 ignore_loglevel"
-append+=" no_console_suspend"
-append+=" panic=1 oops=panic softlockup_panic=1 hung_task_panic=1"
-append+=" root=/dev/vda rw init=/init brd.rd_nr=1 brd.rd_size=524288"
 append+=" schedtest.kernel=guest schedtest.sched=${sched} schedtest.test=${test}"
 append+=" schedtest.smoke=${smoke}"
+if [[ -n $append_extra ]]; then
+  append+=" ${append_extra}"
+fi
+
+# A busier host shows up as steal time inside the guest. The measurement
+# repeats a run that lost more than two percent, so the qemu process asks
+# for the host first. Without permission the run proceeds at the normal
+# priority.
+if [[ $test == desk || $test == cal ]]; then
+  sudo -n renice -n -20 -p $$ >/dev/null 2>&1 || true
+fi
 
 set +e
 timeout --foreground "$host" qemu-system-x86_64 \

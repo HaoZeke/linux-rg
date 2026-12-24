@@ -1,35 +1,44 @@
 #!/usr/bin/env bash
 # Configure and build the guest bzImage.
 #
-#   sched-test/build-kernel TREE OUT package|arch
+#   sched-test/build-kernel TREE OUT package|arch|desk
 #
 # KASAN=1 appends ci/kasan.config. On an arch tree the symbols that exist
 # only because of this package's patches are the lines in arch-drop.list;
-# every other fragment line has to survive olddefconfig.
+# every other fragment line has to survive olddefconfig. desk builds the
+# measurement kernel: the desktop scheduler options, no KASAN and no lockdep.
 set -euo pipefail
 
-usage='usage: build-kernel TREE OUT package|arch'
+usage='usage: build-kernel TREE OUT package|arch|desk'
 tree=$(cd -- "${1:?$usage}" && pwd)
 out=${2:?$usage}
 kind=${3:?$usage}
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 case $kind in
-  package|arch) ;;
+  package|arch|desk) ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 kasan=${KASAN:-0}
+if [[ $kind == desk && $kasan == 1 ]]; then
+  echo "desk kernel has no KASAN" >&2
+  exit 2
+fi
 
 if [[ -d /usr/lib/ccache ]]; then
   export PATH="/usr/lib/ccache:$PATH"
 fi
 
-fragments=("$repo/ci/boot.config" "$repo/sched-test/guest.config")
-if [[ $kasan == 1 ]]; then
-  fragments+=("$repo/ci/kasan.config")
+if [[ $kind == desk ]]; then
+  fragments=("$repo/sched-test/desk.config")
+else
+  fragments=("$repo/ci/boot.config" "$repo/sched-test/guest.config")
+  if [[ $kasan == 1 ]]; then
+    fragments+=("$repo/ci/kasan.config")
+  fi
 fi
 
 kmake() {
-  make -C "$tree" O="$out" ARCH=x86 -s -j"$(nproc)" "$@"
+  make -C "$tree" O="$out" ARCH=x86 -s -j"${MAKE_JOBS:-$(nproc)}" "$@"
 }
 
 mkdir -p "$out"
@@ -50,6 +59,31 @@ fi
 if [[ $kind == arch && -n ${dropped//[[:space:]]/} ]]; then
   echo "arch tree dropped package-only options:"
   printf '%s\n' "$dropped" | sed '/^$/d'
+fi
+
+if [[ $kind == desk ]]; then
+  bad=0
+  for opt in PROVE_LOCKING LOCKDEP KASAN UBSAN DEBUG_ATOMIC_SLEEP DEBUG_LIST \
+      DEBUG_PREEMPT DEBUG_SPINLOCK DEBUG_MUTEXES SCHEDSTATS PREEMPT_LAZY \
+      PREEMPT_RT NUMA_BALANCING SWAP; do
+    if grep -q "^CONFIG_${opt}=y" "$out/.config"; then
+      echo "desk kernel turned on CONFIG_${opt}" >&2
+      bad=1
+    fi
+  done
+  for opt in SCHED_BORE SCHED_MC SCHED_SMT SCHED_CLUSTER SCHED_CACHE \
+      SCHED_AUTOGROUP PREEMPT PREEMPT_DYNAMIC NO_HZ_FULL HZ_1000 \
+      FUNCTION_TRACER SCHED_CLASS_EXT DEBUG_INFO_BTF FAIR_GROUP_SCHED; do
+    if ! grep -q "^CONFIG_${opt}=y" "$out/.config"; then
+      echo "desk kernel is missing CONFIG_${opt}" >&2
+      bad=1
+    fi
+  done
+  if ! grep -q '^CONFIG_HZ=1000$' "$out/.config"; then
+    echo "desk kernel HZ is not 1000" >&2
+    bad=1
+  fi
+  [[ $bad == 0 ]] || exit 1
 fi
 
 kmake bzImage
