@@ -6,8 +6,8 @@ is =rgam5terra.config=. There is no =rgam5terra.lsmod= in the tree, so
 =localmodconfig= does not run, and the module cap stays at 0 (no cap) unless
 =LINUX_RG_MODULE_BUDGET= is set.
 
-The parts below are the build list. PCI and USB IDs have not been recorded
-from a booted linux-rg kernel in this tree.
+The first table is the build list. The second one is what the kernel reports
+on the assembled machine, with the driver that is bound.
 
 * Hardware
 
@@ -22,6 +22,16 @@ from a booted linux-rg kernel in this tree.
 | RAM | 48 GiB DDR5-8000, 2x24 GiB |
 | PSU | Lian Li SP850, 850 W, ATX 3.1 |
 
+| Device | ID | Driver |
+| Graphics card | PCI 10de:2f04, audio 10de:2f80 | =nvidia= (out of tree), =snd_hda_intel= |
+| GPU of the processor, Radeon 610M | PCI 1002:13c0 rev c1 | none, =CONFIG_DRM_AMDGPU= is off |
+| SSD | PCI 15b7:5030 | =nvme= |
+| Ethernet, RTL8125 | PCI 10ec:8125 rev 05 | =r8169= |
+| Wi-Fi, MediaTek MT7922 | PCI 14c3:0616 | =mt7921e= |
+| Bluetooth, MediaTek | USB 0e8d:0616 | =btusb= |
+| SATA of the chipset | PCI 1022:43f6 | =ahci= |
+| Sound of the board | PCI 1022:15e3 | =snd_hda_intel= |
+
 The cooler is a low-profile L9a mounted on AM5. =rg-terra-power= prints a
 PPT note and does not write PPT; firmware or =ryzenadj= still owns that
 limit. No temperature from inside this case is stored in the tree.
@@ -35,9 +45,13 @@ this profile. =CONFIG_PINCTRL_AMD=y= and =CONFIG_AMD_IOMMU=y=.
 =amd-ucode= is the microcode package. The kernel document for the driver is
 https://docs.kernel.org/admin-guide/pm/amd-pstate.html.
 
-GPU: no AMD iGPU on this CPU. =CONFIG_DRM_AMDGPU=, =CONFIG_DRM_I915=,
-=CONFIG_DRM_XE=, and =CONFIG_DRM_NOUVEAU= are off. The RTX 5070 uses the
-out-of-tree open NVIDIA modules (=nvidia-open= on Arch). =rgam5terra-nvidia.conf=
+GPU: =CONFIG_DRM_AMDGPU=, =CONFIG_DRM_I915=, =CONFIG_DRM_XE=, and
+=CONFIG_DRM_NOUVEAU= are off. The processor has a small Radeon GPU for the
+video outputs of the board. Without =CONFIG_DRM_AMDGPU=m= they have only the
+frame buffer that the firmware set up. The RTX 5070 uses the out-of-tree open
+NVIDIA modules. =nvidia-open-dkms= builds them for this kernel when the
+headers package is installed; =nvidia-open= has them for Arch's =linux= only.
+=rgam5terra-nvidia.conf=
 sets =nvidia_drm.modeset=1=, =NVreg_PreserveVideoMemoryAllocations=1=, and
 =NVreg_DynamicPowerManagement=0x02=, and blacklists =nouveau=, =nova_core=,
 and =nova_drm=. =NVreg_UsePageAttributeTable= is not set: the file records
@@ -48,9 +62,10 @@ if it is installed. GSP firmware stays in the NVIDIA userspace package.
 =CONFIG_EXTRA_FIRMWARE= is empty.
 
 Storage and net: =CONFIG_BLK_DEV_NVME=m=, =CONFIG_NVME_HWMON=y=, =CONFIG_R8169=m=
-for the board's 2.5 GbE, and =CONFIG_RTW89=m= (=RTW89_8852BE= and
-=RTW89_8922AE=). =CONFIG_IWLWIFI= is off. =CONFIG_BT_HCIBTUSB=m= remains for a
-combo module. =51-linux-rg-net-rgam5terra.conf= does not set
+for the board's 2.5 GbE, and =CONFIG_MT7921E=m= for Wi-Fi. =CONFIG_IWLWIFI=
+is off. =CONFIG_BT_HCIBTUSB=m= with =CONFIG_BT_HCIBTUSB_MTK=y= drives the
+Bluetooth part of the same card; =btusb= matches it by vendor and interface
+class. =51-linux-rg-net-rgam5terra.conf= does not set
 =tcp_notsent_lowat=. It sets =tcp_slow_start_after_idle=0=,
 =netdev_budget=600=, =netdev_budget_usecs=4000=, and
 =netdev_max_backlog=2000=. The overlay's TCP default is =bbr3= with =fq=.
@@ -93,11 +108,11 @@ Keep the distribution =linux= package and boot it by default until display
 and resume have been tried. There is no rEFInd installer for this profile,
 and the X1 initramfs list (=nvme= plus =i915=) is the wrong GPU. =nvme=
 stays modular, matching Arch. NVIDIA early KMS, if the root unlock needs a
-picture, is =nvidia=, =nvidia_modeset=, and =nvidia_drm= from =nvidia-open=,
-plus =nvidia-drm.modeset=1=, which the modprobe file already sets.
+picture, is =nvidia=, =nvidia_modeset=, and =nvidia_drm=, plus
+=nvidia-drm.modeset=1=, which the modprobe file already sets.
 
 =CONFIG_HIBERNATION=y= is on. No resume offset is shipped for this machine. The
 package brings =rgx1gen11-hibernate-image-size= and its service to every
 machine, and nothing enables the service here. =amd-ucode= belongs in the
-initramfs. Rollback is the stock menu entry, then a reinstall of =nvidia-open=
-if the module ABI does not match the running kernel.
+initramfs. Rollback is the stock menu entry. =dkms status= lists the kernels
+that have the NVIDIA modules.
