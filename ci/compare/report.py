@@ -3,7 +3,8 @@
 
 FOLDER has records.jsonl of each machine in a directory of its own. A run
 while the host took more than 2 percent of the processors does not count.
-The exit status is 1 when a machine has fewer than BOOTS boots of a kernel.
+The exit status is 1 when a machine has fewer than BOOTS boots of a kernel,
+and when there is no machine.
 """
 
 import importlib.machinery
@@ -63,11 +64,12 @@ def table(records):
 
 
 def main():
-    folder, boots = Path(sys.argv[1]), int(sys.argv[2])
-    short = False
+    machines = sorted(Path(sys.argv[1]).glob("*/records.jsonl"))
+    boots = int(sys.argv[2])
+    short = not machines
     print("Medians and ranges. A star: more than 2 percent apart, and p below")
     print("0.01 in the exact rank sum test.")
-    for path in sorted(folder.glob("*/records.jsonl")):
+    for path in machines:
         records = [json.loads(line) for line in path.read_text().splitlines()]
         stolen = sum(r["steal"] > 0.02 for r in records)
         print(f"\nMachine {path.parent.name}")
