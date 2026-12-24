@@ -1,18 +1,17 @@
 #!/usr/bin/env bash
 # Check a kernel .config or profile overlay for GrokOS seat knobs.
 # Usage: linux-rg-grokos-seat-check [file ...]
-# Default: the three profile overlays in this repo.
+# Default: the overlays of this checkout that take config.seat in, or the
+# installed profile.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if (($# == 0)); then
-  if [[ -f $repo/rgx1gen11.config ]]; then
-    set -- "$repo/rgx1gen11.config" "$repo/rgam5terra.config" "$repo/rgSURFLat.config" "$repo/rglat5340.config"
+  if [[ -f $repo/config.seat ]]; then
+    mapfile -t configs < <(grep -lx '# include config.seat' "$repo"/*.config)
+    set -- "${configs[@]}"
   else
-    set -- /usr/share/linux-rg/profiles/rgx1gen11.config \
-      /usr/share/linux-rg/profiles/rgam5terra.config \
-      /usr/share/linux-rg/profiles/rgSURFLat.config \
-      /usr/share/linux-rg/profiles/rglat5340.config
+    set -- /usr/share/linux-rg/profiles/*.config
   fi
 fi
 
@@ -65,34 +64,53 @@ for cfg in "$@"; do
     fail=1
     continue
   fi
+  # An overlay in a checkout is read together with the files below it.
+  configure=$(dirname -- "$cfg")/scripts/linux-rg-configure
+  if [[ -x $configure ]]; then
+    text=$("$configure" --print "$(basename -- "$cfg" .config)")
+  else
+    text=$(<"$cfg")
+  fi
+  profile=$(basename -- "$cfg" .config)
   for key in "${need[@]}"; do
-    if ! grep -Fqx -- "$key" "$cfg"; then
+    if [[ $key == CONFIG_CGROUP_FAVOR_DYNMODS=y && $profile == rgam5terra ]]; then
+      # A headless build leaves this off. Forks and exits are the work,
+      # and the option makes them slower. config.seat turns it on.
+      if grep -Fqx '# CONFIG_CGROUP_FAVOR_DYNMODS is not set' <<<"$text" \
+        || grep -Fqx 'CONFIG_CGROUP_FAVOR_DYNMODS=n' <<<"$text"; then
+        continue
+      fi
+      printf 'FAIL: %s must leave CONFIG_CGROUP_FAVOR_DYNMODS unset\n' "$cfg" >&2
+      fail=1
+      continue
+    fi
+    if ! grep -Fqx -- "$key" <<<"$text"; then
       printf 'FAIL: %s missing %s\n' "$cfg" "$key" >&2
       fail=1
     fi
   done
-  if grep -Fqx '# CONFIG_PSI_DEFAULT_DISABLED is not set' "$cfg" \
-    || grep -Fqx 'CONFIG_PSI_DEFAULT_DISABLED=n' "$cfg"; then
+  if grep -Fqx '# CONFIG_PSI_DEFAULT_DISABLED is not set' <<<"$text" \
+    || grep -Fqx 'CONFIG_PSI_DEFAULT_DISABLED=n' <<<"$text"; then
     :
   else
     # overlays pin PSI on and leave the disable switch unset
-    if ! grep -q 'PSI_DEFAULT_DISABLED' "$cfg"; then
+    if ! grep -q 'PSI_DEFAULT_DISABLED' <<<"$text"; then
       printf 'FAIL: %s missing PSI_DEFAULT_DISABLED unset pin\n' "$cfg" >&2
       fail=1
     fi
   fi
-  if grep -Fqx '# CONFIG_RT_GROUP_SCHED is not set' "$cfg" \
-    || grep -Fqx 'CONFIG_RT_GROUP_SCHED=n' "$cfg"; then
+  if grep -Fqx '# CONFIG_RT_GROUP_SCHED is not set' <<<"$text" \
+    || grep -Fqx 'CONFIG_RT_GROUP_SCHED=n' <<<"$text"; then
     :
   else
     printf 'FAIL: %s missing RT_GROUP_SCHED unset pin\n' "$cfg" >&2
     fail=1
   fi
-  if grep -Fqx 'CONFIG_PREEMPT_RT=y' "$cfg"; then
+  if grep -Fqx 'CONFIG_PREEMPT_RT=y' <<<"$text"; then
     printf 'FAIL: %s must not enable PREEMPT_RT\n' "$cfg" >&2
     fail=1
   fi
-  if grep -Fqx 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y' "$cfg"; then
+  if grep -Fqx 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y' <<<"$text"; then
     printf 'FAIL: %s must not default ADIOS\n' "$cfg" >&2
     fail=1
   fi

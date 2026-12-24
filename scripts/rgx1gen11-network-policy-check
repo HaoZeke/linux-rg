@@ -2,10 +2,12 @@
 # Prove the network policy on a kernel config and, when the sysctl files
 # sit next to that config, on those files.
 # A three-symbol fixture has no TCP default, so routing and hardware stay
-# unchecked. Sysctl files are read only from the config's directory or from
-# ../net. A /tmp fixture does not fall through to /usr.
-# --live reads the running kernel as the rgx1gen11 profile. The temp copy's
-# file name is not the profile name.
+# unchecked. Sysctl files are read only from the config's directory.
+# --live reads the running kernel. --profile names that kernel. With no
+# --profile, one installed profile is that name, and rgx1gen11 remains
+# the name when the install is missing or not unique. The command name
+# stays, so an existing caller still finds it. The temp copy's file name
+# is not the profile name.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -24,8 +26,9 @@ repo=$(cd -- "$here/.." && pwd)
 live=0
 module_root=
 proc_root=/proc
+profile=
+profiles_dir=/usr/share/linux-rg/profiles
 configs=()
-running_tmp=
 sysctl_seen=
 
 usage() {
@@ -33,16 +36,24 @@ usage() {
 usage: rgx1gen11-network-policy-check [options] [config...]
 
 Options:
-  --live             Check the running kernel as the rgx1gen11 profile
+  --live             Check the running kernel
+  --profile NAME     Profile of that kernel: rgx1gen11, rglat5340,
+                     rgSURFLat, rgam5terra, or generic
+  --profiles-dir DIR Installed profiles (default: /usr/share/linux-rg/profiles)
   --modules DIR      Require nft_socket.ko under DIR
   --proc-root PATH   procfs root for the running kernel config (default: /proc)
   -h, --help         Show this help
+
+With no --profile, --live uses the one installed profile. It uses
+rgx1gen11 when that directory is missing or holds more than one.
 USAGE
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --live) live=1; shift ;;
+    --profile) profile=${2:?--profile requires a name}; shift 2 ;;
+    --profiles-dir) profiles_dir=${2:?--profiles-dir requires a directory}; shift 2 ;;
     --modules) module_root=${2:?--modules requires a directory}; shift 2 ;;
     --proc-root) proc_root=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -60,36 +71,47 @@ while [[ $# -gt 0 ]]; do
       configs+=("$1")
       shift
       ;;
-  esac
+    esac
 done
 
+case $profile in
+  ''|rgx1gen11|rglat5340|rgSURFLat|rgam5terra|generic) ;;
+  *)
+    printf 'unknown profile: %s\n' "$profile" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+# The package installs one profile. Several files, or none, leave the
+# historical default in place so an older caller stays on rgx1gen11.
+installed_seat_profile() {
+  local dir=$1 name
+  local -a found=()
+  [[ -d $dir ]] || return 0
+  for name in rgx1gen11 rglat5340 rgSURFLat rgam5terra generic; do
+    if [[ -f $dir/$name.config ]]; then
+      found+=("$name")
+    fi
+  done
+  if [[ ${#found[@]} -eq 1 ]]; then
+    printf '%s\n' "${found[0]}"
+  fi
+}
+
 if [[ ${#configs[@]} -eq 0 && $live -eq 0 ]]; then
-  if [[ -r $repo/rgx1gen11.config ]]; then
-    configs=(
-      "$repo/rgx1gen11.config"
-      "$repo/rgam5terra.config"
-      "$repo/rgSURFLat.config"
-      "$repo/rglat5340.config"
-    )
+  if [[ -r $repo/generic.config ]]; then
+    configs=("$repo"/*.config)
   else
-    configs=(
-      /usr/share/linux-rg/profiles/rgx1gen11.config
-      /usr/share/linux-rg/profiles/rgam5terra.config
-      /usr/share/linux-rg/profiles/rgSURFLat.config
-      /usr/share/linux-rg/profiles/rglat5340.config
-    )
+    configs=(/usr/share/linux-rg/profiles/*.config)
   fi
 fi
 
-cleanup() {
-  if [[ -n $running_tmp ]]; then
-    rm -f -- "$running_tmp"
-  fi
-}
-trap cleanup EXIT
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
 
-# Symbols prepare() refuses to ship without. A three-symbol fixture still
-# passes the classifier and does not select a TCP default.
+# Symbols every profile keeps. A three-symbol fixture still passes
+# the classifier and does not select a TCP default.
 routing_symbols=(
   NF_TABLES_INET
   NF_CONNTRACK
@@ -112,8 +134,6 @@ routing_symbols=(
   IPV6_MULTIPLE_TABLES
   TCP_CONG_BBR
   TCP_CONG_BBR3
-  NET_SCH_FQ
-  DEFAULT_FQ
 )
 
 require_line() {
@@ -166,6 +186,18 @@ require_string() {
   fi
 }
 
+require_unset() {
+  local config=$1
+  local key=$2
+  local got
+  got=$(grep -E "^(# )?${key}(=| is not set)" "$config" | tail -n 1 || true)
+  if [[ -z $got ]]; then
+    result ok "config-${config_label}-${key}" "unset" "unset"
+  else
+    result FAIL "config-${config_label}-${key}" "$got" "unset"
+  fi
+}
+
 # rglat5340 stays on cubic. The other profiles default to bbr3.
 check_tcp_default() {
   local config=$1
@@ -182,6 +214,30 @@ check_tcp_default() {
   esac
 }
 
+# generic leaves the queue of a network device to Arch. The seat overlays
+# keep fq as the kernel default.
+check_qdisc_default() {
+  local config=$1
+  local slug=$2
+  local kind=$3
+  case $slug in
+    generic)
+      if [[ $kind == overlay ]]; then
+        require_unset "$config" CONFIG_DEFAULT_NET_SCH
+        require_unset "$config" CONFIG_NET_SCH_FQ
+        require_unset "$config" CONFIG_DEFAULT_FQ
+        require_unset "$config" CONFIG_DEFAULT_FQ_CODEL
+      fi
+      ;;
+    *)
+      require_string "$config" CONFIG_DEFAULT_NET_SCH fq
+      require_line "$config" CONFIG_NET_SCH_FQ 'CONFIG_NET_SCH_FQ=y'
+      require_line "$config" CONFIG_DEFAULT_FQ 'CONFIG_DEFAULT_FQ=y'
+      require_line "$config" CONFIG_DEFAULT_FQ_CODEL '# CONFIG_DEFAULT_FQ_CODEL is not set'
+      ;;
+  esac
+}
+
 # IP_ROUTE_CLASSID has no prompt. Another option selects it, so an overlay
 # line for it does nothing. A full configuration may contain it.
 check_routing() {
@@ -190,7 +246,7 @@ check_routing() {
   local kind=$3
   local key
   check_tcp_default "$config" "$slug"
-  require_string "$config" CONFIG_DEFAULT_NET_SCH fq
+  check_qdisc_default "$config" "$slug" "$kind"
   for key in "${routing_symbols[@]}"; do
     require_enabled "$config" "CONFIG_${key}"
   done
@@ -224,7 +280,7 @@ check_config() {
   local config=$1
   local slug=$2
   local kind=$3
-  local base
+  local base body
   config_label=$slug
   base=$(basename "$config")
   if [[ ! -r $config ]]; then
@@ -232,12 +288,15 @@ check_config() {
     return
   fi
   result ok "config-source-${base}" "$config" "$slug"
-  require_line "$config" CONFIG_SOCK_CGROUP_DATA 'CONFIG_SOCK_CGROUP_DATA=y'
-  require_enabled "$config" CONFIG_NFT_SOCKET
-  require_enabled "$config" CONFIG_NETFILTER_XT_MATCH_CGROUP
-  if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$config"; then
-    check_routing "$config" "$slug" "$kind"
-    check_hardware "$config" "$slug"
+  # The path stays the label, and the caller finds sysctl files beside it.
+  body=$tmp/lines
+  config_lines "$config" >"$body"
+  require_line "$body" CONFIG_SOCK_CGROUP_DATA 'CONFIG_SOCK_CGROUP_DATA=y'
+  require_enabled "$body" CONFIG_NFT_SOCKET
+  require_enabled "$body" CONFIG_NETFILTER_XT_MATCH_CGROUP
+  if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$body"; then
+    check_routing "$body" "$slug" "$kind"
+    check_hardware "$body" "$slug"
   fi
 }
 
@@ -335,24 +394,23 @@ for config in "${configs[@]}"; do
   slug=$(basename "$config" .config)
   check_config "$config" "$slug" overlay
   if [[ -r $config ]]; then
-    dir=$(dirname "$config")
-    note_sysctl_dir "$dir"
-    if [[ -d $dir/../net ]]; then
-      note_sysctl_dir "$(cd -- "$dir/../net" && pwd)"
-    fi
+    note_sysctl_dir "$(dirname "$config")"
   fi
 done
 
 if [[ $live -eq 1 ]]; then
-  running_tmp=$(mktemp)
-  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+  if source_path=$(load_running_config "$proc_root" "$tmp/running"); then
     result ok config-source "$source_path" "running-kernel"
-    check_config "$running_tmp" rgx1gen11 running
+    live_slug=$profile
+    if [[ -z $live_slug ]]; then
+      live_slug=$(installed_seat_profile "$profiles_dir")
+    fi
+    if [[ -z $live_slug ]]; then
+      live_slug=rgx1gen11
+    fi
+    check_config "$tmp/running" "$live_slug" running
   else
     result SKIP config-source "missing" "running-kernel"
-  fi
-  if [[ $proc_root == /proc ]]; then
-    note_sysctl_dir /usr/share/linux-rg/net
   fi
   if [[ -z $module_root ]]; then
     module_root=/usr/lib/modules/$(uname -r)

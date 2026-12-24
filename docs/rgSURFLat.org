@@ -1,17 +1,37 @@
 #+TITLE: rgSURFLat
-#+DATE: [2026-12-23 Wed]
+#+DATE: [2026-12-24 Thu]
 
 Dell Latitude 7430. Build with =LINUX_RG_PROFILE=rgSURFLat=. The overlay is
 =rgSURFLat.config= and the snapshot is =rgSURFLat.lsmod=. The module cap is
 1500.
 
-The CPU, RAM, and PCI IDs of this particular unit are not recorded in the
-tree. The tables below are the Dell family specification, not a probe.
+This overlay follows one probed unit. Dell's family specification lists
+other CPUs; they are not what this file pins.
 
 * Hardware
 
-14 inch Intel Alder Lake business laptop, Iris Xe, no discrete GPU. Dell's
-Setup and Specifications list these CPUs, all with Iris Xe:
+14 inch Intel Alder Lake business laptop, Iris Xe, no discrete GPU. The
+probed CPU is a Core i7-1255U (Alder Lake-U15, family 6 model 154 stepping
+4, 10 cores / 12 threads, microcode 0x43b). It reports =hfi=, =hwp_epp=,
+and =ibt=. RAM is 16 GiB, about 15 GiB visible, with 35 GiB of swap.
+
+| Device | PCI id |
+| Host bridge | 8086:4601 |
+| Iris Xe | 8086:46a8 |
+| DTT/IPF | 8086:461d |
+| Thunderbolt 4 root ports | 8086:466e, 8086:463f |
+| Thunderbolt 4 USB and NHI | 8086:461e, 8086:463e |
+| Integrated Sensor Hub | 8086:51fc |
+| CNVi Wi-Fi AX211 | 8086:51f0 |
+| PCH-P HD Audio | 8086:51c8 |
+| NVMe KIOXIA XG7 | 1e0f:000d |
+
+The recorded LUKS table already has =no_read_workqueue= and
+=no_write_workqueue=. This package does not change those flags. A
+fingerprint reader is present. The package does not ship a fingerprint
+driver.
+
+Dell's Setup and Specifications also list these CPUs, all with Iris Xe:
 
 | Processor | Class |
 | Core i5-1235U | U15, 10 cores / 12 threads |
@@ -36,19 +56,27 @@ that layout on boot.
 
 The overlay starts from the same Intel laptop pins as =rgx1gen11.config=
 (i915 and xe modular, iwlwifi, SOF, PSI, zswap, BORE, sched_ext, ASA) and
-replaces ThinkPad ACPI with Dell drivers: =CONFIG_DELL_LAPTOP=m=,
-=CONFIG_DELL_SMBIOS=m=, =CONFIG_DELL_WMI=m=, =CONFIG_DELL_RBTN=m=,
-=CONFIG_SENSORS_DELL_SMM=m=,
-and the WMI privacy, descriptor, and DDV options. SOF is pinned at
-=CONFIG_SND_SOC_SOF_INTEL_TGL=m=, which the Alder Lake driver selects too. The
-overlay leaves =CONFIG_SND_SOC_INTEL_AVS= as the distribution has it; the 5340
-overlay disables it. =CONFIG_DRM_AMDGPU= is off.
+replaces ThinkPad ACPI with the Dell drivers this unit loads:
+=CONFIG_DELL_LAPTOP=m=, =CONFIG_DELL_PC=m=, =CONFIG_DELL_SMBIOS=m=,
+=CONFIG_DELL_WMI=m=, =CONFIG_DELL_RBTN=m=, =CONFIG_SENSORS_DELL_SMM=m=,
+=CONFIG_DELL_WMI_SYSMAN=m=, and the WMI privacy, descriptor, and DDV
+options. =CONFIG_LENOVO_WMI_HOTKEY_UTILITIES= and =CONFIG_VIDEO_INTEL_IPU6=
+are off. Iris Xe 8086:46a8 stays on =CONFIG_DRM_I915=m= with =CONFIG_DRM_XE=m=.
+DTT/IPF 8086:461d is =CONFIG_INT340X_THERMAL=m=. The sensor hub 8086:51fc is
+=CONFIG_INTEL_ISH_HID=m=. Thunderbolt 4 is =CONFIG_USB4=m=. CNVi 8086:51f0 is
+=CONFIG_IWLWIFI=m= and =CONFIG_IWLMVM=m=. The KIOXIA XG7 is
+=CONFIG_BLK_DEV_NVME=m=. HD Audio 8086:51c8 is =CONFIG_SND_HDA_INTEL=m= and
+=CONFIG_SND_SOC_SOF_INTEL_TGL=m=, which binds that Alder Lake id. The same
+cAVS device is why =CONFIG_SND_SOC_INTEL_AVS= is off, matching the 5340.
+=CONFIG_DRM_AMDGPU= is off. =CONFIG_X86_KERNEL_IBT=y=,
+=CONFIG_INTEL_HFI_THERMAL=y=, and =CONFIG_X86_INTEL_PSTATE=y= stay on for
+the probed CPU. Soft and hard lockup detection are pinned.
 
 =rgSURFLat-iwlwifi.conf= sets =bt_coex_active=1=.
 =51-linux-rg-net-rgSURFLat.conf= does not change the congestion control. The
-overlay selects =bbr3= and =fq= (=CONFIG_TCP_CONG_BBR3=y=,
-=CONFIG_DEFAULT_TCP_CONG="bbr3"=, =CONFIG_DEFAULT_NET_SCH="fq"=). The sysctl
-file sets:
+overlay selects =bbr3= (=CONFIG_TCP_CONG_BBR3=y=,
+=CONFIG_DEFAULT_TCP_CONG="bbr3"=). The kernel's default queue is =fq=, and
+systemd sets =fq_codel= at boot. The sysctl file sets:
 
 | Key | Value |
 | =net.ipv4.tcp_notsent_lowat= | 131072 |
@@ -60,9 +88,8 @@ zstd is built in. ADIOS is a module and not the default. TEO is selected.
 =CONFIG_SCHED_CACHE=y=. EFI pstore is on, so a crash leaves its last messages
 in the firmware variables. PCIe ASPM supersave is on, as on the X1.
 
-A Broadcom fingerprint reader on some 7430 SKUs needs a proprietary userspace
-library. That library is not part of this package, and the kernel does not
-carry a fingerprint driver for it.
+The fingerprint reader needs its userspace library. That library is not
+part of this package.
 
 * Targets
 
@@ -78,9 +105,15 @@ Keep =linux= (and =linux-lts= if it is installed) in the boot menu. linux-rg
 is an additional entry, not a replacement of the stock image. Early
 =intel-ucode= belongs in the initramfs the installer already builds.
 
+Firmware Secure Boot on this unit is enabled. The package installs a
+kernel image and an initramfs. It does not build a UKI, and it does not
+install an sbctl hook, so the image stays unsigned until something on the
+machine signs it. In-tree modules are signed with the build key
+(=CONFIG_MODULE_SIG_ALL=y=). That key is not the firmware key. Keep the
+stock =linux= entry bootable.
+
 Suspend-to-idle is the sleep state to try first. Hibernation stays
 best-effort until resume from suspend is stable on the installed firmware
-and a hibernation image fits in swap. The package brings
-=rgx1gen11-hibernate-image-size= and its service to every machine, and nothing
-enables the service here. Profile modprobe files under
-=/usr/lib/modprobe.d/rgSURFLat-*.conf= can be overridden from =/etc/modprobe.d/=.
+and a hibernation image fits in swap. The modprobe files of this profile,
+=/usr/lib/modprobe.d/rgSURFLat-*.conf=, can be overridden from
+=/etc/modprobe.d/=.

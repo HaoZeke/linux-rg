@@ -11,14 +11,11 @@
 # Arch linux-rg makepkg. One profile per invocation.
 # On twelve cores a build holds at most 3 GB. The laptop profiles take 16
 # minutes and rgam5terra takes 39. The rest of the request is page cache.
-# Usage: LINUX_RG_PROFILE=rgx1gen11 sbatch scripts/linux-rg-makepkg-terra.sbatch
+# Usage: sbatch scripts/linux-rg-makepkg-terra.sbatch
+# LINUX_RG_PROFILE names another machine. Unset, this builds rgam5terra.
 set -euo pipefail
 
-profile=${LINUX_RG_PROFILE:-rgx1gen11}
-case "$profile" in
-  rgx1gen11|rgam5terra|rgSURFLat|rglat5340) ;;
-  *) printf 'unsupported linux-rg profile: %s\n' "$profile" >&2; exit 2 ;;
-esac
+profile=${LINUX_RG_PROFILE:-rgam5terra}
 
 # The default work directory is named from pkgver. LINUX_RG_ROOT overrides
 # it and does not need a PKGBUILD of its own. The version is read from
@@ -67,7 +64,10 @@ if [[ ! -f $repo/PKGBUILD ]]; then
   exit 2
 fi
 
-export PATH="$HOME/.cargo/bin:/usr/bin:$PATH"
+# With ccache in front of gcc the next build of a profile compiles only what
+# has changed. The laptop profiles need 1.2 GB in it and rgam5terra 5 GB.
+export PATH="$HOME/.cargo/bin:/usr/lib/ccache/bin:/usr/bin:$PATH"
+export CCACHE_DIR=${CCACHE_DIR:-/var/cache/ccache} CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-30G}
 export RUSTUP_TOOLCHAIN="$toolchain"
 if command -v rustup >/dev/null 2>&1; then
   rustup component add rust-src --toolchain "$toolchain"

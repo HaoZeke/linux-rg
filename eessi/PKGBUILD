@@ -1,0 +1,104 @@
+# Maintainer: Rohit Goswami <rgoswami@ieee.org>
+#
+# EESSI on Arch Linux: the CernVM-FS client, EESSI's address and key, the
+# units that mount it, and a program that checks the way from one end to the
+# other. The client follows the AUR recipe by Frank Siegert and Wainer
+# Vandelli, the settings follow the one by Hyacinthe Cartiaux.
+
+pkgbase=linux-rg-eessi
+pkgname=(cvmfs linux-rg-eessi)
+pkgver=2.14.2
+pkgrel=1
+_eessi=0.6.0
+url='https://www.eessi.io/docs/'
+arch=(x86_64)
+license=(BSD-3-Clause)
+options=(!debug)
+makedepends=(
+  c-ares
+  cmake
+  curl
+  fuse3
+  leveldb
+  libarchive
+  libcap
+  nlohmann-json
+  openssl
+  pacparser
+  sparsehash
+  sqlite
+  util-linux-libs
+  zlib
+)
+source=(
+  "https://github.com/cvmfs/cvmfs/archive/refs/tags/cvmfs-$pkgver.tar.gz"
+  "https://github.com/EESSI/filesystem-layer/releases/download/v$_eessi/cvmfs-config-eessi-$_eessi.tar"
+)
+sha256sums=('5a88def2a6478d537dae1e268dd10821c60ad975ba271925ef487a27a4407093'
+            'a226bc24d984e611e5118a65e35ff283c2838576d778336c84f7a86b9b70e681')
+b2sums=('14afed7bbcd06e88ffa97200c007d105db1fc803e0cadfed72a049c0f02d04f41b5ee6aa0b38cff2483fc8c9a090aa13cdf987255b4082bdf3b7a3db85148f99'
+        '8c71874a58e017ebce80ae6548630990ccc58256d94e95cbafbeae7492ffcc32cf2082018713953ee1c7960595ed83113a2be6f4ffe99500263291abb34eb193')
+
+build() {
+  # protobuf comes from the client's own source: with Arch's, every new
+  # version of it would stop the client. libcrypto and sha3 come from there
+  # too, as in the packages of the CernVM-FS project. CMake would download
+  # what it does not find, so it is told not to.
+  cmake -S "cvmfs-cvmfs-$pkgver" -B build \
+    -DBUILTIN_EXTERNALS_LIST='libcrypto;protobuf;sha3' \
+    -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+    -DBUILD_SERVER=OFF \
+    -DBUILD_RECEIVER=OFF \
+    -DBUILD_GEOAPI=OFF \
+    -DBUILD_LIBCVMFS=OFF \
+    -DBUILD_LIBCVMFS_CACHE=OFF \
+    -DBUILD_MANPAGES=OFF
+  cmake --build build
+}
+
+package_cvmfs() {
+  pkgdesc='CernVM-FS client, the file system that brings EESSI'
+  depends=(
+    c-ares
+    curl
+    fuse3
+    leveldb
+    libcap
+    openssl
+    pacparser
+    sqlite
+    util-linux-libs
+    zlib
+  )
+  backup=(etc/cvmfs/default.local)
+
+  install -d "$pkgdir/etc/autofs" # the install step puts a link in here
+  DESTDIR="$pkgdir" cmake --install build
+  sed -i 's|/etc/auto\.cvmfs|/etc/autofs/auto.cvmfs|g' "$pkgdir/usr/bin/cvmfs_config"
+
+  install -Dm644 /dev/stdin "$pkgdir/etc/cvmfs/default.local" <<'EOF'
+# One computer without a proxy, and 10 GB of cache in /var/lib/cvmfs.
+CVMFS_CLIENT_PROFILE=single
+CVMFS_QUOTA_LIMIT=10000
+EOF
+  install -Dm644 /dev/stdin "$pkgdir/usr/lib/sysusers.d/cvmfs.conf" <<'EOF'
+u cvmfs - "CernVM-FS" /var/lib/cvmfs
+EOF
+  install -Dm644 "cvmfs-cvmfs-$pkgver/COPYING" "$pkgdir/usr/share/licenses/cvmfs/COPYING"
+}
+
+package_linux-rg-eessi() {
+  pkgdesc='EESSI on Arch Linux: its address and key, the automount and a check'
+  arch=(any)
+  license=(0BSD GPL-2.0-only)
+  depends=('cvmfs>=2.14' curl)
+  provides=("cvmfs-config-eessi=$_eessi")
+  conflicts=(cvmfs-config-eessi)
+
+  install -Dm644 -t "$pkgdir/etc/cvmfs/domain.d" etc/cvmfs/domain.d/eessi.io.conf
+  install -Dm644 -t "$pkgdir/etc/cvmfs/keys/eessi.io" etc/cvmfs/keys/eessi.io/eessi.io.pub
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" \
+    "$startdir/cvmfs-software.eessi.io.automount" \
+    "$startdir/cvmfs-software.eessi.io.mount"
+  install -Dm755 -t "$pkgdir/usr/bin" "$startdir/linux-rg-eessi-check"
+}

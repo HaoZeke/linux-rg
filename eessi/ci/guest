@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Runs as root in the virtual machine, with its output on the second serial
+# port. First the faults that a person can meet, before anything is mounted:
+# linux-rg-eessi-check has to name each. Then the way that eessi/README.org
+# describes, from an empty cache to a program and back to a system without it.
+set -euo pipefail
+
+unit=cvmfs-software.eessi.io.automount
+address=/etc/cvmfs/config.d/software.eessi.io.local
+
+# fault TEXT: the check finds a fault and its answer contains TEXT.
+fault() {
+  local answer
+  if answer=$(runuser -u user linux-rg-eessi-check); then
+    answer+=$'\nno fault found'
+  fi
+  printf '%s\n' "$answer"
+  grep -qF -- "$1" <<<"$answer"
+}
+
+echo '== as installed'
+fault "sudo systemctl enable --now $unit"
+
+echo '== masked'
+systemctl mask "$unit"
+fault "sudo systemctl unmask $unit"
+systemctl unmask "$unit"
+systemctl enable --now "$unit"
+
+echo '== an address where nobody answers'
+echo 'CVMFS_SERVER_URL=http://nobody.invalid/cvmfs/@fqrn@' >"$address"
+fault "$address"
+rm "$address"
+
+echo '== as documented'
+SECONDS=0
+runuser -l user -c '
+  source /cvmfs/software.eessi.io/versions/2025.06/init/lmod/bash
+  module load GROMACS/2026.2-foss-2025b
+  gmx --version'
+echo "== $SECONDS s from an empty cache to gmx --version"
+runuser -u user linux-rg-eessi-check
+
+echo '== taken off again'
+systemctl disable --now "$unit"
+systemctl stop "${unit%.*}.mount"
+# Pipe through cat so pacman sees a non-tty stdout and omits cursor escapes
+# before the final marker line.
+pacman -Rs --noconfirm linux-rg-eessi cvmfs | cat
+! mountpoint -q /cvmfs/software.eessi.io
+echo 'EESSI works'

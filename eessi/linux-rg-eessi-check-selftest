@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# linux-rg-eessi-check with a made-up client, service manager and network.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export LINUX_RG_EESSI_ROOT=$tmp/eessi PATH=$tmp/bin:$PATH
+
+# What the stand-ins answer. SERVER is the only server that is reachable.
+export CLIENT=2.14.2 LOAD=loaded ACTIVE=active SERVER=none
+
+mkdir "$tmp/bin"
+stand_in() {
+  { echo '#!/bin/sh'; cat; } >"$tmp/bin/$1"
+  chmod +x "$tmp/bin/$1"
+}
+stand_in cvmfs2 <<<'echo "CernVM-FS version $CLIENT"'
+stand_in systemctl <<<'case $3 in LoadState) echo $LOAD ;; ActiveState) echo $ACTIVE ;; esac'
+stand_in curl <<<'case $* in *"//$SERVER/"*) ;; *) exit 7 ;; esac'
+stand_in cvmfs_config <<'EOF'
+case $1 in
+  showconfig)
+    echo "CVMFS_QUOTA_LIMIT=10000    # from /etc/cvmfs/default.local"
+    echo "CVMFS_SERVER_URL='http://one/x;http://two/x'    # from /etc/cvmfs/its.conf"
+    ;;
+  stat)
+    echo 'VERSION PID UPTIME(M) MEM(K) REVISION EXPIRES(M) NOCATALOGS CACHEUSE(K) CACHEMAX(K) NOFDUSE NOFDMAX NOIOERR NOOPEN HITRATE(%) RX(K) SPEED(K/S) HOST PROXY ONLINE'
+    echo '2.14.2 1 2 3 34655 0 4 2048 10240001 0 9 0 5 97.5 6 7 http://two/cvmfs/x DIRECT 1'
+    ;;
+esac
+EOF
+
+# expect STATUS TEXT...: how the check ends and what it says.
+expect() {
+  local answer status=0 text
+  answer=$("$here/linux-rg-eessi-check" 2>&1) || status=$?
+  for text in "exit $1" "${@:2}"; do
+    if ! grep -qF -- "$text" <<<"$answer"$'\n'"exit $status"; then
+      printf 'FAIL: no "%s" in:\n%s\nexit %s\n' "$text" "$answer" "$status" >&2
+      exit 1
+    fi
+  done
+}
+
+# The mount gives nothing.
+CLIENT='' expect 1 'client is not installed'
+CLIENT=2.13.3 expect 1 'client is 2.13.3' 'install cvmfs'
+LOAD=masked expect 1 'systemctl unmask cvmfs-software.eessi.io.automount'
+LOAD=not-found expect 1 'install linux-rg-eessi'
+ACTIVE=failed expect 1 'automount is failed' 'enable --now cvmfs-software.eessi.io.automount'
+expect 1 'no server answers' 'asked: http://one/x http://two/x' '/etc/cvmfs/its.conf'
+SERVER=two expect 1 'http://two/x answers' 'journalctl -b -u cvmfs-software.eessi.io.mount'
+
+# It gives files. Version 1 lacks the build for this processor.
+for version in eessi/versions/{1,2} other/versions/1; do
+  mkdir -p "$tmp/$version/init"
+  stand_in "../$version/init/eessi_archdetect.sh" <<<'echo x86_64/new:x86_64/old'
+  echo text >"$tmp/${version%%/*}/README.eessi"
+done
+mkdir -p "$tmp/eessi/versions/"{1/software/linux/x86_64/old,2/software/linux/x86_64/{old,new}}
+expect 0 'ok    client 2.14.2' 'from two, cache 2 of 10000 MB, 97.5 %' \
+  "built for x86_64/old: source $tmp/eessi/versions/1/init/lmod/bash" \
+  "built for x86_64/new: source $tmp/eessi/versions/2/init/lmod/bash"
+LINUX_RG_EESSI_ROOT=$tmp/other expect 1 'no version has programs' 'x86_64/new x86_64/old'
+echo ok

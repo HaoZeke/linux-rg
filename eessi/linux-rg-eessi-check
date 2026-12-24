@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Does EESSI work on this computer? Goes from the client to the programs for
+# this processor, stops at the first fault and says what to do about it.
+# Exit status: 0 when everything works, 1 when not. Needs no root.
+set -uo pipefail
+
+repo=software.eessi.io
+root=${LINUX_RG_EESSI_ROOT:-/cvmfs/$repo}
+unit=cvmfs-$repo.automount
+packages=https://github.com/HaoZeke/linux-rg/tree/main/eessi
+
+ok() { printf 'ok    %s\n' "$*"; }
+
+# stop FAULT REMEDY...
+stop() {
+  printf 'FAIL  %s\n' "$1"
+  printf '      %s\n' "${@:2}"
+  exit 1
+}
+
+# Before 2.14 the client carried a curl handle across a fork. With curl 8.20
+# and newer the first open of a file never returns (cvmfs issue 4249).
+version=$(cvmfs2 --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1)
+[[ $version ]] || stop 'the CernVM-FS client is not installed' "install cvmfs from $packages"
+[[ $(printf '%s\n' 2.14 "$version" | sort -V | head -n 1) == 2.14 ]] ||
+  stop "the client is $version and hangs with curl 8.20 and newer" "install cvmfs from $packages"
+ok "client $version"
+
+# One file, with a limit: a mount can block instead of failing.
+if ! timeout -k 5 60 head -c 1 "$root/README.eessi" >/dev/null 2>&1; then
+  case $(systemctl show -P LoadState "$unit") in
+    masked) stop "$unit is masked" "sudo systemctl unmask $unit" ;;
+    not-found) stop "$unit is missing" "install linux-rg-eessi from $packages" ;;
+  esac
+  state=$(systemctl show -P ActiveState "$unit")
+  [[ $state == active ]] || stop "$unit is $state" "sudo systemctl enable --now $unit"
+
+  # CVMFS_SERVER_URL='http://a/...;http://b/...'    # from FILE
+  setting=$(cvmfs_config showconfig "$repo" | grep '^CVMFS_SERVER_URL=')
+  servers=${setting#*=} servers=${servers%% *} servers=${servers//[\';]/ }
+  for server in $servers; do
+    if curl -sfo /dev/null --max-time 10 "$server/.cvmfspublished"; then
+      stop "$server answers, the mount does not" "sudo journalctl -b -u ${unit%.*}.mount"
+    fi
+  done
+  stop 'no server answers' "asked: ${servers# }" "${setting##*# }"
+fi
+
+read -r _ _ _ _ _ _ _ used size _ _ _ _ hits _ _ host _ < <(cvmfs_config stat "$repo" | tail -n 1)
+host=${host#*//}
+ok "$root from ${host%%/*}, cache $((used / 1024)) of $((size / 1024)) MB, $hits % of the opens from it"
+
+# EESSI builds for each kind of processor and takes the best one that a
+# version has.
+found=
+for init in "$root"/versions/*/init; do
+  IFS=: read -ra targets < <("$init/eessi_archdetect.sh" -a cpupath)
+  for target in "${targets[@]}"; do
+    if [[ -d ${init%/*}/software/linux/$target ]]; then
+      ok "built for $target: source $init/lmod/bash"
+      found=yes
+      break
+    fi
+  done
+done
+[[ $found ]] || stop 'no version has programs for this processor' "$(uname -m): ${targets[*]-}"

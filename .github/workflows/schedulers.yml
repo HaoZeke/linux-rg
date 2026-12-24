@@ -1,0 +1,349 @@
+name: schedulers
+
+# A forge starts this workflow by hand, and only from the default branch.
+# One load that a slow runner refuses is started again. The other loads stay.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: repetitions of each item
+        default: "8"
+        required: false
+      steps:
+        description: work inside one frame
+        default: "4400000"
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUNS: ${{ github.event.inputs.runs || '8' }}
+  STEPS: ${{ github.event.inputs.steps || '4400000' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck gcc
+      - name: Check the measurement
+        run: |
+          set -euo pipefail
+          # py_compile writes bytecode beside the sources. The line count is the files only.
+          export PYTHONDONTWRITEBYTECODE=1
+          shellcheck -S warning ci/schedulers/run
+          python3 -m py_compile ci/schedulers/report.py
+          python3 ci/schedulers/report.py selftest
+          gcc -O2 -Wall -Werror -pthread -o /tmp/pingstall ci/schedulers/pingstall.c
+          gcc -O2 -Wall -Werror -pthread -o /tmp/hogs ci/schedulers/hogs.c
+          gcc -O2 -Wall -Werror -o /tmp/hold ci/schedulers/hold.c
+          lines=$(wc -l ci/schedulers/hogs.c ci/schedulers/hold.c ci/schedulers/pingstall.c \
+            ci/schedulers/report.py ci/schedulers/run | awk 'END {print $1}')
+          echo "ci/schedulers lines: $lines"
+          test "$lines" -le 800
+
+  kernel:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: schedulers-ccache-${{ hashFiles('*.patch', 'PKGBUILD', '.SRCINFO', 'config.x86_64', 'generic.config', 'config.seat', 'rgx1gen11.config', 'ci/schedulers/run') }}
+          restore-keys: schedulers-ccache-
+      - name: Guest kernel of this series
+        id: bz
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-k/arch/x86/boot/bzImage
+          key: schedulers-bzImage-${{ hashFiles('*.patch', 'PKGBUILD', '.SRCINFO', 'config.x86_64', 'generic.config', 'config.seat', 'rgx1gen11.config', 'ci/schedulers/run') }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves \
+            zstd cpio ccache xz-utils python3 build-essential patch curl ca-certificates
+      - name: Build the guest kernel
+        if: steps.bz.outputs.cache-hit != 'true'
+        run: |
+          export PATH="/usr/lib/ccache:$PATH"
+          export CCACHE_MAXSIZE=2G
+          ci/schedulers/run kernel "$HOME/linux-rg-srcdest" "$HOME/replay" "$HOME/sched-k"
+      - name: Keep the compiled objects
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Keep the guest kernel
+        if: steps.bz.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-k/arch/x86/boot/bzImage
+          key: ${{ steps.bz.outputs.cache-primary-key }}
+
+  rootfs:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      day: ${{ steps.day.outputs.day }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Day
+        id: day
+        run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - name: Root of this day
+        id: root
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-root/root.img.zst
+          key: schedulers-root-${{ steps.day.outputs.day }}-${{ hashFiles('ci/schedulers/**', 'bench/linux-rg-frame.c') }}
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq zstd e2fsprogs
+      - name: Build the root
+        if: steps.root.outputs.cache-hit != 'true'
+        run: ci/schedulers/run rootfs "$HOME/sched-root"
+      - name: Keep the root
+        if: steps.root.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-root/root.img.zst
+          key: ${{ steps.root.outputs.cache-primary-key }}
+
+  survive:
+    needs: [kernel, rootfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-k/arch/x86/boot/bzImage
+          key: schedulers-bzImage-${{ hashFiles('*.patch', 'PKGBUILD', '.SRCINFO', 'config.x86_64', 'generic.config', 'config.seat', 'rgx1gen11.config', 'ci/schedulers/run') }}
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-root/root.img.zst
+          key: schedulers-root-${{ needs.rootfs.outputs.day }}-${{ hashFiles('ci/schedulers/**', 'bench/linux-rg-frame.c') }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 zstd
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+      - name: Survival
+        run: |
+          set -euo pipefail
+          test -s "$HOME/sched-k/arch/x86/boot/bzImage"
+          test -s "$HOME/sched-root/root.img.zst"
+          zstd -dc "$HOME/sched-root/root.img.zst" -o "$HOME/sched-root/root.img"
+          ci/schedulers/run boot \
+            --kernel "$HOME/sched-k/arch/x86/boot/bzImage" \
+            --rootfs "$HOME/sched-root/root.img" \
+            --out "$HOME/guest" --mode survive
+      - name: Record
+        if: always()
+        run: |
+          mkdir -p records
+          if [[ -f "$HOME/guest/guest.log" ]]; then cp "$HOME/guest/guest.log" records/survive.log; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-survive
+          path: records/survive.log
+          if-no-files-found: ignore
+
+  frames:
+    needs: [kernel, rootfs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [none, hogs2, hogs4, hogs8, compilers]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-k/arch/x86/boot/bzImage
+          key: schedulers-bzImage-${{ hashFiles('*.patch', 'PKGBUILD', '.SRCINFO', 'config.x86_64', 'generic.config', 'config.seat', 'rgx1gen11.config', 'ci/schedulers/run') }}
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-root/root.img.zst
+          key: schedulers-root-${{ needs.rootfs.outputs.day }}-${{ hashFiles('ci/schedulers/**', 'bench/linux-rg-frame.c') }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 zstd
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+      - name: Frames
+        env:
+          LOAD: ${{ matrix.load }}
+        run: |
+          set -euo pipefail
+          test -s "$HOME/sched-k/arch/x86/boot/bzImage"
+          test -s "$HOME/sched-root/root.img.zst"
+          zstd -dc "$HOME/sched-root/root.img.zst" -o "$HOME/sched-root/root.img"
+          set +e
+          ci/schedulers/run boot \
+            --kernel "$HOME/sched-k/arch/x86/boot/bzImage" \
+            --rootfs "$HOME/sched-root/root.img" \
+            --out "$HOME/guest" --mode frames --load "$LOAD" \
+            --runs "$RUNS" --steps "$STEPS"
+          rc=$?
+          set -e
+          if [[ $rc -ne 0 && -f $HOME/guest/guest.log ]] && grep -q 'start the job again' "$HOME/guest/guest.log"; then
+            echo "this runner was refused; the load starts again on another machine"
+            exit 0
+          fi
+          exit "$rc"
+      - name: Record
+        if: always()
+        run: |
+          mkdir -p records
+          if [[ -f "$HOME/guest/guest.log" ]]; then cp "$HOME/guest/guest.log" "records/${{ matrix.load }}.log"; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-${{ matrix.load }}
+          path: records/${{ matrix.load }}.log
+          if-no-files-found: ignore
+
+  # A runner whose frame alone needs more than a third of 16.7 ms is refused.
+  # This job starts that load again on another machine, and leaves a finished one.
+  frames-retry:
+    needs: [kernel, rootfs, frames]
+    if: ${{ !cancelled() && needs.frames.result != 'skipped' && needs.frames.result != 'cancelled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-k/arch/x86/boot/bzImage
+          key: schedulers-bzImage-${{ hashFiles('*.patch', 'PKGBUILD', '.SRCINFO', 'config.x86_64', 'generic.config', 'config.seat', 'rgx1gen11.config', 'ci/schedulers/run') }}
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-root/root.img.zst
+          key: schedulers-root-${{ needs.rootfs.outputs.day }}-${{ hashFiles('ci/schedulers/**', 'bench/linux-rg-frame.c') }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: records-*
+          merge-multiple: true
+          path: records
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 zstd
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+      - name: Start a refused load again
+        run: |
+          set -euo pipefail
+          test -s "$HOME/sched-k/arch/x86/boot/bzImage"
+          test -s "$HOME/sched-root/root.img.zst"
+          zstd -dc "$HOME/sched-root/root.img.zst" -o "$HOME/sched-root/root.img"
+          mkdir -p fresh
+          fail=0
+          for load in none hogs2 hogs4 hogs8 compilers; do
+            log=$(find records -name "${load}.log" -print -quit || true)
+            if [[ -n $log ]] && grep -q '^SCHEDTEST DONE ' "$log"; then
+              echo "$load already measured"
+              continue
+            fi
+            if [[ -n $log ]] && ! grep -q 'start the job again' "$log"; then
+              echo "$load failed for another reason"
+              fail=1
+              continue
+            fi
+            rm -rf "$HOME/guest"
+            set +e
+            ci/schedulers/run boot \
+              --kernel "$HOME/sched-k/arch/x86/boot/bzImage" \
+              --rootfs "$HOME/sched-root/root.img" \
+              --out "$HOME/guest" --mode frames --load "$load" \
+              --runs "$RUNS" --steps "$STEPS"
+            rc=$?
+            set -e
+            if [[ -f $HOME/guest/guest.log ]]; then cp "$HOME/guest/guest.log" "fresh/${load}.log"; fi
+            if [[ $rc -ne 0 ]]; then fail=1; fi
+          done
+          exit "$fail"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-none
+          path: fresh/none.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-hogs2
+          path: fresh/hogs2.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-hogs4
+          path: fresh/hogs4.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-hogs8
+          path: fresh/hogs8.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-compilers
+          path: fresh/compilers.log
+          if-no-files-found: ignore
+          overwrite: true
+
+  summary:
+    needs: [survive, frames, frames-retry]
+    # A skipped measurement has nothing to tabulate. A failed one still does:
+    # its cell stays empty and the run is named below the tables.
+    # frames-retry measures a refused load and leaves one that finished.
+    if: ${{ !cancelled() && needs.survive.result != 'skipped' && needs.frames.result != 'skipped' && (needs.frames.result == 'success' || needs.frames-retry.result != 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: records-*
+          merge-multiple: true
+          path: records
+      - name: Write the tables
+        run: |
+          set -euo pipefail
+          mkdir -p records
+          python3 ci/schedulers/report.py summary records | tee "$GITHUB_STEP_SUMMARY" records/summary.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: schedulers-records
+          path: records
+          if-no-files-found: ignore
