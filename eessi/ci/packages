@@ -48,6 +48,69 @@ rm -rf "$work"
 mkdir -p "$work"
 git clone --depth 1 https://aur.archlinux.org/cvmfs.git "$work/cvmfs"
 git clone --depth 1 https://aur.archlinux.org/cvmfs-config-eessi.git "$work/cvmfs-config-eessi"
+# Arch's curl, from 8.20 on, deadlocks if a handle that resolved a name
+# before the client forks is reused afterwards. The handle that read the
+# manifest is dropped instead of returned to the pool.
+cat >"$work/cvmfs/curl-fork.patch" <<'EOF'
+--- a/cvmfs/network/download.cc
++++ b/cvmfs/network/download.cc
+@@ -698,7 +698,7 @@ void *DownloadManager::MainDownload(void *data) {
+                                    &still_running);
+         } else {
+           // Return easy handle into pool and write result back
+-          download_mgr->ReleaseCurlHandle(easy_handle);
++          download_mgr->ReleaseCurlHandle(easy_handle, true /* allow_reuse */);
+ 
+           DataTubeElement *ele = new DataTubeElement(kActionStop);
+           info->GetDataTubePtr()->EnqueueBack(ele);
+@@ -897,11 +897,11 @@ CURL *DownloadManager::AcquireCurlHandle() {
+ }
+ 
+ 
+-void DownloadManager::ReleaseCurlHandle(CURL *handle) {
++void DownloadManager::ReleaseCurlHandle(CURL *handle, bool allow_reuse) {
+   const set<CURL *>::iterator elem = pool_handles_inuse_->find(handle);
+   assert(elem != pool_handles_inuse_->end());
+ 
+-  if (pool_handles_idle_->size() > pool_max_handles_) {
++  if (!allow_reuse || pool_handles_idle_->size() > pool_max_handles_) {
+     curl_easy_cleanup(*elem);
+   } else {
+     pool_handles_idle_->insert(*elem);
+@@ -2071,7 +2071,10 @@ Failures DownloadManager::Fetch(JobInfo *info) {
+       }
+     } while (VerifyAndFinalize(retval, info));
+     result = info->error_code();
+-    ReleaseCurlHandle(info->curl_handle());
++    // A handle used before the client forks must not be reused.
++    // The resolver threads it started are gone after the fork, and
++    // waiting for them later never returns.
++    ReleaseCurlHandle(info->curl_handle(), false /* allow_reuse */);
+   }
+ 
+   if (result != kFailOk) {
+--- a/cvmfs/network/download.h
++++ b/cvmfs/network/download.h
+@@ -274,7 +274,7 @@ class DownloadManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
+   void UpdateProxiesUnlocked(const std::string &reason);
+   void RebalanceProxiesUnlocked(const std::string &reason);
+   CURL *AcquireCurlHandle();
+-  void ReleaseCurlHandle(CURL *handle);
++  void ReleaseCurlHandle(CURL *handle, bool allow_reuse);
+   void ReleaseCredential(JobInfo *info);
+   void InitializeRequest(JobInfo *info, CURL *handle);
+   void SetUrlOptions(JobInfo *info);
+EOF
+python3 - "$work/cvmfs/PKGBUILD" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+t = p.read_text()
+old = "    patch -d $pkgname-$pkgname-$pkgver -Np1 -i ../man_race.patch\n"
+new = old + "    patch -d $pkgname-$pkgname-$pkgver -Np1 -i /tmp/eessi-build/cvmfs/curl-fork.patch\n"
+if old not in t:
+    raise SystemExit("prepare() patch line not found")
+p.write_text(t.replace(old, new, 1))
+PY
 cp -a "$src/eessi" "$work/linux-rg-eessi"
 chown -R builder:builder "$work"
 
