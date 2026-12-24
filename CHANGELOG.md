@@ -5,14 +5,23 @@ reason for each patch.
 
 ## 7.3.11.arch1-3
 
-- `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
-  `scx_rusty`. A path, a flag, or any other name is refused. On exit it
-  returns to the fair class, and the unit is sandboxed.
+### Kernel
+
+- `0017` fixes TEO, the default idle governor. When it expected an early wakeup
+  it chose a shallow idle state and stopped the tick all the same, so a CPU
+  could stay in that state for a long time. Its effect on the power of the
+  laptops is not measured yet.
 - SysRq-S is bit `0x100`. No other SysRq bit is enabled.
 - `0036` lets a FUSE server without privilege, such as CernVM-FS, hand the kernel
   files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
   It is off by default. `user.max_fuse_backing_files` limits the files of one
   user.
+
+### Package
+
+- `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
+  `scx_rusty`. A path, a flag, or any other name is refused. On exit it
+  returns to the fair class, and the unit is sandboxed.
 
 ## 7.3.11.arch1-2
 

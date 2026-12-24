@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rafael J. Wysocki <rafael@kernel.org>
+Date: Thu, 3 Dec 2026 12:09:33 -0500
+Subject: [PATCH] cpuidle: teo: Keep the tick when intercepts predict a short idle period
+
+When early wakeups make TEO pick a shallow state, it no longer stops the tick.
+TEO still decided about the tick from the time to the next timer. When the
+early wakeup did not come, the CPU then stayed in the shallow state until that
+timer. With the tick running, TEO selects again after at most one tick. Navon
+John Lukose found and measured it on an Arrow Lake-H laptop.
+
+This is the maintainer's version of the fix. It was posted as a reply, without
+a changelog or a sign-off of its own, and mainline has not taken it as of
+2026-12-24. The text above is written for this package. One context line
+differs from the posted patch: 7.3 calls cpuidle_governor_latency_req() where
+later kernels read dev->latency_req. The added and removed lines are the same.
+
+Fixes: 21d28cd2fa5f ("cpuidle: teo: Do not call tick_nohz_get_sleep_length() upfront")
+Link: https://lkml.iu.edu/2612.0/09382.html
+Tested-by: Navon John Lukose <navonjohnlukose@gmail.com>
+Link: https://lkml.iu.edu/2612.2/18057.html
+---
+ drivers/cpuidle/governors/teo.c | 22 +++++++++++++++++-----
+ 1 file changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/cpuidle/governors/teo.c b/drivers/cpuidle/governors/teo.c
+index 6fd8a0d97..dad551208 100644
+--- a/drivers/cpuidle/governors/teo.c
++++ b/drivers/cpuidle/governors/teo.c
+@@ -309,6 +309,7 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+ 		      bool *stop_tick)
+ {
+ 	struct teo_cpu *cpu_data = this_cpu_ptr(&teo_cpus);
++	bool tick_intercept_unlikely = true;
+ 	s64 latency_req = cpuidle_governor_latency_req(dev->cpu);
+ 	ktime_t delta_tick = TICK_NSEC / 2;
+ 	unsigned int idx_intercept_sum = 0;
+@@ -419,6 +420,14 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+ 			if (dev->states_usage[i].disable)
+ 				continue;
+ 
++			/*
++			 * An intercept below the target residency of state idx
++			 * is likely, so if it is going to interfere with the
++			 * tick, stopping the tick should be avoided.
++			 */
++			if (drv->states[idx].target_residency_ns < TICK_NSEC)
++				tick_intercept_unlikely = false;
++
+ 			idx = i;
+ 			if (2 * intercept_sum > idx_intercept_sum &&
+ 			    i <= intercept_max_idx)
+@@ -520,13 +529,16 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+ 		duration_ns = TICK_NSEC / 2;
+ 
+ end:
++	if (tick_nohz_tick_stopped())
++		return idx;
++
+ 	/*
+-	 * Allow the tick to be stopped unless the selected state is a polling
+-	 * one or the expected idle duration is shorter than the tick period
+-	 * length.
++	 * Allow the tick to be stopped if the selected state is not a polling
++	 * one, the expected idle duration is at least equal to the tick period
++	 * length, and no intercepts below the tick period length are expected.
+ 	 */
+-	if ((!(drv->states[idx].flags & CPUIDLE_FLAG_POLLING) &&
+-	    duration_ns >= TICK_NSEC) || tick_nohz_tick_stopped())
++	if (!(drv->states[idx].flags & CPUIDLE_FLAG_POLLING) &&
++	    duration_ns >= TICK_NSEC && tick_intercept_unlikely)
+ 		return idx;
+ 
+ 	/*
+-- 
+2.53.0
+
