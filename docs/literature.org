@@ -267,6 +267,27 @@ tenth of the rate on a short queue. Its other side: with a queue of one
 bandwidth-delay product, the mean round trip of two such flows was 58
 instead of 69 ms. The other ten brought no gain.
 
+To repeat the comparison, start =.github/workflows/tcp.yml= by hand (driven by
+=ci/tcp/=). It builds this series with =cubic= built in
+(=CONFIG_TCP_CONG_CUBIC=y=) and mainline =bbr=, =bbr3=, and =bbrrg= as modules,
+boots a four-CPU KVM guest with three network namespaces for each of the 13
+lines in =ci/tcp/lines.json=, runs =iperf3= for 7 rounds of 20 s (after 3 s
+omitted), checks the =netem= loss counters on the single-packet loss lines
+(skipping that check on the two bundle lines), and prints the tables with
+=ci/tcp/report.py=. Single-packet loss sits one hop after the sender on an
+=ifb= device (behind where =veth= cuts 64 KB TCP bundles into packets); two 3%
+loss lines keep =netem= on the sender to measure bundle loss. Across two
+workflow runs on different machines (the first with 12 lines before the 0.1%
+loss line was added, the second with all 13), mainline =bbr= matches =bbrrg=
+under random packet loss (93.4 to 93.5 vs 92.1 Mbit/s at 1%, 93.2 vs 89.6 to
+90.2 at 3%, and 853 to 857 vs 831 to 845 at 1 Gbit/s and 3%), but leaves a
+companion =cubic= flow on 500 Mbit/s and 30 ms only 45.3 to 47.4 Mbit/s at
+queue 1, 33.3 to 33.8 at queue 0.5, and 3.7 to 3.8 at queue 0.1, against 137 to
+159, 171 to 176, and 22.2 to 27.6 beside =bbrrg= (and 154 to 169, 154 to 167,
+and 42.2 beside =bbr3=). With 3% bundle loss, mainline =bbr= leads at 92.4 to
+92.5 Mbit/s (100 Mbit/s) and 907 (1 Gbit/s), ahead of =bbrrg= at 75.5 to 76.3
+and 884 to 886, and =bbr3= at 25.9 to 34.9 and 345 to 463.
+
 For this package: =CONFIG_TCP_CONG_BBRRG=m=, and it is not the default
 congestion control on any overlay. All of these are emulated lines, and
 on a very short queue it leaves others less than BBRv3 does. It is for a
@@ -298,16 +319,16 @@ falls back to fair when it faults. BORE edits the fair class: a task that
 computes for long without sleeping loses weight, and a task that wakes gets
 an earlier deadline.
 
-Measured on 7.3.11 with this series, in guests with four CPUs, on another
-machine in every campaign. Three threads wake 60 times a second and work for
-a fixed time (=bench/linux-rg-frame.c=) while a load runs beside them. With
-nothing beside it a short frame takes 1.6 to 2.7 ms and a long one 3.4 to
-5.1 ms, depending on the machine. A cell is the 99th percentile of the time
-from the planned start of a frame to its end, in ms. In brackets are the
-frames in 1000 that took longer than 16.7 ms, where there were any. Medians
-of 8 or 20 runs of 20 s, and two numbers are two campaigns. The load shares
-the cgroup of the frame threads, or it has its own with the same weight, as
-two services of systemd do:
+Measured on 7.3.11 with =0001= before =0002-bore-group-weight.patch=, in guests
+with four CPUs, on another machine in every campaign. Three threads wake 60
+times a second and work for a fixed time (=bench/linux-rg-frame.c=) while a load
+runs beside them. With nothing beside it a short frame takes 1.6 to 2.7 ms and a
+long one 3.4 to 5.1 ms, depending on the machine. A cell is the 99th percentile
+of the time from the planned start of a frame to its end, in ms. In brackets are
+the frames in 1000 that took longer than 16.7 ms, where there were any. Medians
+of 8 or 20 runs of 20 s, and two numbers are two campaigns. The load shares the
+cgroup of the frame threads, or it has its own with the same weight, as two
+services of systemd do:
 
 | Load             | Cgroup | Short, BORE off       | Short, BORE on         | Long, BORE off         | Long, BORE on          |
 |------------------+--------+-----------------------+------------------------+------------------------+------------------------|
@@ -320,13 +341,53 @@ two services of systemd do:
 | messages         | shared | 10.3, 5.4             | 12.9 (0.3), 7.3        | 11.6                   | 15.5 (2.9)             |
 | the same         | own    | 3.8, 3.6              | 4.4, 4.1               | 8.1                    | 8.1                    |
 
-In a shared cgroup BORE shortens the frames beside busy loops and, in three of
-four campaigns, beside compilers, and far fewer long frames are late. Beside a
-load in its own cgroup of the same weight they take up to 38% longer, and beside
-compilers 2.5 to 3 times as many long ones are late. The messages lose 4 to 10%
-of their rate. In 7 of 280 runs with long frames and BORE on, a frame thread
-fell 0.1 to 8.7 s behind, and in none of 200 runs with BORE off. With the load
-in a cgroup of weight 5 nothing differs.
+With =0001= alone, BORE in a shared cgroup shortens the frames beside busy
+loops and, in three of four campaigns, beside compilers, and far fewer long
+frames are late. Beside a load in its own cgroup of the same weight, however,
+BORE's penalty lowered =se->load.weight=, which also shrank the cgroup's share
+in =calc_group_shares()=: frames took up to 38% longer in the campaigns above
+(and up to 44% longer, or multi-second stalls, in later runs), and beside
+compilers 2.5 to 4.2 times as many long frames were late (31.3 vs 12.0, 20.9 vs
+5.0, and 37.3 vs 11.0 per 1000 in three 8-run workflow campaigns; the third had
+all four loads complete and only its no-load job refused). The messages lose 4
+to 10% of their rate. Multi-second stalls also occur with BORE on in both
+placements: in 7 of 280 runs with long frames and BORE on in the campaigns
+above, a frame thread fell 0.1 to 8.7 s behind, and in none of 200 runs with
+BORE off. Across the three 8-run workflow campaigns, BORE on exceeded 100 ms in
+2 shared-cgroup runs (7.1 and 9.2 s beside eight compilers) and 9
+separate-cgroup runs (7 of 0.25 to 4.9 s in the first campaign, 0 in the
+second, and 2 of 5.6 and 6.5 s in the third), with no BORE-off run above
+100 ms. With the load in a cgroup of weight 5, busy loops matched with BORE on
+and off (7.1 vs 7.1, 5.9 vs 5.7, and 5.7 vs 5.7 ms in the three workflow
+campaigns); beside eight compilers the BORE-on median was higher in two
+campaigns (9.1 vs 6.7 and 7.4 vs 6.2 ms, none late), equal in the third
+(7.1 vs 7.1 ms), and unstarred (p >= 0.01) in all three.
+
+=0002-bore-group-weight.patch= keeps the BORE penalty inside of the task's
+cgroup so PELT, load balancing, and cgroup shares see the nice level. Measured
+in 20-run campaigns in four-CPU KVM guests (99th percentile in ms, separate
+cgroups of equal weight):
+
+| Frames | Load                        | BORE off | =0001= | With =0002= |
+|--------+-----------------------------+----------+--------+-------------|
+| long   | eight compilers             | 18.7     | 21.7   | 18.4        |
+| long   | eight busy loops            | 16.4     | 17.3   | 16.9        |
+| long   | the same on another machine | 20.6     | 228    | 20.1        |
+| long   | four busy loops             | 12.9     | 13.6   | 12.0        |
+| long   | the same on another machine | 14.3     | 16.5   | 15.0        |
+| short  | eight compilers             | 9.2      | 10.8   | 9.4         |
+| short  | eight busy loops            | 5.2      | 7.5    | 5.5         |
+
+In the third row a thread fell up to 6.7 s behind in 12 of 20 runs with =0001=
+alone, and in none with =0002=. In a shared cgroup the median gain of BORE
+stays: 57.0, 17.1, and 16.5 ms (BORE off, =0001=, =0002=) beside eight
+compilers, and 15.2, 8.3, and 10.2 ms beside eight busy loops. =0002= does not
+end the multi-second stalls inside one cgroup: beside eight compilers in a
+shared cgroup, a frame thread fell behind by 6.0 to 9.8 s in 5 of 20 runs with
+=0002= and up to 10.9 s in 6 of 20 with =0001= (0 of 20 with BORE off, max
+97 ms), and on a second machine by 0.8 to 9.8 s in 8 of 20 runs with =0002= and
+up to 11.3 s in 8 of 20 with =0001= (0 of 20 with BORE off). Two cgroups of
+weights 100 and 5 still get 3.81 and 0.19 of four CPUs.
 
 A migration cost of 400 instead of 500 us shows no difference in 184
 comparisons of frame time, late frames, wakeup and throughput, with BORE on
@@ -334,9 +395,13 @@ and off. Lazy instead of full preemption shortens the frames by 10 to 22%
 beside messages in the shared cgroup, with up to 12% more messages. Beside
 the other loads the frames take equally long.
 
-For this package: BORE (=0001=) is on, and =sysctl kernel.sched_bore=0= turns
-it off at run time. =linux-rg-bench ab= compares both on a real machine. PDS,
-BMQ, and MUQSS are not carried. =0013= lowers the migration-cost default to
-400 us. =CONFIG_SCHED_CACHE=y= enables the base kernel's cache-aware
-placement; the old =0020= patch is not in the source array. The same frame
-threads under the sched_ext schedulers are in =docs/scheduler-userspace.org=.
+For this package: BORE (=0001=) with cgroup-local penalty (=0002=) is on, and
+=sysctl kernel.sched_bore=0= turns it off at run time. =linux-rg-bench ab=
+compares both on a real machine, and =.github/workflows/schedulers.yml=
+(=ci/schedulers/=) repeats the 8-run long-frame guest comparisons beside busy
+loops and compilers (with =0002= applied; short frames, messages, and
+=0001=-alone runs are outside that workflow). PDS, BMQ, and MUQSS are not
+carried. =0013= lowers the migration-cost default to 400 us.
+=CONFIG_SCHED_CACHE=y= enables the base kernel's cache-aware placement; the old
+=0020= patch is not in the source array. The same frame threads under the
+sched_ext schedulers are in =docs/scheduler-userspace.org=.
