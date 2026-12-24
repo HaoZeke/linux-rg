@@ -14,8 +14,10 @@ permissions:
   contents: read
 
 env:
-  DESK_CAMPAIGN: "3"
+  DESK_CAMPAIGN: "4"
   DESK_REPS: "8"
+  # The frame work of the first campaign. A slow runner is refused.
+  DESK_STEPS: "1843781"
 
 jobs:
   check:
@@ -111,54 +113,16 @@ jobs:
           path: bzImage
           retention-days: 5
 
-  calibrate:
-    name: calibrate
-    needs: [rootfs, kernel]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    outputs:
-      steps: ${{ steps.read.outputs.steps }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Install tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86
-          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
-          test -c /dev/kvm
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: bzImage-desk
-          path: image
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: rootfs
-          path: image
-      - name: Calibrate the frame work
-        id: read
-        env:
-          SCHEDTEST_REQUIRE_KVM: "1"
-        run: |
-          sched-test/desk cal --kernel image/bzImage --rootfs image/root.img \
-            --out results --campaign "$DESK_CAMPAIGN" --accel kvm
-          echo "steps=$(tr -d '[:space:]' < results/steps)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
-        with:
-          name: calibration
-          path: results
-          retention-days: 14
-
   measure:
     name: ${{ matrix.place }}-${{ matrix.load }}
-    needs: [rootfs, kernel, calibrate]
+    needs: [rootfs, kernel]
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         load: [build, hogs, messaging]
-        place: [weighted]
+        place: [idle]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install tools
@@ -185,7 +149,7 @@ jobs:
             --out results \
             --load "${{ matrix.load }}" \
             --place "${{ matrix.place }}" \
-            --steps "${{ needs.calibrate.outputs.steps }}" \
+            --steps "$DESK_STEPS" \
             --reps "$DESK_REPS" \
             --campaign "$DESK_CAMPAIGN" \
             --accel kvm

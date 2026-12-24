@@ -85,7 +85,7 @@ desk_read_boot() {
     *) desk_abort "bad load $load"; return 1 ;;
   esac
   case $place in
-    flat|grouped|weighted) ;;
+    flat|grouped|weighted|idle) ;;
     *) desk_abort "bad place $place"; return 1 ;;
   esac
   if [[ -n $only ]]; then
@@ -163,8 +163,13 @@ desk_cgroups() {
   fi
   mkdir -p "$frame_cg" "$load_cg"
   # weighted: the load runs in a group that is meant to stay behind.
+  # idle: its tasks are SCHED_IDLE on top of that.
   local want=100
-  [[ $place != weighted ]] || want=5
+  load_cls=()
+  case $place in
+    weighted) want=5 ;;
+    idle) want=5; load_cls=(chrt -i 0) ;;
+  esac
   printf '%s\n' 100 > "$frame_cg/cpu.weight"
   printf '%s\n' "$want" > "$load_cg/cpu.weight"
   frame_weight=$(tr -d '[:space:]' < "$frame_cg/cpu.weight")
@@ -536,7 +541,7 @@ desk_start_load() {
     alone) return 0 ;;
     hogs)
       rm -f /tmp/hogs.count
-      bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2"' \
+      "${load_cls[@]}" bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2"' \
         bash "$load_cg" /tmp/hogs >/tmp/hogs.out 2>&1 &
       load_pid=$!
       ;;
@@ -547,14 +552,14 @@ desk_start_load() {
         printf '0\n' > "/tmp/build/count.${id}"
       done
       : > /tmp/build/go
-      bash /tmp/build/run "$load_cg" >/tmp/build/out 2>&1 &
+      "${load_cls[@]}" bash /tmp/build/run "$load_cg" >/tmp/build/out 2>&1 &
       load_pid=$!
       ;;
     messaging)
       rm -f /tmp/msg/go /tmp/msg/fail
       printf '0\n' > /tmp/msg/count
       : > /tmp/msg/go
-      bash /tmp/msg/run "$load_cg" >/tmp/msg/out 2>&1 &
+      "${load_cls[@]}" bash /tmp/msg/run "$load_cg" >/tmp/msg/out 2>&1 &
       load_pid=$!
       ;;
   esac
@@ -564,7 +569,9 @@ desk_start_load() {
   fi
   local cg
   cg=$(awk -F: '{print $3}' /proc/"$load_pid"/cgroup)
-  [[ $cg == "${load_cg#/sys/fs/cgroup}" ]]
+  [[ $cg == "${load_cg#/sys/fs/cgroup}" ]] || return 1
+  # The policy number of SCHED_IDLE is 5.
+  [[ $place != idle || $(awk '{print $41}' /proc/"$load_pid"/stat) == 5 ]]
 }
 
 desk_stop_load() {
@@ -944,8 +951,10 @@ desk_probe() {
 }
 
 desk_hogs_in() {
-  bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2"' \
-    bash "$1" /tmp/hogs >/dev/null 2>&1 &
+  local cg=$1
+  shift
+  "$@" bash -c 'printf "%s\n" "$BASHPID" > "$1/cgroup.procs"; exec "$2"' \
+    bash "$cg" /tmp/hogs >/dev/null 2>&1 &
 }
 
 # CPUs that the frame group and the load group used in ten seconds.
@@ -974,12 +983,12 @@ desk_share() {
       fi
       desk_hogs_in "$frame_cg"
       pa=$!
-      desk_hogs_in "$load_cg"
+      desk_hogs_in "$load_cg" "${load_cls[@]}"
       pb=$!
       sleep 2
       used=$(desk_cpus_used)
       desk_stop_pid "$pa"
-      log "SHARE item=$item rep=$rep ok=1 ops=$(desk_ops_now) frame_weight=$frame_weight load_weight=$load_weight $used"
+      log "SHARE item=$item rep=$rep ok=1 ops=$(desk_ops_now) frame_weight=$frame_weight load_weight=$load_weight load_policy=$(awk '{print $41}' /proc/"$pb"/stat) $used"
       printf '200000 100000\n' > "$load_cg/cpu.max"
       sleep 1
       used=$(desk_cpus_used)
@@ -1018,7 +1027,9 @@ desk_guest() {
   fi
   desk_probe || return 0
   desk_run_matrix
-  [[ $place != weighted || $load != hogs ]] || desk_share
+  case $place-$load in
+    weighted-hogs|idle-hogs) desk_share ;;
+  esac
   fault=0
 }
 
