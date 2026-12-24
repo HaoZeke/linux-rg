@@ -65,6 +65,45 @@ there is no python. A load that was refused is tried again after at most
 that the binary is executable. On a live ASA sysfs it also runs
 =asa-router --probe=.
 
+* Groups under a sched_ext scheduler
+
+=cpu.weight= and =cpu.max= belong to the fair class. A sched_ext scheduler has
+to implement them itself and [[https://docs.kernel.org/scheduler/sched-ext.html][may ignore them]]. In release 1.1.5 none of
+=scx_lavd=, =scx_bpfland=, =scx_p2dq= and =scx_rusty= implements a weight. Only
+=scx_lavd= has a quota, behind =--enable-cpu-bw=, which it calls highly
+experimental. So while =asa-router= has a scheduler loaded, =CPUWeight== and
+=CPUQuota== of a systemd slice do nothing. Nice values and =SCHED_IDLE= count,
+and how much they count depends on the scheduler.
+
+Measured on 7.3.11 with this series, in a guest with four CPUs: eight busy
+loops in one group of weight 100 and eight in a second group of weight 5. The
+table shows how many of the four CPUs the second group got. For the last
+column it ran alone with a quota of two CPUs. Three runs of 10 s each.
+
+| Scheduler | Weight 5 | Weight 5 and =SCHED_IDLE= | Quota of 2 |
+| none, the fair class | 0.19 | 0.19 | 2.00 |
+| =scx_p2dq= | 2.00 | 0.32 | 4.00 |
+| =scx_lavd= | 1.98 to 2.00 | 1.36 to 1.40 | 4.00 |
+| =scx_bpfland= | 1.50 to 2.50 | 1.00 to 2.99 | 4.00 |
+
+The same for a program that has to finish its work on time. Three threads wake
+60 times a second and work for a fixed time (=bench/linux-rg-frame.c=), and the
+load runs in the group of weight 5. A cell is the 99th percentile of the time
+from the planned start of a frame to its end, in ms, and the number of frames
+in 1000 that took longer than 16.7 ms. Medians of eight runs of 20 s:
+
+| Load | Fair class with BORE | =scx_lavd= | =scx_bpfland= | =scx_p2dq= |
+| eight compilers, frames of 4 ms | 8.4, none late | 9.8, 1.7 late | 8.6, none late | 16.6, 9.7 late |
+| eight busy loops, frames of 5 ms | 7.1, none late | 16.0, 3.7 late | seconds behind in 7 of 8 runs | 7.8, none late |
+| =SCHED_IDLE= compilers, frames of 2 ms | 4.3, none late | 7.9, none late | 4.4, 0.3 late | 6.6, none late |
+| =SCHED_IDLE= busy loops, frames of 2 ms | 4.0, none late | 7.8, none late | 2.3, none late | 5.9, none late |
+| =SCHED_IDLE= messages, frames of 3 ms | 4.9, none late | 13.1, none late | 13.6, 2.4 late | 5.2, none late |
+
+In every row but one the desktop is smoothest with no sched_ext scheduler
+loaded. The exception is =scx_bpfland= beside =SCHED_IDLE= busy loops. A
+machine that holds its background work back with slices is therefore better
+off without one.
+
 * Sysctl floors
 
 =50-linux-rg-grokos.conf= is installed as
@@ -85,7 +124,7 @@ file that sets =yama.ptrace_scope=, =unprivileged_userfaultfd=,
 
 Autogroup stays compiled (=CONFIG_SCHED_AUTOGROUP=y= on every overlay)
 and the sysctl turns it off, so a cgroup =cpu.weight= is what the
-scheduler sees. =max_map_count= and the inotify caps match the floors
+fair class sees. =max_map_count= and the inotify caps match the floors
 Arch's =10-arch.conf= already sets, so a non-Arch root still gets them.
 =pid_max= matches systemd's =50-pid-max.conf=. The file says not to
 lower =kernel.yama.ptrace_scope= and not to set
@@ -104,7 +143,7 @@ It applies when that user unit exists. Agent scopes are siblings named
 =cancelAgent= stops that process tree. =GROKOS_JAIL=auto= is the setting
 that asks =grokos-sessiond --jail-exec= to apply the jail for the tui
 and tool stages. A leaf sets =cpu.weight= and =io.prio.class=. Autogroup
-is off so =cpu.weight= is the share the scheduler sees, and
+is off so =cpu.weight= is the share the fair class sees, and
 =CONFIG_BLK_CGROUP_IOPRIO=y= is what creates =io.prio.class=.
 
 | Setting | Value |
