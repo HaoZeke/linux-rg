@@ -1,0 +1,262 @@
+#!/bin/bash
+# Build Arch's kernel and this one, fill a CernVM-FS cache, boot by turns.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+mode=${1:-measure}
+imgdir=${EESSI_IMGDIR:-$HOME/eessi-cvmfs}
+out=${EESSI_OUT:-${GITHUB_WORKSPACE:-$HOME}/eessi-out}
+work=${EESSI_WORK:-$HOME/eessi-work}
+srcdest=${EESSI_SRCDEST:-$HOME/linux-rg-srcdest}
+mnt=/mnt/eessi-cache
+img=$imgdir/cache.img
+runs=${EESSI_RUNS:-8}
+# shellcheck disable=SC1091
+source "$repo/scripts/linux-rg-eessi-load"
+stamp="$EESSI_VERSION $GROMACS_MODULE $TENSORFLOW_MODULE"
+fetch_sources() {
+  local url name i
+  mkdir -p "$srcdest"
+  mapfile -t sources < <(sed -n 's/^\tsource = //p' "$repo/.SRCINFO")
+  mapfile -t sums < <(sed -n 's/^\tsha256sums = //p' "$repo/.SRCINFO")
+  (( ${#sources[@]} == ${#sums[@]} )) || { echo 'source/sha256sums length mismatch' >&2; exit 1; }
+  for i in "${!sources[@]}"; do
+    url=${sources[$i]}; name=${url##*/}
+    [[ $name == linux-*.tar.xz || $name == linux-v*-arch*.patch.zst ]] || continue
+    if [[ ! -s $srcdest/$name ]]; then
+      curl -fsSL --retry 3 -o "$srcdest/$name.part" "$url"
+      mv "$srcdest/$name.part" "$srcdest/$name"
+    fi
+    echo "${sums[$i]}  $srcdest/$name" | sha256sum -c --quiet -
+  done
+}
+apply_lines() {
+  local line
+  while IFS= read -r line; do
+    if [[ $line =~ ^#\ CONFIG_([A-Za-z0-9_]+)\ is\ not\ set$ ]]; then
+      scripts/config --disable "${BASH_REMATCH[1]}"
+    elif [[ $line =~ ^CONFIG_([A-Za-z0-9_]+)=y$ ]]; then
+      scripts/config --enable "${BASH_REMATCH[1]}"
+    elif [[ $line =~ ^CONFIG_([A-Za-z0-9_]+)=m$ ]]; then
+      scripts/config --module "${BASH_REMATCH[1]}"
+    elif [[ $line =~ ^CONFIG_([A-Za-z0-9_]+)=\"(.*)\"$ ]]; then
+      scripts/config --set-str "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    elif [[ $line =~ ^CONFIG_([A-Za-z0-9_]+)=([0-9]+)$ ]]; then
+      scripts/config --set-val "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    elif [[ $line != '' && $line != \#* ]]; then
+      echo "unsupported config line: $line" >&2; exit 1
+    fi
+  done <"$1"
+}
+verify_lines() {
+  local line dropped=0
+  while IFS= read -r line; do
+    if [[ $line =~ ^#\ CONFIG_([A-Za-z0-9_]+)\ is\ not\ set$ ]] && grep -q "^CONFIG_${BASH_REMATCH[1]}=" .config; then
+      echo "olddefconfig did not take: $line" >&2; dropped=1
+    elif [[ $line == CONFIG_* ]] && ! grep -qxF "$line" .config; then
+      echo "olddefconfig did not take: $line" >&2; dropped=1
+    fi
+  done <"$1"
+  (( dropped == 0 ))
+}
+guest_lines() {
+  scripts/config --enable OVERLAY_FS --enable 9P_FS --enable NET_9P \
+    --enable NET_9P_VIRTIO --enable NET_9P_FD \
+    --enable DEBUG_INFO_COMPRESSED_ZSTD --disable DEBUG_INFO_COMPRESSED_NONE
+  scripts/config --set-str LOCALVERSION "$1"
+  make olddefconfig
+  local opt
+  for opt in OVERLAY_FS 9P_FS NET_9P NET_9P_VIRTIO NET_9P_FD VIRTIO_BLK \
+      VIRTIO_FS EXT4_FS FUSE_FS DEBUG_FS CGROUP_SCHED DEBUG_INFO_BTF \
+      DEBUG_INFO_COMPRESSED_ZSTD TRANSPARENT_HUGEPAGE_ALWAYS; do
+    grep -qx "CONFIG_${opt}=y" .config || { echo "missing CONFIG_${opt}=y" >&2; exit 1; }
+  done
+  grep -qx "CONFIG_LOCALVERSION=\"$1\"" .config || { echo "LOCALVERSION is not $1" >&2; exit 1; }
+}
+configure_arch() {
+  cp "$repo/config.x86_64" .config
+  make LSMOD="$repo/ci/eessi/modules.lsmod" localmodconfig </dev/null
+  guest_lines '-arch'
+}
+configure_linux_rg() {
+  apply_lines "$repo/ci/eessi/stand-in.config"
+  guest_lines '-linux-rg'
+  verify_lines "$repo/ci/eessi/stand-in.config"
+}
+build_one() {
+  export PATH=/usr/lib/ccache:$PATH CCACHE_MAXSIZE=2G
+  make -j"$(nproc)" bzImage
+  cp arch/x86/boot/bzImage "$work/$1.bzImage"
+  make clean
+}
+install_tools() {
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves zstd \
+    cpio python3 gcc make curl wget ca-certificates qemu-system-x86 virtme-ng \
+    virtiofsd ccache e2fsprogs lsb-release
+  [[ ! -e /dev/kvm ]] || sudo chmod 666 /dev/kvm
+  [[ -e /dev/kvm ]] || { echo 'no /dev/kvm' >&2; exit 1; }
+  gcc --version | head -1
+}
+install_cvmfs() {
+  command -v cvmfs_config >/dev/null && return 0
+  wget -q -O /tmp/cvmfs-release.deb https://cvmrepo.s3.cern.ch/cvmrepo/apt/cvmfs-release-latest_all.deb
+  sudo dpkg -i /tmp/cvmfs-release.deb
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq cvmfs
+  wget -q -O /tmp/cvmfs-config-eessi.deb \
+    https://github.com/EESSI/filesystem-layer/releases/download/latest/cvmfs-config-eessi_latest_all.deb
+  sudo dpkg -i /tmp/cvmfs-config-eessi.deb
+}
+fill_cache() {
+  local quota img_m free_m t0 t1 rc=0
+  mkdir -p "$imgdir"; sudo mkdir -p "$mnt"
+  if [[ -s $img && -s $imgdir/quota && $(cat "$imgdir/stamp" 2>/dev/null || true) == "$stamp" ]]; then
+    echo "cache image reused" >&2
+    return 0
+  fi
+  free_m=$(df -P -BM / | awk 'NR==2 {print $4}' | tr -d M)
+  if (( free_m > 12000 )); then img_m=8192; quota=7000
+  else img_m=$(( free_m - 2048 )); quota=$(( img_m - 512 )); fi
+  (( img_m >= 4096 )) || { echo "not enough disk for the cache ($free_m MB free)" >&2; exit 1; }
+  echo "cache image ${img_m} MB, quota ${quota} MB, ${free_m} MB free" >&2
+  rm -f "$img"
+  truncate -s "${img_m}M" "$img"
+  mkfs.ext4 -F -q "$img"
+  sudo mount -o loop "$img" "$mnt"
+  sudo chown cvmfs:cvmfs "$mnt"
+  # The domain config turns the CDN on only when this value is DIRECT.
+  printf '%s\n' 'CVMFS_CLIENT_PROFILE=single' 'CVMFS_HTTP_PROXY=DIRECT' \
+    "CVMFS_CACHE_BASE=$mnt" "CVMFS_QUOTA_LIMIT=$quota" | sudo tee /etc/cvmfs/default.local >/dev/null
+  sudo cvmfs_config setup
+  sudo mkdir -p /cvmfs/software.eessi.io
+  sudo mount -t cvmfs software.eessi.io /cvmfs/software.eessi.io
+  mkdir -p "$out/xdg"
+  XDG_CACHE_HOME=$out/xdg "$repo/scripts/linux-rg-eessi-load" gromacs
+  t0=$(date +%s.%N)
+  XDG_CACHE_HOME=$out/xdg "$repo/scripts/linux-rg-eessi-load" gromacs
+  t1=$(date +%s.%N)
+  python3 -c 'import sys; print("gromacs seconds: %.2f" % (float(sys.argv[2])-float(sys.argv[1])), file=sys.stderr)' "$t0" "$t1"
+  XDG_CACHE_HOME=$out/xdg "$repo/scripts/linux-rg-eessi-load" import
+  sudo umount /cvmfs/software.eessi.io
+  sudo umount "$mnt"
+  sudo e2fsck -f -y "$img" || rc=$?
+  (( rc <= 1 )) || exit 1
+  sudo resize2fs -M "$img"
+  printf '%s\n' "$stamp" >"$imgdir/stamp"
+  printf '%s\n' "$quota" >"$imgdir/quota"
+  echo "cache image bytes: $(stat -c %s "$img")" >&2
+}
+boot_one() {
+  rm -f "$out/boot.jsonl"
+  timeout 40m vng --run "$work/$1.bzImage" --name eessi --cpus 4 --memory 8G \
+    --disable-microvm --rwdir "$out" \
+    --exec "EESSI_MODE=$mode EESSI_SIDE=$1 EESSI_RECORD=$out/boot.jsonl EESSI_FRAME=$work/frame EESSI_REPO=$repo EESSI_QUOTA=$(cat "$imgdir/quota") EESSI_CACHE_MNT=$mnt EESSI_XDG=$out/xdg $repo/ci/eessi/measure" \
+    --qemu-opts "-drive if=none,id=cvmfscache,file=$img,format=raw,cache.direct=on,aio=native,snapshot=on" \
+    --qemu-opts "-device virtio-blk-pci,drive=cvmfscache,serial=cvmfscache"
+}
+summarize() {
+  python3 - "$repo" "$out/records.jsonl" "$out/summary.md" <<'PY'
+import importlib.machinery, importlib.util, json, os, sys
+from statistics import median
+repo, src, dest = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("bench", repo + "/scripts/linux-rg-bench")
+bench = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(bench)
+rows = [
+    ("GROMACS, seconds", "gromacs", "load_s"),
+    ("GROMACS and frames, one cgroup, seconds", "gromacs-shared", "load_s"),
+    ("GROMACS and frames, one cgroup, frame us p99", "gromacs-shared", "frame_us_p99"),
+    ("GROMACS and frames, one cgroup, late per 1000", "gromacs-shared", "late_per_1000"),
+    ("GROMACS and frames, two cgroups, seconds", "gromacs-split", "load_s"),
+    ("GROMACS and frames, two cgroups, frame us p99", "gromacs-split", "frame_us_p99"),
+    ("GROMACS and frames, two cgroups, late per 1000", "gromacs-split", "late_per_1000"),
+    ("import hot, seconds", "import-hot", "load_s"),
+    ("import warm, seconds", "import-warm", "load_s"),
+]
+recs = [json.loads(line) for line in open(src)] if os.path.exists(src) else []
+def take(side, kind, name):
+    return [r["values"][name] for r in recs if r["side"] == side and r["kind"] == kind
+            and not r["warm_up"] and not r["failed"] and name in r["values"]]
+def cell(vals):
+    return "" if not vals else f"{median(vals):.4g} ({len(vals)})"
+missing = False
+lines = ["| measure | Arch | linux-rg | change | p |", "| --- | --- | --- | --- | --- |"]
+for label, kind, name in rows:
+    a, b = take("arch", kind, name), take("linux-rg", kind, name)
+    change = p = ""
+    if not a or not b:
+        missing = True
+    elif median(a):
+        change = f"{100 * (median(b) / median(a) - 1):+.1f}%"
+        p = f"{bench.rank_p(a, b):.4g}"
+    lines.append(f"| {label} | {cell(a)} | {cell(b)} | {change} | {p} |")
+kern = {r["side"]: r["kernel"] for r in recs}
+text = "\n".join([f"Arch kernel {kern.get('arch', '')}", f"linux-rg kernel {kern.get('linux-rg', '')}", "",
+    *lines, "", "p is the two-sided exact rank sum test. A run with steal above 0.02 is not in the cell.", ""])
+open(dest, "w").write(text)
+print(text)
+sys.exit(1 if missing else 0)
+PY
+}
+publish() {
+  if [[ -n ${GITHUB_STEP_SUMMARY:-} && -f $out/summary.md ]]; then
+    cat "$out/summary.md" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+main() {
+  [[ $runs =~ ^[0-9]+$ ]] || { echo "runs is not a number: $runs" >&2; exit 1; }
+  mkdir -p "$work" "$out" "$imgdir"
+  install_tools
+  install_cvmfs
+  fetch_sources
+  local pkgver kver tag p i side rc=0 sum=0
+  pkgver=$(sed -n 's/^\tpkgver = //p' "$repo/.SRCINFO")
+  kver=${pkgver%.arch*}
+  tag=v${kver}-${pkgver##*.}
+  rm -rf "$work/linux-$kver"
+  tar -C "$work" -xf "$srcdest/linux-$kver.tar.xz"
+  cd "$work/linux-$kver"
+  zstd -dc "$srcdest/linux-$tag.patch.zst" | patch -Np1 -F0 --forward --batch
+  configure_arch
+  build_one arch
+  if [[ $mode == measure ]]; then
+    mapfile -t patches < <(sed -n 's/^\tsource = //p' "$repo/.SRCINFO" | grep '\.patch$')
+    for p in "${patches[@]}"; do
+      patch -Np1 -F0 --forward --batch <"$repo/$p"
+    done
+    configure_linux_rg
+    build_one linux-rg
+  fi
+  cd /
+  rm -rf "$work/linux-$kver"
+  gcc -O2 -pthread -o "$work/frame" "$repo/bench/linux-rg-frame.c"
+  fill_cache
+  if [[ $mode == check ]]; then
+    boot_one arch | tee "$out/check.txt"
+    cp "$out/check.txt" "$out/summary.md"
+    publish
+    return 0
+  fi
+  : >"$out/records.jsonl"
+  for ((i = 0; i < runs; i++)); do
+    if (( i % 2 == 0 )); then set -- arch linux-rg; else set -- linux-rg arch; fi
+    for side in "$@"; do
+      echo "boot $side pair $i"
+      if ! boot_one "$side"; then
+        echo "boot failed: $side" >&2
+        rc=1
+        break 2
+      fi
+      cat "$out/boot.jsonl" >>"$out/records.jsonl"
+    done
+  done
+  set +e
+  summarize
+  sum=$?
+  set -e
+  publish
+  (( rc == 0 && sum == 0 )) || exit 1
+}
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

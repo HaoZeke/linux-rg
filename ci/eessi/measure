@@ -1,0 +1,157 @@
+#!/bin/bash
+# One boot. check prints gmx --version. Otherwise one counted run of each kind after a discarded one. Steal above 0.02 is repeated once.
+set -euo pipefail
+repo=${EESSI_REPO:?}
+record=${EESSI_RECORD:?}
+mode=${EESSI_MODE:-measure}
+mnt=${EESSI_CACHE_MNT:-/mnt/eessi-cache}
+quota=${EESSI_QUOTA:?}
+frame=${EESSI_FRAME:?}
+load=$repo/scripts/linux-rg-eessi-load
+# shellcheck disable=SC1091
+source "$load"
+export XDG_CACHE_HOME=${EESSI_XDG:-/tmp/linux-rg-cache}
+mkdir -p "$XDG_CACHE_HOME" "$(dirname -- "$record")"
+disk=
+for _ in $(seq 1 50); do
+  for d in /sys/block/vd*; do
+    [[ $(cat "$d/serial" 2>/dev/null || true) == cvmfscache ]] && disk=/dev/$(basename "$d")
+  done
+  [[ -n $disk && -b $disk ]] && break
+  sleep 0.1
+done
+[[ -n $disk && -b $disk ]] || { echo 'no virtio disk cvmfscache' >&2; exit 1; }
+mkdir -p "$mnt" /etc/cvmfs /cvmfs/software.eessi.io
+# The host opens the image with snapshot=on. The proxy is closed, so a miss fails.
+mount -t ext4 "$disk" "$mnt"
+printf '%s\n' 'CVMFS_CLIENT_PROFILE=single' 'CVMFS_HTTP_PROXY=http://127.0.0.1:9' \
+  "CVMFS_CACHE_BASE=$mnt" "CVMFS_QUOTA_LIMIT=$quota" 'CVMFS_TIMEOUT=2' \
+  'CVMFS_TIMEOUT_DIRECT=2' 'CVMFS_MAX_RETRIES=0' >/etc/cvmfs/default.local
+mount -t cvmfs software.eessi.io /cvmfs/software.eessi.io
+if [[ $mode == check ]]; then
+  eessi_setup
+  module load "$GROMACS_MODULE"
+  command -v gmx >/dev/null
+  gmx --version
+  exit 0
+fi
+mkdir -p /sys/fs/cgroup/init /sys/fs/cgroup/frame /sys/fs/cgroup/load
+for _ in 1 2 3 4 5; do
+  while read -r p; do echo "$p" >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
+  done </sys/fs/cgroup/cgroup.procs
+done
+echo +cpu >/sys/fs/cgroup/cgroup.subtree_control
+echo 100 >/sys/fs/cgroup/frame/cpu.weight
+echo 100 >/sys/fs/cgroup/load/cpu.weight
+cat >/tmp/eessi-load <<EOF
+#!/bin/bash
+set -euo pipefail
+start=\$(grep '^cpu ' /proc/stat)
+[[ \$1 == split ]] && echo \$\$ >/sys/fs/cgroup/load/cgroup.procs
+set +e; "$load" gromacs; rc=\$?; set -e
+grep '^cpu ' /proc/stat >/tmp/cpu.end
+printf '%s\\n' "\$start" >/tmp/cpu.start
+exit \$rc
+EOF
+cat >/tmp/eessi-frame <<EOF
+#!/bin/bash
+echo \$\$ >/sys/fs/cgroup/frame/cgroup.procs
+exec "$frame" "\$@"
+EOF
+chmod +x /tmp/eessi-load /tmp/eessi-frame
+mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+export EESSI_RECORD="$record" EESSI_KERNEL
+EESSI_KERNEL=$(uname -r)
+echo "kernel $EESSI_KERNEL" >&2
+python3 - "$repo" "$frame" "$load" <<'PY'
+import glob, json, os, subprocess, sys, time
+repo, frame, load = sys.argv[1:]
+record = os.environ["EESSI_RECORD"]
+
+def slurp(path):
+    try:
+        return open(path).read().strip()[:200]
+    except OSError:
+        return None
+paths = (glob.glob("/proc/sys/kernel/sched_*") + glob.glob("/sys/kernel/sched_ext/asa/*")
+         + ["/sys/kernel/debug/sched/" + n for n in ("migration_cost_ns", "base_slice_ns", "preempt")])
+sched = {}
+for path in paths:
+    text = slurp(path)
+    if text is not None and os.path.isfile(path):
+        sched[os.path.basename(path) if path.startswith("/proc/") else path] = text
+
+def frac(a, b):
+    def ticks(line):
+        n = [int(x) for x in line.split()[1:9]]
+        return sum(n), n[7]
+    (t0, s0), (t1, s1) = ticks(a), ticks(b)
+    return 0.0 if t1 == t0 else (s1 - s0) / (t1 - t0)
+
+def emit(kind, warm, failed, steal, values, kernel=None):
+    rec = {"side": os.environ["EESSI_SIDE"], "kind": kind, "warm_up": warm,
+           "failed": failed, "steal": steal, "scheduler": sched, "values": values,
+           "kernel": kernel or os.environ["EESSI_KERNEL"]}
+    with open(record, "a") as out:
+        out.write(json.dumps(rec) + "\n")
+
+def gromacs(kind, frame_bin, cmd):
+    bench = [sys.executable, repo + "/scripts/linux-rg-bench", "run", "--runs", "1",
+             "--out", "/tmp/bench.jsonl", "--load", cmd]
+    for attempt in (1, 2):
+        for path in ("/tmp/bench.jsonl", "/tmp/cpu.start", "/tmp/cpu.end"):
+            os.path.exists(path) and os.remove(path)
+        env, cmd_l = os.environ.copy(), list(bench)
+        if frame_bin:
+            env["LINUX_RG_FRAME"] = frame_bin
+        else:
+            cmd_l.append("--no-frame")
+        if subprocess.call(cmd_l, env=env):
+            emit(kind, False, "load", None, {})
+            print("load failed:", kind, file=sys.stderr)
+            return
+        steal = frac(open("/tmp/cpu.start").read(), open("/tmp/cpu.end").read())
+        print(f"steal {kind} {steal:.4f}", file=sys.stderr)
+        retry = False
+        for line in open("/tmp/bench.jsonl"):
+            rec = json.loads(line)
+            failed = ""
+            if not rec["warm_up"] and steal > 0.02:
+                failed, retry = "steal", attempt == 1
+            emit(kind, rec["warm_up"], failed, None if rec["warm_up"] else steal,
+                 rec["values"], rec["kernel"])
+        if not retry:
+            return
+
+def cpu_line():
+    return next(line for line in open("/proc/stat") if line.startswith("cpu "))
+
+def one_import():
+    start, t0 = cpu_line(), time.monotonic()
+    rc = subprocess.call([load, "import"])
+    return rc, time.monotonic() - t0, frac(start, cpu_line())
+
+def imports(kind, drop):
+    for attempt in (1, 2):
+        if drop:
+            subprocess.call(["sync"])
+            with open("/proc/sys/vm/drop_caches", "w") as dropped:
+                dropped.write("3")
+        rc, seconds, steal = one_import()
+        print(f"steal {kind} {steal:.4f}", file=sys.stderr)
+        failed = "load" if rc else ("steal" if steal > 0.02 else "")
+        emit(kind, False, failed, steal, {} if rc else {"load_s": seconds})
+        if failed != "steal" or attempt == 2:
+            return
+
+gromacs("gromacs", "", "/tmp/eessi-load shared")
+gromacs("gromacs-shared", frame, "/tmp/eessi-load shared")
+gromacs("gromacs-split", "/tmp/eessi-frame", "/tmp/eessi-load split")
+subprocess.call([load, "import"])
+imports("import-hot", False)
+subprocess.call(["sync"])
+with open("/proc/sys/vm/drop_caches", "w") as dropped:
+    dropped.write("3")
+subprocess.call([load, "import"])
+imports("import-warm", True)
+PY
