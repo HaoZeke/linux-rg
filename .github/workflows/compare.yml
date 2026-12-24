@@ -1,0 +1,107 @@
+name: compare
+
+# Arch's kernel against the generic profile of this package, with programs
+# from EESSI in a virtual machine. Two machines measure at the same time.
+# Started by hand. The tables are in the summary of the run, and every record
+# is in its artifacts.
+on:
+  workflow_dispatch:
+    inputs:
+      boots:
+        description: Boots of each kernel on each machine
+        default: 8
+        type: number
+
+permissions:
+  contents: read
+
+env:
+  BOOTS: ${{ inputs.boots || 8 }}
+
+jobs:
+  kernel:
+    name: kernel (${{ matrix.side }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        side: [arch, linux-rg]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: compare-${{ matrix.side }}-${{ hashFiles('*.patch', '*.config', 'config.x86_64', 'ci/compare/guest.config') }}
+          restore-keys: compare-${{ matrix.side }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves zstd cpio ccache
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay-work
+      - name: Compile
+        run: |
+          PATH=/usr/lib/ccache:$PATH \
+            ci/compare/run.sh kernel ${{ matrix.side }} ~/replay-work/linux-* ~/out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kernel-${{ matrix.side }}
+          path: ~/out/*.bzImage
+
+  machine:
+    name: machine ${{ matrix.machine }}
+    needs: kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: kernel-*
+          path: ${{ github.workspace }}/out
+          merge-multiple: true
+      - name: Install tools
+        run: |
+          # As in EESSI's documentation.
+          curl -fsSLO https://cvmrepo.s3.cern.ch/cvmrepo/apt/cvmfs-release-latest_all.deb
+          curl -fsSLO https://github.com/EESSI/filesystem-layer/releases/download/latest/cvmfs-config-eessi_latest_all.deb
+          sudo dpkg -i cvmfs-release-latest_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cvmfs ./cvmfs-config-eessi_latest_all.deb \
+            qemu-system-x86 virtme-ng virtiofsd
+      - name: Fill the cache of the guest
+        run: ci/compare/run.sh cache "$PWD/out"
+      - name: Boot by turns
+        run: ci/compare/run.sh boots "$BOOTS" "$PWD/out"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: machine-${{ matrix.machine }}
+          path: out/records.jsonl
+
+  tables:
+    needs: machine
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: machine-*
+          path: records
+      - name: Tables
+        run: |
+          set -o pipefail
+          ci/compare/report.py records "$BOOTS" | sed 's/^Machine machine-/Machine /' |
+            tee -a "$GITHUB_STEP_SUMMARY"

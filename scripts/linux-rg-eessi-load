@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Work with programs from EESSI, as a load for linux-rg-bench. They are the
+# same files on every machine and under every kernel.
+#
+#   linux-rg-eessi-load gromacs [STEPS]  12 000 atoms of water on every CPU
+#   linux-rg-eessi-load import           Python until SciPy and pandas are there
+#
+# EESSI has to be mounted; docs/eessi.org says how. The first run writes the
+# input of GROMACS to ~/.cache/linux-rg/water. Without STEPS it does 50000.
+set -eo pipefail
+
+eessi=/cvmfs/software.eessi.io/versions/2025.06
+water=${XDG_CACHE_HOME:-$HOME/.cache}/linux-rg/water
+
+load() {
+  if [[ ! -r $eessi/init/lmod/bash ]]; then
+    echo "$eessi is not mounted" >&2
+    exit 1
+  fi
+  # Its last test may be false, and that is no fault.
+  # shellcheck disable=SC1091
+  source "$eessi/init/lmod/bash" || true
+  module load "$1"
+}
+
+prepare() {
+  mkdir -p "$water"
+  cd "$water"
+  # Copies of a box in equilibrium fit together without a gap, so the first
+  # step is as calm as the last.
+  gmx genconf -f "$EBROOTGROMACS/share/gromacs/top/spc216.gro" -nbox 3 3 2 -o conf.gro
+  cat >topol.top <<TOP
+#include "oplsaa.ff/forcefield.itp"
+#include "oplsaa.ff/spc.itp"
+[ system ]
+water
+[ molecules ]
+SOL $(($(sed -n 2p conf.gro) / 3))
+TOP
+  cat >grompp.mdp <<MDP
+dt         = 0.002
+nstlist    = 20
+coulombtype = PME
+tcoupl     = V-rescale
+tc-grps    = System
+tau-t      = 0.1
+ref-t      = 300
+gen-vel    = yes
+gen-temp   = 300
+gen-seed   = 1
+MDP
+  gmx grompp -f grompp.mdp -c conf.gro -p topol.top -o topol.tpr
+}
+
+case ${1:-} in
+gromacs)
+  load GROMACS/2026.2-foss-2025b
+  [[ -s $water/topol.tpr ]] || (prepare)
+  written=$(mktemp -d)
+  trap 'rm -rf -- "$written"' EXIT
+  cd "$written"
+  # One thread for each CPU. Nothing pins them, so the kernel places them.
+  gmx mdrun -s "$water/topol.tpr" -nsteps "${2:-50000}" \
+    -ntmpi 1 -ntomp "$(nproc)" -pin off -noconfout
+  ;;
+import)
+  load SciPy-bundle/2025.07-gfbf-2025b
+  python -c 'import scipy.stats, pandas'
+  ;;
+*)
+  sed -n '5,6s/^# *//p' "${BASH_SOURCE[0]}" >&2
+  exit 2
+  ;;
+esac

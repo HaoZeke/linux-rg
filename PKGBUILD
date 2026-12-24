@@ -221,7 +221,7 @@ _package() {
 
   echo "Installing the programs..."
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
-    "$startdir/scripts/linux-rg-bench"
+    "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
   install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
