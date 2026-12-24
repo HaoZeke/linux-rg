@@ -220,11 +220,108 @@ jobs:
           path: records/${{ matrix.load }}.log
           if-no-files-found: ignore
 
+  # A runner whose frame alone needs more than a third of 16.7 ms is refused.
+  # This job starts that load again on another machine, and leaves a finished one.
+  frames-retry:
+    needs: [kernel, rootfs, frames]
+    if: ${{ !cancelled() && needs.frames.result == 'failure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-k/arch/x86/boot/bzImage
+          key: schedulers-bzImage-${{ hashFiles('*.patch', 'PKGBUILD', '.SRCINFO', 'config.x86_64', 'rgx1gen11.config', 'ci/schedulers/run') }}
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/sched-root/root.img.zst
+          key: schedulers-root-${{ needs.rootfs.outputs.day }}-${{ hashFiles('ci/schedulers/**', 'bench/linux-rg-frame.c') }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: records-*
+          merge-multiple: true
+          path: records
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 zstd
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+      - name: Start a refused load again
+        run: |
+          set -euo pipefail
+          test -s "$HOME/sched-k/arch/x86/boot/bzImage"
+          test -s "$HOME/sched-root/root.img.zst"
+          zstd -dc "$HOME/sched-root/root.img.zst" -o "$HOME/sched-root/root.img"
+          mkdir -p fresh
+          fail=0
+          for load in none hogs2 hogs4 hogs8 compilers; do
+            log=$(find records -name "${load}.log" -print -quit || true)
+            if [[ -n $log ]] && grep -q '^SCHEDTEST DONE ' "$log"; then
+              echo "$load already measured"
+              continue
+            fi
+            if [[ -n $log ]] && ! grep -q 'start the job again' "$log"; then
+              echo "$load failed for another reason"
+              fail=1
+              continue
+            fi
+            rm -rf "$HOME/guest"
+            set +e
+            ci/schedulers/run boot \
+              --kernel "$HOME/sched-k/arch/x86/boot/bzImage" \
+              --rootfs "$HOME/sched-root/root.img" \
+              --out "$HOME/guest" --mode frames --load "$load" \
+              --runs "$RUNS" --steps "$STEPS"
+            rc=$?
+            set -e
+            if [[ -f $HOME/guest/guest.log ]]; then cp "$HOME/guest/guest.log" "fresh/${load}.log"; fi
+            if [[ $rc -ne 0 ]]; then fail=1; fi
+          done
+          exit "$fail"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-none
+          path: fresh/none.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-hogs2
+          path: fresh/hogs2.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-hogs4
+          path: fresh/hogs4.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-hogs8
+          path: fresh/hogs8.log
+          if-no-files-found: ignore
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: records-compilers
+          path: fresh/compilers.log
+          if-no-files-found: ignore
+          overwrite: true
+
   summary:
-    needs: [survive, frames]
+    needs: [survive, frames, frames-retry]
     # A skipped measurement has nothing to tabulate. A failed one still does:
     # its cell stays empty and the run is named below the tables.
-    if: ${{ !cancelled() && needs.survive.result != 'skipped' && needs.frames.result != 'skipped' }}
+    # frames-retry is skipped when every load finished the first time.
+    if: ${{ !cancelled() && needs.survive.result != 'skipped' && needs.frames.result != 'skipped' && (needs.frames.result == 'success' || needs.frames-retry.result != 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
