@@ -1,10 +1,11 @@
-# Maintainer: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
+# Maintainer: Rohit Goswami <rgoswami@ieee.org>
+# Contributor: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
 
 pkgbase=linux-rg
 pkgver=7.3.11.arch1
-pkgrel=1
-pkgdesc='Linux kernel for linux-rg machine profiles'
-url='https://github.com/archlinux/linux'
+pkgrel=2
+pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
+url='https://github.com/HaoZeke/linux-rg'
 arch=(
   x86_64
 )
@@ -29,7 +30,6 @@ makedepends=(
   xz
   zlib
   zstd
-
 )
 options=(
   !debug
@@ -56,7 +56,7 @@ _patches=(
 # checksum of every file.
 source=(
   https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
-  $url/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
+  https://github.com/archlinux/linux/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
 )
 validpgpkeys=(
   ABAF11C65A2970B130ABE3C479BE3E4300411886  # Linus Torvalds
@@ -154,7 +154,6 @@ build() {
 }
 
 _package() {
-  pkgdesc="The $pkgdesc kernel and modules"
   depends=(
     coreutils
     initramfs
@@ -268,7 +267,7 @@ _package() {
 }
 
 _package-headers() {
-  pkgdesc="Headers and scripts for building modules for the $pkgdesc kernel"
+  pkgdesc="Headers and scripts for building modules for the $pkgbase kernel"
   depends=(
     binutils
     glibc
@@ -385,7 +384,7 @@ _package-headers() {
 }
 
 _package-docs() {
-  pkgdesc="Documentation for the $pkgdesc kernel"
+  pkgdesc="Documentation for the $pkgbase kernel"
 
   cd $_srcname
   local builddir="$pkgdir/usr/lib/modules/$(<version)/build"
