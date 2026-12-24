@@ -71,6 +71,12 @@ completion subtracts it once. Remember per request whether it is
 counted, and drop it from requeue_request() before the next insert
 overwrites pred_lat.
 
+A latency is measured from the last completion while other requests are
+in flight. An empty flush ends without having been on the device, and
+3.3.0 cleared that time base then, so the next latency also contained
+the wait behind other requests. Such a request leaves the time base
+alone.
+
 dispatch_from_pq() turns the priority-queue bitmask into an index
 with a right shift. When both queues hold requests the shift selects
 index 1, so BLK_MQ_INSERT_AT_HEAD waits behind the lower queue.
@@ -126,10 +132,10 @@ index e7bd320e3d69..39539205433e 100644
  
 diff --git a/block/adios.c b/block/adios.c
 new file mode 100644
-index 000000000000..8c30ae34fdac
+index 000000000000..006717b9e211
 --- /dev/null
 +++ b/block/adios.c
-@@ -0,0 +1,2102 @@
+@@ -0,0 +1,2106 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Adaptive Deadline I/O Scheduler (ADIOS)
@@ -831,16 +837,13 @@ index 000000000000..8c30ae34fdac
 +	return rq->elv.priv[0];
 +}
 +
-+/*
-+ * Drop the in-flight sample. Returns the counter value after the drop, or 0
-+ * for a request that was not counted, such as an empty flush.
-+ */
++/* Drop the in-flight sample. Returns the counter value after the drop. */
 +static u64 adios_unaccount_rq(struct adios_data *ad, struct adios_rq_data *rd)
 +{
 +	union adios_in_flight_rqs ifr;
 +
 +	if (!rd->accounted)
-+		return 0;
++		return atomic64_read(&ad->in_flight_rqs.atomic);
 +	ifr.count = 1;
 +	ifr.total_pred_lat = rd->pred_lat;
 +	rd->accounted = false;
@@ -1581,12 +1584,19 @@ index 000000000000..8c30ae34fdac
 +	}
 +
 +	u64 lct = pc->last_completed_time ?: rq->io_start_time_ns;
-+	pc->last_completed_time = (ifr.count) ? now : 0;
 +
++	/*
++	 * An empty flush, or a request that failed before the driver started
++	 * it, has not been on the device. The time base stays while others are
++	 * in flight.
++	 */
 +	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < lct)) {
++		if (!ifr.count)
++			pc->last_completed_time = 0;
 +		local_irq_restore(flags);
 +		return;
 +	}
++	pc->last_completed_time = (ifr.count) ? now : 0;
 +
 +	u64 latency = now - lct;
 +
