@@ -121,3 +121,27 @@ record("apart", *measured(lambda: bench(apart)))
 shell(f"{load} import")
 record("hot", *measured(lambda: starts("true")))
 record("warm", *measured(lambda: starts("sync; echo 3 >/proc/sys/vm/drop_caches")))
+
+# Test only: which setting decides about the start with an empty page cache?
+own = side == "linux-rg"
+warm = "sync; echo 3 >/proc/sys/vm/drop_caches"
+governor = "/sys/devices/system/cpu/cpuidle/current_governor"
+migration = "/sys/kernel/debug/sched/migration_cost_ns"
+shell("mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug")
+tries = {
+    "governor": (governor, read(governor), "menu" if own else "teo"),
+    "migration": (migration, read(migration), "500000" if own else "400000"),
+}
+if own:
+    tries["bore"] = ("/proc/sys/kernel/sched_bore", "1", "0")
+    for name in ("anon_min_ratio", "clean_low_ratio", "clean_min_ratio"):
+        path = f"/proc/sys/vm/{name}"
+        tries[name] = (path, read(path), "0")
+for name, (path, usual, other) in tries.items():
+    try:
+        Path(path).write_text(other)
+        record(f"warm {name} {other}", *measured(lambda: starts(warm)))
+        Path(path).write_text(usual)
+    except OSError as fault:
+        record(f"warm {name}", {"fault": str(fault)})
+record("warm again", *measured(lambda: starts(warm)))
