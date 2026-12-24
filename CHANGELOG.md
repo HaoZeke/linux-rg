@@ -5,6 +5,11 @@ reason for each patch.
 
 ## 7.3.11.arch1-3
 
+- `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
+  `scx_rusty`. A path, a flag, or any other name is refused. On exit it
+  returns to the fair class, and the unit is sandboxed.
+- SysRq-S is bit `0x100`. No other SysRq bit is enabled.
+
 ## 7.3.11.arch1-2
 
 Linux 7.3.11 as in 7.3.11.arch1-1, with one more patch, other configurations

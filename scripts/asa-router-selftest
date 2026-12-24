@@ -19,7 +19,21 @@ grep -qx 'ConditionPathIsDirectory=|/sys/kernel/asa' "$unit" \
 	|| fail "unit missing standalone ASA condition"
 grep -q 'asa-router --enable --seat-cgroup auto' "$unit" \
 	|| fail "unit ExecStart must enable seat_cgroup auto"
+for line in \
+	'ExecStopPost=/usr/bin/asa-router --fair' \
+	'RestartPreventExitStatus=2' \
+	'NoNewPrivileges=yes' \
+	'ProtectSystem=strict' \
+	'ProtectHome=yes' \
+	'PrivateTmp=yes' \
+	'CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN'
+do
+	grep -qx "$line" "$unit" || fail "unit missing $line"
+done
+grep -qx 'ProtectKernelTunables=yes' "$unit" \
+	&& fail "ProtectKernelTunables would block ASA sysfs" || true
 grep -q 'asa-router.service' "$repo/PKGBUILD" || fail "PKGBUILD missing asa-router.service"
+grep -q '50-linux-rg-sysrq.conf' "$repo/PKGBUILD" || fail "PKGBUILD missing sysrq sysctl"
 
 tmp=$(mktemp -d)
 bgpid=
@@ -45,6 +59,12 @@ cat >"$loader" <<EOF
 cd "$tmp" || exit
 if [[ \$1 == get ]]; then
 	cat running 2>/dev/null || echo "no scx scheduler running"
+	exit 0
+fi
+if [[ \$1 == stop ]]; then
+	echo "\$*" >>loader.log
+	rm -f running
+	echo stopped
 	exit 0
 fi
 echo "\$*" >>loader.log
@@ -97,6 +117,48 @@ done
 "$router" --once --mapping "$map" || fail "mapping apply"
 grep -q 'throughput=scx_rusty' "$asa/mapping" || fail "mapping not written"
 
+# An unlisted name, a path, or a flag is refused and never reaches the loader.
+: >"$log"
+rm -f "$tmp/running"
+for bad in scx_evil scx_flash /usr/bin/scx_bpfland ../scx_bpfland \
+	'scx_bpfland --flag' -s --help 'scx_bpfland;id'
+do
+	printf '%s\n' "$bad" >"$asa/recommended_scheduler"
+	rc=0
+	out=$("$router" --once 2>&1) || rc=$?
+	[[ $rc -ne 0 ]] || fail "unlisted name was accepted: $bad"
+	grep -q "ASA: scheduler refused: $bad" <<<"$out" \
+		|| fail "refusal for $bad: $out"
+	[[ ! -s $log ]] || fail "loader ran for $bad: $(<"$log")"
+done
+printf 'cpu=/tmp/scx_bpfland\n' >"$tmp/bad-map"
+: >"$asa/mapping"
+"$router" --once --mapping "$tmp/bad-map" && fail "a path in mapping must fail" || true
+[[ ! -s $asa/mapping ]] || fail "refused mapping was written: $(<"$asa/mapping")"
+printf 'cpu=scx_evil\n' >"$tmp/bad-map"
+"$router" --once --mapping "$tmp/bad-map" && fail "unlisted mapping must fail" || true
+rc=0
+out=$("$router" --once --not-a-flag 2>&1) || rc=$?
+[[ $rc -eq 1 && $out == unknown\ arg:* ]] || fail "unexpected flag: exit $rc, $out"
+
+# --once of an allowed name stays on that scheduler. --fair returns to EEVDF.
+echo scx_bpfland >"$asa/recommended_scheduler"
+: >"$log"
+"$router" --once || fail "once of an allowed name"
+grep -qx 'start -s scx_bpfland' "$log" || fail "allowed name was not loaded"
+[[ -f $tmp/running ]] || fail "scheduler did not stay loaded after --once"
+grep -qx stop "$log" && fail "--once must not stop the scheduler" || true
+out=$("$router" --fair) || fail "--fair: $out"
+grep -qx 'ASA: fair class' <<<"$out" || fail "--fair must say fair class: $out"
+grep -qx stop "$log" || fail "--fair must stop the scheduler"
+[[ ! -e $tmp/running ]] || fail "--fair must clear the running scheduler"
+out=$("$router" --fair) || fail "second --fair: $out"
+grep -qx 'ASA: fair class' <<<"$out" || fail "second --fair must say fair class"
+[[ $(grep -cx stop "$log") -eq 1 ]] || fail "second --fair must leave the fair class alone"
+echo 1 >"$asa/enabled"
+"$router" --fair >/dev/null
+grep -qx 0 "$asa/enabled" || fail "--fair must stop ASA sampling"
+
 wait_for() {
 	local what=$1 i
 	shift
@@ -109,10 +171,42 @@ wait_for() {
 }
 tried_three_times() { [[ $(grep -cx 'start -s scx_bpfland' "$log") -ge 3 ]]; }
 
+# An unlisted recommendation ends the daemon and returns to the fair class.
+echo scx_evil >"$asa/recommended_scheduler"
+echo 1 >"$asa/enabled"
+: >"$log"
+rm -f "$tmp/running"
+ASA_WAIT_MS=5000 "$router" --enable >"$tmp/out" 2>&1 &
+bgpid=$!
+for ((i = 0; i < 50; i++)); do
+	if ! kill -0 "$bgpid" 2>/dev/null; then
+		break
+	fi
+	sleep 0.1
+done
+if kill -0 "$bgpid" 2>/dev/null; then
+	kill "$bgpid" 2>/dev/null || true
+	wait "$bgpid" || true
+	bgpid=
+	fail "watch mode kept an unlisted scheduler: $(<"$tmp/out")"
+fi
+rc=0
+wait "$bgpid" || rc=$?
+bgpid=
+[[ $rc -eq 2 ]] || fail "unlisted watch exit $rc: $(<"$tmp/out")"
+grep -q 'ASA: scheduler refused: scx_evil' "$tmp/out" \
+	|| fail "watch refusal missing: $(<"$tmp/out")"
+grep -qx 'ASA: fair class' "$tmp/out" \
+	|| fail "watch refusal must return to the fair class: $(<"$tmp/out")"
+grep -qx 0 "$asa/enabled" || fail "watch refusal must stop sampling"
+[[ ! -s $log ]] || fail "unlisted watch called the loader: $(<"$log")"
+
 # Watch mode, once with the python watcher and once with the shell's. A plain
 # file sends no event, so the timeouts drive both.
 mkdir "$tmp/bin"
-for tool in cat id sleep; do ln -s "$(command -v "$tool")" "$tmp/bin/$tool"; done
+# rm is what the loader uses to drop the scheduler on stop. python stays
+# off this path so the second pass uses the shell watcher.
+for tool in cat id sleep rm; do ln -s "$(command -v "$tool")" "$tmp/bin/$tool"; done
 for path in "$PATH" "$tmp/bin"; do
 	rm -f "$tmp/running"
 	: >"$log"
@@ -133,6 +227,9 @@ for path in "$PATH" "$tmp/bin"; do
 	wait "$bgpid" || :
 	bgpid=
 	grep -qx 0 "$asa/enabled" || fail "sampling must end with the router"
+	grep -qx stop "$log" || fail "exit must stop the scheduler"
+	[[ ! -e $tmp/running ]] || fail "exit must return to the fair class"
+	grep -qx 'ASA: fair class' "$tmp/out" || fail "exit must report the fair class"
 
 	# A refused load waits until the time is up.
 	rm -f "$tmp/running"
