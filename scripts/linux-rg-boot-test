@@ -8,6 +8,10 @@
 # configuration is defconfig, kvm_guest.config, ci/boot.config and the
 # fragments. WORKDIR keeps the build and serial.log. MEMORY (2G) and TIMEOUT
 # (480 seconds) of the guest come from the environment.
+#
+# The FUSE test needs a libfuse with passthrough, 3.17 or newer, and Ubuntu 24.04
+# has 3.14. So meson and ninja build a static one in WORKDIR, from the archive
+# that LIBFUSE names or else from the address below.
 set -euo pipefail
 
 usage='usage: linux-rg-boot-test TREE WORKDIR [FRAGMENT]...'
@@ -18,6 +22,8 @@ work=$(cd -- "$2" && pwd)
 shift 2
 fragments=("$repo/ci/boot.config" "$@")
 log=$work/serial.log
+libfuse_url=https://github.com/libfuse/libfuse/releases/download/fuse-3.18.3/fuse-3.18.3.tar.gz
+libfuse_sha256=bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee
 # What the kernel prints about a fault, lockdep, KASAN and UBSAN included. A
 # plain "WARNING:" inside a line also stands in notes on CPU mitigations.
 fault='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
@@ -41,6 +47,20 @@ configure() {
   [[ -z $dropped ]] || die "these options did not survive olddefconfig: $dropped"
 }
 
+build_libfuse() {
+  local archive=${LIBFUSE:-$work/${libfuse_url##*/}}
+  [[ -s $archive ]] || curl -fsSL --retry 3 -o "$archive" "$libfuse_url"
+  echo "$libfuse_sha256  $archive" | sha256sum -c --quiet - ||
+    die "$archive is not the release of libfuse"
+  rm -rf -- "$work/libfuse"
+  mkdir "$work/libfuse"
+  tar -xf "$archive" -C "$work/libfuse" --strip-components=1
+  meson setup "$work/libfuse/build" "$work/libfuse" --default-library=static \
+    --buildtype=release -Dutils=false -Dexamples=false -Dtests=false \
+    -Denable-io-uring=false >"$work/libfuse.log"
+  ninja -C "$work/libfuse/build" >>"$work/libfuse.log"
+}
+
 pack() {
   local stage=$work/stage name lib
   rm -rf -- "$stage"
@@ -58,6 +78,9 @@ pack() {
     done
   done
   gcc -O2 -Wall -Werror -static -o "$stage/bin/guest-helper" "$repo/ci/guest-helper.c"
+  gcc -O2 -Wall -Wextra -Werror -static -o "$stage/bin/fuse-passthrough-test" \
+    -I"$work/libfuse/include" -I"$work/libfuse/build" \
+    "$repo/ci/fuse-passthrough-test.c" "$work/libfuse/build/lib/libfuse3.a"
   install "$repo/scripts/linux-rg-asa-guest-test" "$stage/bin/"
   install "$repo/scripts/linux-rg-boot-guest" "$stage/init"
   install "$work/build/drivers/media/v4l2-core/v4l2loopback.ko" "$stage/"
@@ -77,12 +100,13 @@ null_blk.submit_queues=4 null_blk.irqmode=2 null_blk.completion_nsec=100000"
 }
 
 configure
+build_libfuse
 kmake bzImage modules
 pack
 status=0
 boot || status=$?
 tr -d '\r' <"$work/serial.raw" >"$log"
-grep -E '^(ok|FAIL|reason:|page cache) ' "$log" || true
+grep -E '^(ok|FAIL|reason:|page cache|fuse:) ' "$log" || true
 if grep -qE "$fault" "$log"; then
   grep -nE -m 1 -A 60 "$fault" "$log"
   die "the kernel reported a fault, see $log"
