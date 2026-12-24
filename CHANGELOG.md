@@ -30,6 +30,12 @@ reason for each patch.
 - `scripts/linux-rg-cpuidle-ab` compares menu, TEO and TEO with that fix in one
   boot. `LINUX_RG_TEST_PATCHES` names patches that only such a measurement needs.
 - The boot test runs both idle governors on the idle states of a laptop.
+- `ci/text-folios` compares the kernel with and without `0037`, which reads
+  program text in 16K folios on AMD Zen. `0037` is not in the package. In KVM
+  guests clang compiled a file in 6 to 13% less time with an empty page cache,
+  because the kernel worked less; its own code did not run faster. Random calls
+  over 8 MiB of text took 6 to 7% longer on Zen 5. TLB misses are not measured
+  yet.
 
 ## 7.3.11.arch1-2
 

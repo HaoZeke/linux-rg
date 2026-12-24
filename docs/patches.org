@@ -30,6 +30,53 @@ and where the code says the change comes from.
 | Patch | Why it is not applied |
 | =0013= migration cost | 400 us instead of 500 us showed no difference in frame time, late frames, wakeup and throughput, so the mainline default of 500 us stays. |
 
+* Kept for a measurement, not applied
+
+=0037-x86-exec-folio-16k.patch= is written for this package and is not in
+=_patches=. x86 answers =exec_folio_order()= with 16K on Zen, as arm64 answers
+with 64K, so a fault in program text reads 16K folios. Zen 2 and later can
+then join four pages in one TLB entry. It changes nothing on Intel, and
+=rgam5terra= is the only profile with an AMD processor.
+
+=ci/text-folios/= compared the kernel with and without it in KVM guests, with
+eight pairs of boots on each of two Zen 3, four Zen 4 and one Zen 5 machine:
+
+| | change | |
+| text of clang and its libraries in folios of 16K or more | from 1% to 90 to 99% | ext4 and btrfs |
+| clang compiles one file, empty page cache | -6 to -13% | p < 0.01 in 13 of 14 comparisons |
+| the same, full page cache | -1 to -4% | p < 0.01 in 11 of 14, not on Zen 5 |
+| of that, time in the kernel | -13 to -23% | p < 0.01 in 14 of 14 |
+| of that, time in user code | -0.8 to +1.5% | p < 0.01 in 0 of 14 |
+| random calls over 8 MiB of text, Zen 3 and 4 | -6 to +0.9% | p < 0.01 in 3 of 12 |
+| random calls over 8 MiB of text, Zen 5 | +6 and +7% | slower in 16 of 16 pairs |
+
+So clang gains because the kernel maps and unmaps its text in larger pieces, not
+because its own code runs faster. A program that runs for longer gains less.
+The guests cannot count TLB misses on Zen, so whether there are fewer of them is
+not known. The loss on Zen 5 has no known cause; its second-level TLB for
+instructions has 2048 entries, which is 8 MiB in pages of 4K. On btrfs, which
+reads 4 MiB around a fault in data, a library of less than about 2 MiB stays in
+4K folios.
+
+The patch goes into =_patches= when a 9950X counts fewer TLB misses and is
+slower in none of these. Otherwise it leaves out Zen 5 or goes. The test on
+that machine:
+
+#+begin_src sh
+export LINUX_RG_PROFILE=rgam5terra
+PKGDEST=$PWD/base makepkg -Cs
+PKGDEST=$PWD/patched LINUX_RG_TEST_PATCHES=0037-x86-exec-folio-16k.patch makepkg -Cs
+ci/text-folios/run.sh fill FOLDER
+sudo ci/text-folios/run.sh host base FOLDER OUT/machine
+sudo ci/text-folios/run.sh host patched FOLDER OUT/machine
+ci/text-folios/report.py OUT 8
+#+end_src
+
+FOLDER is on the file system to measure. Create =base= and
+=patched= first. The packages have the same name and version, so install them by
+turns. Boot each kernel eight times by turns, and call =run.sh host= once after
+each boot with the name of the kernel that runs.
+
 * Dropped with 7.3
 
 | Patch | Why the tree no longer needs it |

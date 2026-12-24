@@ -65,6 +65,10 @@ block does not match.
 | 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
 <!-- linux-rg-patch-table:end -->
 
+`0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
+waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
+the commands.
+
 ## Build one profile
 
 ```sh
