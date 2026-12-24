@@ -47,7 +47,6 @@ _patches=(
   0007-block-cachy.patch
   0008-adios-cachy.patch
   0009-asa-sched-router.patch
-  0013-sched-migration-cost.patch
   0016-cpuidle-teo-default.patch
   0017-cpuidle-teo-keep-tick.patch
   0018-cachy-mm-ratios.patch

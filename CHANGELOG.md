@@ -16,6 +16,8 @@ reason for each patch.
   files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
   It is off by default. `user.max_fuse_backing_files` limits the files of one
   user.
+- `0013` is not applied. 400 us of migration cost showed no difference, so
+  the default stays 500 us.
 
 ### Package
 
