@@ -65,7 +65,10 @@ def read_ahead_kb(folder):
         finally:
             os.close(fd)
         bdi = Path(f"/sys/fs/btrfs/{uuid.UUID(bytes=bytes(info[16:32]))}/bdi")
-    return int((bdi / "read_ahead_kb").read_text())
+    try:
+        return int((bdi / "read_ahead_kb").read_text())
+    except OSError:
+        return None
 
 
 def middle(samples):
@@ -101,8 +104,10 @@ class Programs:
         self.folder = folder
         self.text = str(folder / "bin/text")
         # Only the measured programs load the libraries of the folder.
-        self.env = dict(os.environ, LIBRARIES=str(folder / "lib"))
-        self.env.pop("LD_LIBRARY_PATH", None)
+        self.system_env = {
+            k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LIBRARIES")
+        }
+        self.env = {**self.system_env, "LIBRARIES": str(folder / "lib")}
         self.clang = [
             str(folder / "bin/clang"), "-cc1", "-triple", "x86_64-pc-linux-gnu", "-O2",
             "-emit-obj", "-x", "cpp-output", "-o", "/dev/null", str(folder / "input.i"),
@@ -123,8 +128,11 @@ class Programs:
         """Empty the page cache, then load the helper and the libraries of the system."""
         os.sync()
         Path("/proc/sys/vm/drop_caches").write_text("3\n")
-        subprocess.run(["true"], check=True)
-        subprocess.run([self.text, "run", "true"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["true"], env=self.system_env, check=True)
+        subprocess.run(
+            [self.text, "run", "true"], env=self.system_env, check=True,
+            stdout=subprocess.DEVNULL,
+        )  # fmt: skip
 
     def cached_mb(self):
         """Page cache of the libraries that clang loads."""
@@ -202,6 +210,9 @@ def main():
         sys.exit(__doc__)
     if where == "host" and not (Path(sys.argv[3]) / "bin/text").exists():
         sys.exit(f"{sys.argv[3]} is not a folder that run.sh fill has filled")
+    if where == "host" and os.environ.get("LD_LIBRARY_PATH"):
+        # This program would map libraries of the folder, and mapped pages stay cached.
+        sys.exit("unset LD_LIBRARY_PATH first")
     if os.geteuid():
         sys.exit("measure needs root")
     out = Path(sys.argv[-1])
