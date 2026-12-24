@@ -4,11 +4,13 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=12
-#SBATCH --mem=20G
-#SBATCH --time=06:00:00
+#SBATCH --mem=5G
+#SBATCH --time=02:00:00
 #SBATCH --output=linux-rg-pkg-%j.out
 #
 # Arch linux-rg makepkg. One profile per invocation.
+# On twelve cores a build holds at most 3 GB. The laptop profiles take 16
+# minutes and rgam5terra takes 39. The rest of the request is page cache.
 # Usage: LINUX_RG_PROFILE=rgx1gen11 sbatch scripts/linux-rg-makepkg-terra.sbatch
 set -euo pipefail
 
