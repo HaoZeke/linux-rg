@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# Fixture checks for linux-rg-eessi-check. No root and no network:
+# LINUX_RG_EESSI_ROOT points at a tree, and PATH supplies the commands
+# the check would run on a machine.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/linux-rg-eessi-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  if [[ -f ${work:-}/last.out ]]; then
+    tail -n 40 -- "$work/last.out" >&2
+  fi
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable checker"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+bin=$work/bin
+root=$work/root
+mkdir -p "$bin"
+
+write_exe() {
+  local name=$1
+  cat >"$bin/$name"
+  chmod 755 "$bin/$name"
+}
+
+write_exe cvmfs2 <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == --version ]]; then
+  cat "${LINUX_RG_EESSI_ROOT}/cvmfs2-version"
+  exit 0
+fi
+exit 1
+EOF
+
+write_exe cvmfs_config <<'EOF'
+#!/bin/bash
+case ${1:-} in
+  showconfig)
+    cat "${LINUX_RG_EESSI_ROOT}/showconfig"
+    ;;
+  probe)
+    if [[ -f ${LINUX_RG_EESSI_ROOT}/probe.out ]]; then
+      cat "${LINUX_RG_EESSI_ROOT}/probe.out"
+    fi
+    rc=0
+    if [[ -f ${LINUX_RG_EESSI_ROOT}/probe.rc ]]; then
+      rc=$(cat "${LINUX_RG_EESSI_ROOT}/probe.rc")
+    fi
+    exit "$rc"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+
+write_exe systemctl <<'EOF'
+#!/bin/bash
+unit=
+for arg in "$@"; do
+  case $arg in
+    *.automount|*.mount|*.service) unit=$arg ;;
+  esac
+done
+kind=$1
+file=${LINUX_RG_EESSI_ROOT}/$kind/$unit
+if [[ -f $file ]]; then
+  cat "$file"
+  exit 0
+fi
+case $kind in
+  is-enabled) printf '%s\n' enabled ;;
+  is-active) printf '%s\n' inactive ;;
+esac
+exit 0
+EOF
+
+write_exe modinfo <<'EOF'
+#!/bin/bash
+name=${!#}
+if [[ -f ${LINUX_RG_EESSI_ROOT}/modules ]] && grep -qx -- "$name" "${LINUX_RG_EESSI_ROOT}/modules"; then
+  printf 'filename: %s.ko\n' "$name"
+  exit 0
+fi
+printf 'modinfo: ERROR: Module %s not found.\n' "$name" >&2
+exit 1
+EOF
+
+write_exe unshare <<'EOF'
+#!/bin/bash
+rc=0
+if [[ -f ${LINUX_RG_EESSI_ROOT}/unshare-rc ]]; then
+  rc=$(cat "${LINUX_RG_EESSI_ROOT}/unshare-rc")
+fi
+exit "$rc"
+EOF
+
+write_exe python3 <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == -c && ${2:-} == *getxattr* ]]; then
+  key=${4#user.}
+  file=${LINUX_RG_EESSI_ROOT}/xattr/$key
+  if [[ -f $file ]]; then
+    cat "$file"
+    exit 0
+  fi
+  exit 1
+fi
+exec /usr/bin/python3 "$@"
+EOF
+
+expect_rc() {
+  local want=$1 needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$(LINUX_RG_EESSI_ROOT="$root" PATH="$bin:$PATH" "$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$work/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]"
+  if [[ -n $needle ]]; then
+    grep -q -F -- "$needle" <<<"$out" || fail "missing [$needle]"
+  fi
+}
+
+names() {
+  awk '/^(ok|FAIL|SKIP) / { print $2 }' "$work/last.out"
+}
+
+write_config() {
+  local text=$1
+  mkdir -p "$root/proc"
+  printf '%s\n' "$text" | gzip -c >"$root/proc/config.gz"
+}
+
+prime() {
+  rm -rf "$root"
+  mkdir -p \
+    "$root/proc/sys/kernel/apparmor" \
+    "$root/proc/sys/user" \
+    "$root/etc/cvmfs/domain.d" \
+    "$root/etc/cvmfs/keys/eessi.io" \
+    "$root/etc/cvmfs/default.d" \
+    "$root/cvmfs/software.eessi.io/versions/2025.06/init" \
+    "$root/cvmfs/software.eessi.io/versions/2025.06/software/linux/x86_64/intel/haswell" \
+    "$root/xattr" \
+    "$root/proc/42"
+  printf '%s\n' \
+    'CONFIG_FUSE_FS=y' \
+    'CONFIG_FUSE_PASSTHROUGH=y' \
+    'CONFIG_AUTOFS_FS=y' \
+    'CONFIG_USER_NS=y' \
+    'CONFIG_OVERLAY_FS=m' \
+    'CONFIG_SQUASHFS=m' \
+    'CONFIG_EROFS_FS=m' | gzip -c >"$root/proc/config.gz"
+  printf '%s\n' overlay squashfs erofs >"$root/modules"
+  printf '%s\n' 'flags : fpu avx avx2 sse' >"$root/proc/cpuinfo"
+  printf '%s\n' 'CernVM-FS version 2.13.3' >"$root/cvmfs2-version"
+  : >"$root/etc/cvmfs/domain.d/eessi.io.conf"
+  : >"$root/etc/cvmfs/keys/eessi.io/eessi.io.pub"
+  printf '%s\n' 'CVMFS_SERVER_URL=http://does-not-exist.invalid/cvmfs/software.eessi.io' \
+    >"$root/etc/cvmfs/default.local"
+  cat >"$root/showconfig" <<'EOF'
+CVMFS_REPOSITORY_NAME=software.eessi.io
+CVMFS_CLIENT_PROFILE=single    # from /etc/cvmfs/default.d/50-linux-rg-eessi.conf
+CVMFS_QUOTA_LIMIT=10000    # from /etc/cvmfs/default.d/50-linux-rg-eessi.conf
+CVMFS_HTTP_PROXY=DIRECT    # from /etc/cvmfs/default.local
+CVMFS_CACHE_BASE=/var/lib/cvmfs    # from /etc/cvmfs/default.conf
+CVMFS_SERVER_URL='http://s1eessieu1-cvmfs.openhtc.io/cvmfs/software.eessi.io;http://s1eessina1-cvmfs.openhtc.io/cvmfs/software.eessi.io'    # from /etc/cvmfs/domain.d/eessi.io.conf
+EOF
+  printf '%s\n' s1eessieu1-cvmfs.openhtc.io >"$root/reach"
+  printf '%s\n' 20000000000 >"$root/df-avail"
+  printf '%s\n' 0 >"$root/du-bytes"
+  printf '%s\n' 'Probing /cvmfs/software.eessi.io... OK' >"$root/probe.out"
+  printf '%s\n' 0 >"$root/probe.rc"
+  printf '%s\n' 4242 >"$root/xattr/revision"
+  printf 'cvmfs2 -o allow_other software.eessi.io /cvmfs/software.eessi.io\0' >"$root/proc/42/cmdline"
+  printf '%s\n' 'CapEff:	0000000000000000' >"$root/proc/42/status"
+  printf '%s\n' 0 >"$root/unshare-rc"
+  cat >"$root/cvmfs/software.eessi.io/versions/2025.06/init/eessi_archdetect.sh" <<'EOF'
+#!/bin/bash
+echo "x86_64/intel/haswell:x86_64/generic"
+EOF
+  chmod 755 "$root/cvmfs/software.eessi.io/versions/2025.06/init/eessi_archdetect.sh"
+}
+
+prime
+expect_rc 0 'ok cvmfs-client found=2.13.3 expected=installed,passthrough-since-2.14' "$checker"
+grep -q '^FAIL ' "$work/last.out" && fail "happy path printed FAIL"
+got=$(names | paste -sd ' ' -)
+want='kernel-features cvmfs-client cvmfs-config cvmfs-probe eessi-cpu fuse-passthrough user-namespace'
+[[ $got == "$want" ]] || fail "check order [$got]"
+grep -q -F 'found=mounted,revision=4242' "$work/last.out" || fail "missing revision"
+grep -q -F 'found=x86_64/intel/haswell' "$work/last.out" || fail "missing cpu target"
+grep -q -F 'found=not-asked,client-before-2.14' "$work/last.out" || fail "missing passthrough class"
+# A bad address in default.local does not win: showconfig still names the domain file.
+grep -q -F 'ok cvmfs-config' "$work/last.out" || fail "default.local address was treated as effective"
+
+expect_rc 2 'usage: linux-rg-eessi-check' "$checker" --help
+
+prime
+write_config "$(printf '%s\n' \
+  'CONFIG_FUSE_FS=y' \
+  '# CONFIG_FUSE_PASSTHROUGH is not set' \
+  'CONFIG_AUTOFS_FS=y' \
+  'CONFIG_USER_NS=y' \
+  'CONFIG_OVERLAY_FS=m' \
+  'CONFIG_SQUASHFS=m' \
+  'CONFIG_EROFS_FS=m')"
+expect_rc 1 'missing-CONFIG_FUSE_PASSTHROUGH' "$checker"
+grep -q -F 'echo need CONFIG_FUSE_PASSTHROUGH' "$work/last.out" || fail "kernel repair"
+
+prime
+rm -f "$bin/cvmfs2.save"
+# Hide the client by pointing PATH's cvmfs2 at a directory the check will not execute.
+rm -f "$bin/cvmfs2"
+expect_rc 1 'found=missing expected=installed,passthrough-since-2.14' "$checker"
+grep -q -F 'paru -S cvmfs cvmfs-config-eessi' "$work/last.out" || fail "client repair"
+write_exe cvmfs2 <<'EOF'
+#!/bin/bash
+if [[ ${1:-} == --version ]]; then
+  cat "${LINUX_RG_EESSI_ROOT}/cvmfs2-version"
+  exit 0
+fi
+exit 1
+EOF
+
+prime
+rm -f "$root/etc/cvmfs/keys/eessi.io/eessi.io.pub"
+expect_rc 1 'no-eessi-config' "$checker"
+grep -q -F 'paru -S cvmfs-config-eessi' "$work/last.out" || fail "config package repair"
+
+prime
+mkdir -p "$root/etc/autofs/auto.master.d"
+printf '%s\n' '# automatically generated by CernVM-FS' '/cvmfs /etc/autofs/auto.cvmfs' \
+  >"$root/etc/autofs/auto.master.d/cvmfs.autofs"
+expect_rc 1 'autofs:/etc/autofs/auto.master.d/cvmfs.autofs' "$checker"
+grep -q -F 'rm -f /etc/autofs/auto.master.d/cvmfs.autofs' "$work/last.out" || fail "autofs repair"
+
+prime
+cat >"$root/showconfig" <<'EOF'
+CVMFS_HTTP_PROXY=DIRECT    # from /etc/cvmfs/default.local
+CVMFS_QUOTA_LIMIT=10000    # from /etc/cvmfs/default.d/50-linux-rg-eessi.conf
+CVMFS_CACHE_BASE=/var/lib/cvmfs    # from /etc/cvmfs/default.conf
+CVMFS_SERVER_URL='http://does-not-exist.invalid/cvmfs/software.eessi.io'    # from /etc/cvmfs/config.d/software.eessi.io.local
+EOF
+expect_rc 1 'unreachable:/etc/cvmfs/config.d/software.eessi.io.local' "$checker"
+grep -q -F "sed -i '/^CVMFS_SERVER_URL=/d' /etc/cvmfs/config.d/software.eessi.io.local" "$work/last.out" \
+  || fail "server repair"
+
+prime
+cat >"$root/showconfig" <<'EOF'
+CVMFS_HTTP_PROXY='http://proxy.invalid:3128'    # from /etc/cvmfs/default.local
+CVMFS_QUOTA_LIMIT=10000    # from /etc/cvmfs/default.d/50-linux-rg-eessi.conf
+CVMFS_CACHE_BASE=/var/lib/cvmfs    # from /etc/cvmfs/default.conf
+CVMFS_SERVER_URL='http://s1eessieu1-cvmfs.openhtc.io/cvmfs/software.eessi.io'    # from /etc/cvmfs/domain.d/eessi.io.conf
+EOF
+expect_rc 1 'proxy-unreachable:http://proxy.invalid:3128' "$checker"
+grep -q -F 'CVMFS_HTTP_PROXY=DIRECT' "$work/last.out" || fail "proxy repair"
+
+prime
+printf '%s\n' 1000 >"$root/df-avail"
+printf '%s\n' 0 >"$root/du-bytes"
+expect_rc 1 'quota-10000,free-1000,used-0' "$checker"
+grep -q -F 'CVMFS_QUOTA_LIMIT=' "$work/last.out" || fail "quota repair"
+
+prime
+mkdir -p "$root/is-enabled"
+printf '%s\n' masked >"$root/is-enabled/cvmfs-software.eessi.io.automount"
+expect_rc 1 'FAIL cvmfs-probe found=masked' "$checker"
+grep -q -F 'systemctl unmask cvmfs-software.eessi.io.automount' "$work/last.out" || fail "unmask repair"
+
+prime
+printf '%s\n' 1 >"$root/probe.rc"
+expect_rc 1 'probe-failed,automount-inactive' "$checker"
+grep -q -F 'systemctl start cvmfs-software.eessi.io.automount' "$work/last.out" || fail "start repair"
+
+prime
+rm -f "$root/xattr/revision"
+expect_rc 1 'mounted,no-revision' "$checker"
+
+prime
+: >"$root/no-xattr"
+expect_rc 2 'mounted,revision-unread' "$checker"
+
+prime
+printf '%s\n' 'echo x86_64/generic' \
+  >"$root/cvmfs/software.eessi.io/versions/2025.06/init/eessi_archdetect.sh"
+chmod 755 "$root/cvmfs/software.eessi.io/versions/2025.06/init/eessi_archdetect.sh"
+mkdir -p "$root/cvmfs/software.eessi.io/versions/2025.06/software/linux/x86_64/generic"
+expect_rc 1 'FAIL eessi-cpu found=x86_64/generic expected=not-generic' "$checker"
+repair=$(awk 'f { print; exit } /^FAIL eessi-cpu / { f=1 }' "$work/last.out")
+[[ $repair == *eessi_archdetect.sh\ -a\ cpupath ]] || fail "cpu repair [$repair]"
+
+prime
+printf '%s\n' 'flags : fpu sse' >"$root/proc/cpuinfo"
+printf '%s\n' 'echo x86_64/generic' \
+  >"$root/cvmfs/software.eessi.io/versions/2025.06/init/eessi_archdetect.sh"
+chmod 755 "$root/cvmfs/software.eessi.io/versions/2025.06/init/eessi_archdetect.sh"
+mkdir -p "$root/cvmfs/software.eessi.io/versions/2025.06/software/linux/x86_64/generic"
+expect_rc 0 'ok eessi-cpu found=x86_64/generic' "$checker"
+
+prime
+rm -f "$root/cvmfs/software.eessi.io/versions/2025.06/init/eessi_archdetect.sh"
+expect_rc 2 'SKIP eessi-cpu found=no-archdetect' "$checker"
+
+prime
+printf '%s\n' 'CernVM-FS version 2.14.2' >"$root/cvmfs2-version"
+printf '%s\n' 'CVMFS_FUSE_PASSTHROUGH=on    # from /etc/cvmfs/default.local' >>"$root/showconfig"
+expect_rc 0 'ok fuse-passthrough found=asked-refused,no-cap-sys-admin' "$checker"
+
+prime
+printf '%s\n' 'CernVM-FS version 2.14.2' >"$root/cvmfs2-version"
+printf '%s\n' 'CVMFS_FUSE_PASSTHROUGH=on    # from /etc/cvmfs/default.local' >>"$root/showconfig"
+printf '%s\n' 'CapEff:	0000000000200000' >"$root/proc/42/status"
+expect_rc 0 'ok fuse-passthrough found=in-effect' "$checker"
+
+prime
+printf '%s\n' 'CernVM-FS version 2.13.3' >"$root/cvmfs2-version"
+printf '%s\n' 'CVMFS_FUSE_PASSTHROUGH=on    # from /etc/cvmfs/default.local' >>"$root/showconfig"
+expect_rc 0 'found=not-asked,client-before-2.14' "$checker"
+
+prime
+printf '%s\n' 1 >"$root/unshare-rc"
+mkdir -p "$root/proc/sys/kernel"
+printf '%s\n' 0 >"$root/proc/sys/kernel/unprivileged_userns_clone"
+expect_rc 1 'FAIL user-namespace found=denied' "$checker"
+grep -q -F 'sysctl -w kernel.unprivileged_userns_clone=1' "$work/last.out" || fail "userns clone repair"
+
+prime
+printf '%s\n' 1 >"$root/unshare-rc"
+printf '%s\n' 1 >"$root/proc/sys/kernel/apparmor/restrict_unprivileged_userns"
+expect_rc 1 'sysctl -w kernel.apparmor.restrict_unprivileged_userns=0' "$checker"
+
+prime
+printf '%s\n' 1 >"$root/unshare-rc"
+printf '%s\n' 0 >"$root/proc/sys/user/max_user_namespaces"
+expect_rc 1 'sysctl -w user.max_user_namespaces=16384' "$checker"
+
+printf 'pass %s\n' "$checker"

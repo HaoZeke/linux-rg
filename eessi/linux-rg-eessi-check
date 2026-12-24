@@ -1,0 +1,731 @@
+#!/usr/bin/env bash
+# Report whether this machine can use the EESSI repository.
+# Prints one line per check and changes nothing. Exit 0 when every
+# check passed, 1 when one failed, 2 when nothing failed but a check
+# could not be made. After each FAIL line comes the command that
+# repairs it.
+#
+# LINUX_RG_EESSI_ROOT, when set, is a fixture prefix for /proc, /etc,
+# /cvmfs, /var, /sys and the reachability and disk files the selftest
+# writes. Commands still come from PATH.
+set -uo pipefail
+
+repo=software.eessi.io
+mount=/cvmfs/$repo
+unit_auto=cvmfs-software.eessi.io.automount
+unit_mount=cvmfs-software.eessi.io.mount
+
+failed=0
+skipped=0
+
+if [[ ! -x . ]]; then
+  cd / || exit 2
+fi
+
+if (($#)); then
+  echo "usage: linux-rg-eessi-check" >&2
+  exit 2
+fi
+
+root=${LINUX_RG_EESSI_ROOT:-}
+rp() {
+  if [[ -n $root ]]; then
+    printf '%s%s' "$root" "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+proc=$(rp /proc)
+
+result() {
+  local status=$1 name=$2 found=$3 expected=$4 repair=${5:-}
+  found=${found//[[:space:]]/,}
+  expected=${expected//[[:space:]]/,}
+  printf '%s %s found=%s expected=%s\n' "$status" "$name" "$found" "$expected"
+  if [[ $status == FAIL ]]; then
+    [[ -n $repair ]] || repair=true
+    printf '%s\n' "$repair"
+    failed=1
+  elif [[ $status == SKIP ]]; then
+    skipped=1
+  fi
+}
+
+version_at_least() {
+  local ver=$1 major=$2 minor=$3 a b
+  [[ $ver =~ ^([0-9]+)\.([0-9]+) ]] || return 1
+  a=${BASH_REMATCH[1]}
+  b=${BASH_REMATCH[2]}
+  (( a > major || (a == major && b >= minor) ))
+}
+
+is_on() {
+  local v=${1,,}
+  [[ $v == yes || $v == on || $v == 1 || $v == true ]]
+}
+
+# --- 1. kernel features -------------------------------------------------
+
+cfg_file=
+cfg_tmp=
+kernel_passthrough=unknown
+
+load_kernel_config() {
+  if [[ -r $proc/config.gz ]]; then
+    cfg_tmp=$(mktemp)
+    if gzip -dc -- "$proc/config.gz" >"$cfg_tmp" 2>/dev/null; then
+      cfg_file=$cfg_tmp
+      return
+    fi
+    rm -f "$cfg_tmp"
+    cfg_tmp=
+  fi
+  if [[ -r $proc/config ]]; then
+    cfg_file=$proc/config
+  fi
+}
+
+symbol_state() {
+  local symbol=$1 line
+  if [[ -z $cfg_file ]]; then
+    printf unknown
+    return
+  fi
+  line=$(grep -E "^(# )?${symbol}( is not set|=)" "$cfg_file" | tail -n 1 || true)
+  case $line in
+    "$symbol=y") printf y ;;
+    "$symbol=m") printf m ;;
+    "# $symbol is not set") printf n ;;
+    *) printf unknown ;;
+  esac
+}
+
+# Modular names match the kernel's module (fs/fuse, fs/autofs, ...).
+# Passthrough and user namespaces are booleans and have no module.
+check_kernel() {
+  local -a symbols=(CONFIG_FUSE_FS CONFIG_FUSE_PASSTHROUGH CONFIG_AUTOFS_FS
+    CONFIG_USER_NS CONFIG_OVERLAY_FS CONFIG_SQUASHFS CONFIG_EROFS_FS)
+  local -a modules=("" "" "" "" overlay squashfs erofs)
+  local -a missing=() unknown=() modular=()
+  local i state mod
+  load_kernel_config
+  for i in "${!symbols[@]}"; do
+    state=$(symbol_state "${symbols[$i]}")
+    mod=${modules[$i]}
+    if [[ ${symbols[$i]} == CONFIG_FUSE_PASSTHROUGH ]]; then
+      kernel_passthrough=$state
+    fi
+    case $state in
+      y) ;;
+      m)
+        if [[ -z $mod ]]; then
+          missing+=("${symbols[$i]}")
+        elif modinfo "$mod" >/dev/null 2>&1; then
+          :
+        else
+          missing+=("${symbols[$i]}")
+          modular+=("$mod")
+        fi
+        ;;
+      n) missing+=("${symbols[$i]}") ;;
+      *)
+        if [[ -n $mod ]] && modinfo "$mod" >/dev/null 2>&1; then
+          :
+        elif [[ -n $mod ]]; then
+          missing+=("${symbols[$i]}")
+          modular+=("$mod")
+        else
+          unknown+=("${symbols[$i]}")
+        fi
+        ;;
+    esac
+  done
+  [[ -n $cfg_tmp ]] && rm -f "$cfg_tmp"
+  if ((${#missing[@]})); then
+    local repair found
+    found=$(IFS=,; printf 'missing-%s' "${missing[*]}")
+    found=${found//,/,missing-}
+    if ((${#modular[@]} == ${#missing[@]})); then
+      repair="sudo modprobe ${modular[*]}"
+    else
+      repair="echo need ${missing[*]}"
+    fi
+    result FAIL kernel-features "$found" all-present "$repair"
+    return
+  fi
+  if ((${#unknown[@]})); then
+    local found
+    found=$(IFS=,; printf 'unknown-%s' "${unknown[*]}")
+    found=${found//,/,unknown-}
+    result SKIP kernel-features "$found" all-present
+    return
+  fi
+  result ok kernel-features present all-present
+}
+
+# --- 2. client ----------------------------------------------------------
+
+client_version=
+client_new=0
+
+check_client() {
+  local text ver dom key
+  if ! command -v cvmfs2 >/dev/null 2>&1; then
+    result FAIL cvmfs-client missing installed,passthrough-since-2.14 \
+      "paru -S cvmfs cvmfs-config-eessi"
+    return
+  fi
+  text=$(cvmfs2 --version 2>&1 || true)
+  ver=$(printf '%s\n' "$text" | sed -n 's/.*[Vv]ersion //p' | head -n 1 || true)
+  ver=${ver%%[[:space:]]*}
+  client_version=$ver
+  if [[ -n $ver ]] && version_at_least "$ver" 2 14; then
+    client_new=1
+  fi
+  dom=$(rp /etc/cvmfs/domain.d/eessi.io.conf)
+  key=$(rp /etc/cvmfs/keys/eessi.io/eessi.io.pub)
+  if [[ ! -f $dom || ! -f $key ]]; then
+    result FAIL cvmfs-client "${ver:-no-version},no-eessi-config" \
+      installed,passthrough-since-2.14 "paru -S cvmfs-config-eessi"
+    return
+  fi
+  if [[ -z $ver ]]; then
+    result SKIP cvmfs-client unparsed installed,passthrough-since-2.14
+    return
+  fi
+  result ok cvmfs-client "$ver" installed,passthrough-since-2.14
+}
+
+# --- 3. configuration and cache room ------------------------------------
+
+show_file=
+cfg_server=
+cfg_server_source=
+cfg_proxy=
+cfg_quota=
+cfg_cache=
+cfg_fuse=
+show_ok=0
+
+trim() {
+  local s=$1
+  s=${s#"${s%%[![:space:]]*}"}
+  s=${s%"${s##*[![:space:]]}"}
+  printf '%s' "$s"
+}
+
+cfg_value() {
+  local key=$1 line value
+  line=$(grep "^${key}=" "$show_file" | tail -n 1 || true)
+  if [[ $line == *' # from '* ]]; then
+    value=${line%% # from *}
+    value=${value#*=}
+  else
+    value=${line#*=}
+  fi
+  value=$(trim "$value")
+  if [[ $value == \'*\' ]]; then
+    value=${value#\'}
+    value=${value%\'}
+    value=${value//\\\'/\'}
+  fi
+  printf '%s' "$value"
+}
+
+cfg_source() {
+  local key=$1 line source
+  line=$(grep "^${key}=" "$show_file" | tail -n 1 || true)
+  if [[ $line == *' # from '* ]]; then
+    source=$(trim "${line##* # from }")
+    printf '%s' "$source"
+  fi
+}
+
+autofs_collision() {
+  local f
+  for f in \
+    "$(rp /etc/autofs/auto.master.d/cvmfs.autofs)" \
+    "$(rp /etc/auto.master.d/cvmfs.autofs)" \
+    "$(rp /etc/autofs/auto.master)" \
+    "$(rp /etc/auto.master)"
+  do
+    [[ -f $f ]] || continue
+    if grep -qE '^[[:space:]]*/cvmfs([[:space:]]|$)' "$f"; then
+      printf '%s' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+split_list() {
+  local raw=$1
+  raw=${raw//;/$'\n'}
+  raw=${raw//|/$'\n'}
+  printf '%s\n' "$raw"
+}
+
+url_host() {
+  local url=$1 rest host
+  rest=${url#*://}
+  rest=${rest%%/*}
+  rest=${rest##*@}
+  if [[ $rest == \[*\]* ]]; then
+    host=${rest%%]*}
+    host=${host#\[}
+  else
+    host=${rest%%:*}
+  fi
+  printf '%s' "$host"
+}
+
+url_port() {
+  local url=$1 rest portpart
+  rest=${url#*://}
+  rest=${rest%%/*}
+  rest=${rest##*@}
+  if [[ $rest == \[*\]* ]]; then
+    portpart=${rest#*]}
+    portpart=${portpart#:}
+  else
+    if [[ $rest == *:* ]]; then
+      portpart=${rest##*:}
+    else
+      portpart=
+    fi
+  fi
+  if [[ -z $portpart ]]; then
+    case $url in
+      https:*) portpart=443 ;;
+      *) portpart=80 ;;
+    esac
+  fi
+  printf '%s' "$portpart"
+}
+
+host_answers() {
+  local host=$1 port=$2
+  [[ -n $host && -n $port ]] || return 1
+  if [[ -n $root ]]; then
+    [[ -f $root/reach ]] || return 1
+    grep -qx -- "$host" "$root/reach"
+    return
+  fi
+  timeout 3 bash -c "echo >/dev/tcp/${host}/${port}" >/dev/null 2>&1
+}
+
+chain_reaches() {
+  local chain=$1 item host port direct=1
+  while IFS= read -r item; do
+    item=${item#"${item%%[![:space:]]*}"}
+    item=${item%"${item##*[![:space:]]}"}
+    [[ -n $item ]] || continue
+    local upper=${item^^}
+    if [[ $upper == DIRECT || $upper == AUTO ]]; then
+      continue
+    fi
+    direct=0
+    host=$(url_host "$item")
+    port=$(url_port "$item")
+    if host_answers "$host" "$port"; then
+      return 0
+    fi
+  done < <(split_list "$chain")
+  (( direct )) && return 2
+  return 1
+}
+
+disk_bytes() {
+  local cache=$1 dir avail used parent
+  if [[ -n $root ]]; then
+    if [[ ! -f $root/df-avail || ! -f $root/du-bytes ]]; then
+      return 1
+    fi
+    avail=$(head -n 1 -- "$root/df-avail")
+    used=$(head -n 1 -- "$root/du-bytes")
+    printf '%s %s' "$avail" "$used"
+    return 0
+  fi
+  dir=$cache
+  [[ -n $dir ]] || dir=/var/lib/cvmfs
+  while [[ $dir != / && ( ! -d $dir || ! -x $dir ) ]]; do
+    parent=${dir%/*}
+    [[ -n $parent ]] || parent=/
+    dir=$parent
+  done
+  avail=$(df -B1 --output=avail -- "$dir" 2>/dev/null | tail -n 1 || true)
+  avail=${avail//[[:space:]]/}
+  [[ $avail =~ ^[0-9]+$ ]] || return 1
+  used=0
+  if [[ -d $cache && -x $cache ]]; then
+    used=$(du -sb -- "$cache" 2>/dev/null | awk '{print $1; exit}' || true)
+    [[ $used =~ ^[0-9]+$ ]] || used=
+  fi
+  printf '%s %s' "$avail" "$used"
+}
+
+check_config() {
+  local map repair item rc bytes avail used need room
+  show_file=$(mktemp)
+  if ! cvmfs_config showconfig "$repo" >"$show_file" 2>/dev/null; then
+    rm -f "$show_file"
+    show_file=
+    result FAIL cvmfs-config showconfig-failed server-and-quota \
+      "cvmfs_config showconfig $repo"
+    return
+  fi
+  show_ok=1
+  cfg_server=$(cfg_value CVMFS_SERVER_URL)
+  cfg_server_source=$(cfg_source CVMFS_SERVER_URL)
+  cfg_proxy=$(cfg_value CVMFS_HTTP_PROXY)
+  cfg_quota=$(cfg_value CVMFS_QUOTA_LIMIT)
+  cfg_cache=$(cfg_value CVMFS_CACHE_BASE)
+  cfg_fuse=$(cfg_value CVMFS_FUSE_PASSTHROUGH)
+  [[ -n $cfg_cache ]] || cfg_cache=/var/lib/cvmfs
+
+  if map=$(autofs_collision); then
+    repair="sudo sh -c 'rm -f /etc/autofs/auto.master.d/cvmfs.autofs /etc/auto.master.d/cvmfs.autofs; sed -i \"\\,^/cvmfs ,d\" /etc/autofs/auto.master /etc/auto.master; systemctl try-reload-or-restart autofs || true'"
+    result FAIL cvmfs-config "autofs:${map#"$root"}" no-autofs-map "$repair"
+    rm -f "$show_file"
+    return
+  fi
+
+  if [[ -z $cfg_server ]]; then
+    result FAIL cvmfs-config no-server-url server-url \
+      "sudo sh -c 'printf \"%s\\n\" CVMFS_SERVER_URL=http://s1eessieu1-cvmfs.openhtc.io/cvmfs/$repo > /etc/cvmfs/config.d/$repo.local'"
+    rm -f "$show_file"
+    return
+  fi
+
+  local proxy_mode=0
+  if [[ -n $cfg_proxy ]]; then
+    chain_reaches "$cfg_proxy"
+    rc=$?
+    if (( rc == 0 )); then
+      proxy_mode=1
+    elif (( rc == 1 )); then
+      repair="sudo sh -c 'printf \"%s\\n\" CVMFS_HTTP_PROXY=DIRECT >> /etc/cvmfs/default.local'"
+      result FAIL cvmfs-config "proxy-unreachable:${cfg_proxy}" reachable-proxy "$repair"
+      rm -f "$show_file"
+      return
+    fi
+  fi
+  if (( proxy_mode == 0 )); then
+    local ok_host=0 host port
+    while IFS= read -r item; do
+      [[ -n $item ]] || continue
+      host=$(url_host "$item")
+      port=$(url_port "$item")
+      if host_answers "$host" "$port"; then
+        ok_host=1
+        break
+      fi
+    done < <(split_list "$cfg_server")
+    if (( ! ok_host )); then
+      local src=${cfg_server_source:-unknown}
+      if [[ $src == *.local || $src == */default.local ]]; then
+        repair="sudo sed -i '/^CVMFS_SERVER_URL=/d' ${src} && sudo systemctl restart ${unit_mount}"
+      else
+        repair="sudo sh -c 'printf \"%s\\n\" CVMFS_SERVER_URL=http://s1eessieu1-cvmfs.openhtc.io/cvmfs/$repo > /etc/cvmfs/config.d/$repo.local' && sudo systemctl restart ${unit_mount}"
+      fi
+      result FAIL cvmfs-config "unreachable:${src}" reachable-server "$repair"
+      rm -f "$show_file"
+      return
+    fi
+  fi
+
+  if [[ $cfg_quota =~ ^-[0-9]+$ ]]; then
+    result ok cvmfs-config "server-ok,quota-unlimited" server-and-quota
+    rm -f "$show_file"
+    return
+  fi
+  if [[ ! $cfg_quota =~ ^[0-9]+$ ]]; then
+    result SKIP cvmfs-config server-ok,quota-unset server-and-quota
+    rm -f "$show_file"
+    return
+  fi
+  local cache_path=$cfg_cache
+  if [[ -n $root && $cache_path == /* ]]; then
+    cache_path=$(rp "$cache_path")
+  fi
+  if ! bytes=$(disk_bytes "$cache_path"); then
+    result SKIP cvmfs-config server-ok,disk-unreadable server-and-quota
+    rm -f "$show_file"
+    return
+  fi
+  avail=${bytes%% *}
+  used=${bytes##* }
+  need=$((cfg_quota * 1048576))
+  if [[ $used =~ ^[0-9]+$ ]]; then
+    room=$((avail + used))
+  else
+    room=$avail
+    used=
+  fi
+  if (( room >= need )); then
+    result ok cvmfs-config "server-ok,quota-${cfg_quota}" server-and-quota
+  elif [[ -z $used ]]; then
+    result SKIP cvmfs-config "server-ok,cache-unreadable,free-${avail}" server-and-quota
+  else
+    local free_mb=$((avail / 1048576))
+    (( free_mb > 0 )) || free_mb=1
+    repair="sudo sh -c 'printf \"CVMFS_QUOTA_LIMIT=%s\\n\" ${free_mb} >> /etc/cvmfs/default.local'"
+    result FAIL cvmfs-config "quota-${cfg_quota},free-${avail},used-${used}" room-for-quota "$repair"
+  fi
+  rm -f "$show_file"
+}
+
+# --- 4. mount and probe -------------------------------------------------
+
+unit_enabled() {
+  local unit=$1 state
+  state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+  printf '%s' "$state"
+}
+
+read_revision() {
+  local path=$1 out
+  # The selftest has neither python3 nor getfattr behind this marker.
+  if [[ -n $root && -f $root/no-xattr ]]; then
+    return 2
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    out=$(python3 -c 'import os,sys; print(os.getxattr(sys.argv[1], sys.argv[2]).decode())' \
+      "$path" user.revision 2>/dev/null || true)
+    if [[ -n $out ]]; then
+      printf '%s' "$out"
+      return 0
+    fi
+    if python3 -c 'import os' >/dev/null 2>&1; then
+      return 1
+    fi
+  fi
+  if command -v getfattr >/dev/null 2>&1; then
+    out=$(getfattr -n user.revision --only-values -- "$path" 2>/dev/null || true)
+    if [[ -n $out ]]; then
+      printf '%s' "$out"
+      return 0
+    fi
+    return 1
+  fi
+  return 2
+}
+
+check_probe() {
+  local auto mnt rev where rrc
+  auto=$(unit_enabled "$unit_auto")
+  mnt=$(unit_enabled "$unit_mount")
+  if [[ $auto == masked || $mnt == masked ]]; then
+    result FAIL cvmfs-probe masked mounted,answers \
+      "sudo systemctl unmask ${unit_auto} ${unit_mount} && sudo systemctl start ${unit_auto}"
+    return
+  fi
+  where=$(rp "$mount")
+  if ! cvmfs_config probe "$repo" >/dev/null 2>&1; then
+    local active repair
+    active=$(systemctl is-active "$unit_auto" 2>/dev/null || true)
+    if [[ $active == active ]]; then
+      repair="sudo systemctl restart ${unit_mount}"
+      result FAIL cvmfs-probe probe-failed,automount-active mounted,answers "$repair"
+    else
+      repair="sudo systemctl start ${unit_auto}"
+      result FAIL cvmfs-probe probe-failed,automount-inactive mounted,answers "$repair"
+    fi
+    return
+  fi
+  rev=$(read_revision "$where")
+  rrc=$?
+  if [[ -n $rev ]]; then
+    result ok cvmfs-probe "mounted,revision=${rev}" mounted,answers
+  elif (( rrc == 2 )); then
+    result SKIP cvmfs-probe mounted,revision-unread mounted,answers
+  else
+    result FAIL cvmfs-probe mounted,no-revision mounted,answers \
+      "python3 -c 'import os; print(os.getxattr(\"${mount}\", \"user.revision\").decode())'"
+  fi
+}
+
+# --- 5. CPU target ------------------------------------------------------
+
+cpu_has_avx2() {
+  local file=${EESSI_PROC_CPUINFO:-$proc/cpuinfo} last
+  [[ -r $file ]] || return 1
+  last=$(grep -i '^flags[[:space:]]*:' "$file" | tail -n 1 || true)
+  grep -qw avx2 <<<"$last"
+}
+
+check_cpu() {
+  local base ver script paths os chosen="" item
+  base=$(rp /cvmfs/$repo/versions)
+  if [[ ! -d $base ]]; then
+    result SKIP eessi-cpu not-mounted eessi-init
+    return
+  fi
+  if [[ -f $base/2025.06/init/eessi_archdetect.sh ]]; then
+    ver=2025.06
+  else
+    ver=$(find "$base" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort -V | tail -n 1 || true)
+  fi
+  if [[ -z $ver ]]; then
+    result SKIP eessi-cpu no-version eessi-init
+    return
+  fi
+  script=$base/$ver/init/eessi_archdetect.sh
+  if [[ ! -f $script ]]; then
+    result SKIP eessi-cpu no-archdetect eessi-archdetect
+    return
+  fi
+  os=linux
+  if [[ -f $base/$ver/init/minimal_eessi_env ]]; then
+    os=$(bash -c 'source "$1" >/dev/null 2>&1; printf %s "${EESSI_OS_TYPE:-}"' _ "$base/$ver/init/minimal_eessi_env" || true)
+  fi
+  if [[ -z $os ]]; then
+    if [[ $(uname -s) == Linux ]]; then
+      os=linux
+    else
+      os=macos
+    fi
+  fi
+  paths=$(bash "$script" -a cpupath 2>/dev/null || true)
+  paths=${paths//[[:space:]]/}
+  if [[ -z $paths ]]; then
+    result SKIP eessi-cpu no-output eessi-archdetect
+    return
+  fi
+  local IFS=:
+  # shellcheck disable=SC2086
+  set -- $paths
+  unset IFS
+  for item in "$@"; do
+    [[ -n $item ]] || continue
+    if [[ -d $base/$ver/software/$os/$item ]]; then
+      chosen=$item
+      break
+    fi
+  done
+  if [[ -z $chosen ]]; then
+    result FAIL eessi-cpu "no-directory:${paths}" shipped-target \
+      "bash ${script#"$root"} -a cpupath"
+    return
+  fi
+  case $chosen in
+    generic | */generic)
+      if cpu_has_avx2; then
+        result FAIL eessi-cpu "$chosen" not-generic \
+          "bash ${script#"$root"} -a cpupath"
+        return
+      fi
+      ;;
+  esac
+  result ok eessi-cpu "$chosen" archdetect
+}
+
+# --- 6. passthrough -----------------------------------------------------
+
+serving_cap_bit() {
+  local d cmd hex bit seen=0 lacked=0
+  shopt -s nullglob
+  for d in "$proc"/[0-9]*; do
+    [[ -d $d ]] || continue
+    [[ -r $d/cmdline ]] || continue
+    cmd=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null || true)
+    [[ $cmd == *cvmfs2* && $cmd == *"$repo"* ]] || continue
+    hex=$(awk '/^CapEff:/ {print $2; exit}' "$d/status" 2>/dev/null || true)
+    [[ $hex =~ ^[0-9a-fA-F]+$ ]] || continue
+    hex=${hex: -16}
+    bit=$(( (16#$hex >> 21) & 1 ))
+    seen=1
+    if (( bit == 0 )); then
+      lacked=1
+    fi
+  done
+  shopt -u nullglob
+  if (( ! seen )); then
+    return 2
+  fi
+  if (( lacked )); then
+    return 1
+  fi
+  return 0
+}
+
+check_passthrough() {
+  if (( ! client_new )); then
+    local why=client-before-2.14
+    [[ -n $client_version ]] || why=no-client
+    result ok fuse-passthrough "not-asked,${why}" classified
+    return
+  fi
+  if (( ! show_ok )); then
+    result SKIP fuse-passthrough option-unknown classified
+    return
+  fi
+  if ! is_on "$cfg_fuse"; then
+    result ok fuse-passthrough not-asked classified
+    return
+  fi
+  if [[ $kernel_passthrough == n ]]; then
+    result ok fuse-passthrough asked-refused,kernel-no-passthrough classified
+    return
+  fi
+  if [[ $kernel_passthrough == unknown ]]; then
+    result SKIP fuse-passthrough asked,kernel-unknown classified
+    return
+  fi
+  serving_cap_bit
+  local rc=$?
+  if (( rc == 2 )); then
+    result SKIP fuse-passthrough asked,no-process classified
+    return
+  fi
+  if (( rc == 1 )); then
+    result ok fuse-passthrough asked-refused,no-cap-sys-admin classified
+    return
+  fi
+  result ok fuse-passthrough in-effect classified
+}
+
+# --- 7. user namespace --------------------------------------------------
+
+sysctl_file() {
+  local rel=$1
+  [[ -r $proc/sys/$rel ]] || return 1
+  head -n 1 -- "$proc/sys/$rel"
+}
+
+check_userns() {
+  local repair value
+  if ! command -v unshare >/dev/null 2>&1; then
+    result SKIP user-namespace no-unshare allowed
+    return
+  fi
+  if unshare --user /bin/true >/dev/null 2>&1; then
+    result ok user-namespace yes allowed
+    return
+  fi
+  if value=$(sysctl_file kernel/unprivileged_userns_clone) && [[ $value == 0 ]]; then
+    repair="sudo sysctl -w kernel.unprivileged_userns_clone=1"
+  elif value=$(sysctl_file kernel/apparmor/restrict_unprivileged_userns) && [[ $value == 1 ]]; then
+    repair="sudo sysctl -w kernel.apparmor.restrict_unprivileged_userns=0"
+  else
+    repair="sudo sysctl -w user.max_user_namespaces=16384"
+  fi
+  result FAIL user-namespace denied allowed "$repair"
+}
+
+check_kernel
+check_client
+check_config
+check_probe
+check_cpu
+check_passthrough
+check_userns
+
+if (( failed )); then
+  exit 1
+fi
+if (( skipped )); then
+  exit 2
+fi
+exit 0
