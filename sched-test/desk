@@ -30,7 +30,8 @@ desk_item_spec() {
     eevdf) printf '%s\n' "0 500000 full none" ;;
     eevdf400) printf '%s\n' "0 400000 full none" ;;
     bore) printf '%s\n' "1 500000 full none" ;;
-    ship|ship2) printf '%s\n' "1 400000 full none" ;;
+    ship|ship2|inside|across|nocredit|noinherit|nopenalty|noprotect)
+      printf '%s\n' "1 400000 full none" ;;
     lazy) printf '%s\n' "1 400000 lazy none" ;;
     lavd) printf '%s\n' "1 400000 full scx_lavd" ;;
     bpfland) printf '%s\n' "1 400000 full scx_bpfland" ;;
@@ -39,7 +40,38 @@ desk_item_spec() {
   esac
 }
 
+# The other knobs of BORE have their defaults, except the one of the item.
+desk_knobs=(sched_bore_group=0 sched_burst_penalty_scale=1536
+  sched_credit_cap_us=16000 sched_burst_inherit_type=2
+  sched_burst_protect_slice_lv=1)
+
+desk_item_knob() {
+  case $1 in
+    inside) echo sched_bore_group=1 ;;
+    across) echo sched_bore_group=2 ;;
+    nocredit) echo sched_credit_cap_us=0 ;;
+    noinherit) echo sched_burst_inherit_type=0 ;;
+    nopenalty) echo sched_burst_penalty_scale=0 ;;
+    noprotect) echo sched_burst_protect_slice_lv=0 ;;
+    *) echo - ;;
+  esac
+}
+
 # --- guest -----------------------------------------------------------------
+
+# Sets every knob for the item ("set") or looks whether they still hold.
+desk_knobs_do() {
+  local what=$1 own k name
+  own=$(desk_item_knob "$2")
+  for k in "${desk_knobs[@]}"; do
+    name=${k%%=*}
+    [[ ${own%%=*} != "$name" ]] || k=$own
+    if [[ $what == set ]]; then
+      printf '%s\n' "${k#*=}" > "/proc/sys/kernel/$name" || return 1
+    fi
+    [[ $(< "/proc/sys/kernel/$name") == "${k#*=}" ]] || return 1
+  done
+}
 
 desk_abort() {
   log "ABORT $*"
@@ -496,6 +528,7 @@ desk_engage() {
   printf '%s\n' "$bore" > /proc/sys/kernel/sched_bore || return 1
   printf '%s\n' "$mig" > /sys/kernel/debug/sched/migration_cost_ns || return 1
   printf '%s\n' "$pre" > /sys/kernel/debug/sched/preempt || return 1
+  desk_knobs_do set "$1" || return 1
   desk_fair_ok "$bore" "$mig" "$pre" || return 1
   if [[ $ext != none ]]; then
     start_sched "$ext" 90 || return 1
@@ -792,12 +825,13 @@ desk_log_state() {
 }
 
 desk_settings_hold() {
-  desk_fair_ok "$bore" "$mig" "$pre" && desk_ops_ok "$ext"
+  desk_fair_ok "$bore" "$mig" "$pre" && desk_ops_ok "$ext" &&
+    desk_knobs_do look "$item"
 }
 
 desk_log_desk() {
   local ok=$1
-  log "DESK item=$item load=$load place=$place rep=$rep ok=$ok reason=$run_reason steal_pct=$run_steal bore=${bore_now:-$bore} mig=${mig_now:-$mig} preempt=${preempt_now:-$pre} ops=${ops_now:--} wake_us_p99=$wake_p99 frame_us_p99=$frame_p99 late_per_1000=$late throughput=$throughput window_s=$window_s steps=$steps major=$major attempt=$attempt"
+  log "DESK item=$item load=$load place=$place rep=$rep ok=$ok reason=$run_reason steal_pct=$run_steal bore=${bore_now:-$bore} mig=${mig_now:-$mig} preempt=${preempt_now:-$pre} ops=${ops_now:--} knob=$(desk_item_knob "$item") wake_us_p99=$wake_p99 frame_us_p99=$frame_p99 late_per_1000=$late throughput=$throughput window_s=$window_s steps=$steps major=$major attempt=$attempt"
 }
 
 desk_one_slot() {
@@ -1027,6 +1061,27 @@ desk_share() {
   done
 }
 
+# Two groups of the same weight: eight hogs in one, the load of this boot in
+# the other. How many of the four CPUs does each get?
+desk_two_groups() {
+  local pa used
+  for rep in 0 1 2 3; do
+    for item in eevdf400 ship inside across; do
+      if ! desk_engage "$item" || ! desk_start_load; then
+        log "SHARE item=$item rep=$rep ok=0"
+        continue
+      fi
+      desk_hogs_in "$frame_cg"
+      pa=$!
+      sleep 2
+      used=$(desk_cpus_used)
+      log "SHARE item=$item rep=$rep ok=1 load=$load knob=$(desk_item_knob "$item") frame_weight=$frame_weight load_weight=$load_weight $used"
+      desk_stop_pid "$pa"
+      desk_stop_load
+    done
+  done
+}
+
 desk_guest() {
   set +e
   sched=matrix
@@ -1058,6 +1113,7 @@ desk_guest() {
   desk_run_matrix
   case $place-$load in
     weighted-hogs|idle-hogs) desk_share ;;
+    grouped-build|grouped-hogs) desk_two_groups ;;
   esac
   fault=0
 }

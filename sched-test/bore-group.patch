@@ -1,0 +1,247 @@
+A switch for the test kernel: where the penalty of BORE acts when groups compete.
+
+kernel.sched_bore_group: 0 as BORE does it, 1 inside of the group only, 2 on
+the share of the task in the whole CPU.
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 6678bfa03f9e..db8331e96df4 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -848,6 +848,7 @@ struct bore_bc {
+ struct bore_ctx {
+ 	u64				burst_time;
+ 	u64				credit_sleep;
++	unsigned long			given;
+ 	u16				prev_penalty;
+ 	u16				curr_penalty;
+ 	u16				penalty;
+diff --git a/include/linux/sched/bore.h b/include/linux/sched/bore.h
+index f3769b570b0c..9586108e9298 100644
+--- a/include/linux/sched/bore.h
++++ b/include/linux/sched/bore.h
+@@ -15,6 +15,7 @@
+ 
+ extern u8   __read_mostly sched_bore;
+ DECLARE_STATIC_KEY_TRUE(sched_bore_key);
++extern u8   __read_mostly sched_bore_group;
+ extern u8   __read_mostly sched_burst_inherit_type;
+ extern u8   __read_mostly sched_burst_smoothness;
+ extern u8   __read_mostly sched_burst_penalty_offset;
+@@ -35,7 +36,9 @@ static inline u8 bore_score(struct task_struct *p)
+ { return p->bore.penalty >> 8; }
+ 
+ extern u8   effective_prio_bore(struct task_struct *p);
+-extern void load_weight_of_prio_bore(int prio, struct load_weight *lw);
++extern void bore_give(struct task_struct *p, unsigned long given);
++extern void load_weight_of_task_bore(struct task_struct *p, int prio,
++				     struct load_weight *lw);
+ extern void update_curr_bore(struct task_struct *p, u64 delta_exec);
+ extern void restart_burst_bore(struct task_struct *p);
+ extern void restart_burst_rescale_deadline_bore(struct task_struct *p);
+diff --git a/kernel/sched/bore.c b/kernel/sched/bore.c
+index 4471ef701ec4..d8f251506f45 100644
+--- a/kernel/sched/bore.c
++++ b/kernel/sched/bore.c
+@@ -10,6 +10,14 @@
+ #ifdef CONFIG_SCHED_BORE
+ DEFINE_STATIC_KEY_TRUE(sched_bore_key);
+ u8   __read_mostly sched_bore                   = 1;
++/*
++ * Where the penalty of a task acts when its group competes with others:
++ * 0 - it lowers the weight that the task brings into its group. The share of
++ *     the group moves to the CPUs where its least penalized tasks run.
++ * 1 - inside of the group only. The group keeps the share of the nice values.
++ * 2 - on the share of the task in the whole CPU, so across groups too.
++ */
++u8   __read_mostly sched_bore_group             = 0;
+ u8   __read_mostly sched_burst_inherit_type     = 2;
+ u8   __read_mostly sched_burst_protect_slice_lv = 1;
+ u8   __read_mostly sched_burst_smoothness       = 1;
+@@ -60,11 +68,35 @@ static inline u32 prio_wmult(int prio) {
+ 	return bore_ext_wmult[prio - NICE_WIDTH];
+ }
+ 
+-void load_weight_of_prio_bore(int prio, struct load_weight *lw) {
++static void load_weight_of_prio_bore(int prio, struct load_weight *lw) {
+ 	lw->weight     = prio_weight_fp(prio) >> (20 - NICE_0_LOAD_SHIFT);
+ 	lw->inv_weight = prio_wmult(prio);
+ }
+ 
++/* The rq lock is held if @p is queued. */
++void bore_give(struct task_struct *p, unsigned long given)
++{
++	if (p->se.on_rq)
++		cfs_rq_of(&p->se)->bore_given += given - p->bore.given;
++	p->bore.given = given;
++}
++
++/* The weight that @p brings into its group, and what the penalty takes later. */
++void load_weight_of_task_bore(struct task_struct *p, int prio,
++			      struct load_weight *lw)
++{
++	unsigned long weight;
++
++	load_weight_of_prio_bore(prio, lw);
++	if (!READ_ONCE(sched_bore_group)) {
++		bore_give(p, 0);
++		return;
++	}
++	weight = lw->weight;
++	load_weight_of_prio_bore(p->static_prio - MAX_RT_PRIO, lw);
++	bore_give(p, lw->weight - weight);
++}
++
+ DEFINE_STATIC_KEY_TRUE(sched_burst_inherit_key);
+ DEFINE_STATIC_KEY_TRUE(sched_burst_ancestor_key);
+ DEFINE_STATIC_KEY_TRUE (sched_burst_protect_slice_cond_key);
+@@ -132,7 +164,7 @@ static void reweight_task_by_prio(struct task_struct *p, int prio) {
+ 
+ 	struct sched_entity *se = &p->se;
+ 	struct load_weight lw;
+-	load_weight_of_prio_bore(prio, &lw);
++	load_weight_of_task_bore(p, prio, &lw);
+ 
+ 	if (se->on_rq) {
+ 		/*
+@@ -440,6 +472,17 @@ int sched_bore_update_handler(const struct ctl_table *table,
+ 	return 0;
+ }
+ 
++static int sched_bore_group_update_handler(const struct ctl_table *table,
++		int write, void __user *buffer, size_t *lenp, loff_t *ppos) {
++	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
++	if (ret || !write)
++		return ret;
++
++	readjust_all_task_weights();
++
++	return 0;
++}
++
+ int sched_burst_inherit_type_update_handler(const struct ctl_table *table,
+ 		int write, void __user *buffer, size_t *lenp, loff_t *ppos) {
+ 	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+@@ -496,6 +539,15 @@ static struct ctl_table sched_bore_sysctls[] = {
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= SYSCTL_ONE,
+ 	},
++	{
++		.procname	= "sched_bore_group",
++		.data		= &sched_bore_group,
++		.maxlen		= sizeof(u8),
++		.mode		= 0644,
++		.proc_handler = sched_bore_group_update_handler,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_TWO,
++	},
+ 	{
+ 		.procname	= "sched_burst_inherit_type",
+ 		.data		= &sched_burst_inherit_type,
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 5af18b8bd3f0..cf6056c0345d 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -1578,9 +1578,12 @@ void set_load_weight(struct task_struct *p, bool update_load)
+ 	if (task_has_idle_policy(p)) {
+ 		lw.weight = scale_load(WEIGHT_IDLEPRIO);
+ 		lw.inv_weight = WMULT_IDLEPRIO;
++#ifdef CONFIG_SCHED_BORE
++		bore_give(p, 0);
++#endif /* CONFIG_SCHED_BORE */
+ 	} else {
+ #ifdef CONFIG_SCHED_BORE
+-		load_weight_of_prio_bore(prio, &lw);
++		load_weight_of_task_bore(p, prio, &lw);
+ #else /* !CONFIG_SCHED_BORE */
+ 		lw.weight = scale_load(sched_prio_to_weight[prio]);
+ 		lw.inv_weight = sched_prio_to_wmult[prio];
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index a229410c4a32..ac26b5fdbd9a 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -2252,6 +2252,13 @@ static void pref_llc_running_dec(struct rq *rq, struct task_struct *p) {}
+ #endif /* CONFIG_SCHED_CACHE */
+ 
+ #ifdef CONFIG_SCHED_BORE
++/* The weight of @se after its penalty, see sched_bore_group. */
++static inline unsigned long bore_weight(struct sched_entity *se)
++{
++	return se->load.weight -
++	       (entity_is_task(se) ? task_of(se)->bore.given : 0);
++}
++
+ static inline bool do_preempt_weight(struct cfs_rq *cfs_rq,
+ 				     struct sched_entity *pse, struct sched_entity *se)
+ {
+@@ -2269,8 +2276,8 @@ static inline bool do_preempt_weight(struct cfs_rq *cfs_rq,
+ 		return false;
+ 
+ 	if (static_branch_unlikely(&sched_burst_protect_slice_prefer_key)
+-			? (pse->load.weight <= se->load.weight)
+-			: (pse->load.weight <  se->load.weight))
++			? (bore_weight(pse) <= bore_weight(se))
++			: (bore_weight(pse) <  bore_weight(se)))
+ 		return false;
+ 
+ 	if (!entity_eligible(cfs_rq, pse))
+@@ -4810,6 +4817,9 @@ account_entity_enqueue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 		account_numa_enqueue(rq, p);
+ 		account_llc_enqueue(rq, p);
+ 		list_add(&se->group_node, &rq->cfs_tasks);
++#ifdef CONFIG_SCHED_BORE
++		cfs_rq->bore_given += p->bore.given;
++#endif /* CONFIG_SCHED_BORE */
+ 	}
+ 	cfs_rq->nr_queued++;
+ }
+@@ -4826,8 +4836,14 @@ account_entity_dequeue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 		account_numa_dequeue(rq, p);
+ 		account_llc_dequeue(rq, p);
+ 		list_del_init(&se->group_node);
++#ifdef CONFIG_SCHED_BORE
++		cfs_rq->bore_given -= p->bore.given;
++#endif /* CONFIG_SCHED_BORE */
+ 	}
+ 	cfs_rq->nr_queued--;
++#ifdef CONFIG_SCHED_BORE
++	WARN_ON_ONCE(!cfs_rq->nr_queued && cfs_rq->bore_given);
++#endif /* CONFIG_SCHED_BORE */
+ }
+ 
+ /*
+@@ -5075,9 +5091,18 @@ static __always_inline
+ unsigned long __calc_prop_weight(struct cfs_rq *cfs_rq, struct sched_entity *se,
+ 				 unsigned long weight)
+ {
+-	weight *= se->load.weight;
++	unsigned long own = se->load.weight, all = cfs_rq->load.weight;
++
++#ifdef CONFIG_SCHED_BORE
++	own = bore_weight(se);
++	if (READ_ONCE(sched_bore_group) == 1)
++		all -= cfs_rq->bore_given;
++	if (WARN_ON_ONCE(!own || own > all))
++		own = all = cfs_rq->load.weight;
++#endif /* CONFIG_SCHED_BORE */
++	weight *= own;
+ 	if (parent_entity(se))
+-		weight /= cfs_rq->load.weight;
++		weight /= all;
+ 	else
+ 		weight /= NICE_0_LOAD;
+ 
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 5244fa0b1e31..0298703e96f8 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -687,6 +687,10 @@ struct balance_callback {
+ /* Fair scheduling SCHED_{NORMAL,BATCH,IDLE} related fields in a runqueue: */
+ struct cfs_rq {
+ 	struct load_weight	load;
++#ifdef CONFIG_SCHED_BORE
++	/* What the penalties of the queued tasks take from load.weight. */
++	unsigned long		bore_given;
++#endif /* CONFIG_SCHED_BORE */
+ 	unsigned int		nr_queued;
+ 	unsigned int		h_nr_queued;		/* SCHED_{NORMAL,BATCH,IDLE} */
+ 	unsigned int		h_nr_runnable;		/* SCHED_{NORMAL,BATCH,IDLE} */
