@@ -3,7 +3,7 @@
 
 pkgbase=linux-rg
 pkgver=7.3.11.arch1
-pkgrel=2
+pkgrel=3
 pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
@@ -47,10 +47,11 @@ _patches=(
   0007-block-cachy.patch
   0008-adios-cachy.patch
   0009-asa-sched-router.patch
-  0013-sched-migration-cost.patch
   0016-cpuidle-teo-default.patch
+  0017-cpuidle-teo-keep-tick.patch
   0018-cachy-mm-ratios.patch
   0035-tcp-bbrrg.patch
+  0036-fuse-passthrough-unpriv-ro.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
@@ -130,7 +131,10 @@ prepare() {
     printf 'failed to apply %s\n' "$arch_patch" >&2
     exit 1
   fi
-  for src in "${_patches[@]}"; do
+  # LINUX_RG_TEST_PATCHES names patches that only a measurement needs.
+  local -a test_patches
+  read -ra test_patches <<< "${LINUX_RG_TEST_PATCHES:-}"
+  for src in "${_patches[@]}" "${test_patches[@]}"; do
     echo "Applying patch $src..."
     if ! patch -Np1 -F0 --batch --forward < "$startdir/$src"; then
       printf 'failed to apply %s\n' "$src" >&2
@@ -221,9 +225,11 @@ _package() {
 
   echo "Installing the programs..."
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
-    "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load"
+    "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
+    "$startdir/scripts/linux-rg-sysrq-check"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
+  install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"
   install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
   install -d "$pkgdir/usr/share/linux-rg/profiles"
   "$startdir/scripts/linux-rg-configure" --print "$profile" \

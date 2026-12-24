@@ -21,10 +21,19 @@ else
 	SCX_CMD=(scxctl)
 fi
 
+# Schedulers this program may load. A path, a flag, or any other name is
+# refused. The kernel's "none" means there is nothing to load.
+ASA_SCHEDULERS=(
+	scx_bpfland
+	scx_lavd
+	scx_p2dq
+	scx_rusty
+)
+
 usage() {
 	cat <<'EOF'
 Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
-                  [--once] [--probe]
+                  [--once] [--probe] [--fair]
 
   --enable         Sample while asa-router runs (with --once: from now on)
   --dry-run        Print recommendations; write nothing and load nothing
@@ -32,7 +41,11 @@ Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
   --seat-cgroup    cgroup v2 path for ASA PSI (default auto = sessiond user.slice)
   --once           Apply the current recommendation and exit
   --probe          Print resolved ASA_SYSFS / SCX_LOADER and exit
+  --fair           Stop sched_ext and return to the fair class
 
+Only scx_bpfland, scx_lavd, scx_p2dq, and scx_rusty may be loaded. The
+daemon returns to the fair class when it exits. --once leaves the
+scheduler it loaded.
 ASA_SYSFS and SCX_LOADER override the live paths. asa-router sleeps in
 poll() until the kernel changes recommended_scheduler, and at most
 ASA_WAIT_MS (default 60000), so a load that was refused is tried again.
@@ -40,10 +53,85 @@ Requires: CONFIG_SCHED_ASA; scxctl and scx_loader to load schedulers.
 EOF
 }
 
+trim() {
+	local v=$1
+	v=${v//$'\r'/}
+	v=${v#"${v%%[![:space:]]*}"}
+	v=${v%"${v##*[![:space:]]}"}
+	printf '%s' "$v"
+}
+
+scheduler_allowed() {
+	local name=$1 s
+	[[ $name =~ ^[A-Za-z0-9_]+$ ]] || return 1
+	for s in "${ASA_SCHEDULERS[@]}"; do
+		[[ $name == "$s" ]] && return 0
+	done
+	return 1
+}
+
+validate_mapping() {
+	local file=$1 line name
+	[[ -f $file ]] || {
+		printf 'ASA: mapping file missing: %s\n' "$file" >&2
+		return 1
+	}
+	while IFS= read -r line || [[ -n $line ]]; do
+		[[ -z $line || $line == \#* ]] && continue
+		[[ $line == *=* ]] || {
+			printf 'ASA: bad mapping: %s\n' "$line" >&2
+			return 1
+		}
+		name=$(trim "${line#*=}")
+		[[ -z $name || $name == none ]] && continue
+		if ! scheduler_allowed "$name"; then
+			printf 'ASA: scheduler refused: %s\n' "$name" >&2
+			return 2
+		fi
+	done <"$file"
+}
+
+# scxctl stop returns tasks to the fair class (EEVDF). A second call is
+# a no-op when get already reports that no scheduler is running.
+restore_fair() {
+	local out
+	if [[ -n ${ASA_SYSFS:-} && -f $ASA_SYSFS/enabled ]]; then
+		echo 0 >"$ASA_SYSFS/enabled" || true
+	fi
+	if [[ ${#SCX_CMD[@]} -eq 0 ]] || ! command -v "${SCX_CMD[0]}" >/dev/null 2>&1; then
+		printf 'ASA: fair class not restored: loader missing\n' >&2
+		return 1
+	fi
+	if out=$("${SCX_CMD[@]}" get 2>&1) && [[ $out == *"no scx scheduler running"* ]]; then
+		printf 'ASA: fair class\n'
+		return 0
+	fi
+	if out=$("${SCX_CMD[@]}" stop 2>&1); then
+		printf 'ASA: fair class\n'
+		return 0
+	fi
+	if [[ $out == *"no scx scheduler"* || $out == *"not running"* ]]; then
+		printf 'ASA: fair class\n'
+		return 0
+	fi
+	printf 'ASA: fair class not restored: %s\n' "$out" >&2
+	return 1
+}
+
+on_exit() {
+	local rc=$?
+	if [[ $daemon -eq 1 && $dry_run -eq 0 ]]; then
+		restore_fair || rc=1
+		exit "$rc"
+	fi
+}
+
 enable_asa=0
 dry_run=0
 once=0
 probe=0
+fair=0
+daemon=0
 mapping_file=
 seat_cgroup=auto
 
@@ -53,6 +141,7 @@ while [[ $# -gt 0 ]]; do
 	--dry-run) dry_run=1 ;;
 	--once) once=1 ;;
 	--probe) probe=1 ;;
+	--fair) fair=1 ;;
 	--mapping | --seat-cgroup)
 		if [[ -z ${2:-} ]]; then
 			usage >&2
@@ -74,10 +163,17 @@ if [[ $probe -eq 1 ]]; then
 	exit
 fi
 
+if [[ $fair -eq 1 ]]; then
+	restore_fair
+	exit
+fi
+
 if [[ ! -d $ASA_SYSFS ]]; then
 	echo "ASA sysfs missing; boot a CONFIG_SCHED_ASA kernel" >&2
 	exit 1
 fi
+
+trap on_exit EXIT
 
 if [[ $dry_run -eq 0 ]]; then
 	if [[ $seat_cgroup == auto ]]; then
@@ -92,6 +188,7 @@ if [[ $dry_run -eq 0 ]]; then
 	echo "$seat_cgroup" >"$ASA_SYSFS/seat_cgroup"
 
 	if [[ -n $mapping_file ]]; then
+		validate_mapping "$mapping_file"
 		while IFS= read -r line || [[ -n $line ]]; do
 			[[ -z $line || $line == \#* ]] && continue
 			echo "$line" >"$ASA_SYSFS/mapping"
@@ -100,8 +197,6 @@ if [[ $dry_run -eq 0 ]]; then
 
 	if [[ $enable_asa -eq 1 ]]; then
 		echo 1 >"$ASA_SYSFS/enabled"
-		# The samples are for the loop below, so they end with it.
-		[[ $once -eq 1 ]] || trap 'echo 0 >"$ASA_SYSFS/enabled"' EXIT
 	fi
 fi
 
@@ -116,7 +211,12 @@ current=
 refused=
 apply_scheduler() {
 	local sched=$1 out
+	sched=$(trim "$sched")
 	[[ -z $sched || $sched == none || $sched == "$current" ]] && return 0
+	if ! scheduler_allowed "$sched"; then
+		printf 'ASA: scheduler refused: %s\n' "$sched" >&2
+		return 2
+	fi
 	if [[ $dry_run -eq 1 ]]; then
 		echo "[dry-run] would load $sched"
 	elif out=$(load "$sched" 2>&1); then
@@ -166,8 +266,14 @@ PY
 	done
 }
 
+daemon=1
 while IFS= read -r sched; do
-	apply_scheduler "$sched" || :
+	apply_scheduler "$sched" || {
+		status=$?
+		if [[ $status -eq 2 ]]; then
+			exit 2
+		fi
+	}
 done < <(watch_recommendations)
 echo "ASA: $ASA_SYSFS/recommended_scheduler is gone" >&2
 exit 1

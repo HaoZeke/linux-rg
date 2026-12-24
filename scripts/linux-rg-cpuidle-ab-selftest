@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# The wake program, the stays in a made-up trace, whole runs on a made-up /sys,
+# one of them interrupted, and the answers from recorded runs. No root.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+ab=$PWD/scripts/linux-rg-cpuidle-ab
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# Usage: expect TEXT FILE; one blank in TEXT stands for any number of them.
+expect() {
+  [[ $(tr -s ' ' <"$2") == *"$1"* ]] || fail "no \"$1\" in $(cat "$2")"
+}
+
+# Usage: refuse TEXT ARGUMENT...
+refuse() {
+  local text=$1
+  shift
+  "$ab" "$@" >"$tmp/refused" 2>&1 && fail "accepted: $*"
+  expect "$text" "$tmp/refused"
+}
+
+gcc -O2 -Wall -Wextra -Werror -pthread -o "$tmp/wake" bench/linux-rg-wake.c
+"$tmp/wake" 0 1 200 5000 60 1 >"$tmp/pipe.json"
+"$tmp/wake" 0 0 2000 2000 100 1 >"$tmp/timer.json"
+python3 - "$tmp/pipe.json" "$tmp/timer.json" <<'PY'
+import json, sys
+pipe, timer = (json.load(open(path)) for path in sys.argv[1:])
+for got in (pipe, timer):
+    times = [got[f"wake_us_{name}"] for name in ("p50", "p90", "p99")]
+    assert times == sorted(times) and times[0] > 0, got
+# Three of five gaps are short, so two of five wakeups follow a pause.
+assert 0.25 < pipe["pauses"] / pipe["wakeups"] < 0.55, pipe
+assert timer["pauses"] == 0 and 400 <= timer["wakeups"] <= 501, timer
+PY
+"$tmp/wake" 0 1 200 100 60 1 2>/dev/null && fail "a pause shorter than the gap counts"
+
+# Two processors with POLL, C1, C6 and C10. C10 pays off only after 3 ms.
+root=$tmp/root
+cpu=$root/sys/devices/system/cpu
+mkdir -p "$cpu/cpuidle" "$root/sys/module/teo/parameters" "$root/proc" \
+  "$root/sys/class/powercap/intel-rapl:"{0,1} "$root/sys/class/power_supply/BAT0"
+for n in 0 1; do
+  mkdir -p "$cpu/cpu$n/topology"
+  echo "$n" >"$cpu/cpu$n/topology/thread_siblings_list"
+  i=0
+  for state in POLL:0 C1:1 C6:400 C10:3000; do
+    mkdir -p "$cpu/cpu$n/cpuidle/state$i"
+    echo "${state%:*}" >"$cpu/cpu$n/cpuidle/state$i/name"
+    echo "${state#*:}" >"$cpu/cpu$n/cpuidle/state$i/residency"
+    echo 0 | tee "$cpu/cpu$n/cpuidle/state$i/"{disable,time,usage} >/dev/null
+    i=$((i + 1))
+  done
+done
+echo menu teo >"$cpu/cpuidle/available_governors"
+echo teo >"$cpu/cpuidle/current_governor"
+echo Y >"$root/sys/module/teo/parameters/keep_tick"
+echo 'CONFIG_HZ=1000' | gzip >"$root/proc/config.gz"
+echo psys >"$root/sys/class/powercap/intel-rapl:1/name"
+echo 1000000000 | tee "$root/sys/class/powercap/intel-rapl:"{0,1}/max_energy_range_uj >/dev/null
+export LINUX_RG_BENCH_ROOT=$root LINUX_RG_WAKE=$tmp/load ROOT=$root TMP=$tmp
+
+python3 - "$ab" <<'PY'
+import runpy, sys
+ab = runpy.run_path(sys.argv[1], run_name="ab")
+states = ab["idle_states"]()
+assert states[1][2] == ("C6", 400, True), states
+tick = ab["tick_us"]()
+assert tick == 1000, tick
+
+def stay(start, us, state, cpu=1):
+    form = "          <idle>-0       [001] d..1.  {:.6f}: cpu_idle: state={} cpu_id={}\n"
+    return [form.format(start, state, cpu), form.format(start + us / 1e6, 2**32 - 1, cpu)]
+
+lines = [
+    "# tracer: nop\n",
+    *stay(10, 4000, 1),    # held: C6 pays off within a tick
+    *stay(11, 2400, 1),    # TEO accepts two ticks, and a guest wakes late
+    *stay(12, 9000, 2),    # C6: the deeper C10 needs more than a tick
+    *stay(13, 9000, 3),    # the deepest state
+    *stay(14, 6000, 0, 0), # held in POLL on the other processor
+    stay(15, 9000, 1)[1],  # entered before the trace began
+    stay(16, 9000, 1)[0],  # left after it ended
+]
+count, total = ab["held_stays"](lines, states, tick)
+assert count == 2 and abs(total - 10000) < 1, (count, total)
+# With C6 off, C10 does not pay off within a tick, and C1 is the best state.
+states[1][2] = ("C6", 400, False)
+assert ab["held_stays"](lines, states, tick)[0] == 1
+assert ab["two_cores"]() == (0, 1)
+PY
+
+# The load says which arm it runs in. It takes 2 J, past the end of the counter
+# of the package, and one processor spends half a second in C1.
+cat >"$tmp/load" <<'SH'
+#!/bin/sh
+echo "$(cat "$ROOT/sys/devices/system/cpu/cpuidle/current_governor") $(cat "$ROOT/sys/module/teo/parameters/keep_tick")" >>"$TMP/order"
+echo "$*" >"$TMP/arguments"
+echo 1000000 >"$ROOT/sys/class/powercap/intel-rapl:0/energy_uj"
+echo 7000000 >"$ROOT/sys/class/powercap/intel-rapl:1/energy_uj"
+echo 500000 >"$ROOT/sys/devices/system/cpu/cpu0/cpuidle/state1/time"
+echo 30 >"$ROOT/sys/devices/system/cpu/cpu0/cpuidle/state1/usage"
+sleep "${LOAD_SLEEP:-1}"
+echo '{"wake_us_p99": 5}'
+SH
+chmod +x "$tmp/load"
+echo 999000000 >"$root/sys/class/powercap/intel-rapl:0/energy_uj"
+echo 5000000 >"$root/sys/class/powercap/intel-rapl:1/energy_uj"
+"$ab" run --load mixed --rounds 1 --seconds 1 --settle 0 --arms teo --out "$tmp/one" >"$tmp/table" 2>/dev/null
+expect '200 20000 60 1.0' "$tmp/arguments"
+python3 - "$tmp/one" <<'PY'
+import json, sys
+got = json.loads(open(sys.argv[1]).read())["values"]
+for name, least, most in (("package_w", 1.8, 2), ("psys_w", 1.8, 2), ("C1_percent", 22, 25), ("C1_per_s", 27, 30)):
+    assert least <= got[name] <= most, (name, got)
+assert got["wake_us_p99"] == 5, got
+PY
+
+: >"$tmp/order"
+echo N >"$root/sys/module/teo/parameters/keep_tick"
+"$ab" run --load pipe:1500 --rounds 2 --seconds 1 --settle 0 --out "$tmp/three" >"$tmp/table" 2>/dev/null
+expect '0 1 1500 1500 100 1.0' "$tmp/arguments"
+expect 'load pipe:1500, 1 s a run' "$tmp/table"
+expect 'median menu teo teo+fix p menu p teo+fix' "$tmp/table"
+[[ $(sed 's/^menu .*/menu/' "$tmp/order" | paste -sd,) == 'menu,teo N,teo Y,menu,teo Y,teo N' ]] \
+  || fail "order of the arms: $(cat "$tmp/order")"
+back() {
+  [[ $(cat "$cpu/cpuidle/current_governor") == teo && $(cat "$root/sys/module/teo/parameters/keep_tick") == N ]] \
+    || fail "$1: the governor or the switch is not as before"
+}
+back "after a run"
+
+: >"$tmp/order"
+LOAD_SLEEP=3 "$ab" run --load timer:2000 --settle 0 --out "$tmp/cut" >/dev/null 2>&1 &
+until [[ -s $tmp/order ]]; do sleep 0.1; done
+kill $!
+wait $! && fail "an interrupted run reports success"
+back "after an interruption"
+
+refuse 'no arm old' run --load idle --arms old --out "$tmp/no"
+refuse 'no load pipe:' run --load pipe: --out "$tmp/no"
+refuse 'cannot trace' run --load idle --trace --settle 0 --out "$tmp/no"
+back "after a trace that did not start"
+echo teo >"$cpu/cpuidle/available_governors"
+refuse 'no governor menu' run --load idle --arms teo --out "$tmp/no"
+echo menu teo >"$cpu/cpuidle/available_governors"
+rm "$root/sys/module/teo/parameters/keep_tick"
+: >"$root/sys/class/powercap/intel-rapl:1/energy_uj"
+refuse 'no teo.keep_tick' run --load idle --out "$tmp/no"
+"$ab" run --load idle --arms as-is --rounds 1 --seconds 0.1 --settle 0 --out "$tmp/as-is" >/dev/null 2>&1 \
+  || fail "a kernel without the switch cannot run as it is"
+grep -q psys_w "$tmp/as-is" && fail "an unreadable counter gives a system power"
+
+# Usage: records LOAD BATTERY FIXED [HELD]: seven runs of each arm. The package
+# takes about 1 W with menu, 2 W with teo and FIXED tenths of a watt with the fix.
+records() {
+  local i arm watts held
+  for i in 0 1 2 3 4 5 6; do
+    for arm in menu:10:0 teo:20:900 "teo+fix:$3:${4:-3}"; do
+      IFS=: read -r arm watts held <<<"$arm"
+      printf '{"arm": "%s", "round": '$i', "load": "%s", "seconds": 100, "kernel": "k", "on_battery": %s, "values": {"package_w": %d.%02d, "held_per_min": %d}}\n' \
+        "$arm" "$1" "$2" $((watts / 10)) $((watts % 10 * 10 + i)) $((held + i))
+    done
+  done
+}
+records idle true 15 >"$tmp/good"
+"$ab" compare "$tmp/good" >"$tmp/table"
+expect 'package_w 1.03 2.03 1.53 0.00058 0.00058' "$tmp/table"
+expect 'package power: the fix saves 24.6% of what teo takes (p 0.00058)' "$tmp/table"
+expect 'pass:' "$tmp/table"
+expect 'package power: menu uses less than teo+fix (p 0.00058)' "$tmp/table"
+"$ab" compare <(records idle true 20) >"$tmp/table"
+expect 'package power: the fix saves 0.0%' "$tmp/table"
+expect 'fail:' "$tmp/table"
+# Usage: more NAME TEO FIXED: adds a power in hundredths of a watt to records.
+more() {
+  python3 -c '
+import json, sys
+name, *watts = sys.argv[1:]
+for line in sys.stdin:
+    record = json.loads(line)
+    record["values"][name] = int(watts[record["arm"] == "teo+fix"]) / 100 + record["round"] / 1000
+    print(json.dumps(record))' "$@"
+}
+# The laptop of the report: the system saves a third, the package nothing.
+"$ab" compare <(records idle true 20 | more psys_w 96 63) >"$tmp/table"
+expect 'system power: the fix saves 34' "$tmp/table"
+expect 'package power: the fix saves 0.0%' "$tmp/table"
+expect 'pass:' "$tmp/table"
+"$ab" compare <(records idle true 20 | more battery_w 500 400) >"$tmp/table"
+expect 'battery power: the fix saves 20.0%' "$tmp/table"
+expect 'pass:' "$tmp/table"
+"$ab" compare <(records idle true 15 | more psys_w 63 96) >"$tmp/table"
+expect 'system power: the fix costs 5' "$tmp/table"
+expect 'fail:' "$tmp/table"
+"$ab" compare <(records idle true 15 | sed 's/"package_w": [0-9.]*/"package_w": 0/') >"$tmp/table"
+expect 'no verdict: no power was readable' "$tmp/table"
+"$ab" compare <(records idle false 15) >"$tmp/table"
+expect 'no verdict: the machine was not on battery' "$tmp/table"
+
+"$ab" check "$tmp/good" >"$tmp/answer" || fail "a fix that keeps the tick fails"
+expect 'teo: 903 long shallow stays a minute, 900 to 906 in 7 runs' "$tmp/answer"
+expect 'pass:' "$tmp/answer"
+"$ab" check <(records mixed false 15 85) >"$tmp/answer" && fail "one bad run with the fix passes"
+expect 'fail:' "$tmp/answer"
+"$ab" check <(grep '"menu"' "$tmp/good") <(grep '"teo"' "$tmp/good") >"$tmp/answer" && fail "a side without long stays gives an answer"
+expect 'no answer:' "$tmp/answer"
+"$ab" check <(grep '"teo"' "$tmp/good") <(grep 'fix' "$tmp/good") >"$tmp/answer" || fail "two files give another answer than one"
+expect 'before (k): 903' "$tmp/answer"
+refuse 'a side has no run with --trace' check "$tmp/three"
+printf 'ok\n'

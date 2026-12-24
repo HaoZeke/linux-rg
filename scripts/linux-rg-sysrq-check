@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Require SysRq bit 0x100 and no other SysRq bit.
+# The kernel profile sets CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x100.
+# The sysctl drop-in sets kernel.sysrq to 256 so systemd's mask of 16
+# does not clear the bit at boot.
+#
+#   linux-rg-sysrq-check [sysctl-file] [config-file]
+# Default sysctl file: 50-linux-rg-sysrq.conf in this repo, else the
+# installed drop-in. With no config file, every profile in this repo is
+# checked, or the installed profile when the repo is not here.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+want_config='CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x100'
+want_sysctl='kernel.sysrq = 256'
+
+only_bit_0x100() {
+	local raw=$1 hex dec
+	if [[ $raw == 0[xX]* ]]; then
+		hex=${raw#0[xX]}
+		[[ $hex =~ ^[0-9A-Fa-f]+$ ]] || return 1
+		dec=$((16#$hex))
+	elif [[ $raw =~ ^[0-9]+$ ]]; then
+		dec=$((10#$raw))
+	else
+		return 1
+	fi
+	(( (dec & 256) == 256 && (dec & ~256) == 0 ))
+}
+
+check_config_text() {
+	local label=$1 text=$2
+	local -a got=()
+	local line
+	while IFS= read -r line; do
+		[[ -n $line ]] || continue
+		got+=("$line")
+	done < <(grep -E '^CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=' <<<"$text" || true)
+	[[ ${#got[@]} -eq 1 && ${got[0]} == "$want_config" ]] \
+		|| fail "$label has ${got[*]:-no SysRq mask}"
+	only_bit_0x100 "${got[0]#*=}" || fail "$label enables other SysRq bits"
+}
+
+sysctl_file=${1:-}
+config_file=${2:-}
+if [[ -z $sysctl_file ]]; then
+	if [[ -f $repo/50-linux-rg-sysrq.conf ]]; then
+		sysctl_file=$repo/50-linux-rg-sysrq.conf
+	else
+		sysctl_file=/usr/lib/sysctl.d/50-linux-rg-sysrq.conf
+	fi
+fi
+[[ -f $sysctl_file ]] || fail "missing $sysctl_file"
+
+sysctl_lines=()
+while IFS= read -r line; do
+	[[ -n $line ]] || continue
+	sysctl_lines+=("$line")
+done < <(grep -E '^[[:space:]]*kernel\.sysrq[[:space:]]*=' "$sysctl_file" || true)
+[[ ${#sysctl_lines[@]} -eq 1 && ${sysctl_lines[0]} == "$want_sysctl" ]] \
+	|| fail "$sysctl_file has ${sysctl_lines[*]:-no kernel.sysrq}"
+sysctl_value=${sysctl_lines[0]##*=}
+sysctl_value=${sysctl_value// /}
+only_bit_0x100 "$sysctl_value" || fail "$sysctl_file enables other SysRq bits"
+
+if [[ -n $config_file ]]; then
+	[[ -f $config_file ]] || fail "missing $config_file"
+	check_config_text "$config_file" "$(<"$config_file")"
+elif [[ -f $repo/generic.config && -x $repo/scripts/linux-rg-configure ]]; then
+	shopt -s nullglob
+	found=0
+	for path in "$repo"/*.config; do
+		name=$(basename -- "$path" .config)
+		check_config_text "$name" "$("$repo/scripts/linux-rg-configure" --print "$name")"
+		found=1
+	done
+	[[ $found -eq 1 ]] || fail "no profile config"
+else
+	shopt -s nullglob
+	installed=(/usr/share/linux-rg/profiles/*.config)
+	[[ ${#installed[@]} -gt 0 ]] || fail "no kernel config to check"
+	for path in "${installed[@]}"; do
+		check_config_text "$path" "$(<"$path")"
+	done
+fi
+
+printf '%s\n' "$want_config"
+printf '%s\n' "$want_sysctl"
+printf 'bit 0x100 enabled\n'
+printf 'ok\n'

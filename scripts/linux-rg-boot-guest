@@ -1,6 +1,6 @@
 #!/bin/sh
 # The first process of the boot test. scripts/linux-rg-boot-test packs it with
-# busybox, iproute2, ci/guest-helper.c and scripts/linux-rg-asa-guest-test. It
+# busybox, iproute2, the programs of ci and scripts/linux-rg-asa-guest-test. It
 # runs each part in a subshell, prints "ok PART" or "FAIL PART", and ends with
 # the number of failed parts. What the kernel logs meanwhile is for the host.
 export PATH=/bin
@@ -224,6 +224,30 @@ check_loopback() {
 	done
 }
 
+# A FUSE server without privilege registers files for passthrough, good ones and
+# all that the kernel has to refuse.
+check_fuse() {
+	fuse-passthrough-test /tmp/fuse
+}
+
+# The guest gets the idle states of a laptop, and the governors take turns while
+# a CPU wakes another one, mostly soon and at times late.
+check_idle() {
+	idle=/sys/devices/system/cpu/cpuidle
+	governor=$(cat $idle/current_governor)
+	echo "the default idle governor is $governor"
+	[ "$governor" = teo ] || fail "the default idle governor is not teo"
+	insmod /idle-states.ko || fail "the guest gets no idle states"
+	for name in teo menu teo menu teo; do
+		echo $name >$idle/current_governor
+		[ "$(cat $idle/current_governor)" = $name ] || fail "the governor is not $name"
+		linux-rg-wake 0 1 200 20000 60 2 || fail "nothing woke CPU 1"
+	done
+	cat /sys/devices/system/cpu/cpu1/cpuidle/state[1-3]/usage >/tmp/usage
+	entries=$(awk '{ sum += $1 } END { print sum }' /tmp/usage)
+	[ "$entries" -gt 100 ] || fail "CPU 1 went idle $entries times"
+}
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
@@ -231,7 +255,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
 failed=0
-for part in asa bore adios tcp memory loopback; do
+for part in asa bore adios tcp memory loopback fuse idle; do
 	(
 		set -eu
 		"check_$part"

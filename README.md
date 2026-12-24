@@ -58,10 +58,11 @@ block does not match.
 | 0007 | block: try the scheduler lock on a bio merge | Peter Jung <admin@ptr1337.dev>: BFQ and mq-deadline take the scheduler lock from the bio merge path after the plug merge has already run. commit 030fce5a46c2 |
 | 0008 | block: add the ADIOS I/O scheduler 3.3.0 | Masahito Suzuki <firelzrd@gmail.com>: Add the Adaptive Deadline I/O scheduler as a module option (the package does not select it as the default). commit 8117e935197f |
 | 0009 | sched: recommend a sched_ext scheduler from workload samples | linux-rg <linux-rg@local>: The router samples PSI, run-queue depth, context switches and interrupt time of the machine or of one cgroup, votes over a window of samples with Algorithm 1 of arXiv:2511.11628 and publishes the name of the sched_ext scheduler that fits. |
-| 0013 | sched/fair: take the desktop migration cost from CachyOS | linux-rg <linux-rg@local>: 400000 ns instead of 500000, the value of the CachyOS desktop kernels (CachyOS/linux commit 20b5544262ae, branches 7.3/cachy and 7.4/cachy). |
 | 0016 | cpuidle: Prefer teo over menu governor | Christian Loehle <christian.loehle@arm.com>: Since menu no longer has the interactivity boost teo works better overall, so make it the default. |
+| 0017 | cpuidle: teo: Keep the tick when intercepts predict a short idle period | Rafael J. Wysocki <rafael@kernel.org>: When early wakeups make TEO pick a shallow state, it no longer stops the tick. |
 | 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. |
 | 0035 | tcp_bbrrg: BBRv3 for lines with random loss | linux-rg <linux-rg@local>: A module made from tcp_bbr3.c of 0003 that does not take every lost packet for a full queue. |
+| 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
 <!-- linux-rg-patch-table:end -->
 
 ## Build one profile
@@ -134,6 +135,12 @@ linux-rg-bench ab \
 For two kernels, `linux-rg-bench run --out FILE` on each and `linux-rg-bench
 compare FILE FILE` afterwards.
 
+`scripts/linux-rg-cpuidle-ab` measures three idle governors by turns: menu, TEO,
+and TEO with the tick fix of `0017`. It reads power, idle states and wakeup
+delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
+2026" of `docs/literature.org` has the commands for a laptop, and
+`ci/cpuidle/run.sh` runs the same program in a virtual machine.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
@@ -142,3 +149,4 @@ compare FILE FILE` afterwards.
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
 - `.github/workflows/boot.yml` -- the series in a virtual machine
+- `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine

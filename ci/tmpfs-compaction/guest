@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""One boot of the tmpfs and compaction study, as root in the guest.
+
+Usage: guest MODE OUT ROUND
+
+MODE is one of:
+  advise        tmpfs mounted huge=advise
+  within_size   tmpfs mounted huge=within_size
+  compact-20    vm.compaction_proactiveness=20, transparent_hugepage=madvise
+  compact-0     vm.compaction_proactiveness=0, transparent_hugepage=madvise
+
+advise and within_size run compile, sequential, and random scratch phases
+on a fresh tmpfs. The compaction modes fragment memory, then run that same
+scratch work twice beside the desktop frame probe.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import workloads
+
+mode, out_text, round_text = sys.argv[1], sys.argv[2], sys.argv[3]
+out = Path(out_text)
+round_number = int(round_text)
+here = Path(__file__).resolve().parent
+# virtme-ng shares the host root read-only over 9p, and virtme-init has
+# already mounted a tmpfs on /run by the time this script runs. A directory
+# under /mnt cannot be created there.
+SCRATCH = Path("/run/tc-scratch")
+# 512 MiB of headroom while the helper faults and then releases pages.
+# A smaller reserve can let that first fault trip the OOM killer.
+KEEP_FREE_MB = 512
+COMPACT_PASSES = 2
+CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+VMSTAT_KEYS = (
+    "thp_fault_alloc",
+    "thp_collapse_alloc",
+    "thp_fault_fallback",
+    "thp_file_alloc",
+    "thp_file_fallback",
+    "thp_split_page",
+    "thp_split_pmd",
+    "compact_stall",
+    "compact_success",
+    "compact_fail",
+    "compact_free_scanned",
+    "compact_migrate_scanned",
+    "compact_isolated",
+    "compact_daemon_wake",
+    "compact_daemon_migrate_scanned",
+    "compact_daemon_free_scanned",
+    "pgfault",
+    "pgmajfault",
+)
+MEMINFO_FIELDS = ("Shmem", "ShmemHugePages", "ShmemPmdMapped", "AnonHugePages")
+
+
+def shell(command):
+    proc = subprocess.run(["sh", "-ec", command], stdout=sys.stderr)
+    if proc.returncode != 0:
+        sys.exit("command failed (%s): %s" % (proc.returncode, command))
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def processor_time():
+    """All ticks since boot, and ticks stolen by the host."""
+    ticks = [int(n) for n in read("/proc/stat").splitlines()[0].split()[1:9]]
+    return sum(ticks), ticks[7]
+
+
+def read_vmstat():
+    values = {}
+    for line in read("/proc/vmstat").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in VMSTAT_KEYS:
+            values[parts[0]] = int(parts[1])
+    return values
+
+
+def read_meminfo():
+    values = {}
+    for line in read("/proc/meminfo").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].endswith(":") and parts[1].isdigit():
+            values[parts[0][:-1]] = int(parts[1])
+    return values
+
+
+def order9_free_blocks():
+    """Count free contiguous 2 MiB blocks (order >= 9) across all zones."""
+    total = 0
+    for line in read("/proc/buddyinfo").splitlines():
+        parts = line.split()
+        if len(parts) <= 4:
+            continue
+        counts = [int(x) for x in parts[4:]]
+        for order, count in enumerate(counts):
+            if order >= 9:
+                total += count << (order - 9)
+    return total
+
+
+def read_shmem_orders():
+    """Per-order shmem huge-page allocations, when the kernel publishes them."""
+    root = Path("/sys/kernel/mm/transparent_hugepage")
+    counts = {}
+    if not root.is_dir():
+        return counts
+    for stats in root.glob("hugepages-*/stats/shmem_alloc"):
+        order = stats.parents[1].name.replace("hugepages-", "")
+        try:
+            counts[order] = int(stats.read_text().strip())
+        except (OSError, ValueError):
+            continue
+    return counts
+
+
+def mthp_enabled():
+    root = Path("/sys/kernel/mm/transparent_hugepage")
+    parts = []
+    if not root.is_dir():
+        return ""
+    for enabled in sorted(root.glob("hugepages-*/enabled")):
+        order = enabled.parent.name.replace("hugepages-", "")
+        parts.append("%s=%s" % (order, read(enabled)))
+    return ",".join(parts)
+
+
+def kcompactd_ticks():
+    total = 0
+    found = 0
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text().strip()
+        except OSError:
+            continue
+        if not comm.startswith("kcompactd"):
+            continue
+        try:
+            text = (entry / "stat").read_text()
+            rest = text.rsplit(")", 1)[1].split()
+            total += int(rest[11]) + int(rest[12])
+        except (OSError, IndexError, ValueError):
+            continue
+        found += 1
+    return total, found
+
+
+def record(kind, values, steal=0.0):
+    line = {
+        "mode": mode,
+        "round": round_number,
+        "kind": kind,
+        "steal": steal,
+        "values": values,
+    }
+    with open(out / "records.jsonl", "a") as handle:
+        print(json.dumps(line), file=handle)
+    print(line, file=sys.stderr)
+
+
+def move_cgroup(pid, name):
+    path = Path("/sys/fs/cgroup/%s/cgroup.procs" % name)
+    try:
+        path.write_text("%s\n" % pid)
+    except OSError:
+        return False
+    return True
+
+
+def setup_cgroups():
+    """Best effort. The scratch measurement still runs if the guest cannot
+    delegate a child cgroup."""
+    root = Path("/sys/fs/cgroup")
+    if not root.is_dir():
+        return
+    try:
+        for name in ("desktop", "work"):
+            (root / name).mkdir(exist_ok=True)
+        controllers = (root / "cgroup.controllers").read_text().split()
+    except OSError:
+        return
+    wanted = [name for name in ("cpu", "memory") if name in controllers]
+    if not wanted:
+        return
+    text = "".join("+%s " % name for name in wanted)
+    try:
+        (root / "cgroup.subtree_control").write_text(text)
+    except OSError:
+        try:
+            (root / "cgroup.subtree_control").write_text("+cpu ")
+        except OSError:
+            pass
+
+
+def mount_scratch(huge):
+    if huge not in ("advise", "within_size", "never", "always"):
+        sys.exit("refusing mount option %s" % huge)
+    shell(
+        "mkdir -p %s && mount -t tmpfs -o huge=%s,size=4G scratch %s"
+        % (SCRATCH, huge, SCRATCH)
+    )
+    line = ""
+    for candidate in read("/proc/mounts").splitlines():
+        parts = candidate.split()
+        if len(parts) >= 2 and parts[1] == str(SCRATCH):
+            line = candidate
+            break
+    if "huge=%s" % huge not in line:
+        sys.exit("scratch mount missing huge=%s: %s" % (huge, line or "(absent)"))
+    return line
+
+
+def set_proactiveness(value):
+    path = Path("/proc/sys/vm/compaction_proactiveness")
+    path.write_text("%s\n" % value)
+    got = path.read_text().strip()
+    if got != str(value):
+        sys.exit("compaction_proactiveness stayed %s, wanted %s" % (got, value))
+    return int(got)
+
+
+def run_workload(phase, directory):
+    proc = subprocess.Popen(
+        [sys.executable, str(here / "workloads.py"), phase, str(directory)],
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+    )
+    move_cgroup(proc.pid, "work")
+    stdout, _ = proc.communicate()
+    if proc.returncode != 0:
+        sys.exit("workload %s failed with status %s" % (phase, proc.returncode))
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if not lines:
+        sys.exit("workload %s produced no JSON" % phase)
+    return json.loads(lines[-1])
+
+
+def sample_peaks(stop, peaks):
+    while not stop.is_set():
+        info = read_meminfo()
+        for key, field in (
+            ("shmem", "Shmem"),
+            ("shmem_huge", "ShmemHugePages"),
+            ("shmem_pmd", "ShmemPmdMapped"),
+        ):
+            peaks[key] = max(peaks[key], info.get(field, 0))
+        try:
+            current = int(Path("/sys/fs/cgroup/work/memory.current").read_text())
+        except (OSError, ValueError):
+            current = 0
+        peaks["mem_current"] = max(peaks["mem_current"], current)
+        stop.wait(0.05)
+
+
+def begin_window():
+    info = read_meminfo()
+    peaks = {
+        "shmem": info.get("Shmem", 0),
+        "shmem_huge": info.get("ShmemHugePages", 0),
+        "shmem_pmd": info.get("ShmemPmdMapped", 0),
+        "mem_current": 0,
+    }
+    stop = threading.Event()
+    thread = threading.Thread(target=sample_peaks, args=(stop, peaks), daemon=True)
+    ticks, found = kcompactd_ticks()
+    state = {
+        "stop": stop,
+        "thread": thread,
+        "peaks": peaks,
+        "mem_before": info,
+        "vm_before": read_vmstat(),
+        "orders_before": read_shmem_orders(),
+        "ticks_before": ticks,
+        "kthreads": found,
+        "cpu_before": processor_time(),
+        "start": time.monotonic(),
+    }
+    thread.start()
+    return state
+
+
+def finish_window(state, parsed):
+    elapsed = time.monotonic() - state["start"]
+    state["stop"].set()
+    state["thread"].join(timeout=2)
+    all_after, stolen_after = processor_time()
+    all_before, stolen_before = state["cpu_before"]
+    steal = (stolen_after - stolen_before) / max(1, all_after - all_before)
+    ticks_after, found_after = kcompactd_ticks()
+    vm_after = read_vmstat()
+    orders_after = read_shmem_orders()
+    peaks = state["peaks"]
+    before = state["mem_before"]
+    values = {
+        "load_s": elapsed,
+        "shmem_peak_mb": peaks["shmem"] / 1024.0,
+        "shmem_huge_peak_mb": peaks["shmem_huge"] / 1024.0,
+        "shmem_pmd_peak_mb": peaks["shmem_pmd"] / 1024.0,
+        "shmem_delta_mb": max(0, peaks["shmem"] - before.get("Shmem", 0)) / 1024.0,
+        "kcompactd_cpu_s": (ticks_after - state["ticks_before"]) / float(CLK_TCK),
+        "kcompactd_threads": max(state["kthreads"], found_after),
+    }
+    if peaks["mem_current"]:
+        values["mem_peak_mb"] = peaks["mem_current"] / (1024.0 * 1024.0)
+    for key, value in parsed.items():
+        if isinstance(value, (int, float)) and key != "checksum":
+            values[key] = value
+    if "max_rss_kb" in parsed:
+        values["max_rss_mb"] = parsed["max_rss_kb"] / 1024.0
+    if "mem_peak_mb" not in values and "max_rss_mb" in values:
+        values["mem_peak_mb"] = values["max_rss_mb"]
+    for key in VMSTAT_KEYS:
+        if key in state["vm_before"] and key in vm_after:
+            values[key] = vm_after[key] - state["vm_before"][key]
+    for order, after in orders_after.items():
+        if order in state["orders_before"]:
+            values["shmem_alloc_%s" % order] = after - state["orders_before"][order]
+    if "checksum" in parsed:
+        values["checksum"] = parsed["checksum"]
+    return values, steal
+
+
+def run_phase_clean(phase, directory):
+    """Time one phase, then drop its files so the next peak starts clean."""
+    directory.mkdir(parents=True, exist_ok=True)
+    state = begin_window()
+    try:
+        parsed = run_workload(phase, directory)
+        values, steal = finish_window(state, parsed)
+    finally:
+        if not state["stop"].is_set():
+            state["stop"].set()
+            state["thread"].join(timeout=2)
+    shutil.rmtree(directory, ignore_errors=True)
+    return values, steal
+
+
+def make_mapped_file(path):
+    if path.is_file() and path.stat().st_size >= (64 << 20):
+        return
+    block = os.urandom(1 << 20)
+    with open(path, "wb") as handle:
+        for _ in range(256):
+            handle.write(block)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def run_fragmented(mapped_file):
+    ready = Path("/tmp/tc-frag.ready")
+    ready.unlink(missing_ok=True)
+    before_o9 = order9_free_blocks()
+    frag = subprocess.Popen(
+        [str(out / "frag"), str(ready), str(KEEP_FREE_MB)], stderr=sys.stderr
+    )
+    try:
+        deadline = time.monotonic() + 90
+        while not ready.exists():
+            if frag.poll() is not None:
+                sys.exit("frag helper exited early with %s" % frag.returncode)
+            if time.monotonic() > deadline:
+                sys.exit("frag helper timed out")
+            time.sleep(0.05)
+        after_o9 = order9_free_blocks()
+        frame = subprocess.Popen(
+            [str(out / "frame"), str(mapped_file)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        move_cgroup(frame.pid, "desktop")
+        totals = {}
+        state = begin_window()
+        try:
+            for _pass in range(COMPACT_PASSES):
+                for phase in ("compile", "sequential", "random"):
+                    directory = SCRATCH / ("%s-%d" % (phase, _pass))
+                    directory.mkdir(parents=True, exist_ok=True)
+                    phase_start = time.monotonic()
+                    parsed = run_workload(phase, directory)
+                    phase_elapsed = time.monotonic() - phase_start
+                    totals[phase + "_s"] = totals.get(phase + "_s", 0.0) + phase_elapsed
+                    for key, value in parsed.items():
+                        if key == "checksum" or not isinstance(value, (int, float)):
+                            continue
+                        if key == "max_rss_kb":
+                            totals["max_rss_kb"] = max(totals.get("max_rss_kb", 0.0), value)
+                        elif key.endswith("_max_us") or key.endswith("_p99_us"):
+                            totals[key] = max(totals.get(key, 0.0), value)
+                        else:
+                            totals[key] = totals.get(key, 0.0) + value
+                    shutil.rmtree(directory, ignore_errors=True)
+            values, steal = finish_window(state, totals)
+        finally:
+            if not state["stop"].is_set():
+                state["stop"].set()
+                state["thread"].join(timeout=2)
+            if frame.poll() is None:
+                frame.terminate()
+        printed = frame.communicate(timeout=30)[0]
+        if frame.returncode != 0:
+            sys.exit("frame model failed with status %s" % frame.returncode)
+        if not printed:
+            sys.exit("frame model printed nothing")
+        values.update(json.loads(printed))
+        values["order9_free_before"] = before_o9
+        values["order9_free_after"] = after_o9
+        values["passes"] = COMPACT_PASSES
+        return values, steal
+    finally:
+        if frag.poll() is None:
+            frag.terminate()
+        try:
+            frag.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            frag.kill()
+            frag.wait()
+        ready.unlink(missing_ok=True)
+
+
+def boot_values(huge, mount_line, proact):
+    info = read_meminfo()
+    return {
+        "kernel": os.uname().release,
+        "processor": next(
+            line.split(": ", 1)[1]
+            for line in read("/proc/cpuinfo").splitlines()
+            if line.startswith("model name")
+        ),
+        "cpus": os.cpu_count() or 0,
+        "mem_total_mb": round(info.get("MemTotal", 0) / 1024.0),
+        "thp_enabled": read("/sys/kernel/mm/transparent_hugepage/enabled"),
+        "thp_defrag": read("/sys/kernel/mm/transparent_hugepage/defrag"),
+        "thp_shmem": read("/sys/kernel/mm/transparent_hugepage/shmem_enabled"),
+        "mthp_enabled": mthp_enabled(),
+        "compaction_proactiveness": int(
+            read("/proc/sys/vm/compaction_proactiveness") or -1
+        ),
+        "huge": huge,
+        "mount": mount_line,
+        "compile_units": workloads.COMPILE_UNITS,
+        "seq_files": workloads.SEQ_FILES,
+        "seq_mib": workloads.SEQ_BYTES // (1024 * 1024),
+        "random_files": workloads.RANDOM_FILES,
+        "random_bytes": workloads.RANDOM_BYTES,
+        "keep_free_mb": KEEP_FREE_MB if proact is not None else 0,
+        "passes": COMPACT_PASSES if proact is not None else 1,
+    }
+
+
+def main():
+    if mode in ("advise", "within_size"):
+        huge = mode
+        proact = None
+        want_thp = "[always]"
+    elif mode == "compact-20":
+        huge = "advise"
+        proact = 20
+        want_thp = "[madvise]"
+    elif mode == "compact-0":
+        huge = "advise"
+        proact = 0
+        want_thp = "[madvise]"
+    else:
+        sys.exit("unknown mode: %s" % mode)
+
+    if shutil.which("gcc") is None:
+        sys.exit("gcc is not on PATH")
+    setup_cgroups()
+    if proact is not None:
+        set_proactiveness(proact)
+    mount_line = mount_scratch(huge)
+    enabled = read("/sys/kernel/mm/transparent_hugepage/enabled")
+    if want_thp not in enabled:
+        sys.exit("expected %s in transparent_hugepage/enabled, got: %s" % (want_thp, enabled))
+    threads = kcompactd_ticks()[1]
+    if threads < 1:
+        sys.exit("no kcompactd thread in /proc")
+
+    record("boot", boot_values(huge, mount_line, proact))
+    if proact is None:
+        for phase in ("compile", "sequential", "random"):
+            values, steal = run_phase_clean(phase, SCRATCH / phase)
+            record(phase, values, steal)
+        return
+
+    # The probe maps a normal file, the same way the huge-page study does,
+    # so scratch tmpfs pages are not part of the frame latency.
+    mapped = Path("/var/tmp/tc-frame.bin")
+    make_mapped_file(mapped)
+    values, steal = run_fragmented(mapped)
+    record("frag_scratch_frames", values, steal)
+
+
+if __name__ == "__main__":
+    main()

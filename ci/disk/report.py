@@ -13,6 +13,14 @@ DISKS = {
     "slow": (1, 4, 5_000_000, 151, 150_000_000, "slow card"),
 }
 SCHEDULERS = ["none", "mq-deadline", "kyber", "bfq", "adios"]
+CRYPT_ARMS = ["default", "no_write_workqueue"]
+FILESYSTEMS = ["btrfs", "ext4"]
+CRYPT_ROWS = [
+    ("save median ms", "50.000000"),
+    ("save 99th ms", "99.000000"),
+    ("save 99.9th ms", "99.900000"),
+    ("writer MB/s", "bw"),
+]
 _PCT = (("50.000000", "median ms"), ("99.000000", "99th ms"), ("99.900000", "99.9th ms"))
 ROWS = [
     (sit, f"{title}, {name}", key)
@@ -99,6 +107,54 @@ def load(folder, disk, situation, runs):
             for which in want:
                 metric(fio, situation, which)
     return found
+def crypt_metric(fio, which):
+    if which == "bw":
+        copies = [job for job in fio["jobs"] if str(job["jobname"]).startswith("copy")]
+        if not copies:
+            raise KeyError("copy")
+        return sum(job["write"]["bw_bytes"] for job in copies) / 1e6
+    job = named(fio, "save")
+    write = job["write"]["clat_ns"]["percentile"][which]
+    sync = job["sync"]["lat_ns"]["percentile"][which]
+    return (write + sync) / 1e6
+def crypt_probe_fault(probe):
+    if probe.get("cipher") != "aes-xts-plain64":
+        return f"cipher {probe.get('cipher')}"
+    if probe.get("sector_size") != 4096:
+        return f"sector {probe.get('sector_size')}"
+    if probe.get("no_write_workqueue") != 0 or probe.get("no_read_workqueue") != 0:
+        return "probe table is not the default"
+    return ""
+def load_crypt(folder, disk, runs):
+    """Fio documents by filesystem and arm. ValueError names a fault."""
+    path = Path(folder) / f"{disk}-crypt" / "records.jsonl"
+    if not path.is_file():
+        raise ValueError("no records")
+    records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    if not records or records[-1].get("kind") != "end":
+        raise ValueError("the guest did not finish")
+    if records[0].get("kind") != "probe":
+        raise ValueError("no probe")
+    fault = probe_fault(disk, records[0]) or crypt_probe_fault(records[0])
+    if fault:
+        raise ValueError(fault)
+    found = {fs: {arm: [] for arm in CRYPT_ARMS} for fs in FILESYSTEMS}
+    for record in records[1:-1]:
+        fs, arm = record.get("filesystem"), record.get("arm")
+        if fs not in found or arm not in found[fs]:
+            raise ValueError(f"unexpected arm {fs} {arm}")
+        if any(job.get("error") for job in record["fio"]["jobs"]):
+            raise ValueError(f"fio failed on {fs} {arm}")
+        found[fs][arm].append(record["fio"])
+    for fs in FILESYSTEMS:
+        for arm in CRYPT_ARMS:
+            jobs = found[fs][arm]
+            if len(jobs) != runs:
+                raise ValueError(f"{len(jobs)} {fs} runs with {arm}")
+            for fio in jobs:
+                for _label, which in CRYPT_ROWS:
+                    crypt_metric(fio, which)
+    return found
 def rank_sum_p(left, right):
     """Two-sided p of the exact rank sum test."""
     pool = sorted(left + right)
@@ -117,12 +173,45 @@ def cell(values, baseline):
     if gap > 0.05 * abs(median(baseline)) and rank_sum_p(values, baseline) < 0.01:
         return text + " *"
     return text
+def crypt_tables(crypt):
+    print("\ndm-crypt aes-xts-plain64, 4096-byte sectors, scheduler none.")
+    print("A 16 KiB buffered write and fsync beside two buffered 1 MiB writers,")
+    print("20 seconds after a 3 second warm-up.")
+    print("Buffered writers can still be writing warm-up pages.")
+    print("btrfs is mounted nodatacow and noatime, ext4 noatime, so each run")
+    print("overwrites the same blocks.")
+    print("no_read_workqueue is not an arm: it only skips the read workqueue, and")
+    print("these runs measure writes. p compares an arm with default. A star is")
+    print("more than 5 percent and p below 0.01.")
+    for disk, spec in DISKS.items():
+        print(
+            f"\n{spec[5]}, {spec[0]} queue(s), depth {spec[1]}, "
+            f"{spec[2] / 1e6:.3f} ms, dm-crypt\n"
+        )
+        jobs_by_fs = crypt.get(disk)
+        for fs in FILESYSTEMS:
+            print(f"{fs}\n")
+            print("| | " + " | ".join(CRYPT_ARMS) + " | p |")
+            print("| --- |" + " --- |" * len(CRYPT_ARMS) + " --- |")
+            for label, which in CRYPT_ROWS:
+                if not jobs_by_fs:
+                    cells = [""] * (len(CRYPT_ARMS) + 1)
+                else:
+                    values = {
+                        arm: [crypt_metric(fio, which) for fio in jobs_by_fs[fs][arm]]
+                        for arm in CRYPT_ARMS
+                    }
+                    p = rank_sum_p(values[CRYPT_ARMS[1]], values[CRYPT_ARMS[0]])
+                    cells = [cell(values[arm], values[CRYPT_ARMS[0]]) for arm in CRYPT_ARMS]
+                    cells.append(f"{p:.4f}")
+                print(f"| {label} | " + " | ".join(cells) + " |")
+            print()
 def main():
     if sys.argv[1] == "words":
         words(sys.argv[2])
         return 0
     folder, runs = sys.argv[1], int(sys.argv[2])
-    found, faults = {}, []
+    found, crypt, faults = {}, {}, []
     situations = list(dict.fromkeys(row[0] for row in ROWS))
     for disk in DISKS:
         for situation in situations:
@@ -130,6 +219,10 @@ def main():
                 found[(disk, situation)] = load(folder, disk, situation, runs)
             except (ValueError, KeyError, IndexError, TypeError) as fault:
                 faults.append(f"{disk} {situation}: {fault}")
+        try:
+            crypt[disk] = load_crypt(folder, disk, runs)
+        except (ValueError, KeyError, IndexError, TypeError) as fault:
+            faults.append(f"{disk} crypt: {fault}")
     print(f"Medians and ranges of {runs} runs of 20 seconds after a drained 3 second warm-up.")
     print("One 4 KiB read, or one 4 KiB write and fdatasync, beside 1 MiB writes of depth")
     print("256. A build is eight mixed 4 KiB threads. MB/s is 10^6 bytes. The reference")
@@ -153,6 +246,7 @@ def main():
                 }
                 cells = [cell(values[name], values[ref]) for name in SCHEDULERS]
             print(f"| {label} | " + " | ".join(cells) + " |")
+    crypt_tables(crypt)
     if faults:
         print("\nWithout a result:\n")
         print("\n".join(f"- {fault}" for fault in faults))

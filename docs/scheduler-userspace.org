@@ -128,11 +128,32 @@ fair class. A sched_ext scheduler ignores the cgroup weights of the build.
 =start= when no scheduler runs, =switch= otherwise. Then it sleeps in =poll()=
 until the kernel changes the recommendation, or looks once per sample where
 there is no python. A load that was refused is tried again after at most
-=ASA_WAIT_MS= (60000). The sampling ends with the program.
+=ASA_WAIT_MS= (60000). The names it may load are =scx_bpfland=, =scx_lavd=,
+=scx_p2dq=, and =scx_rusty=. A path, a flag, or any other name is refused
+and the program exits with status 2. The daemon then writes 0 to =enabled=
+and runs =scxctl stop=, which returns tasks to the fair class (EEVDF).
+=--fair= does only that. The unit's =ExecStopPost= runs it, so a crash or
+=systemctl stop= still returns to the fair class. =--once= leaves the
+scheduler it loaded. The unit sets =NoNewPrivileges=yes=,
+=ProtectSystem=strict=, =ProtectHome=yes=, =PrivateTmp=yes=, and a
+capability bound of =CAP_BPF=, =CAP_PERFMON=, and =CAP_SYS_ADMIN=.
+=ProtectKernelTunables= stays off so the ASA sysfs files can be written.
 
 =scripts/linux-rg-asa-router-check= checks the unit, the preset, and
 that the binary is executable. On a live ASA sysfs it also runs
 =asa-router --probe=.
+
+* SysRq-S
+
+Bit 0x100 (=SYSRQ_ENABLE_RTNICE=) is SysRq-S. It disables a wedged
+sched_ext scheduler and returns tasks to the fair class. No other SysRq
+bit is enabled. =generic.config= sets
+=CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE=0x100= on every profile. Arch's
+=config.x86_64= leaves the mask at 0, and systemd's =50-default.conf=
+sets =kernel.sysrq= to 16 at boot. =50-linux-rg-sysrq.conf= is installed
+as =/usr/lib/sysctl.d/50-linux-rg-sysrq.conf= and sets =kernel.sysrq= to
+256, which is read later and keeps the bit. =scripts/linux-rg-sysrq-check=
+requires both values and rejects a mask that sets any other bit.
 
 * Groups under a sched_ext scheduler
 
