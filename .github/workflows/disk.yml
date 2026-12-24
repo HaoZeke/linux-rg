@@ -1,0 +1,101 @@
+name: disk
+
+# none, mq-deadline, kyber, bfq and adios on the disks of ci/disk/report.py,
+# started by hand. A push of this branch starts it while the numbers are
+# checked. The tables are in the summary, and every record of fio is in
+# the artifacts.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Runs for each scheduler
+        default: 7
+        type: number
+  push:
+    branches: [cursor/disk-scheduler-b1a0]
+
+permissions:
+  contents: read
+
+env:
+  RUNS: ${{ inputs.runs || 7 }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: disk-${{ hashFiles('*.patch', 'ci/disk/guest.config') }}
+          restore-keys: disk-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev zstd \
+            ccache gcc make libaio-dev curl
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay-work
+      - name: Build the guest
+        run: PATH=/usr/lib/ccache:$PATH ci/disk/run.sh build ~/replay-work/linux-* ~/disk-build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest
+          path: |
+            ~/disk-build/dist/bzImage
+            ~/disk-build/dist/fio
+
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        disk: [sata, nvme, slow]
+        situation: [read, save, build, alone]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: guest
+          path: guest
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 busybox-static cpio python3
+          sudo chmod 666 /dev/kvm
+      - name: Measure
+        run: ci/disk/run.sh guest ${{ matrix.disk }} ${{ matrix.situation }} guest out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: disk-${{ matrix.disk }}-${{ matrix.situation }}
+          path: |
+            out/*.log
+            out/*.jsonl
+
+  tables:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: disk-*
+          path: records
+      - name: Tables
+        run: |
+          set -o pipefail
+          for folder in records/disk-*; do mv "$folder" "records/${folder#records/disk-}"; done
+          ci/disk/report.py records "$RUNS" | tee -a "$GITHUB_STEP_SUMMARY"
