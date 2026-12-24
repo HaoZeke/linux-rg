@@ -115,7 +115,12 @@ one() {
 		umount -l "$mnt" 2>/dev/null || true
 	fi
 	wait "$pid" 2>/dev/null || true
-	grep -q " $mnt " /proc/mounts && umount -l "$mnt"
+	# The mount is usually already gone. A failing grep would make this
+	# function return non-zero, and the shell would stop before the other mode.
+	if grep -q " $mnt " /proc/mounts; then
+		umount -l "$mnt" || true
+	fi
+	return 0
 }
 
 # passthrough_hp keeps one O_PATH descriptor for every inode it looks up.
