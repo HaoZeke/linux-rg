@@ -37,7 +37,7 @@ EOF
 # A mail header that never gains a Subject: is not a row.
 mkdir -p "$tmpdir/nohdr"
 cat >"$tmpdir/nohdr/PKGBUILD" <<'EOF'
-source=(
+_patches=(
   0001-no-subject.patch
 )
 EOF
@@ -59,7 +59,7 @@ grep -F -q 'no header: 0001-no-subject.patch' "$tmpdir/nohdr.err" \
 # later changes the row, which is what --check is for.
 mkdir -p "$tmpdir/bare"
 cat >"$tmpdir/bare/PKGBUILD" <<'EOF'
-source=(
+_patches=(
   0001-bare.patch
 )
 EOF
@@ -73,40 +73,20 @@ mkdir -p "$tmpdir/order"
 write_patch "$tmpdir/order/0001-alpha.patch" "alpha subject"
 write_patch "$tmpdir/order/0002-beta.patch" "beta subject"
 cat >"$tmpdir/order/PKGBUILD" <<'EOF'
-source=(
+_patches=(
   0001-alpha.patch
   0002-beta.patch
 )
 EOF
 run_table "$tmpdir/order" >"$tmpdir/order/table.md"
 
-# source=() that takes the series from an array gives the same rows in the
-# same order, and a list without a numbered patch is an error.
-mkdir -p "$tmpdir/array"
-cp "$tmpdir/order"/*.patch "$tmpdir/array/"
-cat >"$tmpdir/array/PKGBUILD" <<'EOF'
-_patches=(
-  0001-alpha.patch
-  0002-beta.patch
-)
-_overlays=(
-  overlays/driver-1.0-linux-7.0.patch
-)
-source=(
-  https://example.org/linux.tar.{xz,sign}
-  "${_patches[@]}"
-  "${_overlays[@]}"
-)
-EOF
-run_table "$tmpdir/array" >"$tmpdir/array/table.md"
-cmp "$tmpdir/order/table.md" "$tmpdir/array/table.md" \
-  || fail "a series in its own array should give the same table"
-sed -i '/^  000/d' "$tmpdir/array/PKGBUILD"
-if run_table "$tmpdir/array" >"$tmpdir/array.out" 2>"$tmpdir/array.err"; then
-  fail "a source list without a numbered patch should fail"
+mkdir -p "$tmpdir/empty"
+printf '_patches=(\n  # 0001-alpha.patch\n)\n' >"$tmpdir/empty/PKGBUILD"
+if run_table "$tmpdir/empty" >"$tmpdir/empty.out" 2>"$tmpdir/empty.err"; then
+  fail "a list without a patch should fail"
 fi
-grep -F -q 'PKGBUILD names no numbered patch' "$tmpdir/array.err" \
-  || fail "missing error for an empty series"
+grep -F -q 'PKGBUILD names no patch' "$tmpdir/empty.err" \
+  || fail "missing error for an empty list"
 
 {
   printf '<!-- linux-rg-patch-table:begin -->\n'
