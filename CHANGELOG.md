@@ -14,7 +14,8 @@ with a tag.
   by hand.
 - BBRv3 is the port for 7.3. `bbrrg` refuses a parameter that would divide by
   zero, and its loss gate looks at one full round trip.
-- ADIOS 3.3.0. A failed allocation no longer loses a request.
+- ADIOS 3.3.0. A failed allocation no longer loses a request, and the time
+  between two requests no longer counts as latency of the disk.
 - le9uo 1.15. The floors for anonymous and clean file pages now work with the
   multi-gen LRU, which every profile uses, and hold for global reclaim only.
 - The ASA router is one patch instead of nine. Its rates begin again when it is
