@@ -29,7 +29,10 @@ mode, out_text, round_text = sys.argv[1], sys.argv[2], sys.argv[3]
 out = Path(out_text)
 round_number = int(round_text)
 here = Path(__file__).resolve().parent
-SCRATCH = Path("/mnt/scratch")
+# virtme-ng shares the host root read-only over 9p, and virtme-init has
+# already mounted a tmpfs on /run by the time this script runs. A directory
+# under /mnt cannot be created there.
+SCRATCH = Path("/run/tc-scratch")
 # 512 MiB of headroom while the helper faults and then releases pages.
 # A smaller reserve can let that first fault trip the OOM killer.
 KEEP_FREE_MB = 512
@@ -208,13 +211,13 @@ def mount_scratch(huge):
     if huge not in ("advise", "within_size", "never", "always"):
         sys.exit("refusing mount option %s" % huge)
     shell(
-        "mkdir -p /mnt/scratch && "
-        "mount -t tmpfs -o huge=%s,size=4G scratch /mnt/scratch" % huge
+        "mkdir -p %s && mount -t tmpfs -o huge=%s,size=4G scratch %s"
+        % (SCRATCH, huge, SCRATCH)
     )
     line = ""
     for candidate in read("/proc/mounts").splitlines():
         parts = candidate.split()
-        if len(parts) >= 2 and parts[1] == "/mnt/scratch":
+        if len(parts) >= 2 and parts[1] == str(SCRATCH):
             line = candidate
             break
     if "huge=%s" % huge not in line:
