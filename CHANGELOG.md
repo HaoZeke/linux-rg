@@ -12,8 +12,9 @@ with a tag.
 
 - BORE 7.0.6 in the release of its author replaces 6.8.0, which had been ported
   by hand.
-- BBRv3 is the port for 7.3. `bbrrg` refuses a parameter that would divide by
-  zero, and its loss gate looks at one full round trip.
+- BBRv3 is the port for 7.3. `bbrrg` differs from it in three measured values:
+  it is much faster on lines that lose packets at random, and it takes more
+  from other connections. It refuses a parameter that would divide by zero.
 - ADIOS 3.3.0. A failed allocation no longer loses a request, and the time
   between two requests no longer counts as latency of the disk.
 - le9uo 1.15. The floors for anonymous and clean file pages now work with the
