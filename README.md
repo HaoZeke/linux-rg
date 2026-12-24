@@ -136,6 +136,12 @@ linux-rg-bench ab \
 For two kernels, `linux-rg-bench run --out FILE` on each and `linux-rg-bench
 compare FILE FILE` afterwards.
 
+`scripts/linux-rg-cpuidle-ab` measures three idle governors by turns: menu, TEO,
+and TEO with the tick fix of `0017`. It reads power, idle states and wakeup
+delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
+2026" of `docs/literature.org` has the commands for a laptop, and
+`ci/cpuidle/run.sh` runs the same program in a virtual machine.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
@@ -144,3 +150,4 @@ compare FILE FILE` afterwards.
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
 - `.github/workflows/boot.yml` -- the series in a virtual machine
+- `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine

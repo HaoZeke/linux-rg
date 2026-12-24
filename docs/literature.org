@@ -141,7 +141,31 @@ one Arrow Lake-H laptop, Linux 7.4.0, HZ=1000, display off, four rounds of 45 s.
 | wakeup delay of that pipe, 90th percentile | not given | 52 us | 62 us |
 
 For this package: =0017= is applied on every profile, because every profile
-selects TEO. No machine of this package has measured it.
+selects TEO. No machine of this package has measured it. In a guest with the
+idle states of a laptop, =ci/cpuidle/run.sh= shows that the long stays in
+shallow states end; it cannot show power.
+
+The test on a laptop compares menu, TEO without the fix and TEO with it in one
+boot. The kernel for it has one more patch, which adds a switch:
+
+#+begin_src sh
+LINUX_RG_TEST_PATCHES=ci/cpuidle/teo-keep-tick-param.patch \
+  LINUX_RG_PROFILE=rgx1gen11 makepkg -s
+sudo scripts/linux-rg-cpuidle-ab run --load idle --out idle.jsonl
+sudo scripts/linux-rg-cpuidle-ab run --load timer:1500 --rounds 6 --seconds 45 --out timer-1500.jsonl
+sudo scripts/linux-rg-cpuidle-ab run --load timer:5000 --rounds 6 --seconds 45 --out timer-5000.jsonl
+sudo scripts/linux-rg-cpuidle-ab run --load pipe:1500 --rounds 6 --seconds 45 --out pipe-1500.jsonl
+sudo scripts/linux-rg-cpuidle-ab run --load mixed --trace --rounds 6 --seconds 20 --out mixed.jsonl
+scripts/linux-rg-cpuidle-ab check mixed.jsonl
+#+end_src
+
+Run them from the checkout, on battery, with the display off, Wi-Fi connected
+and nothing else running. =modprobe msr= first gives the time in package C10.
+The idle run gives the verdict from three powers: the system (psys), the battery
+and the package. The fix passes when one of them falls by at least 5% against TEO
+with p < 0.01 and none rises by as much. The package alone is not enough: in the
+table above it stayed the same while the system took a third less. If menu then
+still uses less, =0016= is the patch to drop on the laptops.
 
 * Park, Lee, and Yeom, 2019
 

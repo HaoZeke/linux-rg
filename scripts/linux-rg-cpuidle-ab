@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Measure menu, TEO, and TEO with the tick fix by turns in one boot.
+
+  linux-rg-cpuidle-ab run --load LOAD --out FILE    as root
+  linux-rg-cpuidle-ab compare FILE                  the table, and the verdict
+  linux-rg-cpuidle-ab check FILE [FILE]             does the fix keep the tick?
+
+The arms are menu, teo and teo+fix. teo is the governor without
+0017-cpuidle-teo-keep-tick.patch, which one kernel can only be with the switch of
+ci/cpuidle/teo-keep-tick-param.patch:
+
+  LINUX_RG_TEST_PATCHES=ci/cpuidle/teo-keep-tick-param.patch makepkg -s
+
+On another kernel, --arms as-is measures what runs, and check takes one file for
+each kernel. Every round has all arms, and their order changes from round to
+round. The governor and the switch are put back at the end, also after an error.
+
+Loads:
+  idle          nothing. Turn the display off and unplug the charger
+  mixed         another CPU wakes a thread, mostly after 0.2 ms, else after 20 ms
+  pipe:US       another CPU wakes a thread every US microseconds
+  timer:US      a timer wakes a thread every US microseconds
+
+--trace records each stay in an idle state, which check needs. It costs power:
+leave it out where power counts.
+"""
+import argparse
+import gzip
+import importlib.util
+import itertools
+import json
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from statistics import median
+
+HERE = Path(__file__).resolve().parent
+_loader = SourceFileLoader("bench", str(HERE / "linux-rg-bench"))
+bench = importlib.util.module_from_spec(importlib.util.spec_from_loader("bench", _loader))
+sys.dont_write_bytecode = True
+_loader.exec_module(bench)
+
+ARMS = ("menu", "teo", "teo+fix")
+CPU = "/sys/devices/system/cpu"
+GOVERNOR = CPU + "/cpuidle/current_governor"
+KEEP_TICK = "/sys/module/teo/parameters/keep_tick"
+TRACE = "/sys/kernel/tracing/instances/linux-rg-cpuidle"
+MSR_TSC, MSR_PC10 = 0x10, 0x632
+EVENT = re.compile(r"\s(\d+\.\d+): cpu_idle: state=(\d+) cpu_id=(\d+)")
+AWAKE = 2**32 - 1
+# With the tick stopped, TEO still takes a shallow state when the next timer is
+# at most two ticks away. A longer stay is one that a tick would have ended.
+HELD_TICKS = 2.5
+POWER = {"psys_w": "system", "battery_w": "battery", "package_w": "package"}
+
+
+def fail(text):
+    sys.exit("linux-rg-cpuidle-ab: " + text)
+
+
+def write(path, text):
+    try:
+        with open(bench.ROOT + path, "w") as file:
+            file.write(text)
+    except OSError as error:
+        fail(f"cannot write {text} to {path}: {error.strerror}")
+
+
+def tick_us():
+    """The length of a tick, from the configuration of the kernel."""
+    try:
+        with gzip.open(bench.ROOT + "/proc/config.gz", "rt") as file:
+            config = file.read()
+    except OSError:
+        config = bench.read(f"/boot/config-{os.uname().release}")
+    found = re.search(r"^CONFIG_HZ=(\d+)$", config, re.M)
+    return 1e6 / int(found[1]) if found else None
+
+
+def switch(arm):
+    if arm == "as-is":
+        return
+    # A governor forgets what it learned only when another one takes over.
+    write(GOVERNOR, "teo" if arm == "menu" else "menu")
+    if arm != "menu":
+        write(KEEP_TICK, "Y" if arm == "teo+fix" else "N")
+    write(GOVERNOR, arm.split("+")[0])
+
+
+def idle_states():
+    """For each processor its states: name, target residency, whether it is on."""
+    found = {}
+    for path in bench.find(CPU + "/cpu[0-9]*/cpuidle/state[0-9]*"):
+        cpu, state = re.search(r"/cpu(\d+)/cpuidle/state(\d+)$", path).groups()
+        found.setdefault(int(cpu), {})[int(state)] = (
+            bench.read(path + "/name"),
+            int(bench.read(path + "/residency") or 0),
+            bench.read(path + "/disable") == "0",
+        )
+    return {cpu: dict(sorted(table.items())) for cpu, table in found.items()}
+
+
+def package_msr():
+    """Time and package C10 residency in the same unit, on an Intel machine."""
+    cpuinfo = bench.read("/proc/cpuinfo")
+    if "GenuineIntel" not in cpuinfo or " hypervisor" in cpuinfo:
+        return None
+    try:
+        fd = os.open(bench.ROOT + "/dev/cpu/0/msr", os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        return [struct.unpack("<Q", os.pread(fd, 8, msr))[0] for msr in (MSR_TSC, MSR_PC10)]
+    except (OSError, struct.error):
+        return None
+    finally:
+        os.close(fd)
+
+
+def counters(states):
+    now = bench.counters()
+    for domain in bench.find("/sys/class/powercap/intel-rapl:?"):
+        if bench.read(domain + "/name") == "psys":
+            energy = bench.read(domain + "/energy_uj")
+            if energy:
+                now["psys"] = (int(energy), int(bench.read(domain + "/max_energy_range_uj") or 0))
+    now["msr"] = package_msr()
+    for cpu, table in states.items():
+        for number, (name, _, _) in table.items():
+            for what in ("time", "usage"):
+                value = int(bench.read(f"{CPU}/cpu{cpu}/cpuidle/state{number}/{what}") or 0)
+                now[what, name] = now.get((what, name), 0) + value
+    ticks = re.search(r"^\s*LOC:((?:\s+\d+)+)", bench.read("/proc/interrupts"), re.M)
+    now["timer"] = sum(map(int, ticks[1].split())) if ticks else None
+    return now
+
+
+def differences(before, after, states):
+    seconds = after["time"] - before["time"]
+    plain = [{key: reading[key] for key in ("time", "package_uj", "battery_uj") if key in reading} for reading in (before, after)]
+    joules = bench.differences(plain)
+    values = {name + "_w": joules[name + "_j"] / seconds for name in ("package", "battery") if name + "_j" in joules}
+    if "psys" in before and "psys" in after:
+        used = after["psys"][0] - before["psys"][0]
+        values["psys_w"] = (used + (after["psys"][1] if used < 0 else 0)) / 1e6 / seconds
+    if before["msr"] and after["msr"]:
+        passed, pc10 = (late - early for early, late in zip(before["msr"], after["msr"]))
+        values["pc10_percent"] = 100 * pc10 / passed if passed > 0 else 0
+    if before["timer"] is not None and after["timer"] is not None:
+        values["timer_irqs_per_s"] = (after["timer"] - before["timer"]) / seconds
+    names = dict.fromkeys(name for table in states.values() for name, _, _ in table.values())
+    for name in names:
+        spent, entries = (after[what, name] - before[what, name] for what in ("time", "usage"))
+        values[name + "_percent"] = spent / (seconds * 1e4 * len(states))
+        values[name + "_per_s"] = entries / seconds
+    return values
+
+
+def held_stays(lines, states, tick):
+    """The stays that a tick would have ended: their number and their time in us.
+
+    They are longer than HELD_TICKS, in a state with a deeper one that is on and
+    pays off within a tick.
+    """
+    shallow = {
+        cpu: {n for n in table if any(m > n and on and residency < tick for m, (_, residency, on) in table.items())}
+        for cpu, table in states.items()
+    }
+    entered, count, total = {}, 0, 0.0
+    for line in lines:
+        event = EVENT.search(line)
+        if not event:
+            continue
+        when, state, cpu = float(event[1]) * 1e6, int(event[2]), int(event[3])
+        if state != AWAKE:
+            entered[cpu] = (when, state)
+        elif cpu in entered:
+            start, was = entered.pop(cpu)
+            if was in shallow.get(cpu, ()) and when - start > HELD_TICKS * tick:
+                count += 1
+                total += when - start
+    return count, total
+
+
+class Trace:
+    """The cpu_idle events of the time inside of the with block."""
+
+    def __enter__(self):
+        path = bench.ROOT + TRACE
+        if os.path.isdir(path):
+            os.rmdir(path)
+        try:
+            os.mkdir(path)
+        except OSError as error:
+            fail(f"cannot trace: {TRACE}: {error.strerror}")
+        try:
+            write(TRACE + "/buffer_size_kb", "8192")
+            write(TRACE + "/trace_clock", "mono")
+            write(TRACE + "/events/power/cpu_idle/enable", "1")
+        except BaseException:
+            os.rmdir(path)
+            raise
+        return self
+
+    def lines(self):
+        write(TRACE + "/tracing_on", "0")
+        for path in bench.find(TRACE + "/per_cpu/cpu*/stats"):
+            if not re.search(r"^overrun: 0$", bench.read(path), re.M):
+                fail("the trace lost events; take fewer --seconds")
+        with open(bench.ROOT + TRACE + "/trace") as file:
+            return file.readlines()
+
+    def __exit__(self, *_):
+        os.rmdir(bench.ROOT + TRACE)
+
+
+def load_command(args, wake):
+    """The program that makes the load, or None."""
+    kind, _, period = args.load.partition(":")
+    if kind == "idle":
+        return None
+    waker, sleeper = args.cpus
+    if kind == "mixed":
+        numbers = (200, 20000, 60)
+    else:
+        numbers = (period, period, 100)
+        if kind == "timer":
+            waker = sleeper
+    return [str(word) for word in (wake, waker, sleeper, *numbers, args.seconds)]
+
+
+def one_run(args, command, states, tick):
+    def timed():
+        before = counters(states)
+        if command:
+            ran = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+            if ran.returncode:
+                fail(f"status {ran.returncode} from the load")
+            printed = json.loads(ran.stdout)
+        else:
+            time.sleep(args.seconds)
+            printed = {}
+        return {**differences(before, counters(states), states), **printed}
+
+    if not args.trace:
+        return timed()
+    with Trace() as trace:
+        values = timed()
+        count, total = held_stays(trace.lines(), states, tick)
+    values["held_per_min"] = count * 60 / args.seconds
+    values["held_percent"] = total / (args.seconds * 1e4 * len(states))
+    return values
+
+
+def two_cores():
+    """The first processor and the next one that is not its other thread."""
+    group = bench.read(CPU + "/cpu0/topology/thread_siblings_list") or "0"
+    threads = set()
+    for part in group.split(","):
+        first, _, last = part.partition("-")
+        threads.update(range(int(first), int(last or first) + 1))
+    others = [cpu for cpu in sorted(idle_states()) if cpu not in threads]
+    return (0, others[0]) if others else (0, 0)
+
+
+def run(args):
+    arms = args.arms.split(",")
+    if unknown := set(arms) - {*ARMS, "as-is"}:
+        fail(f"no arm {', '.join(sorted(unknown))}")
+    if not re.fullmatch(r"idle|mixed|(pipe|timer):[1-9]\d*", args.load):
+        fail(f"no load {args.load}")
+    if args.rounds < 1 or args.seconds <= 0:
+        fail("--rounds and --seconds have to be positive")
+    states = idle_states()
+    if not states:
+        fail("this machine has no cpuidle states")
+    if {"teo", "teo+fix"} & set(arms) and not os.path.exists(bench.ROOT + KEEP_TICK):
+        fail("this kernel has no teo.keep_tick; see --help for the build, or take --arms as-is")
+    # switch() goes through the other governor, so one arm needs both.
+    needed = {"menu", "teo"} if arms != ["as-is"] else set()
+    if missing := needed - set(bench.read(CPU + "/cpuidle/available_governors").split()):
+        fail(f"this kernel has no governor {', '.join(sorted(missing))}")
+    tick = 1e6 / args.hz if args.hz else tick_us()
+    if args.trace and not tick:
+        fail("the tick rate is unknown; give --hz")
+    args.cpus = args.cpus or two_cores()
+    if args.load != "idle" and not args.load.startswith("timer") and args.cpus[0] == args.cpus[1]:
+        fail(f"the load {args.load} needs two processors")
+
+    was = {path: bench.read(path) for path in (GOVERNOR, KEEP_TICK)}
+    orders = list(itertools.permutations(arms))
+    with tempfile.TemporaryDirectory() as folder, open(args.out, "w") as out:
+        wake = os.environ.get("LINUX_RG_WAKE") or folder + "/wake"
+        if args.load != "idle" and "LINUX_RG_WAKE" not in os.environ:
+            subprocess.run(["cc", "-O2", "-pthread", "-o", wake, HERE.parent / "bench/linux-rg-wake.c"], check=True)
+        command = load_command(args, wake)
+        try:
+            for number in range(args.rounds):
+                for arm in orders[number % len(orders)]:
+                    print(f"round {number + 1} of {args.rounds}: {arm}", file=sys.stderr, flush=True)
+                    switch(arm)
+                    time.sleep(args.settle)
+                    record = {
+                        "arm": arm,
+                        "round": number + 1,
+                        "load": args.load,
+                        "seconds": args.seconds,
+                        "kernel": os.uname().release,
+                        "governor": bench.read(GOVERNOR),
+                        "on_battery": bench.on_battery(),
+                        "values": one_run(args, command, states, tick),
+                    }
+                    print(json.dumps(record), file=out, flush=True)
+        finally:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if arms != ["as-is"]:
+                switch("menu")
+                if was[KEEP_TICK]:
+                    write(KEEP_TICK, was[KEEP_TICK])
+                write(GOVERNOR, was[GOVERNOR])
+    compare(bench.recorded(args.out))
+
+
+def of(records, arm, name):
+    return [record["values"][name] for record in records if record["arm"] == arm and name in record["values"]]
+
+
+def compare(records):
+    """Print the medians of each arm, and p of the rank sum test against teo."""
+    if not records:
+        fail("the file has no runs")
+    arms = list(dict.fromkeys(record["arm"] for record in records))
+    arms.sort(key=lambda arm: (*ARMS, "as-is").index(arm))
+    loads = {record["load"] for record in records}
+    if len(loads) > 1:
+        fail("the file has more than one load")
+    load = loads.pop()
+    runs = ", ".join(f"{sum(r['arm'] == arm for r in records)} of {arm}" for arm in arms)
+    print(f"load {load}, {records[0]['seconds']:g} s a run, {records[0]['kernel']}: {runs}")
+    if len({record["on_battery"] for record in records}) > 1:
+        print("The charger came or went between the runs: do not trust this table.")
+    against = "teo" in arms and len(arms) > 1
+    others = [arm for arm in arms if arm != "teo"]
+    head = "".join(f"{arm:>11}" for arm in arms)
+    print(f"\n{'median':20}{head}" + ("".join(f"{'p ' + arm:>12}" for arm in others) if against else ""))
+    for name in dict.fromkeys(name for record in records for name in record["values"]):
+        sides = {arm: of(records, arm, name) for arm in arms}
+        if not all(sides.values()):
+            continue
+        row = f"{name:20}" + "".join(f"{median(side):11.4g}" for side in sides.values())
+        if against:
+            row += "".join(f"{bench.rank_p(sides['teo'], sides[arm]):12.2g}" for arm in others)
+        print(row)
+    if load == "idle" and set(ARMS) <= set(arms):
+        power_verdict(records)
+
+
+def power_verdict(records):
+    """The rule for keeping 0016 and 0017 on a laptop, from the idle power.
+
+    The fix can save outside of the package, so each reading counts: one has to
+    fall, and none may rise by as much.
+    """
+    if not all(record["on_battery"] for record in records):
+        print("\nno verdict: the machine was not on battery")
+        return
+    if any(sum(record["arm"] == arm for record in records) < 5 for arm in ARMS):
+        print("\nno verdict: fewer than 5 runs of an arm")
+        return
+    print()
+    better = worse = readable = False
+    for name, what in POWER.items():
+        menu, teo, fixed = (of(records, arm, name) for arm in ARMS)
+        if min(map(len, (menu, teo, fixed))) < 5 or median(teo) <= 0:
+            continue
+        readable = True
+        saved = 100 * (1 - median(fixed) / median(teo))
+        p = bench.rank_p(teo, fixed)
+        better |= saved >= 5 and p < 0.01
+        worse |= saved <= -5 and p < 0.01
+        print(f"{what} power: the fix {'saves' if saved >= 0 else 'costs'} {abs(saved):.1f}% of what teo takes (p {p:.2g})")
+        if median(menu) < median(fixed):
+            print(f"{what} power: menu uses less than teo+fix (p {bench.rank_p(menu, fixed):.2g})")
+    if not readable:
+        print("no verdict: no power was readable")
+        return
+    print(f"{'pass' if better and not worse else 'fail'}: one power has to fall by 5% with p < 0.01, and none may rise by as much")
+
+
+def check(first, second):
+    """Does the fix end the long stays in shallow states?"""
+    if second:
+        before, after = ([r["values"].get("held_per_min") for r in side] for side in (first, second))
+        kernels = [side[0]["kernel"] if side else "" for side in (first, second)]
+        names = [f"before ({kernels[0]})", f"after ({kernels[1]})"]
+    else:
+        before, after = (of(first, arm, "held_per_min") for arm in ("teo", "teo+fix"))
+        names = ["teo", "teo+fix"]
+    if not before or not after or None in before + after:
+        fail("a side has no run with --trace")
+    was, now = median(before), median(after)
+    for name, side in zip(names, (before, after)):
+        print(f"{name}: {median(side):.4g} long shallow stays a minute, {min(side):.4g} to {max(side):.4g} in {len(side)} runs")
+    if was < 30:
+        print("no answer: the load hardly makes such stays without the fix")
+        return 2
+    # Every run counts, so that one bad run of the fix is not lost in a median.
+    passed = max(after) <= min(before) / 10
+    print(f"{'pass: at most' if passed else 'fail: more than'} a tenth is left, the worst run with the fix against the best one without it")
+    return 0 if passed else 1
+
+
+def processors(text):
+    if not re.fullmatch(r"\d+,\d+", text):
+        raise argparse.ArgumentTypeError("give two numbers, as in 0,2")
+    return tuple(map(int, text.split(",")))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    runs = commands.add_parser("run", help="measure the arms by turns")
+    runs.add_argument("--load", required=True, help="idle, mixed, pipe:US or timer:US")
+    runs.add_argument("--out", required=True, metavar="FILE", help="records each run as a line of JSON")
+    runs.add_argument("--arms", default=",".join(ARMS), help="default: %(default)s")
+    runs.add_argument("--rounds", type=int, default=8, help="runs of each arm; default: %(default)s")
+    runs.add_argument("--seconds", type=float, default=100, help="length of a run; default: %(default)s")
+    runs.add_argument("--settle", type=float, default=5, help="seconds after each switch; default: %(default)s")
+    runs.add_argument("--cpus", type=processors, metavar="A,B", help="A wakes B; default: the first two cores")
+    runs.add_argument("--trace", action="store_true", help="record each stay in an idle state")
+    runs.add_argument("--hz", type=int, help="ticks per second; default: from the kernel's configuration")
+    commands.add_parser("compare", help="the table of a file").add_argument("file")
+    checks = commands.add_parser("check", help="whether the fix keeps the tick")
+    checks.add_argument("file")
+    checks.add_argument("after", nargs="?")
+    args = parser.parse_args()
+
+    if args.command == "compare":
+        compare(bench.recorded(args.file))
+    elif args.command == "check":
+        sys.exit(check(bench.recorded(args.file), bench.recorded(args.after) if args.after else None))
+    else:
+        if os.geteuid() and not bench.ROOT:
+            fail("run needs root")
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: sys.exit(1))
+        run(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

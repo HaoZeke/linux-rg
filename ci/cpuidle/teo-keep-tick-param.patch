@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH] cpuidle: teo: switch the tick fix at run time, for measurements
+
+For measurements only: PKGBUILD does not list this patch. It goes on top of
+0017 and adds teo.keep_tick, which is on. With 0 the governor decides about the
+tick as it does without 0017, so that scripts/linux-rg-cpuidle-ab can measure
+both by turns in one boot.
+
+---
+diff --git a/drivers/cpuidle/governors/teo.c b/drivers/cpuidle/governors/teo.c
+index dad551208..946d7f51f 100644
+--- a/drivers/cpuidle/governors/teo.c
++++ b/drivers/cpuidle/governors/teo.c
+@@ -104,6 +104,7 @@
+ #include <linux/cpuidle.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h>
+ #include <linux/sched/clock.h>
+ #include <linux/tick.h>
+ 
+@@ -154,6 +155,10 @@ struct teo_cpu {
+ 
+ static DEFINE_PER_CPU(struct teo_cpu, teo_cpus);
+ 
++static bool keep_tick = true;
++module_param(keep_tick, bool, 0644);
++MODULE_PARM_DESC(keep_tick, "Keep the tick when intercepts predict a short idle period");
++
+ static void teo_decay(unsigned int *metric)
+ {
+ 	unsigned int delta = *metric >> DECAY_SHIFT;
+@@ -425,7 +430,8 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
+ 			 * is likely, so if it is going to interfere with the
+ 			 * tick, stopping the tick should be avoided.
+ 			 */
+-			if (drv->states[idx].target_residency_ns < TICK_NSEC)
++			if (READ_ONCE(keep_tick) &&
++			    drv->states[idx].target_residency_ns < TICK_NSEC)
+ 				tick_intercept_unlikely = false;
+ 
+ 			idx = i;
+-- 
+2.53.0
+
