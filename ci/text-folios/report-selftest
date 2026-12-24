@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Self-test for ci/text-folios/report.py with made-up records.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export PYTHONDONTWRITEBYTECODE=1
+
+# records NAME ZEN BASE_PERCENT PATCHED_PERCENT PATCHED_MERGEABLE [CLANG_PERCENT]
+# Boot 9 is far slower on both sides, and boot 10 has a base that lost time.
+records() {
+  mkdir -p "$tmp/$1/machine"
+  python3 - "$@" >"$tmp/$1/machine/records.jsonl" <<'PY'
+import json, sys
+
+zen = sys.argv[2] == "zen"
+large = dict(base=float(sys.argv[3]), patched=float(sys.argv[4]))
+mergeable = dict(base=30, patched=float(sys.argv[5]))
+clang = dict(base=1, patched=float((sys.argv[6:] + [sys.argv[4]])[0]))
+
+
+def line(side, kind, steal=0.0, **values):
+    print(json.dumps({"side": side, "kind": kind, "steal": steal, "values": values}))
+
+
+for boot in range(1, 11):
+    for side in ("base", "patched") if boot % 2 else ("patched", "base"):
+        new = side == "patched"
+        slow = 20 if boot == 9 else 1
+        steal = 0.5 if boot == 10 and not new else 0
+        line(side, "boot", kernel="7.3.11", zen=zen)
+        for of in ("pages-256", "pages-2048", "pages-8192", "clang"):
+            percent = clang[side] if of == "clang" else large[side]
+            line(side, "folios", fs="ext4", of=of, large_percent=percent,
+                 mergeable_percent=mergeable[side])
+        # Drift over the boots is larger than the difference within a pair.
+        ns = (10 + boot) * slow * (0.95 if new else 1)
+        line(side, "walk", steal, fs="ext4", of="pages-8192", ns_per_call=99999 if steal else ns)
+        line(side, "walk", fs="ext4", of="pages-8192", cold_ms=5 + (boot % 2) * (1 if new else -1))
+        line(side, "clang", fs="ext4", of="warm", warm_wall_ms=95 if new else 100,
+             warm_user_ms=80, warm_system_ms=15 - boot / 100 if new else 20)
+        line(side, "done")
+PY
+}
+
+report() {
+  python3 "$here/report.py" "$tmp/$1" "$2"
+}
+
+fails() {
+  if report "$@" >"$tmp/out"; then
+    echo "FAIL: report.py accepted $1 with $2 boots" >&2
+    exit 1
+  fi
+}
+
+has() {
+  grep -qF -- "$1" <<<"$out" || {
+    echo "FAIL: the report does not have: $1" >&2
+    exit 1
+  }
+}
+
+# Counted by hand: of the 2^n ways to give the ranks a sign, those as extreme.
+python3 - "$here" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from report import signed_rank_p
+
+for differences, p in (
+    ([1, 2, 3, 4, 5, 6, 7, 8], 2 / 256),
+    ([-1, 2, 3, 4, 5, 6, 7, 8], 4 / 256),
+    ([1, 2, 3, 4, 5, 6, 7], 2 / 128),
+    ([0, 1, 2, 3, 4, 5, 6, 7, 8], 2 / 256),
+    ([1, 1, -1], 1.0),
+    ([-2, -2, -2, -2], 2 / 16),
+    ([0, 0], 1.0),
+):
+    assert signed_rank_p(differences) == p, (differences, signed_rank_p(differences), p)
+PY
+
+records good zen 0 90 90
+out=$(report good 10)
+# Drift and the slow boot stay out of the change, and so does the pair with the
+# boot that lost time.
+has '32 MiB: warm, ns per call | 15 (11..380) | 14.2 (10.4..361) | -5.0% * | 0 of 9 |'
+has '| warm, ms | 100 (100..100) | 95 (95..95) | -5.0% * | 0 of 10 |'
+has '| warm, user ms | 80 (80..80) | 80 (80..80) | +0.0% | 0 of 10 |'
+has '| warm, system ms | 20 (20..20) | 14.9 (14.9..15) | -25.3% * | 0 of 10 |'
+has '1 results left out with their pair'
+has 'Not counted: library, 1 MiB: cold first pass, ms;'
+has '; warm, iTLB-load-misses per call;'
+has 'not corrected for the number of tests'
+has '3 of 5 tests have a star.'
+if grep -q 99999 <<<"$out"; then
+  echo "FAIL: a result with stolen time counts" >&2
+  exit 1
+fi
+
+fails good 11
+records unchanged zen 0 0 90
+fails unchanged 10
+records misaligned zen 0 90 10
+fails misaligned 10
+grep -qF 'FAIL ext4, library, 32 MiB' "$tmp/out"
+records only-library zen 0 90 90 1
+fails only-library 10
+grep -qF 'FAIL ext4, clang' "$tmp/out"
+# Neighbours by chance are no fault on another processor.
+records other-cpu intel 0 0 60
+report other-cpu 10 >/dev/null
+records other-cpu-changed intel 0 90 90
+fails other-cpu-changed 10
+mkdir "$tmp/empty"
+fails empty 1
+
+echo ok
