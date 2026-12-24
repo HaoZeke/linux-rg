@@ -132,7 +132,10 @@ prepare() {
     printf 'failed to apply %s\n' "$arch_patch" >&2
     exit 1
   fi
-  for src in "${_patches[@]}"; do
+  # LINUX_RG_TEST_PATCHES names patches that only a measurement needs.
+  local -a test_patches
+  read -ra test_patches <<< "${LINUX_RG_TEST_PATCHES:-}"
+  for src in "${_patches[@]}" "${test_patches[@]}"; do
     echo "Applying patch $src..."
     if ! patch -Np1 -F0 --batch --forward < "$startdir/$src"; then
       printf 'failed to apply %s\n' "$src" >&2

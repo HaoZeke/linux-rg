@@ -23,6 +23,11 @@ reason for each patch.
   `scx_rusty`. A path, a flag, or any other name is refused. On exit it
   returns to the fair class, and the unit is sandboxed.
 
+### Tools
+
+- `scripts/linux-rg-cpuidle-ab` compares menu, TEO and TEO with that fix in one
+  boot. `LINUX_RG_TEST_PATCHES` names patches that only such a measurement needs.
+
 ## 7.3.11.arch1-2
 
 Linux 7.3.11 as in 7.3.11.arch1-1, with one more patch, other configurations
