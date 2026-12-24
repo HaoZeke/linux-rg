@@ -26,6 +26,11 @@ check_asa() {
 	linux-rg-asa-guest-test
 }
 
+# How long a process has run, in 1/100 s.
+ticks() {
+	awk '{ print $14 + $15 }' "/proc/$1/stat"
+}
+
 # BORE works in fork and exit, so its switches change while processes start.
 check_bore() {
 	sysctl=/proc/sys/kernel
@@ -46,6 +51,36 @@ check_bore() {
 		done
 	done
 	end_load
+
+	# The first group has a busy loop on CPU 0 and short processes on CPU 1. Its
+	# loop shares CPU 0 with that of the second group, which has the same weight.
+	# It gets a third or half of the CPU, depending on how many tasks the kernel
+	# counts in the group. If the penalty lowers the share of the group, it gets
+	# less than a tenth.
+	groups=/sys/fs/cgroup
+	echo +cpu >$groups/cgroup.subtree_control
+	mkdir $groups/first $groups/second
+	touch /tmp/load
+	taskset -c 0 sh -c 'while [ -e /tmp/load ]; do :; done' &
+	first=$!
+	taskset -c 1 sh -c 'while [ -e /tmp/load ]; do (: | :); done' &
+	pids="$first $!"
+	for pid in $pids; do
+		echo "$pid" >$groups/first/cgroup.procs
+	done
+	sleep 4
+	taskset -c 0 sh -c 'while [ -e /tmp/load ]; do :; done' &
+	second=$!
+	pids="$pids $second"
+	echo "$second" >$groups/second/cgroup.procs
+	before=$(ticks "$first")
+	sleep 5
+	first=$(($(ticks "$first") - before))
+	second=$(ticks "$second")
+	end_load
+	rmdir $groups/first $groups/second
+	echo "two loops with groups of the same weight ran for $first and $second ticks"
+	[ $((first * 4)) -ge "$second" ] || fail "the penalty takes the CPU from a group"
 }
 
 # The scheduler of a disk changes under four writers that read back what they
