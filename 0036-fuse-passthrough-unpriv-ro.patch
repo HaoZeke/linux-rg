@@ -1,0 +1,507 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH] fuse: read-only passthrough for servers without privilege
+
+With passthrough the kernel reads a file of a FUSE file system from a
+backing file that the server has registered, without asking the server and
+without a second copy in the page cache. Registering one takes
+CAP_SYS_ADMIN, and a server such as CernVM-FS drops all its capabilities
+after the mount. Mainline names two reasons: nobody can see which files the
+kernel holds for a server, and RLIMIT_NOFILE does not count them.
+
+fs.fuse.passthrough_unpriv_ro=1 allows it without CAP_SYS_ADMIN for a
+regular file that the server has open for reading and not for writing. Such
+a server can send the same bytes in its replies already. The default is 0,
+which refuses it as in mainline.
+
+- An O_PATH descriptor is refused with EBADF, because open() did not check
+  that the server may read the file, and a writable one with EPERM. Kernel
+  internal mounts, directories, other special files and deep stacks of file
+  systems are refused as before.
+- An open of the FUSE file for writing, or with O_TRUNC or O_APPEND, gets
+  EPERM. The open of the backing file runs with the credentials of the
+  server and not with those of whoever opens the FUSE file, who may be root,
+  and does not take over O_NOATIME, which is for the owner of a file. The
+  hooks of the security modules for open and for each read then see the
+  server.
+- A connection holds up to fs.fuse.passthrough_unpriv_max_backing files, 4096
+  by default. One more gets EMFILE. This is no limit for a user, who can have
+  several mounts.
+- A server can close what it registered without privilege also after the
+  setting is 0 again. It cannot close what a privileged process registered.
+- /proc/<pid>/fdinfo/<fd> of /dev/fuse lists the device and the inode number
+  of each file, for privileged servers as well.
+
+A server with CAP_SYS_ADMIN registers and closes as before. Without it, a
+close of an id that does not exist returns ENOENT, where it was EPERM.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/sysctl/fs.rst b/Documentation/admin-guide/sysctl/fs.rst
+index 9b7f65c3efd8..60fc2b0967bc 100644
+--- a/Documentation/admin-guide/sysctl/fs.rst
++++ b/Documentation/admin-guide/sysctl/fs.rst
+@@ -372,3 +372,15 @@ the set timeout elapses, then the connection to the fuse server will be aborted.
+ Please note that the timeouts are not 100% precise (eg you may set 60 seconds but
+ the timeout may kick in after 70 seconds). The upper margin of error for the
+ timeout is roughly FUSE_TIMEOUT_TIMER_FREQ seconds.
++
++``/proc/sys/fs/fuse/passthrough_unpriv_ro`` is a read/write file that lets a
++fuse server without ``CAP_SYS_ADMIN`` register backing files for passthrough,
++for reading only. 0, the default, refuses that with ``EPERM``. 1 accepts
++regular files that the server has open for reading and not for writing. When it
++is set back to 0, files that are already registered stay in use until the server
++closes them. See Documentation/filesystems/fuse/fuse-passthrough.rst.
++
++``/proc/sys/fs/fuse/passthrough_unpriv_max_backing`` is a read/write file for
++the number of backing files that one connection may have registered when a
++server without ``CAP_SYS_ADMIN`` registers another one. Beyond it the server
++gets ``EMFILE``. The value is between 1 and 65535, and the default is 4096.
+diff --git a/Documentation/filesystems/fuse/fuse-passthrough.rst b/Documentation/filesystems/fuse/fuse-passthrough.rst
+index 2b0e7c2da54a..37e04a2c9734 100644
+--- a/Documentation/filesystems/fuse/fuse-passthrough.rst
++++ b/Documentation/filesystems/fuse/fuse-passthrough.rst
+@@ -49,8 +49,9 @@ To use FUSE passthrough:
+ Privilege Requirements
+ ======================
+ 
+-Setting up passthrough functionality currently requires the FUSE daemon to
+-possess the ``CAP_SYS_ADMIN`` capability. This requirement stems from several
++Setting up passthrough functionality requires the FUSE daemon to possess the
++``CAP_SYS_ADMIN`` capability, unless the administrator allows the read-only form
++described under `Unprivileged Read-Only Passthrough`_. This requirement stems from several
+ security and resource management considerations that are actively being
+ discussed and worked on. The primary reasons for this restriction are detailed
+ below.
+@@ -122,6 +123,36 @@ The ``CAP_SYS_ADMIN`` requirement provides an additional layer of security,
+ ensuring that only privileged users can create these potentially complex
+ stacking arrangements.
+ 
++Unprivileged Read-Only Passthrough
++----------------------------------
++
++With the sysctl ``fs.fuse.passthrough_unpriv_ro`` set to 1, a daemon without
++``CAP_SYS_ADMIN`` can register a backing file under these conditions:
++
++  * The descriptor refers to a regular file and is open for reading and not for
++    writing. An ``O_PATH`` descriptor gets ``EBADF``, a writable one ``EPERM``.
++  * The connection has fewer than ``fs.fuse.passthrough_unpriv_max_backing``
++    files registered. Otherwise the daemon gets ``EMFILE``.
++
++An ``open(2)`` of a FUSE file that the daemon answers with such a backing file
++fails with ``EPERM`` when it asks for write access, ``O_TRUNC`` or ``O_APPEND``.
++The kernel opens the backing file with the credentials of the daemon.
++
++The limit is one for each connection. A user who can mount several FUSE
++filesystems gets it for each of them, so the total also depends on how many
++mounts a user may have.
++
++``/proc/<pid>/fdinfo/<fd>`` of the ``/dev/fuse`` descriptor shows what a
++connection has registered, whoever registered it::
++
++  fuse_backing_files:	1
++  fuse_backing_opens:	7
++  fuse_backing:	7 0:35 1042 ro
++
++These are the number of files now and since the start of the connection, and for
++each file the ``backing_id``, the device, the inode number, and ``ro`` when it
++was registered without ``CAP_SYS_ADMIN`` or else ``rw``.
++
+ General Security Posture
+ ------------------------
+ 
+diff --git a/fs/fuse/backing.c b/fs/fuse/backing.c
+index 3890af6bbef6..1a0cd79f2d74 100644
+--- a/fs/fuse/backing.c
++++ b/fs/fuse/backing.c
+@@ -7,8 +7,16 @@
+ 
+ #include "dev.h"
+ #include "fuse_i.h"
++#include "sysctl.h"
+ 
+ #include <linux/file.h>
++#include <linux/kdev_t.h>
++#include <linux/seq_file.h>
++
++/* Whether a server without CAP_SYS_ADMIN may register files to read from */
++unsigned int fuse_passthrough_unpriv_ro __read_mostly;
++/* How many files a connection may hold when such a server registers one */
++unsigned int fuse_passthrough_unpriv_max_backing __read_mostly = 4096;
+ 
+ struct fuse_backing *fuse_backing_get(struct fuse_backing *fb)
+ {
+@@ -44,8 +52,23 @@ static int fuse_backing_id_alloc(struct fuse_conn *fc, struct fuse_backing *fb)
+ 
+ 	idr_preload(GFP_KERNEL);
+ 	spin_lock(&fc->lock);
++	/*
++	 * The server can close its own descriptor after this, so RLIMIT_NOFILE
++	 * does not count the file.  The check is under the lock that adds the
++	 * entry, so that threads of one server cannot pass the limit together.
++	 */
++	if (fb->ro_only && fc->backing_files_count >=
++			   READ_ONCE(fuse_passthrough_unpriv_max_backing)) {
++		id = -EMFILE;
++		goto unlock;
++	}
+ 	/* FIXME: xarray might be space inefficient */
+ 	id = idr_alloc_cyclic(&fc->backing_files_map, fb, 1, 0, GFP_ATOMIC);
++	if (id > 0) {
++		fc->backing_files_count++;
++		fc->backing_files_opens++;
++	}
++unlock:
+ 	spin_unlock(&fc->lock);
+ 	idr_preload_end();
+ 
+@@ -53,13 +76,26 @@ static int fuse_backing_id_alloc(struct fuse_conn *fc, struct fuse_backing *fb)
+ 	return id;
+ }
+ 
++/*
++ * Without @privileged only an entry that needed no privilege is removed.  The
++ * sysctl does not matter here: it may have been cleared since, and the server
++ * has to be able to give back what it holds.
++ */
+ static struct fuse_backing *fuse_backing_id_remove(struct fuse_conn *fc,
+-						   int id)
++						   int id, bool privileged)
+ {
+ 	struct fuse_backing *fb;
+ 
+ 	spin_lock(&fc->lock);
+-	fb = idr_remove(&fc->backing_files_map, id);
++	fb = idr_find(&fc->backing_files_map, id);
++	if (!fb) {
++		fb = ERR_PTR(-ENOENT);
++	} else if (!privileged && !fb->ro_only) {
++		fb = ERR_PTR(-EPERM);
++	} else {
++		idr_remove(&fc->backing_files_map, id);
++		fc->backing_files_count--;
++	}
+ 	spin_unlock(&fc->lock);
+ 
+ 	return fb;
+@@ -85,13 +121,22 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
+ 	struct file *file;
+ 	struct super_block *backing_sb;
+ 	struct fuse_backing *fb = NULL;
++	bool unpriv_ro = READ_ONCE(fuse_passthrough_unpriv_ro);
++	bool ro_only;
+ 	int res;
+ 
+ 	pr_debug("%s: fd=%d flags=0x%x\n", __func__, map->fd, map->flags);
+ 
+-	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
+ 	res = -EPERM;
+-	if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
++	if (!fc->passthrough)
++		goto out;
++
++	/* Leave an audit record only when the capability decides */
++	if (unpriv_ro)
++		ro_only = !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN);
++	else if (capable(CAP_SYS_ADMIN))
++		ro_only = false;
++	else
+ 		goto out;
+ 
+ 	res = -EINVAL;
+@@ -103,6 +148,20 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
+ 	if (!file)
+ 		goto out;
+ 
++	if (ro_only) {
++		/*
++		 * An O_PATH descriptor is no proof that the server may read
++		 * the file: open() did not check that.
++		 */
++		res = -EBADF;
++		if (file->f_mode & FMODE_PATH)
++			goto out_fput;
++
++		res = -EPERM;
++		if ((file->f_mode & (FMODE_READ | FMODE_WRITE)) != FMODE_READ)
++			goto out_fput;
++	}
++
+ 	backing_sb = file_inode(file)->i_sb;
+ 	res = -EINVAL;
+ 	if (backing_sb->s_flags & SB_KERNMOUNT)
+@@ -124,6 +183,7 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
+ 
+ 	fb->file = file;
+ 	fb->cred = get_current_cred();
++	fb->ro_only = ro_only;
+ 	refcount_set(&fb->count, 1);
+ 
+ 	res = fuse_backing_id_alloc(fc, fb);
+@@ -149,19 +209,21 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
+ 
+ 	pr_debug("%s: backing_id=%d\n", __func__, backing_id);
+ 
+-	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
+ 	err = -EPERM;
+-	if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
++	if (!fc->passthrough)
+ 		goto out;
+ 
+ 	err = -EINVAL;
+ 	if (backing_id <= 0)
+ 		goto out;
+ 
+-	err = -ENOENT;
+-	fb = fuse_backing_id_remove(fc, backing_id);
+-	if (!fb)
++	fb = fuse_backing_id_remove(fc, backing_id, false);
++	if (fb == ERR_PTR(-EPERM) && capable(CAP_SYS_ADMIN))
++		fb = fuse_backing_id_remove(fc, backing_id, true);
++	if (IS_ERR(fb)) {
++		err = PTR_ERR(fb);
+ 		goto out;
++	}
+ 
+ 	fuse_backing_put(fb);
+ 	err = 0;
+@@ -171,6 +233,59 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
+ 	return err;
+ }
+ 
++#ifdef CONFIG_PROC_FS
++/* The first entry with an id of at least *@id, with a reference */
++static struct fuse_backing *fuse_backing_next(struct fuse_conn *fc, int *id)
++{
++	struct fuse_backing *fb;
++
++	spin_lock(&fc->lock);
++	fb = fuse_backing_get(idr_get_next(&fc->backing_files_map, id));
++	spin_unlock(&fc->lock);
++
++	return fb;
++}
++
++/*
++ * Show the files that the kernel holds for a server.  No file descriptor of the
++ * server has to stand for them, so this is where to look for what keeps a file
++ * system busy.  The device and inode number are those of /proc/<pid>/maps.
++ *
++ * fc->lock is taken for one entry at a time, because there can be thousands and
++ * opens and closes need it.  When the buffer is full, seq_file calls again with
++ * a larger one, so formatting the rest would be wasted.
++ */
++void fuse_backing_show_fdinfo(struct seq_file *seq, struct fuse_conn *fc)
++{
++	struct fuse_backing *fb;
++	unsigned int count;
++	u64 opens;
++	int id;
++
++	spin_lock(&fc->lock);
++	count = fc->backing_files_count;
++	opens = fc->backing_files_opens;
++	spin_unlock(&fc->lock);
++
++	seq_printf(seq, "fuse_backing_files:\t%u\n", count);
++	seq_printf(seq, "fuse_backing_opens:\t%llu\n", opens);
++
++	for (id = 1; !seq_has_overflowed(seq); id++) {
++		struct inode *inode;
++
++		fb = fuse_backing_next(fc, &id);
++		if (!fb)
++			break;
++
++		inode = file_inode(fb->file);
++		seq_printf(seq, "fuse_backing:\t%d %u:%u %llu %s\n", id,
++			   MAJOR(inode->i_sb->s_dev), MINOR(inode->i_sb->s_dev),
++			   inode->i_ino, fb->ro_only ? "ro" : "rw");
++		fuse_backing_put(fb);
++	}
++}
++#endif
++
+ struct fuse_backing *fuse_backing_lookup(struct fuse_conn *fc, int backing_id)
+ {
+ 	struct fuse_backing *fb;
+diff --git a/fs/fuse/dev.c b/fs/fuse/dev.c
+index 115841edb11f..411d63fdb4ea 100644
+--- a/fs/fuse/dev.c
++++ b/fs/fuse/dev.c
+@@ -2410,6 +2410,8 @@ static void fuse_dev_show_fdinfo(struct seq_file *seq, struct file *file)
+ 		return;
+ 
+ 	seq_printf(seq, "fuse_connection:\t%u\n", fuse_conn_get_id(fud->chan->conn));
++	if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH))
++		fuse_backing_show_fdinfo(seq, fud->chan->conn);
+ }
+ #endif
+ 
+diff --git a/fs/fuse/dev.h b/fs/fuse/dev.h
+index f6c47ae0395b..450e6467b1b6 100644
+--- a/fs/fuse/dev.h
++++ b/fs/fuse/dev.h
+@@ -16,6 +16,7 @@ struct fuse_copy_state;
+ struct fuse_backing_map;
+ struct file;
+ struct folio;
++struct seq_file;
+ enum fuse_notify_code;
+ 
+ struct fuse_chan_param {
+@@ -87,6 +88,7 @@ int fuse_notify(struct fuse_conn *fc, enum fuse_notify_code code,
+ 
+ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map);
+ int fuse_backing_close(struct fuse_conn *fc, int backing_id);
++void fuse_backing_show_fdinfo(struct seq_file *seq, struct fuse_conn *fc);
+ 
+ int fuse_copy_one(struct fuse_copy_state *cs, void *val, unsigned size);
+ int fuse_copy_folio(struct fuse_copy_state *cs, struct folio **foliop,
+diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
+index e3519e554b87..f30acbf49481 100644
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -93,6 +93,9 @@ struct fuse_backing {
+ 	struct file *file;
+ 	const struct cred *cred;
+ 
++	/* registered without CAP_SYS_ADMIN, serves only opens for reading */
++	bool ro_only;
++
+ 	/* refcount */
+ 	refcount_t count;
+ 	struct rcu_head rcu;
+@@ -420,7 +423,7 @@ struct fuse_conn {
+ 	/**
+ 	 * @lock: Lock protecting:
+ 	 * - polled_files
+-	 * - backing_files_map
++	 * - backing_files_map, backing_files_count, backing_files_opens
+ 	 * - curr_bucket
+ 	 */
+ 	spinlock_t lock;
+@@ -763,6 +766,12 @@ struct fuse_conn {
+ #ifdef CONFIG_FUSE_PASSTHROUGH
+ 	/** @backing_files_map: IDR for backing files ids */
+ 	struct idr backing_files_map;
++
++	/** @backing_files_count: Number of entries in backing_files_map */
++	unsigned int backing_files_count;
++
++	/** @backing_files_opens: Number of entries that were ever added */
++	u64 backing_files_opens;
+ #endif
+ };
+ 
+diff --git a/fs/fuse/passthrough.c b/fs/fuse/passthrough.c
+index 295803607e76..75db05dd2906 100644
+--- a/fs/fuse/passthrough.c
++++ b/fs/fuse/passthrough.c
+@@ -144,6 +144,27 @@ ssize_t fuse_passthrough_mmap(struct file *file, struct vm_area_struct *vma)
+ 	return backing_file_mmap(backing_file, vma, &ctx);
+ }
+ 
++/*
++ * Open the backing file of a server without CAP_SYS_ADMIN, for reading only.
++ *
++ * Whoever opens the FUSE file may have more privilege than the server, which
++ * decides what file this is.  So the open runs with the credentials of the
++ * server: a file whose ->open() asks who opens it gives nobody more than it
++ * gives the server.  O_NOATIME is reserved for the owner of a file, and here
++ * the server says who owns the FUSE file, so the flag is not passed on.
++ */
++static struct file *fuse_backing_file_open_ro(struct file *file,
++					      struct fuse_backing *fb)
++{
++	int flags = file->f_flags & ~(O_ACCMODE | O_NOATIME);
++	struct file *backing_file;
++
++	scoped_with_creds(fb->cred)
++		backing_file = backing_file_open(file, flags | O_RDONLY,
++						 &fb->file->f_path, fb->cred);
++	return backing_file;
++}
++
+ /*
+  * Setup passthrough to a backing file.
+  *
+@@ -163,9 +184,19 @@ struct fuse_backing *fuse_passthrough_open(struct file *file, int backing_id)
+ 	if (!fb)
+ 		return ERR_PTR(fuse_EIO("backing not found"));
+ 
++	if (fb->ro_only &&
++	    ((file->f_mode & (FMODE_READ | FMODE_WRITE)) != FMODE_READ ||
++	     (file->f_flags & (O_TRUNC | O_APPEND | O_PATH)))) {
++		fuse_backing_put(fb);
++		return ERR_PTR(-EPERM);
++	}
++
+ 	/* Allocate backing file per fuse file to store fuse path */
+-	backing_file = backing_file_open(file, file->f_flags,
+-					 &fb->file->f_path, fb->cred);
++	if (fb->ro_only)
++		backing_file = fuse_backing_file_open_ro(file, fb);
++	else
++		backing_file = backing_file_open(file, file->f_flags,
++						 &fb->file->f_path, fb->cred);
+ 	if (IS_ERR(backing_file)) {
+ 		fuse_backing_put(fb);
+ 		return ERR_PTR(fuse_EIO("failed to open backing file (%ld)", PTR_ERR(backing_file)));
+diff --git a/fs/fuse/sysctl.c b/fs/fuse/sysctl.c
+index 74eca5ce9a2c..6635179dc644 100644
+--- a/fs/fuse/sysctl.c
++++ b/fs/fuse/sysctl.c
+@@ -20,6 +20,11 @@ static unsigned int sysctl_fuse_max_pages_limit = 65535;
+  */
+ static unsigned int sysctl_fuse_req_timeout_limit = 65535;
+ 
++#ifdef CONFIG_FUSE_PASSTHROUGH
++/* A connection holds at most this many files for a server without privilege */
++static unsigned int sysctl_fuse_max_backing_limit = 65535;
++#endif
++
+ static const struct ctl_table fuse_sysctl_table[] = {
+ 	{
+ 		.procname	= "max_pages_limit",
+@@ -48,6 +53,26 @@ static const struct ctl_table fuse_sysctl_table[] = {
+ 		.extra1		= SYSCTL_ZERO,
+ 		.extra2		= &sysctl_fuse_req_timeout_limit,
+ 	},
++#ifdef CONFIG_FUSE_PASSTHROUGH
++	{
++		.procname	= "passthrough_unpriv_ro",
++		.data		= &fuse_passthrough_unpriv_ro,
++		.maxlen		= sizeof(fuse_passthrough_unpriv_ro),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "passthrough_unpriv_max_backing",
++		.data		= &fuse_passthrough_unpriv_max_backing,
++		.maxlen		= sizeof(fuse_passthrough_unpriv_max_backing),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= SYSCTL_ONE,
++		.extra2		= &sysctl_fuse_max_backing_limit,
++	},
++#endif
+ };
+ 
+ int fuse_sysctl_register(void)
+diff --git a/fs/fuse/sysctl.h b/fs/fuse/sysctl.h
+index 948d88417133..fd3c52f7f295 100644
+--- a/fs/fuse/sysctl.h
++++ b/fs/fuse/sysctl.h
+@@ -5,5 +5,7 @@
+ 
+ extern unsigned int fuse_default_req_timeout;
+ extern unsigned int fuse_max_req_timeout;
++extern unsigned int fuse_passthrough_unpriv_ro;
++extern unsigned int fuse_passthrough_unpriv_max_backing;
+ 
+ #endif /* _FS_FUSE_SYSCTL_H */

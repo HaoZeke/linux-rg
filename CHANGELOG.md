@@ -5,7 +5,7 @@ reason for each patch.
 
 ## 7.3.11.arch1-2
 
-Linux 7.3.11 as in 7.3.11.arch1-1, with one more patch, other configurations
+Linux 7.3.11 as in 7.3.11.arch1-1, with two more patches, other configurations
 and other package contents.
 
 ### Kernel
@@ -13,6 +13,9 @@ and other package contents.
 - `0002` keeps the penalty of BORE inside of a cgroup. BORE used to lower the
   share of the whole cgroup on that CPU as well, so a program that draws frames
   beside a build in another cgroup was slower than without BORE.
+- `0036` lets a FUSE server without privilege, such as CernVM-FS, hand the kernel
+  files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
+  It is off by default.
 - The laptop kernels have the options back that a build from a module list had
   dropped with the driver above them: long file names on CD images, compressed
   files on NTFS, ACLs over NFSv3, and force feedback of Logitech devices.
