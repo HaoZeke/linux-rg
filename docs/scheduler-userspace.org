@@ -31,19 +31,49 @@ machine.
 * The default mapping
 
 | Class | Scheduler |
-| =interactive= | =scx_lavd= |
-| =cpu=, =io= | =scx_bpfland= |
+| =interactive=, =cpu=, =io= | =scx_bpfland= |
 | =mixed= | =scx_p2dq= |
 
-=scx_rusty= is in no class. Under it a task that only one CPU may run, such as
-that CPU's kworkers, can wait until the watchdog unloads the scheduler
-([[https://github.com/sched-ext/scx/issues/4077][report 4077]]), and it gives up under a fork storm, which a large build is
-([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open for release 1.1.5.
+The choice rests on release 1.1.5, measured on 7.3.11 with this series in a
+guest with four CPUs. Three threads start a frame 60 times a second and work 3.4
+to 5 ms on it (=bench/linux-rg-frame.c=). The table shows how long a frame took
+from its planned start, in ms (99th percentile, median of 20 runs of 20 s), and
+in brackets how many frames of 1000 took longer than 16.7 ms. The load shares
+the cgroup of the three threads or has its own of the same weight. Each row ran
+on one machine, so only cells of one row compare. The fair class has the
+settings of this package.
 
-=scx_lavd= 1.1.5 gives a CPU above 4.19 GHz far too little capacity, because
-the product of capacity and frequency overflows 32 bits. Commit [[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]
-repairs it and is newer than the release. Until the next release, writing
-=interactive=scx_bpfland= to =mapping= avoids it.
+| Load beside the frames | Cgroup | Fair class | =scx_lavd= | =scx_bpfland= | =scx_p2dq= |
+| none | | 4.0 | 3.9 | 3.9 | 4.0 |
+| two busy loops | own | 11.1 | 10.2 | 9.2 | 10.1 |
+| four busy loops | shared | 6.2 | 9.2 | 5.7 | 24.2 (363) |
+| four busy loops | own | 15.4 (5) | 9.9 | 8.5 | 25.2 (390) |
+| eight busy loops | shared | 6.9 | 8.9 | 11.6 | 5.7 |
+| eight busy loops | own | 15.0 (3) | 9.0 | 11.7 | 5.9 |
+| eight compilers | shared | 12.4 | 8.8 (1) | 6.9 | 12.4 (2) |
+| eight compilers | own | 22.2 (50) | 22.5 (107) | 13.3 (6) | 14.6 (4) |
+
+=interactive= and =cpu= share one scheduler, so nothing is reloaded when a build
+starts or ends. No load of the class =io= was measured. =mixed= wins only with
+little load, where all of them are equal.
+
+=scx_bpfland= has a weak point: frames that need 5 ms. Beside eight compilers a
+thread fell 0.1 to 0.3 s behind in 3 of the 20 runs above. Beside eight busy
+loops, in a series of 8 runs that the table leaves out, it was 1 to 6 s in every
+run. =scx_p2dq= had no such run, but it leaves more than a third of the frames
+late when as many threads compute as there are CPUs. Where far more threads
+compute than that, =cpu=scx_p2dq= in =mapping= is the safer choice.
+
+=scx_lavd= is in no class because of two faults that are repaired in its
+sources but not in the release. A CPU above 4.19 GHz gets far too little
+capacity, because the product of capacity and frequency overflows 32 bits
+([[https://github.com/sched-ext/scx/commit/574701d3ee4285bb94e7381ca6aebd075cc68769][574701d3ee42]]); the guest does not show this. Under overload its clock can stop,
+and some tasks wait for more than a second ([[https://github.com/sched-ext/scx/pull/4021][pull request 4021]]).
+
+=scx_rusty= is in no class either. Under it a task that only one CPU may run,
+such as that CPU's kworkers, can wait until the watchdog unloads the scheduler
+([[https://github.com/sched-ext/scx/issues/4077][report 4077]]). In the guest such a task waited 14.8 s. It also gives up under a
+fork storm, which a large build is ([[https://github.com/sched-ext/scx/issues/3876][report 3876]]). Both reports are open.
 
 * asa-router
 
@@ -65,6 +95,45 @@ there is no python. A load that was refused is tried again after at most
 that the binary is executable. On a live ASA sysfs it also runs
 =asa-router --probe=.
 
+* Groups under a sched_ext scheduler
+
+=cpu.weight= and =cpu.max= belong to the fair class. A sched_ext scheduler has
+to implement them itself and [[https://docs.kernel.org/scheduler/sched-ext.html][may ignore them]]. In release 1.1.5 none of
+=scx_lavd=, =scx_bpfland=, =scx_p2dq= and =scx_rusty= implements a weight. Only
+=scx_lavd= has a quota, behind =--enable-cpu-bw=, which it calls highly
+experimental. So while =asa-router= has a scheduler loaded, =CPUWeight== and
+=CPUQuota== of a systemd slice do nothing. Nice values and =SCHED_IDLE= count,
+and how much they count depends on the scheduler.
+
+Measured on 7.3.11 with this series, in a guest with four CPUs: eight busy
+loops in one group of weight 100 and eight in a second group of weight 5. The
+table shows how many of the four CPUs the second group got. For the last
+column it ran alone with a quota of two CPUs. Three runs of 10 s each.
+
+| Scheduler | Weight 5 | Weight 5 and =SCHED_IDLE= | Quota of 2 |
+| none, the fair class | 0.19 | 0.19 | 2.00 |
+| =scx_p2dq= | 2.00 | 0.32 | 4.00 |
+| =scx_lavd= | 1.98 to 2.00 | 1.36 to 1.40 | 4.00 |
+| =scx_bpfland= | 1.50 to 2.50 | 1.00 to 2.99 | 4.00 |
+
+The same for a program that has to finish its work on time. Three threads wake
+60 times a second and work for a fixed time (=bench/linux-rg-frame.c=), and the
+load runs in the group of weight 5. A cell is the 99th percentile of the time
+from the planned start of a frame to its end, in ms, and the number of frames
+in 1000 that took longer than 16.7 ms. Medians of eight runs of 20 s:
+
+| Load | Fair class with BORE | =scx_lavd= | =scx_bpfland= | =scx_p2dq= |
+| eight compilers, frames of 4 ms | 8.4, none late | 9.8, 1.7 late | 8.6, none late | 16.6, 9.7 late |
+| eight busy loops, frames of 5 ms | 7.1, none late | 16.0, 3.7 late | seconds behind in 7 of 8 runs | 7.8, none late |
+| =SCHED_IDLE= compilers, frames of 2 ms | 4.3, none late | 7.9, none late | 4.4, 0.3 late | 6.6, none late |
+| =SCHED_IDLE= busy loops, frames of 2 ms | 4.0, none late | 7.8, none late | 2.3, none late | 5.9, none late |
+| =SCHED_IDLE= messages, frames of 3 ms | 4.9, none late | 13.1, none late | 13.6, 2.4 late | 5.2, none late |
+
+In every row but one the desktop is smoothest with no sched_ext scheduler
+loaded. The exception is =scx_bpfland= beside =SCHED_IDLE= busy loops. A
+machine that holds its background work back with slices is therefore better
+off without one.
+
 * Sysctl floors
 
 =50-linux-rg-grokos.conf= is installed as
@@ -85,7 +154,7 @@ file that sets =yama.ptrace_scope=, =unprivileged_userfaultfd=,
 
 Autogroup stays compiled (=CONFIG_SCHED_AUTOGROUP=y= on every overlay)
 and the sysctl turns it off, so a cgroup =cpu.weight= is what the
-scheduler sees. =max_map_count= and the inotify caps match the floors
+fair class sees. =max_map_count= and the inotify caps match the floors
 Arch's =10-arch.conf= already sets, so a non-Arch root still gets them.
 =pid_max= matches systemd's =50-pid-max.conf=. The file says not to
 lower =kernel.yama.ptrace_scope= and not to set
@@ -104,7 +173,7 @@ It applies when that user unit exists. Agent scopes are siblings named
 =cancelAgent= stops that process tree. =GROKOS_JAIL=auto= is the setting
 that asks =grokos-sessiond --jail-exec= to apply the jail for the tui
 and tool stages. A leaf sets =cpu.weight= and =io.prio.class=. Autogroup
-is off so =cpu.weight= is the share the scheduler sees, and
+is off so =cpu.weight= is the share the fair class sees, and
 =CONFIG_BLK_CGROUP_IOPRIO=y= is what creates =io.prio.class=.
 
 | Setting | Value |
