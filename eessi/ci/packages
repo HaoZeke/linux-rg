@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Build cvmfs, cvmfs-config-eessi and this package inside Arch.
+# Usage: packages SRC OUT KEY
+# SRC is the repository root. OUT receives the built packages.
+# When OUT/key already equals KEY and three packages are present, exit.
+set -euo pipefail
+
+src=$1
+out=$2
+key=$3
+
+mkdir -p "$out"
+if [[ -f $out/key ]] && [[ $(cat "$out/key") == "$key" ]]; then
+  shopt -s nullglob
+  have=("$out"/*.pkg.tar.zst)
+  if ((${#have[@]} >= 3)); then
+    echo PACKAGES-CACHE hit
+    exit 0
+  fi
+  shopt -u nullglob
+fi
+echo PACKAGES-CACHE miss
+
+sync_arch() {
+  pacman -Syu --noconfirm --needed \
+    base-devel git sudo protobuf zlib libarchive openssl util-linux \
+    fuse3 curl c-ares pacparser sqlite leveldb cmake gtest sparsehash help2man
+}
+
+if ! sync_arch; then
+  pacman-key --init
+  pacman-key --populate archlinux
+  sync_arch
+fi
+
+if ! id builder >/dev/null 2>&1; then
+  useradd -m builder
+fi
+printf '%s\n' 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder
+chmod 440 /etc/sudoers.d/builder
+sed -i "s/^MAKEFLAGS=.*/MAKEFLAGS=\"-j$(nproc)\"/" /etc/makepkg.conf
+grep -q '^MAKEFLAGS=' /etc/makepkg.conf || echo "MAKEFLAGS=\"-j$(nproc)\"" >>/etc/makepkg.conf
+# A debug package is a second archive and is not part of the proof.
+sed -i 's/ debug / !debug /' /etc/makepkg.conf
+
+work=/tmp/eessi-build
+rm -rf "$work"
+mkdir -p "$work"
+git clone --depth 1 https://aur.archlinux.org/cvmfs.git "$work/cvmfs"
+git clone --depth 1 https://aur.archlinux.org/cvmfs-config-eessi.git "$work/cvmfs-config-eessi"
+cp -a "$src/eessi" "$work/linux-rg-eessi"
+chown -R builder:builder "$work"
+
+# The client's CMakeLists.txt requires protobuf, zlib, libarchive and
+# openssl. The AUR recipe does not list them in makedepends, so they
+# were installed above before makepkg looks only at that recipe.
+sudo -u builder bash -lc "cd '$work/cvmfs' && makepkg -s --noconfirm"
+pacman -U --noconfirm "$work/cvmfs"/cvmfs-*.pkg.tar.zst
+
+sudo -u builder bash -lc "cd '$work/cvmfs-config-eessi' && makepkg -s --noconfirm"
+pacman -U --noconfirm "$work/cvmfs-config-eessi"/*.pkg.tar.zst
+
+sudo -u builder bash -lc "cd '$work/linux-rg-eessi' && makepkg -s --noconfirm"
+
+shopt -s nullglob
+rm -f "$out"/*.pkg.tar.zst
+cp "$work/cvmfs"/cvmfs-*.pkg.tar.zst "$out/"
+cp "$work/cvmfs-config-eessi"/*.pkg.tar.zst "$out/"
+cp "$work/linux-rg-eessi"/linux-rg-eessi-*.pkg.tar.zst "$out/"
+printf '%s\n' "$key" >"$out/key"
+echo PACKAGES-BUILT
+ls -l "$out"

@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Run inside the Arch guest, as an ordinary user. Enter the repository,
+# load one GROMACS module, then break one setting at a time.
+set -uo pipefail
+
+exec > >(stdbuf -oL tee /var/tmp/linux-rg-eessi-proof.log) 2>&1
+
+finish() {
+  local rc=$1
+  echo "PROOF-END rc=$rc"
+  sync
+  sleep 1
+  sudo systemctl poweroff || true
+  exit "$rc"
+}
+
+echo PROOF-BEGIN
+t0=$(cat /etc/linux-rg-eessi-t0 2>/dev/null || printf '%s' 0)
+
+# Bound a hung open. The client has hung on the first open with some
+# curl builds; the poweroff still leaves the log on disk.
+(
+  sleep 1800
+  echo PROOF-TIMEOUT
+  sudo systemctl poweroff || true
+) &
+watchdog=$!
+
+net=0
+for _ in $(seq 1 60); do
+  if ip route show default 2>/dev/null | grep -q . \
+    && getent hosts s1eessieu1-cvmfs.openhtc.io >/dev/null; then
+    net=1
+    break
+  fi
+  sleep 2
+done
+if (( ! net )); then
+  echo PROOF-NETWORK-FAIL
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+echo PROOF-NETWORK
+
+if ! timeout 180 ls /cvmfs/software.eessi.io >/dev/null; then
+  echo PROOF-MOUNT-FAIL
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+echo PROOF-MOUNTED
+
+init=/cvmfs/software.eessi.io/versions/2025.06/init/bash
+if [[ ! -f $init ]]; then
+  init=$(find /cvmfs/software.eessi.io/versions -mindepth 2 -maxdepth 2 -path '*/init/bash' | sort -V | tail -n 1 || true)
+fi
+if [[ -z ${init:-} || ! -f ${init:-} ]]; then
+  echo PROOF-NO-INIT
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+echo "PROOF-INIT $init"
+
+set +u
+set +o pipefail
+# shellcheck disable=SC1090
+source "$init" || echo "PROOF-SOURCE-RC $?"
+set -o pipefail
+echo PROOF-SOURCED
+
+if ! type module >/dev/null 2>&1; then
+  echo PROOF-NO-MODULE
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+
+loaded=
+if module load GROMACS/2026.2-foss-2025b; then
+  loaded=GROMACS/2026.2-foss-2025b
+else
+  loaded=$(module --terse avail GROMACS 2>&1 | awk '/^GROMACS\// { print $1; exit }')
+  if [[ -z $loaded ]]; then
+    echo PROOF-NO-GROMACS
+    kill "$watchdog" 2>/dev/null || true
+    finish 1
+  fi
+  if ! module load "$loaded"; then
+    echo "PROOF-MODULE-FAIL $loaded"
+    kill "$watchdog" 2>/dev/null || true
+    finish 1
+  fi
+fi
+echo "PROOF-MODULE $loaded"
+
+grc=1
+if command -v gmx >/dev/null 2>&1; then
+  gmx --version
+  grc=$?
+elif command -v gmx_mpi >/dev/null 2>&1; then
+  echo PROOF-GMX-BIN gmx_mpi
+  gmx_mpi --version
+  grc=$?
+else
+  echo PROOF-NO-GMX
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+now=$(date +%s)
+echo "PROOF-GMX $grc"
+echo "WAIT-FROM-START $((now - t0))"
+if (( grc != 0 )); then
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+
+echo PROOF-CHECK-BEGIN
+linux-rg-eessi-check
+crc=$?
+echo "PROOF-CHECK-END rc=$crc"
+if (( crc != 0 )); then
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+
+# domain.d/eessi.io.conf is read after default.local and assigns
+# CVMFS_SERVER_URL itself, so this address does not become the one
+# the client uses. The exit status is recorded either way.
+echo PROOF-BREAK-DEFAULT-LOCAL
+sudo cp -a /etc/cvmfs/default.local /tmp/default.local.proof
+echo 'CVMFS_SERVER_URL=http://does-not-exist.invalid/cvmfs/software.eessi.io' \
+  | sudo tee -a /etc/cvmfs/default.local >/dev/null
+echo PROOF-DEFAULT-LOCAL-BEGIN
+linux-rg-eessi-check
+drc=$?
+echo "PROOF-DEFAULT-LOCAL-END rc=$drc"
+sudo cp -a /tmp/default.local.proof /etc/cvmfs/default.local
+
+# config.d is read last, so this address is the one the client uses.
+echo PROOF-BREAK-REPO-LOCAL
+echo 'CVMFS_SERVER_URL=http://does-not-exist.invalid/cvmfs/software.eessi.io' \
+  | sudo tee /etc/cvmfs/config.d/software.eessi.io.local >/dev/null
+echo PROOF-REPO-LOCAL-BEGIN
+linux-rg-eessi-check
+rrc=$?
+echo "PROOF-REPO-LOCAL-END rc=$rrc"
+sudo rm -f /etc/cvmfs/config.d/software.eessi.io.local
+if (( rrc != 1 )); then
+  echo PROOF-REPO-LOCAL-UNEXPECTED
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+
+echo PROOF-BREAK-MASK
+sudo systemctl stop cvmfs-software.eessi.io.mount || true
+sudo umount /cvmfs/software.eessi.io || true
+sudo systemctl mask cvmfs-software.eessi.io.automount
+echo PROOF-MASK-BEGIN
+linux-rg-eessi-check
+mrc=$?
+echo "PROOF-MASK-END rc=$mrc"
+if (( mrc != 1 )); then
+  echo PROOF-MASK-UNEXPECTED
+  kill "$watchdog" 2>/dev/null || true
+  finish 1
+fi
+
+kill "$watchdog" 2>/dev/null || true
+finish 0

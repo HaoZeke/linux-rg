@@ -1,0 +1,197 @@
+name: eessi-client
+
+on:
+  push:
+    paths:
+      - 'eessi/**'
+      - .github/workflows/eessi-client.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  eessi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Client version
+        id: ver
+        run: |
+          git clone --depth 1 https://aur.archlinux.org/cvmfs.git "$RUNNER_TEMP/aur-cvmfs"
+          git clone --depth 1 https://aur.archlinux.org/cvmfs-config-eessi.git "$RUNNER_TEMP/aur-eessi"
+          cv=$(awk -F= '/^pkgver=/{print $2; exit}' "$RUNNER_TEMP/aur-cvmfs/PKGBUILD")
+          cr=$(awk -F= '/^pkgrel=/{print $2; exit}' "$RUNNER_TEMP/aur-cvmfs/PKGBUILD")
+          ev=$(awk -F= '/^pkgver=/{print $2; exit}' "$RUNNER_TEMP/aur-eessi/PKGBUILD")
+          er=$(awk -F= '/^pkgrel=/{print $2; exit}' "$RUNNER_TEMP/aur-eessi/PKGBUILD")
+          echo "key=cvmfs-${cv}-${cr}-config-${ev}-${er}-linux-rg-eessi-1" >> "$GITHUB_OUTPUT"
+          date +%s > "$HOME/eessi-t0"
+          mkdir -p "$HOME/eessi-pkgs" "$HOME/eessi-cvmfs-cache" "$HOME/eessi-work"
+
+      - name: Built packages
+        id: pkgs
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/eessi-pkgs
+          key: ${{ steps.ver.outputs.key }}
+
+      - name: Client cache
+        id: data
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/eessi-cvmfs-cache
+          key: eessi-data-${{ steps.ver.outputs.key }}
+
+      - name: Build the packages
+        id: build
+        run: |
+          set -euo pipefail
+          key='${{ steps.ver.outputs.key }}'
+          if [[ -f $HOME/eessi-pkgs/key ]] && [[ $(cat "$HOME/eessi-pkgs/key") == "$key" ]] \
+            && compgen -G "$HOME/eessi-pkgs/*.pkg.tar.zst" >/dev/null; then
+            echo PACKAGES-CACHE hit
+            exit 0
+          fi
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$HOME/eessi-pkgs:/out" \
+            archlinux:base \
+            bash /src/eessi/ci/packages /src /out "$key"
+          echo "built=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the built packages
+        if: steps.build.outputs.built == 'yes' && steps.pkgs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/eessi-pkgs
+          key: ${{ steps.ver.outputs.key }}
+
+      - name: Build the disk
+        run: |
+          set -euo pipefail
+          cache_arg=
+          if [[ -f $HOME/eessi-cvmfs-cache/cache.tar ]]; then
+            cache_arg=/cache/cache.tar
+          fi
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v "$HOME/eessi-pkgs:/pkgs:ro" \
+            -v "$HOME/eessi-work:/work" \
+            -v "$HOME/eessi-cvmfs-cache:/cache:ro" \
+            -v "$HOME/eessi-t0:/t0:ro" \
+            archlinux:base \
+            bash /src/eessi/ci/image /pkgs /work/disk.img "$cache_arg" /t0
+
+      - name: Boot and use EESSI
+        run: |
+          set -euo pipefail
+          if [[ ! -e /dev/kvm ]]; then
+            echo "this job needs /dev/kvm" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86
+          timeout 2700 qemu-system-x86_64 \
+            -machine q35,accel=kvm \
+            -cpu host \
+            -m 4096 \
+            -smp 2 \
+            -kernel "$HOME/eessi-work/disk.img.vmlinuz" \
+            -append "root=/dev/vda rw rootwait console=ttyS0,115200 panic=1" \
+            -drive "file=$HOME/eessi-work/disk.img,format=raw,if=virtio" \
+            -nic user,model=virtio-net-pci \
+            -rtc base=utc,clock=host \
+            -serial "file:$HOME/eessi-work/serial.log" \
+            -display none \
+            -no-reboot
+
+      - name: Read the guest log
+        if: always()
+        run: |
+          set -uo pipefail
+          mkdir -p /mnt/eessi-root
+          if [[ -f $HOME/eessi-work/disk.img ]]; then
+            sudo mount -o loop "$HOME/eessi-work/disk.img" /mnt/eessi-root || true
+          fi
+          if [[ -f /mnt/eessi-root/var/tmp/linux-rg-eessi-proof.log ]]; then
+            sudo cp /mnt/eessi-root/var/tmp/linux-rg-eessi-proof.log "$HOME/eessi-work/proof.log"
+            sudo chown "$USER:$USER" "$HOME/eessi-work/proof.log"
+          fi
+          if [[ -d /mnt/eessi-root/var/lib/cvmfs ]]; then
+            sudo tar -C /mnt/eessi-root/var/lib --numeric-owner -cf "$HOME/eessi-cvmfs-cache/cache.tar" cvmfs || true
+            sudo chown "$USER:$USER" "$HOME/eessi-cvmfs-cache/cache.tar" || true
+          fi
+          if mountpoint -q /mnt/eessi-root; then
+            sudo umount /mnt/eessi-root || sudo umount -l /mnt/eessi-root || true
+          fi
+          echo "----- proof -----"
+          tail -n 80 "$HOME/eessi-work/proof.log" || true
+
+      - name: Cache is small enough to keep
+        id: datasize
+        if: always()
+        run: |
+          save=no
+          if [[ -f $HOME/eessi-cvmfs-cache/cache.tar && -f $HOME/eessi-work/proof.log ]] \
+            && grep -q '^PROOF-GMX 0$' "$HOME/eessi-work/proof.log"; then
+            s=$(stat -c %s "$HOME/eessi-cvmfs-cache/cache.tar")
+            echo "bytes=$s" >> "$GITHUB_OUTPUT"
+            if (( s > 0 && s < 9000000000 )); then
+              save=yes
+            else
+              echo "cache tar is $s bytes and is not saved"
+            fi
+          fi
+          echo "save=$save" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the client cache
+        if: always() && steps.datasize.outputs.save == 'yes' && steps.data.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/eessi-cvmfs-cache
+          key: eessi-data-${{ steps.ver.outputs.key }}
+
+      - name: The guest did the work
+        if: always()
+        run: |
+          set -euo pipefail
+          log=$HOME/eessi-work/proof.log
+          test -f "$log"
+          awk '
+            /PROOF-CHECK-BEGIN/ {s=1; next}
+            /PROOF-CHECK-END/ {s=0}
+            s && /^FAIL / {bad=1}
+            END { exit bad }
+          ' "$log"
+          grep -q '^PROOF-CHECK-END rc=0$' "$log"
+          grep -q '^PROOF-GMX 0$' "$log"
+          grep -q '^WAIT-FROM-START ' "$log"
+          grep -q '^PROOF-REPO-LOCAL-END rc=1$' "$log"
+          grep -q '^PROOF-MASK-END rc=1$' "$log"
+          awk '
+            /PROOF-REPO-LOCAL-BEGIN/ {s=1; next}
+            /PROOF-REPO-LOCAL-END/ {s=0}
+            s && /^FAIL / {found=1}
+            END { exit !found }
+          ' "$log"
+          awk '
+            /PROOF-MASK-BEGIN/ {s=1; next}
+            /PROOF-MASK-END/ {s=0}
+            s && /unmask/ {found=1}
+            END { exit !found }
+          ' "$log"
+          echo "----- wait -----"
+          grep '^WAIT-FROM-START ' "$log"
+          echo "----- default.local -----"
+          grep '^PROOF-DEFAULT-LOCAL-END ' "$log" || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: eessi-proof
+          path: |
+            ~/eessi-work/proof.log
+            ~/eessi-work/serial.log

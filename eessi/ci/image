@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Build a bootable Arch disk from the packages in $1.
+# Usage: image PKGS IMAGE [CACHE_TAR] [T0_FILE]
+# IMAGE.vmlinuz is the kernel the host boots with, and no initrd:
+# Arch's linux package builds virtio-blk and ext4 into the kernel.
+set -euo pipefail
+
+pkgs=$1
+image=$2
+cachetar=${3:-}
+t0file=${4:-}
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=/mnt/eessi-root
+
+cleanup() {
+  if mountpoint -q "$root"; then
+    umount "$root" || umount -l "$root" || true
+  fi
+}
+trap cleanup EXIT
+
+sync_arch() {
+  pacman -Syu --noconfirm --needed arch-install-scripts
+}
+if ! sync_arch; then
+  pacman-key --init
+  pacman-key --populate archlinux
+  sync_arch
+fi
+
+rm -f "$image" "$image.vmlinuz"
+truncate -s 20G "$image"
+mkfs.ext4 -F -L archroot "$image"
+mkdir -p "$root"
+mount -o loop "$image" "$root"
+
+pacstrap -K "$root" base linux systemd dhcpcd sudo python bash kmod iproute2
+
+mkdir -p "$root/pkgs"
+cp "$pkgs"/*.pkg.tar.zst "$root/pkgs/"
+# One transaction, so the two AUR packages satisfy this package's depends.
+arch-chroot "$root" bash -c \
+  'pacman -U --noconfirm /pkgs/cvmfs-[0-9]*.pkg.tar.zst /pkgs/cvmfs-config-eessi-*.pkg.tar.zst /pkgs/linux-rg-eessi-*.pkg.tar.zst'
+rm -rf "$root/pkgs"
+
+if [[ -n $cachetar && -f $cachetar ]]; then
+  tar -C "$root/var/lib" --numeric-owner -xf "$cachetar"
+fi
+
+arch-chroot "$root" useradd -m -U eessi
+printf '%s\n' 'eessi ALL=(ALL) NOPASSWD: ALL' >"$root/etc/sudoers.d/eessi"
+chmod 440 "$root/etc/sudoers.d/eessi"
+
+mkdir -p "$root/etc/systemd/system/multi-user.target.wants"
+ln -sf /usr/lib/systemd/system/dhcpcd.service \
+  "$root/etc/systemd/system/multi-user.target.wants/dhcpcd.service"
+# The proof owns the serial port. A getty on the same port eats the log.
+ln -sf /dev/null "$root/etc/systemd/system/serial-getty@ttyS0.service"
+
+install -Dm755 "$here/guest" "$root/usr/local/bin/linux-rg-eessi-proof"
+cat >"$root/etc/systemd/system/linux-rg-eessi-proof.service" <<'EOF'
+[Unit]
+Description=Use the EESSI repository and report what is wrong
+After=network-online.target dhcpcd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=eessi
+Group=eessi
+ExecStart=/usr/local/bin/linux-rg-eessi-proof
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/ttyS0
+# Loading one module takes longer than the default start timeout.
+TimeoutStartSec=40min
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf /etc/systemd/system/linux-rg-eessi-proof.service \
+  "$root/etc/systemd/system/multi-user.target.wants/linux-rg-eessi-proof.service"
+
+printf '%s\n' '/dev/vda / ext4 rw,relatime 0 1' >"$root/etc/fstab"
+printf '%s\n' eessi-guest >"$root/etc/hostname"
+if [[ -n $t0file && -f $t0file ]]; then
+  cp "$t0file" "$root/etc/linux-rg-eessi-t0"
+else
+  date +%s >"$root/etc/linux-rg-eessi-t0"
+fi
+
+cp "$root/boot/vmlinuz-linux" "$image.vmlinuz"
+umount "$root"
+trap - EXIT
