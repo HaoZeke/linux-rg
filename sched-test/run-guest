@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Boot one test. The serial log and a one-line result go under OUT.
+#
+#   sched-test/run-guest --kernel BZIMAGE --rootfs IMAGE --out DIR \
+#       --sched scx_lavd|none|cycle --test NAME [--smoke] [--accel kvm|tcg]
+set -euo pipefail
+
+kernel=""
+rootfs=""
+outdir=""
+sched=""
+test=""
+label=guest
+smoke=0
+accel=""
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --kernel) kernel=$2; shift 2 ;;
+    --rootfs) rootfs=$2; shift 2 ;;
+    --out) outdir=$2; shift 2 ;;
+    --sched) sched=$2; shift 2 ;;
+    --test) test=$2; shift 2 ;;
+    --smoke) smoke=1; shift ;;
+    --accel) accel=$2; shift 2 ;;
+    --label) label=$2; shift 2 ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z $kernel || -z $rootfs || -z $outdir || -z $sched || -z $test ]]; then
+  echo "usage: run-guest --kernel --rootfs --out --sched --test" >&2
+  exit 2
+fi
+
+if [[ -z $accel ]]; then
+  if [[ -e /dev/kvm ]]; then
+    accel=kvm
+  else
+    accel=tcg
+  fi
+fi
+if [[ ${SCHEDTEST_REQUIRE_KVM:-0} == 1 && $accel != kvm ]]; then
+  echo "kvm is required and /dev/kvm is missing" >&2
+  exit 2
+fi
+if [[ $accel == kvm && ! -e /dev/kvm ]]; then
+  echo "kvm requested but /dev/kvm is missing" >&2
+  exit 2
+fi
+
+mkdir -p "$outdir"
+log=$outdir/${label}-${sched}-${test}.log
+rm -f "$log"
+
+if [[ $smoke == 1 ]]; then
+  host=1200
+else
+  case $test in
+    # One KASAN verifier pass of scx_lavd can take many minutes, and load
+    # and switch repeat that pass.
+    probe) host=300 ;;
+    load) host=15000 ;;
+    fork) host=2400 ;;
+    pinned) host=2400 ;;
+    kworkers) host=2400 ;;
+    # The device stage finishes in a few minutes. The alarm stage can
+    # stay in suspend-to-idle, and the host then records the hang.
+    freeze) host=1800 ;;
+    hibernate) host=2400 ;;
+    switch) host=15000 ;;
+    *) echo "unknown test $test" >&2; exit 2 ;;
+  esac
+fi
+
+# no_console_suspend keeps the suspend and hibernate messages in the log.
+append="console=ttyS0,115200n8 earlyprintk=serial,ttyS0,115200 loglevel=7 ignore_loglevel"
+append+=" no_console_suspend"
+append+=" panic=1 oops=panic softlockup_panic=1 hung_task_panic=1"
+append+=" root=/dev/vda rw init=/init brd.rd_nr=1 brd.rd_size=524288"
+append+=" schedtest.kernel=guest schedtest.sched=${sched} schedtest.test=${test}"
+append+=" schedtest.smoke=${smoke}"
+
+set +e
+timeout --foreground "$host" qemu-system-x86_64 \
+  -kernel "$kernel" \
+  -machine q35,hpet=off \
+  -rtc base=utc,clock=rt \
+  -accel "$accel" \
+  -cpu max,l3-cache=on \
+  -smp 4,sockets=1,dies=1,cores=4,threads=1 \
+  -m 4G \
+  -display none -monitor none -no-reboot \
+  -serial "file:${log}" \
+  -drive "file=${rootfs},if=virtio,format=raw,snapshot=on" \
+  -global ICH9-LPC.disable_s3=0 \
+  -global ICH9-LPC.disable_s4=0 \
+  -append "$append"
+rc=$?
+set -e
+
+if [[ $rc -eq 124 ]]; then
+  echo "SCHEDTEST_HANG test=${test} sched=${sched} timeout=${host}" >> "$log"
+  echo "hang: ${sched} ${test} after ${host}s" >&2
+elif [[ $rc -ne 0 ]]; then
+  echo "SCHEDTEST_QEMU rc=${rc} test=${test} sched=${sched}" >> "$log"
+fi
+
+set +e
+python3 "$(dirname "$0")/parse-serial" "$log" "$outdir/${label}-${sched}-${test}.jsonl" "$label"
+prc=$?
+set -e
+if [[ $prc -eq 3 ]]; then
+  echo "topology is not four CPUs in one cache domain without SMT" >&2
+  exit 3
+fi
+if [[ $prc -ne 0 ]]; then
+  echo "parse-serial failed" >&2
+  exit 1
+fi
+echo "log: $log"

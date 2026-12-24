@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Read one guest serial log and append a JSON result."""
+
+import json
+import re
+import sys
+
+FAULT = re.compile(r"\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (?:task|rcu)|Call Trace:")
+ONE_LLC = re.compile(r"^(?:0-3|0,1,2,3)$")
+# A printk can land in the middle of a guest line on the shared serial port
+# and push the rest of that line onto the next one. Drop those insertions
+# before reading the guest's own records. The fault scan keeps the raw log.
+KERN_INJECT = re.compile(r"\[[ ]*\d+\.\d+\][^\n]*\r?\n")
+
+
+def fields(line):
+    out = {}
+    for tok in line.split():
+        if "=" in tok:
+            key, value = tok.split("=", 1)
+            out[key] = value
+    return out
+
+
+def main():
+    if len(sys.argv) < 3:
+        print("usage: parse-serial LOG JSONL [LABEL]", file=sys.stderr)
+        return 2
+    log_path, out_path = sys.argv[1], sys.argv[2]
+    label = sys.argv[3] if len(sys.argv) > 3 else ""
+    with open(log_path, encoding="utf-8", errors="replace") as handle:
+        text = handle.read().splitlines()
+
+    start = 0
+    for index, line in enumerate(text):
+        if "Linux version " in line:
+            start = index
+            break
+    body = text[start:]
+    guest = KERN_INJECT.sub("", "\n".join(text) + "\n").splitlines()
+
+    rec = {
+        "label": label,
+        "test": "",
+        "sched": "",
+        "passed": None,
+        "total": None,
+        "ops_end": "",
+        "max_late_us": "",
+        "hotplug_leaves": None,
+        "fault": None,
+        "hang": 0,
+        "qemu_rc": None,
+        "host_fault": 0,
+        "harness": 0,
+        "ok": False,
+        "topo_ok": False,
+        "llc": "",
+        "smt": "",
+        "cpus": "",
+        "slots": [],
+        "lates": [],
+        "excerpt": [],
+        "log": log_path,
+        "has_result": 0,
+    }
+    for line in guest:
+        if line.startswith("SCHEDTEST_RESULT "):
+            got = fields(line)
+            rec["has_result"] = 1
+            rec["test"] = got.get("test", rec["test"])
+            rec["sched"] = got.get("sched", rec["sched"])
+            rec["passed"] = int(got["passed"]) if "passed" in got else None
+            rec["total"] = int(got["total"]) if "total" in got else None
+            rec["ops_end"] = got.get("ops_end", "")
+            rec["max_late_us"] = got.get("max_late_us", "")
+            rec["hotplug_leaves"] = (
+                int(got["hotplug_leaves"]) if "hotplug_leaves" in got else None
+            )
+            rec["fault"] = int(got["fault"]) if "fault" in got else None
+        elif line.startswith("SCHEDTEST_HANG "):
+            got = fields(line)
+            rec["hang"] = 1
+            rec["test"] = rec["test"] or got.get("test", "")
+            rec["sched"] = rec["sched"] or got.get("sched", "")
+        elif line.startswith("SCHEDTEST_QEMU "):
+            got = fields(line)
+            rec["qemu_rc"] = int(got["rc"]) if "rc" in got else None
+            rec["test"] = rec["test"] or got.get("test", "")
+            rec["sched"] = rec["sched"] or got.get("sched", "")
+        elif line.startswith("SCHEDTEST TOPO "):
+            got = fields(line)
+            rec["llc"] = got.get("llc", "")
+            rec["smt"] = got.get("smt", "")
+            rec["cpus"] = got.get("cpus", "")
+        elif line.startswith("SCHEDTEST SLOT "):
+            got = fields(line)
+            rec["slots"].append(
+                {"sched": got.get("sched", ""), "ok": got.get("ok") == "1"}
+            )
+        elif line.startswith("SCHEDTEST LATE "):
+            got = fields(line)
+            if "us" in got:
+                rec["lates"].append(int(got["us"]))
+
+    rec["topo_ok"] = (
+        ONE_LLC.match(rec["llc"]) is not None
+        and rec["smt"] in ("0", "missing")
+        and rec["cpus"] == "4"
+    )
+    # Poweroff runs after the result line and can panic while PID 1 exits.
+    # That panic is not part of the test. A hang has no result line; its
+    # checkpoint, if the guest printed one, is how far the test got.
+    cut = len(body)
+    for index, line in enumerate(body):
+        if line.startswith("SCHEDTEST_RESULT ") or line.startswith("SCHEDTEST_HANG "):
+            cut = index
+            break
+    fault_at = None
+    for index, line in enumerate(body[:cut]):
+        if FAULT.search(line) or ("ERROR:" in line and not line.startswith("SCHEDTEST")):
+            fault_at = index
+            break
+    if fault_at is not None:
+        rec["host_fault"] = 1
+    if not rec["has_result"]:
+        for line in guest:
+            if line.startswith("SCHEDTEST checkpoint "):
+                got = fields(line)
+                if "passed" in got and "total" in got:
+                    rec["passed"] = int(got["passed"])
+                    rec["total"] = int(got["total"])
+    # A result followed by a slow poweroff is still a finished test.
+    if rec["has_result"]:
+        rec["hang"] = 0
+
+    guest_fault = rec["fault"] not in (None, 0)
+    complete = (
+        rec["has_result"]
+        and rec["passed"] is not None
+        and rec["total"] is not None
+        and rec["passed"] == rec["total"]
+        and rec["total"] > 0
+    )
+    rec["ok"] = complete and not guest_fault and rec["host_fault"] == 0 and rec["hang"] == 0
+    if rec["test"] == "probe":
+        rec["ok"] = rec["ok"] and rec["topo_ok"]
+
+    if not rec["has_result"] and rec["hang"] == 0 and rec["host_fault"] == 0:
+        rec["harness"] = 1
+
+    if fault_at is not None:
+        rec["excerpt"] = body[fault_at:fault_at + 10]
+    elif rec["hang"] and not rec["has_result"]:
+        rec["excerpt"] = text[-10:]
+    elif not rec["ok"]:
+        rec["excerpt"] = text[-10:]
+
+    with open(out_path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(rec, ensure_ascii=True) + "\n")
+
+    if rec["test"] == "probe" and not rec["topo_ok"]:
+        print(
+            "probe topology llc=%s smt=%s cpus=%s" % (rec["llc"], rec["smt"], rec["cpus"]),
+            file=sys.stderr,
+        )
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

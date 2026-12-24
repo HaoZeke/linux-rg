@@ -1,0 +1,707 @@
+#!/bin/bash
+# PID 1 of the scheduler guest. One boot runs schedtest.test for
+# schedtest.sched. schedtest.smoke=1 shortens the counts so the script
+# can be checked under emulation; measurement runs leave it unset.
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+FAULT_RE='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
+smoke=0
+sched=none
+test=probe
+passed=0
+total=0
+fault=0
+hotplug_leaves=0
+max_late_us=-
+ops_end=-
+
+log() {
+  printf 'SCHEDTEST %s\n' "$*"
+}
+
+mount_basics() {
+  mkdir -p /proc /sys /dev /dev/pts /dev/shm /run /tmp /mnt /sys/fs/bpf /sys/fs/cgroup
+  mountpoint -q /proc || mount -t proc proc /proc
+  mountpoint -q /sys || mount -t sysfs sysfs /sys
+  mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+  mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts || true
+  mountpoint -q /run || mount -t tmpfs tmpfs /run
+  mountpoint -q /tmp || mount -t tmpfs tmpfs /tmp
+  mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf || true
+  # The schedulers read kernel feature flags from debugfs.
+  mkdir -p /sys/kernel/debug
+  mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug || true
+  mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup || true
+  if [[ ! -e /dev/fd ]]; then
+    ln -s /proc/self/fd /dev/fd
+  fi
+  echo 1 > /proc/sys/kernel/sysrq || true
+  if [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then
+    echo '+cpu +cpuset +io +memory' > /sys/fs/cgroup/cgroup.subtree_control || true
+  fi
+}
+
+read_cmd() {
+  local tok
+  local -a toks=()
+  read -r -a toks < /proc/cmdline
+  for tok in "${toks[@]}"; do
+    case $tok in
+      schedtest.smoke=*) smoke=${tok#*=} ;;
+      schedtest.sched=*) sched=${tok#*=} ;;
+      schedtest.test=*) test=${tok#*=} ;;
+    esac
+  done
+}
+
+read_ops() {
+  local f=/sys/kernel/sched_ext/root/ops
+  if [[ -r $f ]]; then
+    tr -d '[:space:]' < "$f"
+  fi
+}
+
+short_name() {
+  case $1 in
+    scx_lavd) printf '%s' lavd ;;
+    scx_bpfland) printf '%s' bpfland ;;
+    scx_p2dq) printf '%s' p2dq ;;
+    scx_rusty) printf '%s' rusty ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+mark_dmesg() {
+  dmesg | wc -l > /tmp/dmesg.mark
+}
+
+since_dmesg() {
+  local n
+  n=$(cat /tmp/dmesg.mark)
+  dmesg | tail -n +"$((n + 1))"
+}
+
+# Prints kernel disables other than a userspace unregister. allow=1 keeps
+# a kernel unregister, which is how a scheduler leaves when a CPU goes offline.
+filter_disables() {
+  local allow=$1 line
+  local -a lines=()
+  while IFS= read -r line; do
+    lines+=("$line")
+  done
+  if ((${#lines[@]} == 0)); then
+    return 0
+  fi
+  local i
+  for i in "${!lines[@]}"; do
+    line=${lines[$i]}
+    [[ $line == *'sched_ext: BPF scheduler'* && $line == *'disabled ('* ]] || continue
+    [[ $line == *'unregistered from user space'* ]] && continue
+    if [[ $allow == 1 && $line == *'unregistered from the main kernel'* ]]; then
+      continue
+    fi
+    printf '%s\n' "$line"
+  done
+}
+
+note_faults() {
+  local allow=$1 chunk bad
+  chunk=$(since_dmesg || true)
+  if printf '%s\n' "$chunk" | grep -qE "$FAULT_RE"; then
+    fault=1
+    return 1
+  fi
+  if printf '%s\n' "$chunk" | grep -q 'ERROR:'; then
+    fault=1
+    return 1
+  fi
+  bad=$(printf '%s\n' "$chunk" | filter_disables "$allow" || true)
+  if [[ -n $bad ]]; then
+    fault=1
+    log "bad-disable ${bad//$'\n'/; }"
+    return 1
+  fi
+  if [[ -f /tmp/sched.out ]] && grep -q 'ERROR:' /tmp/sched.out; then
+    fault=1
+    return 1
+  fi
+  return 0
+}
+
+sched_pid() {
+  pgrep -x "$1" | head -n 1 || true
+}
+
+start_sched() {
+  local name=$1 short got pid started now
+  if [[ $name == none || $name == cycle ]]; then
+    return 0
+  fi
+  short=$(short_name "$name")
+  if [[ ! -x /usr/bin/$name ]]; then
+    log "missing-binary $name"
+    return 1
+  fi
+  : > /tmp/sched.out
+  if command -v stdbuf >/dev/null 2>&1; then
+    stdbuf -oL -eL /usr/bin/"$name" > /tmp/sched.out 2>&1 &
+  else
+    /usr/bin/"$name" > /tmp/sched.out 2>&1 &
+  fi
+  # scx_lavd's verifier run on a KASAN kernel stays silent for many
+  # minutes. Wait on the guest clock so a busy verifier cannot make a
+  # short sleep loop give up early or run on forever.
+  started=$(date +%s)
+  while true; do
+    got=$(read_ops)
+    if [[ $got == *"$short"* ]]; then
+      log "attached $name ops=$got"
+      return 0
+    fi
+    now=$(date +%s)
+    pid=$(sched_pid "$name")
+    if [[ -z $pid && $((now - started)) -gt 20 ]]; then
+      log "died-early $name"
+      tail -n 80 /tmp/sched.out || true
+      return 1
+    fi
+    if ((now - started >= 1200)); then
+      break
+    fi
+    sleep 1
+  done
+  log "attach-timeout $name ops=$(read_ops)"
+  tail -n 80 /tmp/sched.out || true
+  return 1
+}
+
+stop_sched() {
+  local name=$1 pid i got
+  if [[ $name == none || $name == cycle ]]; then
+    return 0
+  fi
+  pid=$(sched_pid "$name")
+  if [[ -n $pid ]]; then
+    kill -INT "$pid" 2>/dev/null || true
+    for i in $(seq 1 50); do
+      pid=$(sched_pid "$name")
+      [[ -z $pid ]] && break
+      sleep 0.2
+    done
+    pid=$(sched_pid "$name")
+    if [[ -n $pid ]]; then
+      kill -TERM "$pid" 2>/dev/null || true
+      sleep 1
+    fi
+    pid=$(sched_pid "$name")
+    if [[ -n $pid ]]; then
+      log "sigkill $name"
+      kill -KILL "$pid" 2>/dev/null || true
+      sleep 0.5
+    fi
+  fi
+  for i in $(seq 1 50); do
+    got=$(read_ops)
+    [[ -z $got ]] && return 0
+    sleep 0.2
+  done
+  log "ops-stuck $(read_ops)"
+  return 1
+}
+
+stop_stress() {
+  local pid
+  if [[ -f /tmp/stress.pid ]]; then
+    pid=$(cat /tmp/stress.pid)
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    rm -f /tmp/stress.pid
+  fi
+}
+
+start_stress() {
+  stop_stress
+  stress-ng "$@" >/tmp/stress.out 2>&1 &
+  echo $! > /tmp/stress.pid
+}
+
+print_topo() {
+  local d level list best=-1 llc=missing smt=missing
+  for d in /sys/devices/system/cpu/cpu0/cache/index*; do
+    [[ -r $d/level && -r $d/shared_cpu_list ]] || continue
+    level=$(cat "$d/level")
+    list=$(cat "$d/shared_cpu_list")
+    log "cache $(basename "$d") level=$level type=$(cat "$d/type") shared=$list"
+    if ((level > best)); then
+      best=$level
+      llc=$list
+    fi
+  done
+  if [[ -r /sys/devices/system/cpu/smt/active ]]; then
+    smt=$(cat /sys/devices/system/cpu/smt/active)
+  fi
+  log "TOPO llc=$llc level=$best smt=$smt cpus=$(nproc)"
+  log "power-state $(tr -d '\n' < /sys/power/state 2>/dev/null || echo missing)"
+  if [[ -r /sys/power/pm_test ]]; then
+    log "pm-test $(tr -d '\n' < /sys/power/pm_test)"
+  else
+    log "pm-test missing"
+  fi
+}
+
+pm_trace() {
+  # Names the device callback that is running, so a suspend that never
+  # returns leaves that device as the last line.
+  if [[ -w /sys/power/pm_print_times ]]; then
+    echo 1 > /sys/power/pm_print_times || true
+  fi
+  if [[ -w /sys/power/pm_debug_messages ]]; then
+    echo 1 > /sys/power/pm_debug_messages || true
+  fi
+}
+
+enable_rtc() {
+  local w name status
+  for w in /sys/class/rtc/rtc0/device/power/wakeup /sys/class/rtc/rtc0/power/wakeup; do
+    if [[ -w $w ]]; then
+      echo enabled > "$w" || true
+      log "wakeup $w=$(cat "$w" 2>/dev/null || true)"
+    fi
+  done
+  # The ACPI firmware node can leave the RTC unable to wake s2idle until
+  # userspace arms it. Toggling a disabled line enables it.
+  if [[ -r /proc/acpi/wakeup ]]; then
+    while read -r name _ status _; do
+      [[ $name == RTC && $status == *disabled* ]] || continue
+      echo RTC > /proc/acpi/wakeup || true
+      log "enabled ACPI RTC wakeup"
+    done < /proc/acpi/wakeup
+    log "acpi-wakeup $(tr '\n' '|' < /proc/acpi/wakeup)"
+  fi
+}
+
+still_sched() {
+  local got short
+  if [[ $sched == none ]]; then
+    return 0
+  fi
+  got=$(read_ops)
+  short=$(short_name "$sched")
+  [[ $got == *"$short"* ]]
+}
+
+counts() {
+  if [[ $smoke == 1 ]]; then
+    case $test in
+      load) echo 2 1 ;;
+      fork|pinned) echo 1 5 ;;
+      kworkers) echo 1 5 ;;
+      # The alarm has to outlast device suspend. Emulation is slow, so the
+      # short run asks for 30 seconds. The measurement run uses 2.
+      freeze) echo 1 30 ;;
+      hibernate) echo 1 1 ;;
+      switch) echo 6 1 ;;
+      *) echo 1 1 ;;
+    esac
+  else
+    case $test in
+      load) echo 20 1 ;;
+      fork|pinned) echo 3 60 ;;
+      kworkers) echo 1 60 ;;
+      freeze) echo 20 2 ;;
+      hibernate) echo 10 1 ;;
+      switch) echo 40 3 ;;
+      *) echo 1 1 ;;
+    esac
+  fi
+}
+
+run_load() {
+  local n dwell i
+  read -r n dwell < <(counts)
+  total=$n
+  start_stress --cpu 4 --timeout 3600s
+  for i in $(seq 1 "$n"); do
+    mark_dmesg
+    if ! start_sched "$sched"; then
+      log "load $i start-failed"
+      continue
+    fi
+    sleep "$dwell"
+    if ! note_faults 0; then
+      stop_sched "$sched" || true
+      continue
+    fi
+    # A scheduler that exits by itself is not a clean stop.
+    if ! still_sched; then
+      log "load $i left ops=$(read_ops)"
+      stop_sched "$sched" || true
+      continue
+    fi
+    if ! stop_sched "$sched"; then
+      continue
+    fi
+    if ! note_faults 0; then
+      continue
+    fi
+    passed=$((passed + 1))
+    log "load $i ok"
+  done
+  stop_stress
+}
+
+run_fork() {
+  local n secs i rc
+  read -r n secs < <(counts)
+  total=$n
+  if [[ $sched != none ]] && ! start_sched "$sched"; then
+    return 0
+  fi
+  for i in $(seq 1 "$n"); do
+    mark_dmesg
+    set +e
+    stress-ng --fork 8 --timeout "${secs}s"
+    rc=$?
+    set -e
+    log "fork $i stress-rc=$rc"
+    if ! note_faults 0; then
+      continue
+    fi
+    if ! still_sched; then
+      log "fork $i ops=$(read_ops)"
+      continue
+    fi
+    passed=$((passed + 1))
+  done
+}
+
+run_pinned() {
+  local n secs i late got
+  read -r n secs < <(counts)
+  total=$n
+  max_late_us=0
+  if [[ ! -x /usr/local/bin/pingstall ]]; then
+    log "missing pingstall"
+    fault=1
+    return 0
+  fi
+  if [[ $sched != none ]] && ! start_sched "$sched"; then
+    return 0
+  fi
+  for i in $(seq 1 "$n"); do
+    mark_dmesg
+    set +e
+    /usr/local/bin/pingstall 0 1 "$secs" > /tmp/pingstall.out 2>&1
+    set -e
+    cat /tmp/pingstall.out || true
+    late=$(sed -n 's/.*C_max_late_us=\([0-9-]*\).*/\1/p' /tmp/pingstall.out | tail -n 1)
+    if [[ -z $late ]]; then
+      log "pinned $i no-summary"
+      note_faults 0 || true
+      continue
+    fi
+    log "LATE us=$late"
+    if ((late > max_late_us)); then
+      max_late_us=$late
+    fi
+    if ! note_faults 0; then
+      continue
+    fi
+    if ! still_sched; then
+      log "pinned $i ops=$(read_ops)"
+      continue
+    fi
+    passed=$((passed + 1))
+  done
+}
+
+run_kworkers() {
+  local n secs i
+  read -r n secs < <(counts)
+  total=1
+  if [[ ! -b /dev/ram0 ]]; then
+    log "no ram0"
+    fault=1
+    return 0
+  fi
+  if [[ $sched != none ]] && ! start_sched "$sched"; then
+    return 0
+  fi
+  mark_dmesg
+  printf '%s' 'testpass' > /tmp/key
+  if ! cryptsetup luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 \
+      --key-size 256 --pbkdf pbkdf2 --pbkdf-force-iterations=1000 \
+      /dev/ram0 /tmp/key; then
+    log "luksFormat failed"
+    fault=1
+    return 0
+  fi
+  if ! cryptsetup open --batch-mode --key-file /tmp/key /dev/ram0 cryptb; then
+    log "luksOpen failed"
+    fault=1
+    return 0
+  fi
+  if ! mkfs.btrfs -f /dev/mapper/cryptb; then
+    log "mkfs.btrfs failed"
+    fault=1
+    return 0
+  fi
+  mkdir -p /mnt/b
+  if ! mount -o compress=zstd /dev/mapper/cryptb /mnt/b; then
+    log "mount btrfs failed"
+    fault=1
+    return 0
+  fi
+  local -a writers=()
+  for i in 1 2 3 4; do
+    # Wait only for these writers. A bare wait would also block on the
+    # scheduler, which stays running until the test stops it.
+    timeout -k 10s "${secs}s" dd if=/dev/zero of="/mnt/b/w$i" bs=1M status=none &
+    writers+=("$!")
+  done
+  for i in "${writers[@]}"; do
+    wait "$i" || true
+  done
+  sync || true
+  if ! note_faults 0; then
+    return 0
+  fi
+  if ! still_sched; then
+    log "kworkers ops=$(read_ops)"
+    return 0
+  fi
+  passed=1
+}
+
+checkpoint() {
+  # A later hang still leaves this line, so the finished iterations count.
+  log "checkpoint passed=$passed total=$total"
+}
+
+run_freeze() {
+  local n secs i rc
+  read -r n secs < <(counts)
+  total=$((n * 2))
+  pm_trace
+  enable_rtc
+  if [[ $sched != none ]] && ! start_sched "$sched"; then
+    return 0
+  fi
+  start_stress --cpu 2 --fork 2 --timeout 7200s
+  # The device stage returns on its own. The real alarm is second, because
+  # a guest that never leaves suspend-to-idle never reaches a later stage.
+  if ! echo devices > /sys/power/pm_test; then
+    log "pm_test devices not accepted"
+    fault=1
+    stop_stress
+    return 0
+  fi
+  for i in $(seq 1 "$n"); do
+    mark_dmesg
+    if echo freeze > /sys/power/state; then
+      rc=0
+    else
+      rc=1
+    fi
+    log "pmtest-freeze $i rc=$rc"
+    if [[ $rc -ne 0 ]] || ! note_faults 0 || ! still_sched; then
+      log "freeze-pm $i ops=$(read_ops)"
+      checkpoint
+      continue
+    fi
+    passed=$((passed + 1))
+    checkpoint
+  done
+  echo none > /sys/power/pm_test || true
+  for i in $(seq 1 "$n"); do
+    mark_dmesg
+    set +e
+    rtcwake -m freeze -s "$secs"
+    rc=$?
+    set -e
+    log "rtcwake $i rc=$rc"
+    if [[ $rc -ne 0 ]] || ! note_faults 0 || ! still_sched; then
+      log "freeze-rtc $i ops=$(read_ops)"
+      checkpoint
+      continue
+    fi
+    passed=$((passed + 1))
+    checkpoint
+  done
+  stop_stress
+}
+
+run_hibernate() {
+  local n secs i rc reason
+  read -r n secs < <(counts)
+  total=$n
+  pm_trace
+  if ! echo core > /sys/power/pm_test; then
+    log "pm_test core not accepted"
+    fault=1
+    return 0
+  fi
+  if [[ ! -f /swapfile ]]; then
+    dd if=/dev/zero of=/swapfile bs=1M count=512 status=none
+    chmod 600 /swapfile
+    mkswap /swapfile
+  fi
+  swapon /swapfile || log "swapon failed"
+  if [[ $sched != none ]] && ! start_sched "$sched"; then
+    return 0
+  fi
+  for i in $(seq 1 "$n"); do
+    mark_dmesg
+    if echo disk > /sys/power/state; then
+      rc=0
+    else
+      rc=1
+    fi
+    log "hibernate $i rc=$rc"
+    if ! note_faults 1; then
+      log "hibernate $i fault"
+      continue
+    fi
+    if [[ $rc -ne 0 ]]; then
+      log "hibernate $i state-write-failed"
+      continue
+    fi
+    if still_sched || [[ $sched == none ]]; then
+      passed=$((passed + 1))
+      continue
+    fi
+    reason=$(since_dmesg | grep 'disabled (' | tail -n 1 || true)
+    log "left ${reason:-no-disable-line}"
+    if [[ -f /tmp/sched.out ]]; then
+      tail -n 15 /tmp/sched.out || true
+    fi
+    if [[ $reason != *'unregistered from the main kernel'* ]]; then
+      log "hibernate $i left-without-hotplug"
+      continue
+    fi
+    hotplug_leaves=$((hotplug_leaves + 1))
+    # The kernel can drop the scheduler while its process is still frozen.
+    stop_sched "$sched" || true
+    if start_sched "$sched"; then
+      passed=$((passed + 1))
+    else
+      log "hibernate $i restart-failed"
+    fi
+  done
+  echo none > /sys/power/pm_test || true
+}
+
+run_switch() {
+  local n dwell i name short got idx
+  local -a order
+  read -r n dwell < <(counts)
+  if [[ $sched == none ]]; then
+    total=1
+    mark_dmesg
+    stress-ng --cpu 4 --fork 2 --timeout "$((n * dwell))s" || true
+    if note_faults 0; then
+      passed=1
+    fi
+    return 0
+  fi
+  if [[ $sched != cycle ]]; then
+    log "switch wants cycle or none"
+    fault=1
+    return 0
+  fi
+  order=(scx_lavd scx_bpfland scx_p2dq scx_lavd scx_p2dq scx_bpfland)
+  total=$n
+  start_stress --cpu 4 --fork 2 --timeout 7200s
+  for i in $(seq 1 "$n"); do
+    idx=$(((i - 1) % ${#order[@]}))
+    name=${order[$idx]}
+    short=$(short_name "$name")
+    mark_dmesg
+    for prev in scx_lavd scx_bpfland scx_p2dq; do
+      if [[ -n $(sched_pid "$prev") ]]; then
+        stop_sched "$prev" || log "stop $prev failed"
+      fi
+    done
+    if ! start_sched "$name"; then
+      note_faults 0 || true
+      log "SLOT sched=$name ok=0"
+      continue
+    fi
+    sleep "$dwell"
+    got=$(read_ops)
+    if note_faults 0 && [[ $got == *"$short"* ]]; then
+      passed=$((passed + 1))
+      log "SLOT sched=$name ok=1"
+    else
+      log "SLOT sched=$name ok=0 ops=${got:-empty}"
+    fi
+  done
+  stop_stress
+}
+
+dump_logs() {
+  echo SCHEDTEST_SCHEDLOG_BEGIN
+  if [[ -f /tmp/sched.out ]]; then
+    head -n 40 /tmp/sched.out || true
+    echo SCHEDTEST_SCHEDLOG_SPLIT
+    tail -n 40 /tmp/sched.out || true
+  fi
+  echo SCHEDTEST_SCHEDLOG_END
+  echo SCHEDTEST_DMESG_BEGIN
+  dmesg | grep -E 'sched_ext|ERROR:' | tail -n 120 || true
+  echo SCHEDTEST_DMESG_END
+}
+
+emit_result() {
+  ops_end=$(read_ops)
+  [[ -n $ops_end ]] || ops_end=-
+  if dmesg | grep -qE "$FAULT_RE"; then
+    fault=1
+  fi
+  printf 'SCHEDTEST_RESULT test=%s sched=%s passed=%s total=%s ops_end=%s max_late_us=%s hotplug_leaves=%s fault=%s\n' \
+    "$test" "$sched" "$passed" "$total" "$ops_end" "$max_late_us" "$hotplug_leaves" "$fault"
+}
+
+poweroff_guest() {
+  sync || true
+  echo 1 > /proc/sys/kernel/sysrq || true
+  echo o > /proc/sysrq-trigger || true
+  reboot -f || true
+  sleep 30
+}
+
+finished=0
+finish() {
+  [[ $finished == 1 ]] && return 0
+  finished=1
+  stop_stress || true
+  dump_logs || true
+  emit_result || true
+  poweroff_guest
+}
+trap finish EXIT
+
+mount_basics
+read_cmd
+# set -e after mounts so a missing command fails the boot visibly.
+set -e
+print_topo
+log "begin test=$test sched=$sched smoke=$smoke"
+mark_dmesg
+case $test in
+  probe) total=1; passed=1 ;;
+  load) run_load ;;
+  fork) run_fork ;;
+  pinned) run_pinned ;;
+  kworkers) run_kworkers ;;
+  freeze) run_freeze ;;
+  hibernate) run_hibernate ;;
+  switch) run_switch ;;
+  *)
+    log "unknown test $test"
+    fault=1
+    ;;
+esac

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Unpack the kernel named in .SRCINFO and apply the Arch patch. With
+# "package", also apply this repository's series the way
+# scripts/linux-rg-ci-replay does. With "arch", stop before that series.
+#
+#   sched-test/prepare-tree SRCDEST DEST package|arch
+set -euo pipefail
+
+usage='usage: prepare-tree SRCDEST DEST package|arch'
+mkdir -p "${1:?$usage}"
+srcdest=$(cd -- "$1" && pwd)
+dest=${2:?$usage}
+kind=${3:?$usage}
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+case $kind in
+  package|arch) ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
+
+if [[ $kind == package ]]; then
+  exec "$repo/scripts/linux-rg-ci-replay" "$srcdest" "$dest"
+fi
+
+# shellcheck disable=SC1091
+source "$repo/PKGBUILD"
+mapfile -t sources < <(sed -n 's/^\tsource = //p' "$repo/.SRCINFO")
+mapfile -t sums < <(sed -n 's/^\tsha256sums = //p' "$repo/.SRCINFO")
+(( ${#sources[@]} == ${#sums[@]} )) || { echo "source/sha256sums length mismatch" >&2; exit 1; }
+mkdir -p "$srcdest"
+for i in "${!sources[@]}"; do
+  url=${sources[$i]}
+  name=${url##*/}
+  case $name in
+    linux-*.tar.xz|linux-v*-arch*.patch.zst) ;;
+    *) continue ;;
+  esac
+  if [[ ! -s $srcdest/$name ]]; then
+    curl -fsSL --retry 3 -o "$srcdest/$name.part" "$url"
+    mv "$srcdest/$name.part" "$srcdest/$name"
+  fi
+  echo "${sums[$i]}  $srcdest/$name" | sha256sum -c --quiet -
+  echo "ok: $name"
+done
+
+pkgver=$(sed -n 's/^\tpkgver = //p' "$repo/.SRCINFO")
+kver=${pkgver%.arch*}
+tag="v${kver}-${pkgver##*.}"
+rm -rf "$dest"
+mkdir -p "$dest"
+tar -C "$dest" -xf "$srcdest/linux-${kver}.tar.xz"
+zstd -dc "$srcdest/linux-${tag}.patch.zst" \
+  | patch -d "$dest/linux-${kver}" -Np1 -F0 --quiet
+echo "ok: arch tree $dest/linux-${kver}"

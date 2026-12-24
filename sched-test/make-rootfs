@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Build an ext4 image of an Arch root with scx-scheds 1.1.5-1 and the
+# guest programs. The image's /init is sched-test/init.
+#
+#   sched-test/make-rootfs OUTDIR
+#   sched-test/make-rootfs --init-only IMAGE
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ $(id -u) -eq 0 ]]; then
+  docker=(docker)
+else
+  docker=(sudo docker)
+fi
+
+if [[ ${1:-} == --init-only ]]; then
+  image=${2:?usage: make-rootfs --init-only IMAGE}
+  mnt=$(mktemp -d)
+  sudo mount -o loop "$image" "$mnt"
+  sudo install -m 755 "$repo/sched-test/init" "$mnt/init"
+  sudo umount "$mnt"
+  rmdir "$mnt"
+  echo "updated init in $image"
+  exit 0
+fi
+
+out=${1:?usage: make-rootfs OUTDIR}
+mkdir -p "$out"
+stage=$(mktemp -d)
+trap 'sudo rm -rf "$stage"' EXIT
+pkgname=scx-scheds-1.1.5-1-x86_64.pkg.tar.zst
+pkg=$out/$pkgname
+if [[ ! -s $pkg ]]; then
+  curl -fL --retry 3 -o "$pkg.part" \
+    "https://archive.archlinux.org/packages/s/scx-scheds/$pkgname"
+  mv "$pkg.part" "$pkg"
+fi
+
+"${docker[@]}" rm -f schedtest-root >/dev/null 2>&1 || true
+# -i keeps the script on stdin. Without it, bash exits before pacman runs.
+"${docker[@]}" run -i --name schedtest-root \
+  -v "$repo/sched-test:/src:ro" \
+  -v "$out:/pkg:ro" \
+  archlinux:latest bash -s <<EOS
+set -euo pipefail
+pacman -Sy --noconfirm archlinux-keyring
+pacman -Syu --noconfirm
+pacman -S --noconfirm --needed \
+  stress-ng perf util-linux btrfs-progs cryptsetup gcc procps-ng
+pacman -U --noconfirm /pkg/$pkgname
+ver=\$(pacman -Q scx-scheds)
+if [[ \$ver != 'scx-scheds 1.1.5-1' ]]; then
+  echo "scx-scheds is \$ver, want 1.1.5-1" >&2
+  exit 1
+fi
+echo "scx-scheds \$ver"
+gcc -O2 -Wall -Werror -pthread -o /usr/local/bin/pingstall /src/pingstall.c
+rm -rf /var/cache/pacman/pkg /var/lib/pacman/sync
+for b in scx_lavd scx_bpfland scx_p2dq scx_rusty stress-ng rtcwake cryptsetup mkfs.btrfs; do
+  command -v "\$b" >/dev/null
+done
+# grep -q closes the pipe early, and pipefail then reports SIGPIPE.
+cryptsetup --help > /tmp/cs.help || true
+grep -q pbkdf-force-iterations /tmp/cs.help
+EOS
+
+sudo rm -rf "$stage"
+sudo mkdir -p "$stage"
+"${docker[@]}" export schedtest-root | sudo tar -C "$stage" -xf -
+sudo install -m 755 "$repo/sched-test/init" "$stage/init"
+sudo mkdir -p "$stage"/{proc,sys,dev,run,tmp,mnt}
+sudo test -x "$stage/usr/bin/scx_lavd"
+sudo test -x "$stage/usr/bin/scx_bpfland"
+sudo test -x "$stage/usr/bin/scx_p2dq"
+sudo test -x "$stage/usr/bin/scx_rusty"
+sudo test -x "$stage/usr/local/bin/pingstall"
+sudo test -x "$stage/init"
+
+bytes=$(sudo du -sb "$stage" | awk '{print $1}')
+margin=$((1536 * 1024 * 1024))
+image=$out/root.img
+rm -f "$image"
+truncate -s $((bytes + margin)) "$image"
+sudo mkfs.ext4 -F -L schedtest -d "$stage" "$image"
+sudo chown "$(id -u):$(id -g)" "$image"
+"${docker[@]}" rm -f schedtest-root >/dev/null
+echo "rootfs: $image"

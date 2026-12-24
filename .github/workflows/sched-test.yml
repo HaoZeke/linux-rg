@@ -1,0 +1,206 @@
+name: sched-test
+
+on:
+  push:
+    branches:
+      - cursor/measure-sched
+    paths:
+      - sched-test/**
+      - .github/workflows/sched-test.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rootfs:
+    name: rootfs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq e2fsprogs
+      - name: Arch root with the pinned schedulers
+        run: sched-test/make-rootfs "$RUNNER_TEMP/rootfs"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rootfs
+          path: ${{ runner.temp }}/rootfs/root.img
+          retention-days: 5
+
+  kernel:
+    name: kernel-${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: plain
+            kind: package
+            kasan: 0
+          - name: kasan
+            kind: package
+            kasan: 1
+          - name: arch
+            kind: arch
+            kasan: 0
+          - name: arch-kasan
+            kind: arch
+            kasan: 1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: sched-${{ matrix.name }}-${{ hashFiles('*.patch', 'ci/*.config', 'sched-test/guest.config', 'sched-test/arch-drop.list') }}
+          restore-keys: sched-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves \
+            zstd cpio ccache xz-utils python3
+      - name: Prepare the tree
+        run: sched-test/prepare-tree ~/linux-rg-srcdest ~/replay ${{ matrix.kind }}
+      - name: Build the guest kernel
+        env:
+          KASAN: ${{ matrix.kasan }}
+          CCACHE_MAXSIZE: 2G
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          sched-test/build-kernel "$tree" ~/obj ${{ matrix.kind }}
+          cp ~/obj/arch/x86/boot/bzImage "$GITHUB_WORKSPACE/bzImage"
+      - name: Keep the compiled objects
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bzImage-${{ matrix.name }}
+          path: bzImage
+          retention-days: 5
+
+  test:
+    name: ${{ matrix.kernel }}-${{ matrix.sched }}
+    needs: [rootfs, kernel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: [plain, kasan]
+        sched: [scx_lavd, scx_bpfland, scx_p2dq, scx_rusty, none, cycle]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+          test -c /dev/kvm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bzImage-${{ matrix.kernel }}
+          path: image
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rootfs
+          path: image
+      - name: Run the suite
+        env:
+          SCHEDTEST_REQUIRE_KVM: "1"
+        run: |
+          sched-test/run-suite --kernel image/bzImage --rootfs image/root.img \
+            --out results --label ${{ matrix.kernel }} --sched ${{ matrix.sched }} \
+            --accel kvm
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: results-${{ matrix.kernel }}-${{ matrix.sched }}
+          path: results
+          retention-days: 5
+
+  reproduce:
+    name: reproduce
+    needs: [rootfs, kernel, test]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+          test -c /dev/kvm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: results-*
+          path: results
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bzImage-arch
+          path: image/arch
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bzImage-arch-kasan
+          path: image/arch-kasan
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: rootfs
+          path: image
+      - name: Repeat plain failures without the package series
+        # An empty directory means every packaged run passed.
+        env:
+          SCHEDTEST_REQUIRE_KVM: "1"
+        run: |
+          mkdir -p arch-results
+          sched-test/reproduce --results results --kernel image/arch/bzImage \
+            --rootfs image/root.img --out arch-results --from plain --label arch \
+            --accel kvm
+      - name: Repeat KASAN failures without the package series
+        env:
+          SCHEDTEST_REQUIRE_KVM: "1"
+        run: |
+          sched-test/reproduce --results results --kernel image/arch-kasan/bzImage \
+            --rootfs image/root.img --out arch-results --from kasan --label arch-kasan \
+            --accel kvm
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: results-arch
+          path: arch-results
+          if-no-files-found: warn
+          retention-days: 5
+
+  summary:
+    name: summary
+    needs: [test, reproduce]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: results-*
+          path: results
+          merge-multiple: true
+      - name: Table
+        run: python3 sched-test/summarize results

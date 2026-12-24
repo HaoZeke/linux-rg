@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Configure and build the guest bzImage.
+#
+#   sched-test/build-kernel TREE OUT package|arch
+#
+# KASAN=1 appends ci/kasan.config. On an arch tree the symbols that exist
+# only because of this package's patches are the lines in arch-drop.list;
+# every other fragment line has to survive olddefconfig.
+set -euo pipefail
+
+usage='usage: build-kernel TREE OUT package|arch'
+tree=$(cd -- "${1:?$usage}" && pwd)
+out=${2:?$usage}
+kind=${3:?$usage}
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+case $kind in
+  package|arch) ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
+kasan=${KASAN:-0}
+
+if [[ -d /usr/lib/ccache ]]; then
+  export PATH="/usr/lib/ccache:$PATH"
+fi
+
+fragments=("$repo/ci/boot.config" "$repo/sched-test/guest.config")
+if [[ $kasan == 1 ]]; then
+  fragments+=("$repo/ci/kasan.config")
+fi
+
+kmake() {
+  make -C "$tree" O="$out" ARCH=x86 -s -j"$(nproc)" "$@"
+}
+
+mkdir -p "$out"
+kmake defconfig kvm_guest.config
+cat -- "${fragments[@]}" >> "$out/.config"
+kmake olddefconfig
+
+dropped=$(grep -h '^CONFIG_' "${fragments[@]}" | grep -vxFf "$out/.config" || true)
+if [[ $kind == arch ]]; then
+  unexpected=$(printf '%s\n' "$dropped" | sed '/^$/d' | grep -vxF -f "$repo/sched-test/arch-drop.list" || true)
+else
+  unexpected=$(printf '%s\n' "$dropped" | sed '/^$/d')
+fi
+if [[ -n ${unexpected//[[:space:]]/} ]]; then
+  printf 'these options did not survive olddefconfig:\n%s\n' "$unexpected" >&2
+  exit 1
+fi
+if [[ $kind == arch && -n ${dropped//[[:space:]]/} ]]; then
+  echo "arch tree dropped package-only options:"
+  printf '%s\n' "$dropped" | sed '/^$/d'
+fi
+
+kmake bzImage
+image=$out/arch/x86/boot/bzImage
+[[ -s $image ]] || { echo "no bzImage" >&2; exit 1; }
+echo "bzImage: $image"

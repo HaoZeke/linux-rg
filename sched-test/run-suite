@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Boot the probe, then every test that scheduler owns.
+#
+#   sched-test/run-suite --kernel BZIMAGE --rootfs IMAGE --out DIR \
+#       --label plain --sched scx_lavd|none|cycle [--accel kvm|tcg] [--smoke]
+set -euo pipefail
+
+kernel=""
+rootfs=""
+outdir=""
+label=""
+sched=""
+accel=""
+smoke=()
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --kernel) kernel=$2; shift 2 ;;
+    --rootfs) rootfs=$2; shift 2 ;;
+    --out) outdir=$2; shift 2 ;;
+    --label) label=$2; shift 2 ;;
+    --sched) sched=$2; shift 2 ;;
+    --accel) accel=$2; shift 2 ;;
+    --smoke) smoke=(--smoke); shift ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z $kernel || -z $rootfs || -z $outdir || -z $label || -z $sched ]]; then
+  echo "usage: run-suite --kernel --rootfs --out --label --sched" >&2
+  exit 2
+fi
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+accel_arg=()
+if [[ -n $accel ]]; then
+  accel_arg=(--accel "$accel")
+fi
+
+boot() {
+  "$here/run-guest" --kernel "$kernel" --rootfs "$rootfs" --out "$outdir" \
+    --label "$label" --sched "$sched" --test "$1" "${accel_arg[@]}" "${smoke[@]}"
+}
+
+boot probe
+
+case $sched in
+  cycle) tests=(switch) ;;
+  none) tests=(load fork pinned kworkers freeze hibernate switch) ;;
+  scx_lavd|scx_bpfland|scx_p2dq|scx_rusty)
+    tests=(load fork pinned kworkers freeze hibernate)
+    ;;
+  *) echo "unknown scheduler $sched" >&2; exit 2 ;;
+esac
+
+for test in "${tests[@]}"; do
+  boot "$test"
+done
+
+python3 "$here/summarize" --check "$outdir"

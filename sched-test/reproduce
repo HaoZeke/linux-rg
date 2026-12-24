@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Repeat failed runs on the kernel built without this package's patches.
+#
+#   sched-test/reproduce --results DIR --kernel BZIMAGE --rootfs IMAGE \
+#       --out DIR --from plain --label arch [--accel kvm]
+set -euo pipefail
+
+results=""
+kernel=""
+rootfs=""
+outdir=""
+from=""
+label=""
+accel=""
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --results) results=$2; shift 2 ;;
+    --kernel) kernel=$2; shift 2 ;;
+    --rootfs) rootfs=$2; shift 2 ;;
+    --out) outdir=$2; shift 2 ;;
+    --from) from=$2; shift 2 ;;
+    --label) label=$2; shift 2 ;;
+    --accel) accel=$2; shift 2 ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z $results || -z $kernel || -z $rootfs || -z $outdir || -z $from || -z $label ]]; then
+  echo "usage: reproduce --results --kernel --rootfs --out --from --label" >&2
+  exit 2
+fi
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+mapfile -t jobs < <(python3 "$here/summarize" --rerun "$from" "$results")
+if [[ ${#jobs[@]} -eq 0 ]]; then
+  echo "no failures to repeat from $from"
+  exit 0
+fi
+
+accel_arg=()
+if [[ -n $accel ]]; then
+  accel_arg=(--accel "$accel")
+fi
+
+for job in "${jobs[@]}"; do
+  read -r sched test <<<"$job"
+  echo "repeat $sched $test on $label"
+  "$here/run-guest" --kernel "$kernel" --rootfs "$rootfs" --out "$outdir" \
+    --label "$label" --sched "$sched" --test "$test" "${accel_arg[@]}"
+done

@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Print the pass table from JSONL results, or list runs to repeat."""
+
+import json
+import sys
+from pathlib import Path
+
+TESTS = ["load", "fork", "pinned", "kworkers", "freeze", "hibernate", "switch"]
+SCHEDS = ["scx_lavd", "scx_bpfland", "scx_p2dq", "scx_rusty", "none"]
+SHORT = {
+    "scx_lavd": "lavd",
+    "scx_bpfland": "bpfland",
+    "scx_p2dq": "p2dq",
+    "scx_rusty": "rusty",
+    "none": "none",
+    "cycle": "cycle",
+}
+ARCH_OF = {"plain": "arch", "kasan": "arch-kasan"}
+
+
+def load(paths):
+    recs = []
+    for raw in paths:
+        path = Path(raw)
+        files = [path] if path.is_file() else path.rglob("*.jsonl")
+        for item in files:
+            for line in item.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.strip():
+                    recs.append(json.loads(line))
+    return recs
+
+
+def find(recs, label, test, sched):
+    found = None
+    for rec in recs:
+        if rec.get("label") == label and rec.get("test") == test and rec.get("sched") == sched:
+            found = rec
+    return found
+
+
+def marks(rec):
+    if rec is None:
+        return "not run"
+    if rec.get("harness") and not rec.get("has_result"):
+        if rec.get("hang"):
+            return "hang"
+        return "no-result"
+    if not rec.get("has_result"):
+        if rec.get("hang"):
+            if rec.get("passed") is not None and rec.get("total"):
+                return "%s/%s hang" % (rec["passed"], rec["total"])
+            return "hang"
+        if rec.get("host_fault"):
+            return "fault"
+        return "no-result"
+    text = "%s/%s" % (rec.get("passed"), rec.get("total"))
+    if not rec.get("ok"):
+        if rec.get("host_fault") or rec.get("fault") not in (0, None):
+            text += " fault"
+        elif rec.get("hang"):
+            text += " hang"
+        else:
+            text += " fail"
+    return text
+
+
+def switch_marks(recs, label, sched):
+    if sched == "none":
+        return marks(find(recs, label, "switch", "none"))
+    if sched == "scx_rusty":
+        return "n/a"
+    rec = find(recs, label, "switch", "cycle")
+    if rec is None:
+        return "not run"
+    want = SHORT[sched]
+    slots = [slot for slot in rec.get("slots", []) if SHORT.get(slot.get("sched"), "") == want]
+    if not slots:
+        if rec.get("hang") or not rec.get("has_result"):
+            return marks(rec)
+        return "0/0"
+    good = sum(1 for slot in slots if slot.get("ok"))
+    text = "%s/%s" % (good, len(slots))
+    if rec.get("host_fault") or rec.get("fault") not in (0, None):
+        text += " fault"
+    return text
+
+
+def cell(recs, test, sched):
+    plain = (
+        switch_marks(recs, "plain", sched)
+        if test == "switch"
+        else marks(find(recs, "plain", test, sched))
+    )
+    kasan = (
+        switch_marks(recs, "kasan", sched)
+        if test == "switch"
+        else marks(find(recs, "kasan", test, sched))
+    )
+    return "%s ; %s" % (plain, kasan)
+
+
+def print_table(recs):
+    header = ["test"] + SCHEDS
+    print("| " + " | ".join(header) + " |")
+    print("| " + " | ".join(["---"] * len(header)) + " |")
+    for test in TESTS:
+        row = [test] + [cell(recs, test, sched) for sched in SCHEDS]
+        print("| " + " | ".join(row) + " |")
+    print("")
+    print("Cells are plain kernel, then KASAN. A fraction is passes of runs.")
+    print("")
+    print("Pinned-thread longest wait, microseconds:")
+    for label in ("plain", "kasan"):
+        for sched in SCHEDS:
+            rec = find(recs, label, "pinned", sched)
+            if rec is None:
+                continue
+            print(
+                "  %s %s max_late_us=%s lates=%s"
+                % (label, sched, rec.get("max_late_us"), rec.get("lates"))
+            )
+    print("")
+    print("Hibernation CPU-offline exits:")
+    for label in ("plain", "kasan", "arch", "arch-kasan"):
+        for sched in SCHEDS:
+            rec = find(recs, label, "hibernate", sched)
+            if rec is None or not rec.get("hotplug_leaves"):
+                continue
+            print("  %s %s leaves=%s" % (label, sched, rec.get("hotplug_leaves")))
+
+
+def print_failures(recs):
+    print("")
+    print("Failures:")
+    any_fail = False
+    for rec in recs:
+        if rec.get("ok"):
+            continue
+        if rec.get("test") in ("", "probe"):
+            continue
+        any_fail = True
+        label = rec.get("label")
+        test = rec.get("test")
+        sched = rec.get("sched")
+        print("- %s %s %s: %s" % (label, sched, test, marks(rec)))
+        print(
+            "  reproducer: sched-test/run-guest --kernel %s-bzImage --rootfs root.img "
+            "--out OUT --sched %s --test %s --accel kvm --label %s"
+            % (label, sched, test, label)
+        )
+        other = ARCH_OF.get(label)
+        if other:
+            arch = find(recs, other, test, sched)
+            print("  without package patches: %s" % (marks(arch) if arch else "not repeated"))
+        for line in rec.get("excerpt") or []:
+            print("  | %s" % line)
+        if sched == "cycle":
+            for slot in rec.get("slots") or []:
+                if not slot.get("ok"):
+                    print("  slot %s failed" % slot.get("sched"))
+    if not any_fail:
+        print("- none")
+
+
+def rerun(recs, label):
+    for rec in recs:
+        if rec.get("label") != label or rec.get("ok"):
+            continue
+        test = rec.get("test")
+        sched = rec.get("sched")
+        if test in ("", "probe") or not sched:
+            continue
+        print("%s %s" % (sched, test))
+
+
+def check(recs):
+    bad = [
+        rec
+        for rec in recs
+        if rec.get("harness") and rec.get("test") not in ("probe",)
+    ]
+    probe_bad = [
+        rec
+        for rec in recs
+        if rec.get("test") == "probe" and not rec.get("topo_ok")
+    ]
+    for rec in bad + probe_bad:
+        print(
+            "harness %s %s %s" % (rec.get("label"), rec.get("sched"), rec.get("test")),
+            file=sys.stderr,
+        )
+    return 1 if bad or probe_bad else 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: summarize [--check|--rerun LABEL] RESULT...", file=sys.stderr)
+        return 2
+    mode = "table"
+    args = sys.argv[1:]
+    label = None
+    if args[0] == "--check":
+        mode = "check"
+        args = args[1:]
+    elif args[0] == "--rerun":
+        mode = "rerun"
+        label = args[1]
+        args = args[2:]
+    recs = load(args)
+    if mode == "check":
+        return check(recs)
+    if mode == "rerun":
+        rerun(recs, label)
+        return 0
+    print_table(recs)
+    print_failures(recs)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
