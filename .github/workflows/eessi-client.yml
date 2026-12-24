@@ -1,0 +1,58 @@
+name: eessi client
+
+# Builds the packages in eessi/ on Arch, installs them on a new Arch system
+# and uses EESSI there, in a virtual machine with Arch's own kernel. Once a
+# week as well, because an update of curl has stopped this client before.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'eessi/**'
+      - .github/workflows/eessi-client.yml
+  schedule:
+    - cron: '17 12 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container:
+      image: archlinux:base-devel
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git arch-install-scripts qemu-system-x86
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the packages as an ordinary user
+        run: |
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: /usr/bin/pacman' >/etc/sudoers.d/builder
+          chown -R builder eessi
+          cd eessi
+          runuser builder -c 'makepkg --printsrcinfo' | diff .SRCINFO -
+          MAKEFLAGS=-j$(nproc) runuser builder -c 'makepkg -s --noconfirm'
+      - name: Install them on a new system
+        run: eessi/ci/image eessi disk
+      - name: Use EESSI there
+        run: |
+          timeout 1800 qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 8G \
+            -kernel disk.vmlinuz -append 'root=/dev/vda rw console=ttyS0 panic=1' \
+            -drive file=disk,format=raw,if=virtio -nic user,model=virtio-net-pci \
+            -serial file:console.log -serial file:guest.log \
+            -display none -no-reboot || echo "the machine ended with $?"
+          tr -d '\r' <guest.log
+          grep -q '^EESSI works' guest.log
+      - name: Messages of the machine
+        if: failure()
+        run: tail -n 100 console.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eessi-packages
+          path: eessi/*.pkg.tar.zst
