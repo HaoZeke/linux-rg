@@ -9,6 +9,10 @@ reason for each patch.
   `scx_rusty`. A path, a flag, or any other name is refused. On exit it
   returns to the fair class, and the unit is sandboxed.
 - SysRq-S is bit `0x100`. No other SysRq bit is enabled.
+- `0036` lets a FUSE server without privilege, such as CernVM-FS, hand the kernel
+  files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
+  It is off by default. `user.max_fuse_backing_files` limits the files of one
+  user.
 
 ## 7.3.11.arch1-2
 

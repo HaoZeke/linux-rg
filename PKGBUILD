@@ -51,6 +51,7 @@ _patches=(
   0016-cpuidle-teo-default.patch
   0018-cachy-mm-ratios.patch
   0035-tcp-bbrrg.patch
+  0036-fuse-passthrough-unpriv-ro.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
