@@ -60,7 +60,7 @@ block does not match.
 | 0013 | sched/fair: take the desktop migration cost from CachyOS | linux-rg <linux-rg@local>: 400000 ns instead of 500000, the value of the CachyOS desktop kernels (CachyOS/linux commit 20b5544262ae, branches 7.3/cachy and 7.4/cachy). |
 | 0016 | cpuidle: Prefer teo over menu governor | Christian Loehle <christian.loehle@arm.com>: Since menu no longer has the interactivity boost teo works better overall, so make it the default. |
 | 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. |
-| 0035 | tcp_bbrrg: BBRv3 tuned for the linux-rg workflow | linux-rg <linux-rg@local>: A congestion control module derived from tcp_bbr3.c of 0003: |
+| 0035 | tcp_bbrrg: BBRv3 for lines with random loss | linux-rg <linux-rg@local>: A module made from tcp_bbr3.c of 0003 that does not take every lost packet for a full queue. |
 <!-- linux-rg-patch-table:end -->
 
 ## Build one profile
