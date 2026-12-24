@@ -71,11 +71,13 @@ completion subtracts it once. Remember per request whether it is
 counted, and drop it from requeue_request() before the next insert
 overwrites pred_lat.
 
-A latency is measured from the last completion while other requests are
-in flight. An empty flush ends without having been on the device, and
-3.3.0 cleared that time base then, so the next latency also contained
-the wait behind other requests. Such a request leaves the time base
-alone.
+3.3.0 measures a latency from the last completion on the same CPU, and
+clears that time only on the CPU that completes the last request in
+flight. A CPU that had completed nothing for a while then added the
+time in between to its next sample: 65 ms instead of 2.4 ms with
+null_blk. A sample now begins at the start by the driver or at that
+completion, whichever came later, as in 4.0.0-rc1. An empty flush has
+not been on the device and does not count as a completion.
 
 dispatch_from_pq() turns the priority-queue bitmask into an index
 with a right shift. When both queues hold requests the shift selects
@@ -132,10 +134,10 @@ index e7bd320e3d69..39539205433e 100644
  
 diff --git a/block/adios.c b/block/adios.c
 new file mode 100644
-index 000000000000..006717b9e211
+index 000000000000..e4c6d1539925
 --- /dev/null
 +++ b/block/adios.c
-@@ -0,0 +1,2106 @@
+@@ -0,0 +1,2105 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Adaptive Deadline I/O Scheduler (ADIOS)
@@ -837,17 +839,17 @@ index 000000000000..006717b9e211
 +	return rq->elv.priv[0];
 +}
 +
-+/* Drop the in-flight sample. Returns the counter value after the drop. */
-+static u64 adios_unaccount_rq(struct adios_data *ad, struct adios_rq_data *rd)
++/* Drop the in-flight sample of a request that was counted. */
++static void adios_unaccount_rq(struct adios_data *ad, struct adios_rq_data *rd)
 +{
 +	union adios_in_flight_rqs ifr;
 +
 +	if (!rd->accounted)
-+		return atomic64_read(&ad->in_flight_rqs.atomic);
++		return;
 +	ifr.count = 1;
 +	ifr.total_pred_lat = rd->pred_lat;
 +	rd->accounted = false;
-+	return atomic64_sub_return(ifr.scalar, &ad->in_flight_rqs.atomic);
++	atomic64_sub(ifr.scalar, &ad->in_flight_rqs.atomic);
 +}
 +
 +static inline
@@ -1559,13 +1561,12 @@ index 000000000000..006717b9e211
 +static void adios_completed_request(struct request *rq, u64 now) {
 +	struct adios_data *ad = rq->q->elevator->elevator_data;
 +	struct adios_rq_data *rd = get_rq_data(rq);
-+	union adios_in_flight_rqs ifr = { .scalar = 0 };
 +
 +	/* A bypass request has no sample and no predicted latency. */
 +	if (!rd)
 +		return;
 +
-+	ifr.scalar = adios_unaccount_rq(ad, rd);
++	adios_unaccount_rq(ad, rd);
 +	u8 optype = adios_optype(rq);
 +
 +	unsigned long flags;
@@ -1583,22 +1584,22 @@ index 000000000000..006717b9e211
 +		return;
 +	}
 +
-+	u64 lct = pc->last_completed_time ?: rq->io_start_time_ns;
-+
 +	/*
-+	 * An empty flush, or a request that failed before the driver started
-+	 * it, has not been on the device. The time base stays while others are
-+	 * in flight.
++	 * The latency runs from the start by the driver, or from the last
++	 * completion on this CPU when that came later. An empty flush, or a
++	 * request that failed before it was started, has not been on the
++	 * device. A batch of completions can carry an older time than the
++	 * completion that interrupted it.
 +	 */
-+	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < lct)) {
-+		if (!ifr.count)
-+			pc->last_completed_time = 0;
++	u64 since = max(rq->io_start_time_ns, pc->last_completed_time);
++
++	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < since)) {
 +		local_irq_restore(flags);
 +		return;
 +	}
-+	pc->last_completed_time = (ifr.count) ? now : 0;
++	pc->last_completed_time = now;
 +
-+	u64 latency = now - lct;
++	u64 latency = now - since;
 +
 +	u32 weight = 1;
 +	if (ad->is_rotational) {
