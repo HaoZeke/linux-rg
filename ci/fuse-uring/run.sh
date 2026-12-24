@@ -31,7 +31,8 @@ libfuse_pack() {
 	ninja -C "$build" example/passthrough_hp
 	cfg=$(find "$build" -name fuse_config.h -print -quit)
 	grep -q '^#define HAVE_URING$' "$cfg"
-	so=$(find "$build/lib" -type f -name 'libfuse3.so.*' -print -quit)
+	# The object directory holds a .symbols file whose name also matches.
+	so=$(find "$build/lib" -maxdepth 1 -type f -name 'libfuse3.so.*' -print -quit)
 	readelf -d "$so" | grep -q 'liburing\.so'
 	soname=$(readelf -d "$so" | awk -F'[][]' '/SONAME/ { print $2; exit }')
 	[ -n "$soname" ]
