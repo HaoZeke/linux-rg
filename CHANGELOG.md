@@ -36,6 +36,10 @@ reason for each patch.
   because the kernel worked less; its own code did not run faster. Random calls
   over 8 MiB of text took 6 to 7% longer on Zen 5. TLB misses are not measured
   yet.
+- `linux-rg-fence` loads BPF programs that keep what the radios hear from
+  programs without privilege, and pin the traffic of a cgroup to an interface.
+  `CONFIG_CFG80211_WEXT` stays on. `docs/net-fence.org` describes both. The
+  packages do not hold it yet.
 
 ## 7.3.11.arch1-2
 

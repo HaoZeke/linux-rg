@@ -151,6 +151,8 @@ delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
+- `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
 - `.github/workflows/boot.yml` -- the series in a virtual machine
+- `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
