@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Loads the programs of radio.bpf.c and egress.bpf.c and pins their links.
+ *
+ * A pinned link holds until root removes it. It has no lease and no owner: the
+ * fences stay when this program ends, fails or is killed. A second load puts
+ * the new programs next to the old ones before it removes those, so there is
+ * no moment without a fence.
+ *
+ *   ROOT/NAME/GENERATION/{link_*,hits,seen,config}
+ */
+#define _GNU_SOURCE
+#include <bpf/bpf.h>
+#include <bpf/libbpf.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <limits.h>
+#include <linux/bpf.h>
+#include <linux/capability.h>
+#include <linux/genetlink.h>
+#include <linux/magic.h>
+#include <linux/netlink.h>
+#include <net/if.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "fence.h"
+#include "egress.skel.h"
+#include "radio.skel.h"
+
+#define BPFFS "/sys/fs/bpf"
+#define ROOT BPFFS "/linux-rg-fence"
+#define RADIO "radio"
+#define SIOCGIWNAME 0x8b01
+
+static const char *const ways[WAY_COUNT] = {
+	[WAY_NL80211_SEND] = "nl80211-request",
+	[WAY_NL80211_RECEIVE] = "nl80211-event",
+	[WAY_WEXT_IOCTL] = "wext-ioctl",
+	[WAY_WEXT_EVENT] = "wext-event",
+	[WAY_HCI_SOCKET] = "hci-socket",
+	[WAY_PACKET_SOCKET] = "packet-socket",
+	[WAY_EGRESS] = "egress",
+	[WAY_GROUP_JOIN] = "group-join",
+	[WAY_SOCKET_FAMILY] = "socket-family",
+};
+
+static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *format, ...)
+{
+	va_list args;
+
+	fputs("linux-rg-fence: ", stderr);
+	va_start(args, format);
+	vfprintf(stderr, format, args);
+	va_end(args);
+	fputc('\n', stderr);
+	exit(1);
+}
+
+static void __attribute__((noreturn)) usage(int status)
+{
+	fputs("usage: linux-rg-fence radio [--audit] [--exempt-uid UID]...\n"
+	      "       linux-rg-fence egress --name NAME --cgroup DIR [--allow INTERFACE]...\n"
+	      "                             [--bind INTERFACE] [--audit]\n"
+	      "       linux-rg-fence status\n"
+	      "       linux-rg-fence unload NAME\n",
+	      status ? stderr : stdout);
+	exit(status);
+}
+
+static char *path(const char *format, ...)
+{
+	va_list args;
+	char *out;
+
+	va_start(args, format);
+	if (vasprintf(&out, format, args) < 0)
+		die("no memory");
+	va_end(args);
+	return out;
+}
+
+static unsigned long number(const char *text, unsigned long max)
+{
+	char *end;
+	unsigned long value;
+
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (*text < '0' || *text > '9' || *end || errno || value > max)
+		die("%s is not a number up to %lu", text, max);
+	return value;
+}
+
+/* Programs of a BPF LSM that is not in the boot list attach but never run. */
+static void need_bpf_lsm(void)
+{
+	char list[512] = "", *name, *rest = list;
+	int fd = open("/sys/kernel/security/lsm", O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0 || read(fd, list, sizeof(list) - 1) <= 0)
+		die("cannot read /sys/kernel/security/lsm: %s", strerror(errno));
+	close(fd);
+	while ((name = strsep(&rest, ",\n")))
+		if (!strcmp(name, "bpf"))
+			return;
+	die("the kernel runs without the BPF LSM, see lsm= and CONFIG_LSM");
+}
+
+/* The directory of all fences. The lock ends with the process. */
+static void open_root(void)
+{
+	struct statfs fs;
+	int fd;
+
+	if (statfs(BPFFS, &fs) || (unsigned long)fs.f_type != BPF_FS_MAGIC)
+		die(BPFFS " is not a BPF file system");
+	if (mkdir(ROOT, 0700) && errno != EEXIST)
+		die("cannot make " ROOT ": %s", strerror(errno));
+	fd = open(ROOT, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0 || flock(fd, LOCK_EX))
+		die("cannot lock " ROOT ": %s", strerror(errno));
+}
+
+static void need_name(const char *name)
+{
+	const char *c;
+
+	for (c = name; *c; c++)
+		if (!strchr("abcdefghijklmnopqrstuvwxyz0123456789-_", *c))
+			break;
+	if (*c || !*name || strlen(name) > 64)
+		die("a name has up to 64 of a-z, 0-9, - and _");
+}
+
+static int visible(const struct dirent *entry)
+{
+	return entry->d_name[0] != '.';
+}
+
+/* Unpins what one load left. The links let go of their programs. */
+static void drop(const char *dir)
+{
+	struct dirent **list;
+	int n = scandir(dir, &list, visible, alphasort), i;
+
+	for (i = 0; i < n; i++) {
+		char *pin = path("%s/%s", dir, list[i]->d_name);
+
+		if (unlink(pin))
+			die("cannot remove %s: %s", pin, strerror(errno));
+	}
+	if (n < 0 || rmdir(dir))
+		die("cannot remove %s: %s", dir, strerror(errno));
+}
+
+static void drop_generations(const char *name, const char *keep)
+{
+	char *dir = path(ROOT "/%s", name);
+	struct dirent **list;
+	int n = scandir(dir, &list, visible, alphasort), i;
+
+	if (n < 0)
+		die("there is no fence %s", name);
+	for (i = 0; i < n; i++)
+		if (!keep || strcmp(list[i]->d_name, keep))
+			drop(path("%s/%s", dir, list[i]->d_name));
+	if (!keep && rmdir(dir))
+		die("cannot remove %s: %s", dir, strerror(errno));
+}
+
+/* The directory for the pins of this load, with a number of its own. */
+static char *new_generation(const char *name, char *number_out, size_t size)
+{
+	unsigned int i;
+
+	if (mkdir(path(ROOT "/%s", name), 0700) && errno != EEXIST)
+		die("cannot make the directory of %s: %s", name, strerror(errno));
+	for (i = 1; i; i++) {
+		char *dir = path(ROOT "/%s/%u", name, i);
+
+		if (!mkdir(dir, 0700)) {
+			snprintf(number_out, size, "%u", i);
+			return dir;
+		}
+		if (errno != EEXIST)
+			die("cannot make %s: %s", dir, strerror(errno));
+		free(dir);
+	}
+	die("no number is left for %s", name);
+}
+
+/* Undoes a load that failed halfway. An older one of the same name stays. */
+static void __attribute__((noreturn)) give_up(const char *name, const char *dir, const char *why)
+{
+	int error = errno;
+
+	drop(dir);
+	rmdir(path(ROOT "/%s", name));
+	die("%s: %s: %s", name, why, strerror(error));
+}
+
+static bool pin_maps(struct bpf_object *object, const char *dir)
+{
+	struct bpf_map *map;
+
+	bpf_object__for_each_map(map, object) {
+		const char *name = bpf_map__name(map);
+
+		if (strstr(name, ".rodata") && !strstr(name, ".rodata."))
+			name = "config";
+		else if (strcmp(name, "hits") && strcmp(name, "seen"))
+			continue;
+		if (bpf_map__pin(map, path("%s/%s", dir, name)))
+			return false;
+	}
+	return true;
+}
+
+/* Attaches each program, to the cgroup if there is one, and pins the link. */
+static bool attach(struct bpf_object *object, const char *dir, int cgroup)
+{
+	struct bpf_program *program;
+
+	bpf_object__for_each_program(program, object) {
+		struct bpf_link *link = cgroup < 0 ? bpf_program__attach(program) :
+						     bpf_program__attach_cgroup(program, cgroup);
+
+		if (!link || bpf_link__pin(link, path("%s/link_%s", dir, bpf_program__name(program))))
+			return false;
+	}
+	return true;
+}
+
+/* The number of the nl80211 family, 0 if there is none yet, or -1. */
+static int nl80211_id(void)
+{
+	struct {
+		struct nlmsghdr h;
+		struct genlmsghdr g;
+		struct nlattr a;
+		char name[8];
+	} request = {
+		.h = { .nlmsg_len = sizeof(request), .nlmsg_type = GENL_ID_CTRL,
+		       .nlmsg_flags = NLM_F_REQUEST },
+		.g = { .cmd = CTRL_CMD_GETFAMILY, .version = 1 },
+		.a = { .nla_len = NLA_HDRLEN + sizeof(request.name),
+		       .nla_type = CTRL_ATTR_FAMILY_NAME },
+		.name = "nl80211",
+	};
+	union {
+		struct nlmsghdr h;
+		char bytes[32768];
+	} answer;
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
+	size_t at = NLMSG_LENGTH(GENL_HDRLEN), length;
+	ssize_t got;
+
+	if (fd < 0 || send(fd, &request, sizeof(request), 0) != sizeof(request))
+		return -1;
+	got = recv(fd, &answer, sizeof(answer), 0);
+	close(fd);
+	if (got < (ssize_t)sizeof(answer.h) || answer.h.nlmsg_len > (size_t)got)
+		return -1;
+	if (answer.h.nlmsg_type == NLMSG_ERROR) {
+		struct nlmsgerr *error = NLMSG_DATA(&answer.h);
+
+		return error->error == -ENOENT ? 0 : -1;
+	}
+	for (; at + NLA_HDRLEN <= answer.h.nlmsg_len; at += NLA_ALIGN(length)) {
+		struct nlattr *a = (void *)(answer.bytes + at);
+
+		length = a->nla_len;
+		if (length < NLA_HDRLEN || length > answer.h.nlmsg_len - at)
+			break;
+		if (a->nla_type == CTRL_ATTR_FAMILY_ID && length >= NLA_HDRLEN + sizeof(__u16))
+			return *(__u16 *)((char *)a + NLA_HDRLEN);
+	}
+	return -1;
+}
+
+static __u64 hits(int map, __u32 way)
+{
+	__u64 count = 0;
+
+	if (bpf_map_lookup_elem(map, &way, &count))
+		return 0;
+	return count;
+}
+
+/*
+ * Asks for the name of a wireless interface without any capability, as a check
+ * that the hooks run. The loopback device never answers, so only the error
+ * tells who refused.
+ */
+static bool fence_works(int map, bool audit)
+{
+	__u64 before = hits(map, WAY_WEXT_IOCTL);
+	int status;
+	pid_t child = fork();
+
+	if (!child) {
+		struct __user_cap_header_struct header = { .version = _LINUX_CAPABILITY_VERSION_3 };
+		struct __user_cap_data_struct none[2] = {};
+		struct ifreq request = { .ifr_name = "lo" };
+		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+		if (fd < 0 || syscall(SYS_capset, &header, none))
+			_exit(2);
+		_exit(ioctl(fd, SIOCGIWNAME, &request) && (audit || errno == EPERM) ? 0 : 1);
+	}
+	return child > 0 && waitpid(child, &status, 0) == child && !status &&
+	       hits(map, WAY_WEXT_IOCTL) > before;
+}
+
+static int load_radio(int argc, char **argv)
+{
+	static const struct option options[] = {
+		{ "audit", no_argument, NULL, 'a' },
+		{ "exempt-uid", required_argument, NULL, 'e' },
+		{},
+	};
+	struct radio_bpf *skel = radio_bpf__open();
+	char generation[16], *dir;
+	int option, id;
+
+	if (!skel)
+		die("cannot read the programs: %s", strerror(errno));
+	while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
+		if (option == 'a') {
+			skel->rodata->audit = true;
+		} else if (option == 'e') {
+			__u32 uid = number(optarg, UINT_MAX - 1);
+
+			if (!uid)
+				die("root is exempt by its capabilities, not by its number");
+			if (skel->rodata->exempt_count == FENCE_EXEMPT)
+				die("more than %d exempt users", FENCE_EXEMPT);
+			skel->rodata->exempt_uids[skel->rodata->exempt_count++] = uid;
+		} else {
+			usage(2);
+		}
+	}
+	if (optind != argc)
+		usage(2);
+	need_bpf_lsm();
+	open_root();
+	if (radio_bpf__load(skel))
+		die("the kernel refuses the programs: %s", strerror(errno));
+	dir = new_generation(RADIO, generation, sizeof(generation));
+	if (!pin_maps(skel->obj, dir) || !attach(skel->obj, dir, -1))
+		give_up(RADIO, dir, "cannot attach");
+	/* From here on_register sees a new family, so none falls in between. */
+	id = nl80211_id();
+	if (id < 0 || id >= FENCE_GENL_IDS)
+		give_up(RADIO, dir, "cannot ask for the nl80211 family");
+	if (id) {
+		__u32 key = id, one = 1;
+
+		if (bpf_map__update_elem(skel->maps.nl80211_ids, &key, sizeof(key),
+					 &one, sizeof(one), BPF_ANY))
+			give_up(RADIO, dir, "cannot note the nl80211 family");
+	}
+	errno = 0;
+	if (!fence_works(bpf_map__fd(skel->maps.hits), skel->rodata->audit))
+		give_up(RADIO, dir, "the hooks do not run");
+	drop_generations(RADIO, generation);
+	printf("radio: %s, nl80211 is family %d\n", skel->rodata->audit ? "audit" : "enforce", id);
+	return 0;
+}
+
+/* The index of an interface, or 0 with a warning: then nothing can use it. */
+static __u32 interface(const char *name)
+{
+	__u32 index = if_nametoindex(name);
+
+	if (!index)
+		fprintf(stderr, "linux-rg-fence: there is no %s, so it is not allowed\n", name);
+	return index;
+}
+
+static int load_egress(int argc, char **argv)
+{
+	static const struct option options[] = {
+		{ "name", required_argument, NULL, 'n' },
+		{ "cgroup", required_argument, NULL, 'c' },
+		{ "allow", required_argument, NULL, 'i' },
+		{ "bind", required_argument, NULL, 'b' },
+		{ "audit", no_argument, NULL, 'a' },
+		{},
+	};
+	struct egress_bpf *skel = egress_bpf__open();
+	const char *name = NULL, *cgroup = NULL, *bind_to = NULL;
+	char generation[16], *dir;
+	__u64 cookie;
+	socklen_t size = sizeof(cookie);
+	struct statfs fs;
+	int option, fd, named = 0;
+	__u32 index, i;
+
+	if (!skel)
+		die("cannot read the programs: %s", strerror(errno));
+	while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
+		switch (option) {
+		case 'n':
+			name = optarg;
+			break;
+		case 'c':
+			cgroup = optarg;
+			break;
+		case 'i':
+			if (named++ == FENCE_ALLOW)
+				die("more than %d interfaces", FENCE_ALLOW);
+			index = interface(optarg);
+			if (index)
+				skel->rodata->allow[skel->rodata->allow_count++] = index;
+			break;
+		case 'b':
+			bind_to = optarg;
+			break;
+		case 'a':
+			skel->rodata->audit = true;
+			break;
+		default:
+			usage(2);
+		}
+	}
+	if (optind != argc || !name || !cgroup)
+		usage(2);
+	need_name(name);
+	if (!strcmp(name, RADIO))
+		die("the name " RADIO " is taken");
+	if (bind_to) {
+		index = interface(bind_to);
+		for (i = 0; index && skel->rodata->allow[i] != index; i++)
+			if (i + 1 >= skel->rodata->allow_count)
+				die("--bind needs an interface that --allow names");
+		skel->rodata->bind_to = index;
+	}
+	fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || getsockopt(fd, SOL_SOCKET, SO_NETNS_COOKIE, &cookie, &size))
+		die("cannot name the network namespace: %s", strerror(errno));
+	close(fd);
+	skel->rodata->netns = cookie;
+
+	fd = open(cgroup, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0 || fstatfs(fd, &fs) || (unsigned long)fs.f_type != CGROUP2_SUPER_MAGIC)
+		die("%s is not a directory of cgroup v2", cgroup);
+	need_bpf_lsm();
+	open_root();
+	if (egress_bpf__load(skel))
+		die("the kernel refuses the programs: %s", strerror(errno));
+	dir = new_generation(name, generation, sizeof(generation));
+	if (!pin_maps(skel->obj, dir) || !attach(skel->obj, dir, fd))
+		give_up(name, dir, "cannot attach");
+	drop_generations(name, generation);
+	printf("%s: %s, %u of %d interfaces allowed on %s\n", name,
+	       skel->rodata->audit ? "audit" : "enforce", skel->rodata->allow_count, named, cgroup);
+	return 0;
+}
+
+/* Whether a pinned link still acts. It does not once its cgroup is removed. */
+static bool link_acts(const char *pin)
+{
+	struct bpf_link_info info = {};
+	__u32 size = sizeof(info);
+	int fd = bpf_obj_get(pin);
+	bool acts;
+
+	if (fd < 0)
+		return false;
+	acts = !bpf_link_get_info_by_fd(fd, &info, &size);
+	close(fd);
+	if (!acts)
+		return false;
+	if (info.type == BPF_LINK_TYPE_CGROUP)
+		return info.cgroup.cgroup_id;
+	return info.type == BPF_LINK_TYPE_TRACING;
+}
+
+/* Reads the settings of a load. Those of another version have another size. */
+static bool read_config(const char *dir, const struct bpf_map *map, void *config)
+{
+	struct bpf_map_info info = {};
+	__u32 size = sizeof(info), zero = 0;
+	int fd = bpf_obj_get(path("%s/config", dir));
+	bool good = fd >= 0 && !bpf_map_get_info_by_fd(fd, &info, &size) &&
+		    info.value_size == bpf_map__value_size(map) &&
+		    !bpf_map_lookup_elem(fd, &zero, config);
+
+	if (fd >= 0)
+		close(fd);
+	return good;
+}
+
+static bool links_act(const char *dir, const struct bpf_object *object)
+{
+	struct bpf_program *program;
+	bool all = true;
+
+	bpf_object__for_each_program(program, object) {
+		const char *name = bpf_program__name(program);
+
+		if (!link_acts(path("%s/link_%s", dir, name))) {
+			printf("  %s does not act\n", name);
+			all = false;
+		}
+	}
+	return all;
+}
+
+static void print_hits(const char *dir)
+{
+	int map = bpf_obj_get(path("%s/hits", dir));
+	struct fence_who who, *previous = NULL;
+	__u64 count;
+	__u32 way;
+
+	for (way = 0; way < WAY_COUNT; way++)
+		if ((count = hits(map, way)))
+			printf("  %s %llu\n", ways[way], count);
+	close(map);
+	map = bpf_obj_get(path("%s/seen", dir));
+	while (!bpf_map_get_next_key(map, previous, &who)) {
+		if (who.way < WAY_COUNT && !bpf_map_lookup_elem(map, &who, &count))
+			printf("    %s uid %u %.*s %llu\n", ways[who.way], who.uid,
+			       FENCE_COMM, *who.comm ? who.comm : "-", count);
+		previous = &who;
+	}
+	close(map);
+}
+
+static int status(void)
+{
+	struct radio_bpf *radio = radio_bpf__open();
+	struct egress_bpf *egress = egress_bpf__open();
+	struct dirent **names, **list;
+	int n, i, k, generations;
+	bool good = true;
+
+	if (!radio || !egress)
+		die("cannot read the programs: %s", strerror(errno));
+	need_bpf_lsm();
+	n = scandir(ROOT, &names, visible, alphasort);
+	if (n < 0 && errno != ENOENT)
+		die("cannot read " ROOT ": %s", strerror(errno));
+	if (n <= 0)
+		die("no fence is loaded");
+	for (i = 0; i < n; i++) {
+		const char *name = names[i]->d_name;
+		bool is_radio = !strcmp(name, RADIO), acts = false, audit;
+
+		generations = scandir(path(ROOT "/%s", name), &list, visible, alphasort);
+		for (k = 0; k < generations; k++) {
+			char *dir = path(ROOT "/%s/%s", name, list[k]->d_name);
+			bool known = is_radio ?
+				read_config(dir, radio->maps.rodata, radio->rodata) :
+				read_config(dir, egress->maps.rodata, egress->rodata);
+
+			audit = is_radio ? radio->rodata->audit : egress->rodata->audit;
+			printf("%s: %s\n", name, !known ? "unknown" : audit ? "audit" : "enforce");
+			acts |= known & links_act(dir, is_radio ? radio->obj : egress->obj);
+			print_hits(dir);
+		}
+		if (!acts)
+			printf("%s: NOT FENCED\n", name);
+		good &= acts;
+	}
+	return !good;
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	umask(077);
+	if (argc < 2)
+		usage(2);
+	if (!strcmp(argv[1], "--help"))
+		usage(0);
+	if (!strcmp(argv[1], "radio"))
+		return load_radio(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "egress"))
+		return load_egress(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "status") && argc == 2)
+		return status();
+	if (!strcmp(argv[1], "unload") && argc == 3) {
+		need_name(argv[2]);
+		open_root();
+		drop_generations(argv[2], NULL);
+		return 0;
+	}
+	usage(2);
+}
