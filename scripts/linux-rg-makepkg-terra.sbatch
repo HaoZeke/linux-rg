@@ -11,10 +11,11 @@
 # Arch linux-rg makepkg. One profile per invocation.
 # On twelve cores a build holds at most 3 GB. The laptop profiles take 16
 # minutes and rgam5terra takes 39. The rest of the request is page cache.
-# Usage: LINUX_RG_PROFILE=rgx1gen11 sbatch scripts/linux-rg-makepkg-terra.sbatch
+# Usage: sbatch scripts/linux-rg-makepkg-terra.sbatch
+# LINUX_RG_PROFILE names another machine. Unset, this builds rgam5terra.
 set -euo pipefail
 
-profile=${LINUX_RG_PROFILE:-rgx1gen11}
+profile=${LINUX_RG_PROFILE:-rgam5terra}
 
 # The default work directory is named from pkgver. LINUX_RG_ROOT overrides
 # it and does not need a PKGBUILD of its own. The version is read from
