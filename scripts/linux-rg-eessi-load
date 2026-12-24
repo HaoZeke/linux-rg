@@ -1,0 +1,138 @@
+#!/bin/bash
+# One piece of work from EESSI, for a person or for linux-rg-bench:
+#
+#   linux-rg-bench run --out arch.jsonl --load 'linux-rg-eessi-load gromacs'
+#
+# EESSI 2023.06. TensorFlow is listed only there, as
+# TensorFlow/2.13.0-foss-2023a, and that is the import in the
+# CernVM-FS tutorial (https://eessi.io/docs/tutorial/performance):
+#   https://www.eessi.io/docs/available_software/detail/TensorFlow/
+# GROMACS/2024.4-foss-2023b is the newest CPU build of 2023.06 whose
+# table lists haswell. The CUDA build of the same version is not used:
+#   https://www.eessi.io/docs/available_software/detail/GROMACS/
+# versions/2023.06/init/bash is the init script. eessi_archdetect.sh
+# cpupath uses EESSI_SOFTWARE_SUBDIR_OVERRIDE when it is set.
+# Without the mount, the message points at:
+#   https://www.eessi.io/docs/getting_access/native_installation/
+
+EESSI_VERSION=2023.06
+GROMACS_MODULE=GROMACS/2024.4-foss-2023b
+TENSORFLOW_MODULE=TensorFlow/2.13.0-foss-2023a
+# 10000 steps of 2 fs is 20 ps. The CI fill prints the seconds of one
+# run of this work, and the number moves until that run is 20 to 30 s.
+NSTEPS=10000
+EESSI_ROOT=/cvmfs/software.eessi.io
+
+eessi_setup() {
+  if [[ ! -d $EESSI_ROOT/versions/$EESSI_VERSION ]]; then
+    printf 'missing %s\n' "$EESSI_ROOT"
+    printf 'the CernVM-FS client and the EESSI configuration are installed as described at %s\n' \
+      'https://www.eessi.io/docs/getting_access/native_installation/'
+    exit 1
+  fi
+  export EESSI_SOFTWARE_SUBDIR_OVERRIDE=x86_64/intel/haswell
+  export EESSI_SILENT=1
+  set +e +u
+  # shellcheck disable=SC1091
+  source "$EESSI_ROOT/versions/$EESSI_VERSION/init/bash"
+  local rc=$?
+  set -euo pipefail
+  if (( rc != 0 )); then
+    printf 'EESSI %s init returned %s\n' "$EESSI_VERSION" "$rc" >&2
+    exit 1
+  fi
+  if [[ ${EESSI_SOFTWARE_SUBDIR:-} != x86_64/intel/haswell ]]; then
+    printf 'EESSI software subdir is %s, want x86_64/intel/haswell\n' \
+      "${EESSI_SOFTWARE_SUBDIR:-unset}" >&2
+    exit 1
+  fi
+}
+
+gromacs_work() {
+  local cache=${XDG_CACHE_HOME:-$HOME/.cache}/linux-rg/gromacs
+  local stamp="$GROMACS_MODULE $NSTEPS" atoms waters
+  module load "$GROMACS_MODULE"
+  if ! command -v gmx >/dev/null; then
+    printf '%s provides no gmx\n' "$GROMACS_MODULE" >&2
+    exit 1
+  fi
+  mkdir -p "$cache"
+  if [[ $(cat "$cache/stamp" 2>/dev/null || true) != "$stamp" ]]; then
+    rm -rf "$cache"
+    mkdir -p "$cache"
+    # spc216 is the SPC water box shipped with GROMACS. A 5 nm cube
+    # is too small for one domain per CPU, so mdrun below uses one
+    # rank and OpenMP on every CPU. grompp writes mdout.mdp here.
+    (
+    cd "$cache"
+    gmx solvate -cs spc216 -box 5 5 5 -o "$cache/conf.gro" </dev/null
+    atoms=$(sed -n '2p' "$cache/conf.gro")
+    waters=$(( atoms / 3 ))
+    cat >"$cache/topol.top" <<EOF
+#include "oplsaa.ff/forcefield.itp"
+#include "oplsaa.ff/spc.itp"
+
+[ system ]
+water
+
+[ molecules ]
+SOL    $waters
+EOF
+    cat >"$cache/grompp.mdp" <<EOF
+integrator              = md
+nsteps                  = $NSTEPS
+dt                      = 0.002
+cutoff-scheme           = Verlet
+nstlist                 = 20
+coulombtype             = PME
+rcoulomb                = 1.0
+rvdw                    = 1.0
+rlist                   = 1.0
+pbc                     = xyz
+constraints             = h-bonds
+constraint-algorithm    = LINCS
+tcoupl                  = V-rescale
+tc-grps                 = System
+tau-t                   = 0.1
+ref-t                   = 300
+pcoupl                  = C-rescale
+pcoupltype              = isotropic
+tau-p                   = 2.0
+ref-p                   = 1.0
+compressibility         = 4.5e-5
+gen-vel                 = yes
+gen-temp                = 300
+gen-seed                = 173529
+nstxout                 = 0
+nstvout                 = 0
+nstfout                 = 0
+nstenergy               = 0
+nstlog                  = 0
+EOF
+    gmx grompp -f "$cache/grompp.mdp" -c "$cache/conf.gro" \
+      -p "$cache/topol.top" -o "$cache/topol.tpr" </dev/null
+    )
+    printf '%s\n' "$stamp" >"$cache/stamp"
+  fi
+  # Threads are not pinned: the scheduler places them. One OpenMP
+  # thread per CPU, and no second pool beside it.
+  export OMP_NUM_THREADS
+  OMP_NUM_THREADS=$(nproc)
+  gmx mdrun -s "$cache/topol.tpr" -deffnm /tmp/linux-rg-gmx \
+    -ntmpi 1 -ntomp "$OMP_NUM_THREADS" -pin off -nb cpu -noconfout -nobackup </dev/null
+}
+
+import_work() {
+  module load "$TENSORFLOW_MODULE"
+  python -c 'import tensorflow'
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  set -euo pipefail
+  eessi_setup
+  case ${1:-} in
+    gromacs) gromacs_work ;;
+    import) import_work ;;
+    *) echo 'usage: linux-rg-eessi-load gromacs|import' >&2; exit 2 ;;
+  esac
+fi
