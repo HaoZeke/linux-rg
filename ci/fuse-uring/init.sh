@@ -118,6 +118,20 @@ one() {
 	grep -q " $mnt " /proc/mounts && umount -l "$mnt"
 }
 
+# passthrough_hp keeps one O_PATH descriptor for every inode it looks up.
+# The default limit is 1024, and this tree is larger than that.
+# busybox sh implements ulimit -H and -S.
+# shellcheck disable=SC3045
+ulimit -Hn 65536 || {
+	echo "cannot raise the hard file limit" >&2
+	exit 1
+}
+# shellcheck disable=SC3045
+ulimit -Sn 65536 || {
+	echo "cannot raise the file limit" >&2
+	exit 1
+}
+
 round=0
 while [ "$round" -lt "$runs" ]; do
 	if [ $((round % 2)) -eq 0 ]; then
