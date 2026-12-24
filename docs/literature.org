@@ -287,16 +287,56 @@ For this package: =0016= is what changes the cpuidle default. The zram
 size is left as recorded. The boot contract in =docs/rgx1gen11.org=
 matches the root, resume, ASPM, and =i915= lines from that probe.
 
-* Scheduler and fair class, no local A/B
+* Scheduler and fair class
 
 Reference: EEVDF, https://docs.kernel.org/scheduler/sched-eevdf.html.
-sched_ext, https://docs.kernel.org/scheduler/sched-ext.html.
+sched_ext, https://docs.kernel.org/scheduler/sched-ext.html. BORE,
+https://github.com/firelzrd/bore-scheduler.
 
 Recorded: EEVDF is the mainline fair class. sched_ext is a BPF class that
-falls back to fair when it faults. No BORE-versus-stock timing is stored
-in this tree.
+falls back to fair when it faults. BORE edits the fair class: a task that
+computes for long without sleeping loses weight, and a task that wakes gets
+an earlier deadline.
 
-For this package: BORE (=0001=) edits the fair class and does not replace
-it. PDS, BMQ, and MUQSS are not carried. =0013= lowers the migration-cost
-default to 400 us. =CONFIG_SCHED_CACHE=y= enables the base kernel's
-cache-aware placement; the old =0020= patch is not in the source array.
+Measured on 7.3.11 with this series, in guests with four CPUs, on another
+machine in every campaign. Three threads wake 60 times a second and work for
+a fixed time (=bench/linux-rg-frame.c=) while a load runs beside them. With
+nothing beside it a short frame takes 1.6 to 2.7 ms and a long one 3.4 to
+5.1 ms, depending on the machine. A cell is the 99th percentile of the time
+from the planned start of a frame to its end, in ms. In brackets are the
+frames in 1000 that took longer than 16.7 ms, where there were any. Medians
+of 8 or 20 runs of 20 s, and two numbers are two campaigns. The load shares
+the cgroup of the frame threads, or it has its own with the same weight, as
+two services of systemd do:
+
+| Load             | Cgroup | Short, BORE off       | Short, BORE on         | Long, BORE off         | Long, BORE on          |
+|------------------+--------+-----------------------+------------------------+------------------------+------------------------|
+| eight compilers  | shared | 11.5 (0.3), 7.6       | 8.4, 7.8               | 26.4 (127), 15.3 (6.6) | 15.7 (4.1), 12.4 (0.1) |
+| the same         | own    | 12.4 (0.6), 7.5 (0.3) | 15.1 (4.8), 10.4 (0.3) | 17.0 (12), 18.1 (16)   | 19.4 (31), 22.2 (50)   |
+| eight busy loops | shared | 9.1, 8.8 (0.1)        | 4.3, 4.9               | 12.5 (1.1)             | 6.9                    |
+| the same         | own    | 10.5 (0.8), 8.3       | 12.5 (0.6), 9.4        | 16.2 (7.3), 14.2 (4.4) | 16.6 (9.7), 15.0 (3.0) |
+| four busy loops  | shared |                       |                        | 8.8                    | 6.2                    |
+| the same         | own    |                       |                        | 13.5 (2.1)             | 15.4 (5.1)             |
+| messages         | shared | 10.3, 5.4             | 12.9 (0.3), 7.3        | 11.6                   | 15.5 (2.9)             |
+| the same         | own    | 3.8, 3.6              | 4.4, 4.1               | 8.1                    | 8.1                    |
+
+In a shared cgroup BORE shortens the frames beside busy loops and, in three of
+four campaigns, beside compilers, and far fewer long frames are late. Beside a load in its own cgroup of the
+same weight they take up to 38% longer, and beside compilers 2.5 to 3 times
+as many long ones are late. The messages lose 4 to 10% of their rate. In 7 of
+280 runs with long frames and BORE on, a frame thread fell 0.1 to 8.7 s
+behind, and in none of 200 runs with BORE off. With the load in a cgroup of
+weight 5 nothing differs.
+
+A migration cost of 400 instead of 500 us shows no difference in 184
+comparisons of frame time, late frames, wakeup and throughput, with BORE on
+and off. Lazy instead of full preemption shortens the frames by 10 to 22%
+beside messages in the shared cgroup, with up to 12% more messages. Beside
+the other loads the frames take equally long.
+
+For this package: BORE (=0001=) is on, and =sysctl kernel.sched_bore=0= turns
+it off at run time. =linux-rg-bench ab= compares both on a real machine. PDS,
+BMQ, and MUQSS are not carried. =0013= lowers the migration-cost default to
+400 us. =CONFIG_SCHED_CACHE=y= enables the base kernel's cache-aware
+placement; the old =0020= patch is not in the source array. The same frame
+threads under the sched_ext schedulers are in =docs/scheduler-userspace.org=.
