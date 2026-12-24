@@ -1,0 +1,413 @@
+#!/bin/bash
+# Build the measurement guest and, as PID 1, run it.
+#   ci/schedulers/run kernel SRCDEST DEST OBJ
+#   ci/schedulers/run rootfs OUT
+#   ci/schedulers/run boot --kernel K --rootfs R --out DIR --mode frames|survive \
+#       [--load none|hogs2|hogs4|hogs8|compilers] [--runs 8] [--steps 4400000] [--kill]
+# The guest reads every knob back. A run whose scheduler leaves, or whose steal
+# time is over two percent, is repeated once and then counted failed. A frame
+# alone that needs more than a third of 16.7 ms refuses the runner.
+set -euo pipefail
+# Scheduler lines of config.x86_64, with rgx1gen11.config winning, plus what a virtio guest needs.
+SYMS="CONFIG_HZ_1000 CONFIG_HZ CONFIG_NO_HZ CONFIG_NO_HZ_FULL CONFIG_HIGH_RES_TIMERS CONFIG_PREEMPT CONFIG_PREEMPT_DYNAMIC CONFIG_SCHED_CORE CONFIG_SCHED_CLASS_EXT CONFIG_SCHED_SMT CONFIG_SCHED_CLUSTER CONFIG_SCHED_MC CONFIG_SCHED_CACHE CONFIG_SCHED_AUTOGROUP CONFIG_SCHED_MC_PRIO CONFIG_SCHED_HRTICK CONFIG_UCLAMP_TASK CONFIG_UCLAMP_TASK_GROUP CONFIG_UCLAMP_BUCKETS_COUNT CONFIG_PSI CONFIG_CGROUPS CONFIG_CGROUP_SCHED CONFIG_FAIR_GROUP_SCHED CONFIG_CFS_BANDWIDTH CONFIG_GROUP_SCHED_WEIGHT CONFIG_GROUP_SCHED_BANDWIDTH CONFIG_EXT_GROUP_SCHED CONFIG_EXT_SUB_SCHED CONFIG_CGROUP_CPUACCT CONFIG_CPUSETS CONFIG_IRQ_TIME_ACCOUNTING CONFIG_VIRT_CPU_ACCOUNTING_GEN CONFIG_BPF_SYSCALL CONFIG_BPF_JIT CONFIG_BPF_JIT_ALWAYS_ON CONFIG_DEBUG_INFO CONFIG_DEBUG_INFO_DWARF5 CONFIG_DEBUG_INFO_BTF CONFIG_FUNCTION_TRACER CONFIG_FUNCTION_GRAPH_TRACER CONFIG_DYNAMIC_FTRACE CONFIG_FTRACE_SYSCALLS CONFIG_KPROBES CONFIG_KPROBE_EVENTS CONFIG_BPF_EVENTS CONFIG_IKCONFIG CONFIG_IKCONFIG_PROC CONFIG_DEBUG_FS CONFIG_DEBUG_FS_ALLOW_ALL CONFIG_NUMA_BALANCING CONFIG_MIN_BASE_SLICE_NS CONFIG_SCHED_ASA CONFIG_SCHED_BORE CONFIG_EXT4_FS CONFIG_DEVTMPFS CONFIG_DEVTMPFS_MOUNT CONFIG_TMPFS CONFIG_BINFMT_SCRIPT CONFIG_VIRTIO_BLK CONFIG_VIRTIO_PCI CONFIG_SERIAL_8250 CONFIG_SERIAL_8250_CONSOLE"
+# These change who runs, or how long a frame takes, so the guest builds them off.
+OFF="SCHEDSTATS CGROUP_DEBUG PROVE_LOCKING LOCKDEP KASAN UBSAN DEBUG_ATOMIC_SLEEP DEBUG_LIST DEBUG_PREEMPT DEBUG_SPINLOCK DEBUG_MUTEXES PREEMPT_LAZY PREEMPT_VOLUNTARY PREEMPT_RT RT_GROUP_SCHED"
+
+abort() { printf 'SCHEDTEST ABORT load=%s %s\n' "${load:-?}" "$*"; exit 1; }
+ops() { tr -d '[:space:]' < /sys/kernel/sched_ext/root/ops 2>/dev/null || true; }
+mark() { dmesg | wc -l > /tmp/dmark; }
+in_cg() { [[ $(awk -F: '{print $3}' /proc/"$1"/cgroup) == "${2#/sys/fs/cgroup}" ]]; }
+cpu_ticks() { awk '/^cpu / { s=$9; t=0; for (i=2; i<=9 && i<=NF; i++) t+=$i; print s, t }' /proc/stat; }
+fail() { reason=$1; stop_frame || true; stop_load; }
+busy_on() { /usr/local/bin/hogs 4 >/dev/null 2>&1 & echo $! > /tmp/busy.pid; }
+busy_off() { [[ -f /tmp/busy.pid ]] || return 0; kill "$(cat /tmp/busy.pid)" 2>/dev/null || true; wait "$(cat /tmp/busy.pid)" 2>/dev/null || true; }
+
+mount_all() {
+  mkdir -p /proc /sys /dev /dev/pts /run /tmp /sys/fs/bpf /sys/fs/cgroup /sys/kernel/debug /sys/kernel/tracing; mountpoint -q /proc || mount -t proc proc /proc
+  mountpoint -q /sys || mount -t sysfs sysfs /sys; mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev; mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts || true; mountpoint -q /run || mount -t tmpfs tmpfs /run
+  mountpoint -q /tmp || mount -t tmpfs tmpfs /tmp; mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf || true; mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug || true
+  mountpoint -q /sys/kernel/tracing || mount -t tracefs tracefs /sys/kernel/tracing || true
+  mountpoint -q /sys/fs/cgroup || mount -t cgroup2 cgroup2 /sys/fs/cgroup || true; printf '%s\n' 1 > /proc/sys/kernel/sysrq || true
+  mountpoint -q /proc && mountpoint -q /sys && mountpoint -q /sys/fs/cgroup && mountpoint -q /sys/kernel/debug
+}
+read_cmd() {
+  local tok; local -a toks=(); read -r -a toks < /proc/cmdline
+  for tok in "${toks[@]}"; do
+    case $tok in
+      schedtest.mode=*) mode=${tok#*=} ;;
+      schedtest.load=*) load=${tok#*=} ;;
+      schedtest.runs=*) runs=${tok#*=} ;;
+      schedtest.steps=*) steps=${tok#*=} ;;
+      schedtest.kill=*) do_kill=${tok#*=} ;;
+    esac
+  done
+  case $mode in survive|frames) ;; *) abort "bad mode" ;; esac
+  [[ $runs =~ ^[1-9][0-9]*$ ]] || abort "bad runs"; [[ $steps =~ ^[1-9][0-9]*$ ]] || abort "bad steps"; [[ $do_kill == 0 || $do_kill == 1 ]] || abort "bad kill switch"
+}
+release() {
+  local scx; scx=$(tr ' ' '_' < /etc/schedulers-release 2>/dev/null || echo missing); printf 'SCHEDTEST RELEASE scx=%s kernel=%s\n' "$scx" "$(uname -r | tr ' ' _)"
+}
+require_topo() {
+  local cpus smt=missing llc="" best=-1 d level; cpus=$(nproc); [[ -r /sys/devices/system/cpu/smt/active ]] && smt=$(tr -d '[:space:]' < /sys/devices/system/cpu/smt/active)
+  for d in /sys/devices/system/cpu/cpu0/cache/index*; do
+    [[ -r $d/level && -r $d/shared_cpu_list ]] || continue; level=$(tr -d '[:space:]' < "$d/level")
+    if ((level > best)); then best=$level; llc=$(tr -d '[:space:]' < "$d/shared_cpu_list"); fi
+  done
+  printf 'SCHEDTEST TOPO cpus=%s smt=%s llc=%s\n' "$cpus" "$smt" "$llc"; [[ $cpus == 4 && $smt == 0 && ( $llc == 0-3 || $llc == "0,1,2,3" ) ]] || abort "topology cpus=$cpus smt=$smt llc=$llc"
+}
+prepare() {
+  local nb swap; [[ -w /proc/sys/kernel/sched_autogroup_enabled ]] && printf '%s\n' 0 > /proc/sys/kernel/sched_autogroup_enabled
+  if [[ -w /proc/sys/vm/numa_balancing ]]; then
+    printf '%s\n' 0 > /proc/sys/vm/numa_balancing; nb=$(tr -d '[:space:]' < /proc/sys/vm/numa_balancing); [[ $nb == 0 ]] || abort "numa_balancing reads $nb"
+  fi
+  swapoff -a 2>/dev/null || true; swap=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo); [[ ${swap:-0} == 0 ]] || abort "swap is on"; ulimit -l unlimited || true; ulimit -n 16384 || true
+  # A 100 ms wakeup prints a stack that would split a result line.
+  [[ -w /sys/kernel/debug/sched/latency_warn_ms ]] && printf '%s\n' 0 > /sys/kernel/debug/sched/latency_warn_ms
+}
+start_scx() {
+  local name=$1 t0 now pid; [[ -x /usr/bin/$name ]] || return 1; : > /tmp/sched.out
+  /usr/bin/"$name" >/tmp/sched.out 2>&1 &
+  echo $! > /tmp/sched.pid; t0=$(date +%s)
+  while true; do
+    [[ $(ops) == *"${name#scx_}"* ]] && return 0; now=$(date +%s); pid=$(cat /tmp/sched.pid)
+    if ! kill -0 "$pid" 2>/dev/null && ((now - t0 > 15)); then return 1; fi
+    ((now - t0 > 120)) && return 1; sleep 0.5
+  done
+}
+stop_scx() {
+  local name pid i
+  for name in scx_lavd scx_bpfland scx_p2dq scx_rusty; do
+    pid=$(pgrep -x "$name" | head -n 1 || true); [[ -n $pid ]] || continue; kill -INT "$pid" 2>/dev/null || true
+    for i in $(seq 1 25); do pgrep -x "$name" >/dev/null || break; sleep 0.2; done
+    pid=$(pgrep -x "$name" | head -n 1 || true); [[ -n $pid ]] && kill -KILL "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+  done
+  for i in $(seq 1 25); do [[ -z $(ops) ]] && return 0; sleep 0.2; done
+  return 1
+}
+fault_text() {
+  local n line; n=$(cat /tmp/dmark 2>/dev/null || echo 0)
+  # A userspace stop also says "disabled"; that is not the kernel giving up.
+  line=$(dmesg | tail -n +"$((n + 1))" | grep 'disabled (' | grep -v 'unregistered from user space' | tail -n 1 || true)
+  [[ -n $line ]] || line=$(grep -E 'error|Error|ERROR|fail|Fail' /tmp/sched.out 2>/dev/null | tail -n 1 || true); line=${line// /_}; line=${line//=/_}; line=${line//|/}; printf '%s' "${line:0:160}"
+}
+spec_of() {
+  case $1 in
+    bore) printf '%s\n' "1 400000 full -" ;;
+    fair) printf '%s\n' "0 400000 full -" ;;
+    lavd|bpfland|p2dq) printf '%s\n' "1 400000 full scx_$1" ;;
+    *) return 1 ;;
+  esac
+}
+hold_knobs() {
+  local bore=$1 mig=$2 pre=$3 ext=$4 raw; bore_now=$(tr -d '[:space:]' < /proc/sys/kernel/sched_bore); mig_now=$(tr -d '[:space:]' < /sys/kernel/debug/sched/migration_cost_ns)
+  raw=$(tr -d '\n' < /sys/kernel/debug/sched/preempt); pre_now=${raw#*\(}; pre_now=${pre_now%%\)*}; ops_now=$(ops); [[ -n $ops_now ]] || ops_now=-
+  fw_now=$(tr -d '[:space:]' < "$frame_cg/cpu.weight"); lw_now=$(tr -d '[:space:]' < "$load_cg/cpu.weight")
+  auto_now=$(tr -d '[:space:]' < /proc/sys/kernel/sched_autogroup_enabled); [[ $bore_now == "$bore" && $mig_now == "$mig" && $pre_now == "$pre" ]] || return 1
+  [[ $fw_now == 100 && $lw_now == "$want_lw" && $auto_now == 0 ]] || return 1
+  if [[ $ext == - ]]; then [[ $ops_now == - ]]; else [[ $ops_now == *"${ext#scx_}"* ]]; fi
+}
+engage() {
+  local bore=$1 mig=$2 pre=$3 ext=$4; stop_scx || return 1; mark; printf '%s\n' "$bore" > /proc/sys/kernel/sched_bore || return 1
+  printf '%s\n' "$mig" > /sys/kernel/debug/sched/migration_cost_ns || return 1; printf '%s\n' "$pre" > /sys/kernel/debug/sched/preempt || return 1
+  if [[ $ext != - ]]; then start_scx "$ext" || return 1; fi
+  hold_knobs "$bore" "$mig" "$pre" "$ext" || return 1; mark
+}
+setup_cgroups() {
+  local cg; grep -qw cpu /sys/fs/cgroup/cgroup.controllers || abort "cpu controller is missing"
+  if ! grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control; then
+    printf '%s\n' '+cpu' > /sys/fs/cgroup/cgroup.subtree_control || abort "cannot enable the cpu controller"
+  fi
+  case $place in
+    shared) frame_cg=/sys/fs/cgroup/desk; load_cg=$frame_cg; want_lw=100 ;;
+    own) frame_cg=/sys/fs/cgroup/frame; load_cg=/sys/fs/cgroup/load; want_lw=100 ;;
+    weight5) frame_cg=/sys/fs/cgroup/frame; load_cg=/sys/fs/cgroup/load; want_lw=5 ;;
+    *) abort "bad place $place" ;;
+  esac
+  mkdir -p "$frame_cg" "$load_cg"
+  for cg in "$frame_cg" "$load_cg"; do
+    [[ -f $cg/cpuset.cpus ]] && printf '%s\n' 0-3 > "$cg/cpuset.cpus"; [[ -f $cg/cpuset.mems ]] && printf '%s\n' 0 > "$cg/cpuset.mems"
+  done
+  printf '%s\n' 100 > "$frame_cg/cpu.weight"; printf '%s\n' "$want_lw" > "$load_cg/cpu.weight"; [[ $(tr -d '[:space:]' < "$frame_cg/cpu.weight") == 100 ]] || abort "frame cpu.weight did not stick"
+  [[ $(tr -d '[:space:]' < "$load_cg/cpu.weight") == "$want_lw" ]] || abort "load cpu.weight did not stick"
+}
+compile_frame() {
+  sed "s/^#define STEPS [0-9][0-9]*/#define STEPS ${steps}/" /usr/local/src/linux-rg-frame.c > /tmp/frame.c || return 1
+  grep -q "^#define STEPS ${steps}$" /tmp/frame.c || return 1; gcc -O2 -Wall -Werror -pthread -o /tmp/frame /tmp/frame.c
+}
+gen_sources() {
+  local i f; mkdir -p /tmp/src /tmp/obj
+  for i in $(seq 0 15); do
+    { printf 'int sink%s;\n' "$i"
+      for f in $(seq 0 79); do printf 'static int f%s_%s(int x){x=x*%s+%s;x^=x>>3;return x;}\n' "$i" "$f" "$((f + 3))" "$i"; done
+      printf 'int work%s(int x){\n' "$i"
+      for f in $(seq 0 79); do printf 'x=f%s_%s(x);\n' "$i" "$f"; done
+      printf 'sink%s=x;return x;}\n' "$i"; } > "/tmp/src/f${i}.c"
+  done
+}
+make_map() {
+  mkdir -p /tmp/frame; dd if=/dev/urandom of=/tmp/frame/map bs=1048576 count=32 status=none || return 1; /usr/local/bin/hold /tmp/frame/map & hold_pid=$!; sleep 0.2; kill -0 "$hold_pid" 2>/dev/null
+}
+json_field() {
+  awk -v k="$1" '{ n = index($0, "\"" k "\":"); if (!n) next; s = substr($0, n + length(k) + 3); if (match(s, /[0-9.]+/)) { print substr(s, RSTART, RLENGTH); exit } }' /tmp/frame.out
+}
+start_hogs() {
+  bash -c 'echo "$BASHPID" > "$1"; exec /usr/local/bin/hogs "$2"' bash "$load_cg/cgroup.procs" "$1" >/dev/null 2>&1 &
+  load_pid=$!; sleep 0.2; kill -0 "$load_pid" 2>/dev/null || return 1; in_cg "$load_pid" "$load_cg"
+}
+start_compilers() {
+  local id; : > /tmp/go; : > /tmp/load.pids
+  for id in 1 2 3 4 5 6 7 8; do
+    bash -c 'echo "$BASHPID" > "$1"; while [[ -f /tmp/go ]]; do gcc -O2 -c "/tmp/src/f$((RANDOM % 16)).c" -o "/tmp/obj/$2.o" || { echo x > /tmp/load.fail; exit 1; }; done' bash "$load_cg/cgroup.procs" "$id" >/dev/null 2>&1 &
+    echo $! >> /tmp/load.pids
+  done
+  load_pid=$(head -n 1 /tmp/load.pids); sleep 0.3; load_alive
+}
+start_load() {
+  load_pid=; rm -f /tmp/load.fail /tmp/load.pids
+  case $load in
+    none) return 0 ;;
+    hogs2) start_hogs 2 ;;
+    hogs4) start_hogs 4 ;;
+    hogs8) start_hogs 8 ;;
+    compilers) start_compilers ;;
+    *) return 1 ;;
+  esac
+}
+load_alive() {
+  local pid; [[ $load == none ]] && return 0; [[ -f /tmp/load.fail ]] && return 1
+  if [[ $load == compilers ]]; then
+    while read -r pid; do kill -0 "$pid" 2>/dev/null || return 1; in_cg "$pid" "$load_cg" || return 1; done < /tmp/load.pids
+    return 0
+  fi
+  kill -0 "$load_pid" 2>/dev/null && in_cg "$load_pid" "$load_cg"
+}
+stop_load() {
+  local pid; rm -f /tmp/go
+  if [[ -f /tmp/load.pids ]]; then
+    while read -r pid; do kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; done < /tmp/load.pids
+    rm -f /tmp/load.pids
+  fi
+  if [[ -n ${load_pid:-} ]]; then kill "$load_pid" 2>/dev/null || true; wait "$load_pid" 2>/dev/null || true; load_pid=; fi
+}
+start_frame() {
+  : > /tmp/frame.out
+  bash -c 'echo "$BASHPID" > "$1"; exec /tmp/frame /tmp/frame/map' bash "$frame_cg/cgroup.procs" >/tmp/frame.out 2>/tmp/frame.err &
+  frame_pid=$!; sleep 0.1; kill -0 "$frame_pid" 2>/dev/null || return 1; in_cg "$frame_pid" "$frame_cg"
+}
+stop_frame() {
+  local i; [[ -n ${frame_pid:-} ]] || return 1; kill -TERM "$frame_pid" 2>/dev/null || true
+  for i in $(seq 1 50); do kill -0 "$frame_pid" 2>/dev/null || { frame_pid=; return 0; }; sleep 0.1; done
+  kill -KILL "$frame_pid" 2>/dev/null || true; wait "$frame_pid" 2>/dev/null || true; frame_pid=; return 1
+}
+desk_line() {
+  local text; text=$(fault_text); [[ -n $text ]] || text=-
+  printf 'SCHEDTEST DESK final=%s load=%s place=%s item=%s rep=%s ok=%s reason=%s steal=%s frame_us_p99=%s late_per_1000=%s bore=%s mig=%s preempt=%s ops=%s fw=%s lw=%s autogroup=%s attempt=%s disable=%s\n' \
+    "$1" "$load" "$place" "$item" "$rep" "$ok" "$reason" "$steal" "$p99" "$late" \
+    "${bore_now:--}" "${mig_now:--}" "${pre_now:--}" "${ops_now:--}" "${fw_now:--}" "${lw_now:--}" "${auto_now:--}" "$2" "$text"
+}
+attempt() {
+  local spec b m p e half s0 t0 s1 t1 major; ok=0; reason=unknown; p99=-; late=-; steal=-; spec=$(spec_of "$item") || { reason=item; return; }
+  read -r b m p e <<< "$spec"
+  printf 'SCHEDTEST SLOT item=%s load=%s place=%s rep=%s try=%s\n' "$item" "$load" "$place" "$rep" "$1"
+  if ! engage "$b" "$m" "$p" "$e"; then reason=readback; hold_knobs "$b" "$m" "$p" "$e" || true; return; fi
+  if ! start_load || ! start_frame; then fail start; return; fi
+  sleep "$warmup"; stop_frame || true; : > /tmp/frame.out
+  if ! hold_knobs "$b" "$m" "$p" "$e"; then fail left; return; fi
+  read -r s0 t0 <<< "$(cpu_ticks)"
+  if ! start_frame; then fail start; return; fi
+  half=$((window / 2)); sleep "$half"
+  # Off unless the command line asks. It kills the scheduler mid-run so a record shows the fault.
+  if [[ $do_kill == 1 ]]; then kp=$(pgrep -x "scx_$item" || true); if [[ -n ${kp:-} ]]; then printf 'SCHEDTEST KILLED item=%s pid=%s\n' "$item" "$kp"; kill -KILL "$kp" || true; fi; fi
+  sleep $((window - half))
+  read -r s1 t1 <<< "$(cpu_ticks)"
+  if [[ ! $s0 =~ ^[0-9]+$ || ! $t0 =~ ^[0-9]+$ || ! $s1 =~ ^[0-9]+$ || ! $t1 =~ ^[0-9]+$ ]]; then reason=stat; stop_load; return; fi
+  steal=$(awk -v s0="$s0" -v t0="$t0" -v s1="$s1" -v t1="$t1" 'BEGIN { dt = t1 - t0; if (dt <= 0) print "0"; else printf "%.4f", 100 * (s1 - s0) / dt }')
+  if ! in_cg "$frame_pid" "$frame_cg"; then fail cgroup; return; fi
+  if ! stop_frame; then fail frame; return; fi
+  if ! hold_knobs "$b" "$m" "$p" "$e"; then fail left; return; fi
+  if ! load_alive; then fail load; return; fi
+  p99=$(json_field frame_us_p99); late=$(json_field late_per_1000); major=$(json_field frame_major_faults); stop_load
+  if [[ ! $p99 =~ ^[0-9.]+$ || ! $late =~ ^[0-9.]+$ || ! $major =~ ^[0-9]+$ ]]; then reason=output; return; fi
+  if [[ $major != 0 ]]; then reason=reclaim; return; fi
+  if awk -v v="$steal" 'BEGIN{exit !(v+0 > 2)}'; then reason=steal; return; fi
+  ok=1; reason=-
+}
+one_slot() {
+  local try final
+  for try in 1 2; do
+    attempt "$try"; final=0; [[ $ok == 1 || $try == 2 ]] && final=1; desk_line "$final" "$try"; [[ $ok == 1 ]] && return 0; [[ $try == 2 ]] && return 1
+  done
+}
+probe() {
+  local save_load=$load save_item=${item:-} save_place=$place save_warm=$warmup save_win=$window p50 ms; load=none; item=bore; place=shared; warmup=1; window=8
+  setup_cgroups; attempt 1; [[ $ok == 1 ]] || attempt 2; load=$save_load; item=$save_item; place=$save_place; warmup=$save_warm; window=$save_win
+  if [[ $ok != 1 && $reason == steal ]]; then abort "steal time stayed above two percent; start the job again"; fi
+  [[ $ok == 1 ]] || abort "could not time a frame alone ($reason); start the job again"
+  # 5567 us is a third of 16.7 ms. A slower runner is not this measurement.
+  p50=$(json_field frame_us_p50)
+  if [[ $p50 =~ ^[0-9]+$ && $p50 -gt 0 && $p50 -le 5567 ]]; then
+    printf 'SCHEDTEST PROBE frame_us_p50=%s steal=%s ok=1\n' "$p50" "$steal"; return 0
+  fi
+  if [[ $p50 =~ ^[0-9]+$ ]]; then ms=$(awk -v u="$p50" 'BEGIN{printf "%.1f", u/1000}'); else ms=unknown; fi
+  abort "a frame alone took ${ms} ms, more than a third of 16.7 ms; start the job again"
+}
+frames() {
+  local rep; local -a slots order; [[ $(tr -d '[:space:]' < /proc/sys/kernel/sched_autogroup_enabled) == 0 ]] || abort "autogroup is not off"
+  [[ -w /proc/sys/kernel/sched_bore && -w /sys/kernel/debug/sched/migration_cost_ns && -w /sys/kernel/debug/sched/preempt ]] || abort "scheduler knobs are missing"
+  compile_frame || abort "frame program did not compile"; gen_sources; make_map || abort "frame file was not locked"; probe; printf 'SCHEDTEST SETUP mode=frames load=%s runs=%s steps=%s\n' "$load" "$runs" "$steps"
+  case $load in
+    none) slots=(shared) ;;
+    hogs2|hogs4) slots=(shared own) ;;
+    hogs8|compilers) slots=(shared own weight5) ;;
+    *) abort "bad load $load" ;;
+  esac
+  for place in "${slots[@]}"; do
+    setup_cgroups
+    for ((rep = 0; rep < runs; rep++)); do
+      if ((rep % 2 == 0)); then order=(bore fair lavd bpfland p2dq); else order=(p2dq bpfland lavd fair bore); fi
+      for item in "${order[@]}"; do one_slot || true; done
+    done
+  done
+  printf 'SCHEDTEST DONE load=%s\n' "$load"
+}
+# Stop the previous scheduler, record dmesg, then start this one for a second.
+held() { stop_scx || true; mark; start_scx "$1" || return 1; sleep 1; [[ $(ops) == *"${1#scx_}"* ]]; }
+survive() {
+  local sched n late text name prev i; local -a order=(scx_lavd scx_bpfland scx_p2dq scx_rusty); printf 'SCHEDTEST SETUP mode=survive runs=10\n'; busy_on
+  for sched in "${order[@]}"; do
+    for n in $(seq 1 10); do
+      if held "$sched"; then printf 'SCHEDTEST LOAD sched=%s n=%s ok=1 reason=-\n' "$sched" "$n"
+      else text=$(fault_text); [[ -n $text ]] || text=left; printf 'SCHEDTEST LOAD sched=%s n=%s ok=0 reason=%s\n' "$sched" "$n" "$text"; fi
+    done
+  done
+  stop_scx || true; busy_off
+  for sched in "${order[@]}"; do
+    stop_scx || true; mark
+    if ! start_scx "$sched"; then
+      text=$(fault_text); [[ -n $text ]] || text=start; printf 'SCHEDTEST PING sched=%s max_late_us=- ok=0 reason=%s\n' "$sched" "$text"; continue
+    fi
+    mark; timeout 90 /usr/local/bin/pingstall 0 1 60 > /tmp/ping.out 2>&1 || true; late=$(sed -n 's/.*C_max_late_us=\([0-9][0-9]*\).*/\1/p' /tmp/ping.out | tail -n 1 || true); text=$(fault_text)
+    if [[ -n $late && -z $text && $(ops) == *"${sched#scx_}"* ]]; then
+      printf 'SCHEDTEST PING sched=%s max_late_us=%s ok=1 reason=-\n' "$sched" "$late"
+    else
+      [[ -n $text ]] || text=left; printf 'SCHEDTEST PING sched=%s max_late_us=%s ok=0 reason=%s\n' "$sched" "${late:--}" "$text"
+    fi
+  done
+  stop_scx || true; busy_on; prev=-
+  for i in $(seq 1 12); do
+    name=${order[$(((i - 1) % 4))]}
+    if held "$name"; then printf 'SCHEDTEST SWITCH n=%s from=%s to=%s ok=1 reason=-\n' "$i" "$prev" "$name"
+    else text=$(fault_text); [[ -n $text ]] || text=left; printf 'SCHEDTEST SWITCH n=%s from=%s to=%s ok=0 reason=%s\n' "$i" "$prev" "$name" "$text"; fi
+    prev=$name
+  done
+  stop_scx || true; busy_off; printf 'SCHEDTEST SURVIVE DONE\n'
+}
+guest_finish() {
+  [[ ${finished:-0} == 1 ]] && return
+  finished=1; rm -f /tmp/go
+  stop_load || true; stop_scx || true; [[ -n ${frame_pid:-} ]] && kill -KILL "$frame_pid" 2>/dev/null || true
+  [[ -n ${hold_pid:-} ]] && kill "$hold_pid" 2>/dev/null || true; busy_off || true; sync; printf '%s\n' 1 > /proc/sys/kernel/sysrq || true
+  printf '%s\n' o > /proc/sysrq-trigger || true; poweroff -f >/dev/null 2>&1 || true; sleep 30
+}
+guest_main() {
+  set +e; trap guest_finish EXIT; export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  mode=frames; load=none; runs=8; steps=4400000; warmup=3; window=20; do_kill=0; frame_pid=; load_pid=; hold_pid=; finished=0; item=; place=shared; rep=0
+  want_lw=100; frame_cg=/sys/fs/cgroup/desk; load_cg=/sys/fs/cgroup/desk; bore_now=-; mig_now=-; pre_now=-; ops_now=-; fw_now=-; lw_now=-; auto_now=-
+  ok=0; reason=-; steal=-; p99=-; late=-; mount_all || abort "mount failed"; read_cmd; release; require_topo; prepare
+  case $mode in survive) survive ;; frames) frames ;; esac
+}
+fragment() {
+  local repo=$1 sym line f found
+  # shellcheck disable=SC2086
+  for sym in $SYMS; do
+    line=
+    for f in "$repo/config.x86_64" "$repo/rgx1gen11.config"; do
+      found=$(grep -E "^(${sym}=|# ${sym} is not set$)" "$f" | tail -n 1 || true); [[ -n $found ]] && line=$found
+    done
+    [[ -n $line ]] && printf '%s\n' "$line"
+  done
+  printf '%s\n' '# Debug accounting and lockdep change the schedule this guest records.'
+  # shellcheck disable=SC2086
+  for sym in $OFF; do printf '# CONFIG_%s is not set\n' "$sym"; done
+  printf '%s\n' CONFIG_DEBUG_INFO_COMPRESSED_NONE=y
+}
+verify_config() {
+  local cfg=$1 frag=$2 bad=0 line sym
+  while IFS= read -r line; do
+    [[ $line == CONFIG_* ]] || continue; grep -qxF "$line" "$cfg" || { echo "dropped $line" >&2; bad=1; }
+  done < "$frag"
+  # shellcheck disable=SC2086
+  for sym in $OFF; do
+    if grep -q "^CONFIG_${sym}=y" "$cfg"; then echo "debug option on: CONFIG_${sym}" >&2; bad=1; fi
+  done
+  grep -q '^CONFIG_DEBUG_INFO_COMPRESSED_NONE=y$' "$cfg" || { echo "debug info is compressed" >&2; bad=1; }; [[ $bad -eq 0 ]]
+}
+host_kernel() {
+  local srcdest=${1:?} dest=${2:?} out=${3:?} repo tree; repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+  "$repo/scripts/linux-rg-ci-replay" "$srcdest" "$dest"; tree=$(echo "$dest"/linux-*); [[ -d $tree ]] || { echo "no kernel tree" >&2; return 1; }
+  [[ -d /usr/lib/ccache ]] && export PATH="/usr/lib/ccache:$PATH"; export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"; mkdir -p "$out"
+  make -C "$tree" O="$out" ARCH=x86 -s defconfig kvm_guest.config; fragment "$repo" > "$out/fragment"; cat "$out/fragment" >> "$out/.config"
+  make -C "$tree" O="$out" ARCH=x86 -s olddefconfig; verify_config "$out/.config" "$out/fragment"; make -C "$tree" O="$out" ARCH=x86 -s -j"$(nproc)" bzImage
+  [[ -s $out/arch/x86/boot/bzImage ]]; echo "bzImage: $out/arch/x86/boot/bzImage"
+}
+host_rootfs() {
+  local out=${1:?usage: run rootfs OUT} repo stage image bytes; local -a docker=(docker); repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+  mkdir -p "$out"; stage=$(mktemp -d); trap 'sudo rm -rf "$stage"; trap - RETURN' RETURN; [[ $(id -u) -eq 0 ]] || docker=(sudo docker); "${docker[@]}" rm -f schedulers-root >/dev/null 2>&1 || true
+  "${docker[@]}" run -i --name schedulers-root -v "$repo/ci/schedulers:/src:ro" -v "$repo/bench:/bench:ro" archlinux:latest bash -s <<'EOS'
+set -euo pipefail
+pacman -Sy --noconfirm archlinux-keyring && pacman -Syu --noconfirm
+pacman -S --noconfirm --needed scx-scheds gcc procps-ng util-linux gawk
+pacman -Q scx-scheds > /etc/schedulers-release
+install -d /usr/local/bin /usr/local/src
+gcc -O2 -Wall -Werror -pthread -o /usr/local/bin/pingstall /src/pingstall.c
+gcc -O2 -Wall -Werror -pthread -o /usr/local/bin/hogs /src/hogs.c
+gcc -O2 -Wall -Werror -o /usr/local/bin/hold /src/hold.c
+cp /bench/linux-rg-frame.c /usr/local/src/linux-rg-frame.c
+rm -rf /var/cache/pacman/pkg /var/lib/pacman/sync
+test -x /usr/bin/scx_lavd && test -x /usr/bin/scx_bpfland && test -x /usr/bin/scx_p2dq && test -x /usr/bin/scx_rusty
+test -x /usr/local/bin/pingstall && test -x /usr/local/bin/hogs && test -x /usr/local/bin/hold
+EOS
+  "${docker[@]}" export schedulers-root | sudo tar -C "$stage" -xf -; sudo install -m 755 "$repo/ci/schedulers/run" "$stage/init"
+  sudo install -d "$stage"/{proc,sys,dev,run,tmp}; sudo test -s "$stage/usr/local/src/linux-rg-frame.c"; sudo test -x "$stage/init"
+  sudo cat "$stage/etc/schedulers-release"; bytes=$(sudo du -sb "$stage" | awk '{print $1}'); image=$out/root.img; rm -f "$image" "$out/root.img.zst"
+  truncate -s $((bytes + 1536 * 1024 * 1024)) "$image"; sudo mkfs.ext4 -F -L schedulers -d "$stage" "$image"; sudo chown "$(id -u):$(id -g)" "$image"
+  sudo rm -rf "$stage"; trap - RETURN; zstd -T0 -3 -f -o "$out/root.img.zst" "$image"; rm -f "$image"; "${docker[@]}" rm -f schedulers-root >/dev/null; echo "rootfs: $out/root.img.zst"
+}
+host_boot() {
+  local kernel="" rootfs="" out="" mode="" load="" runs=8 steps=4400000 do_kill=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --kernel) kernel=$2; shift 2 ;;
+      --rootfs) rootfs=$2; shift 2 ;;
+      --out) out=$2; shift 2 ;;
+      --mode) mode=$2; shift 2 ;;
+      --load) load=$2; shift 2 ;;
+      --runs) runs=$2; shift 2 ;;
+      --steps) steps=$2; shift 2 ;;
+      --kill) do_kill=1; shift ;;
+      *) echo "unknown argument $1" >&2; return 2 ;;
+    esac
+  done
+  [[ -n $kernel && -n $rootfs && -n $out && -n $mode ]] || { echo "boot needs --kernel --rootfs --out --mode" >&2; return 2; }; [[ $mode == survive || -n $load ]] || { echo "frames need --load" >&2; return 2; }
+  [[ -e /dev/kvm ]] || { echo "kvm is required and /dev/kvm is missing" >&2; return 2; }; mkdir -p "$out"; local log=$out/guest.log nplaces=1 limit rc=0 tailpid append; : > "$log"
+  case $load in hogs2|hogs4) nplaces=2 ;; hogs8|compilers) nplaces=3 ;; esac
+  if [[ $mode == survive ]]; then limit=7200; else limit=$((nplaces * runs * 5 * 120 + 1800)); fi
+  append="console=ttyS0,115200 loglevel=3 panic=1 oops=panic root=/dev/vda rootwait rw init=/init"; append+=" schedtest.mode=${mode} schedtest.load=${load:-none} schedtest.runs=${runs} schedtest.steps=${steps}"
+  [[ $do_kill == 1 ]] && append+=" schedtest.kill=1"; sudo -n renice -n -20 -p $$ >/dev/null 2>&1 || true; tail -f "$log" & tailpid=$!; set +e
+  timeout --foreground "$limit" qemu-system-x86_64 -kernel "$kernel" -machine q35,hpet=off -accel kvm \
+    -cpu max,l3-cache=on -smp 4,sockets=1,dies=1,cores=4,threads=1 -m 4G -display none -monitor none -no-reboot \
+    -serial "file:${log}" -drive "file=${rootfs},if=virtio,format=raw,snapshot=on" -append "$append"
+  rc=$?; set -e; kill "$tailpid" 2>/dev/null || true; wait "$tailpid" 2>/dev/null || true
+  if grep -q '^SCHEDTEST ABORT ' "$log"; then grep '^SCHEDTEST ABORT ' "$log" >&2; return 1; fi
+  if [[ $mode == survive ]] && grep -q '^SCHEDTEST SURVIVE DONE' "$log"; then return 0; fi
+  if [[ $mode == frames ]] && grep -q '^SCHEDTEST DONE ' "$log"; then return 0; fi
+  echo "SCHEDTEST HANG timeout=${limit} qemu_rc=${rc}" >> "$log"; echo "guest stopped rc=${rc}" >&2; return 1
+}
+if [[ $$ -eq 1 ]]; then guest_main; exit 0; fi
+cmd=${1:-}; shift || true
+case $cmd in
+  kernel) host_kernel "$@" ;;
+  rootfs) host_rootfs "$@" ;;
+  boot) host_boot "$@" ;;
+  *) echo "usage: run kernel|rootfs|boot ..." >&2; exit 2 ;;
+esac
