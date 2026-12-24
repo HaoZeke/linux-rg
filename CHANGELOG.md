@@ -27,6 +27,7 @@ reason for each patch.
 
 - `scripts/linux-rg-cpuidle-ab` compares menu, TEO and TEO with that fix in one
   boot. `LINUX_RG_TEST_PATCHES` names patches that only such a measurement needs.
+- The boot test runs both idle governors on the idle states of a laptop.
 
 ## 7.3.11.arch1-2
 
