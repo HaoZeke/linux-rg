@@ -40,6 +40,7 @@ _srctag=v${pkgver%.*}-${pkgver##*.}
 # The patches of this tree, in the order they are applied.
 _patches=(
   0001-bore-cachy.patch
+  0002-bore-group-weight.patch
   0003-bbr3-zen.patch
   0005-v4l2loopback-pf.patch
   0006-ddcci-driver.patch
