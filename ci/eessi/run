@@ -93,8 +93,7 @@ install_tools() {
   sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves zstd \
     cpio python3 gcc make curl wget ca-certificates qemu-system-x86 virtme-ng \
     virtiofsd ccache e2fsprogs lsb-release
-  [[ ! -e /dev/kvm ]] || sudo chmod 666 /dev/kvm
-  [[ -e /dev/kvm ]] || { echo 'no /dev/kvm' >&2; exit 1; }
+  [[ -e /dev/kvm ]] && sudo chmod 666 /dev/kvm && ls -l /dev/kvm >&2 || { echo 'no /dev/kvm' >&2; exit 1; }
   gcc --version | head -1
 }
 install_cvmfs() {
@@ -124,6 +123,7 @@ fill_cache() {
   mkfs.ext4 -F -q "$img"
   sudo mount -o loop "$img" "$mnt"
   sudo chown cvmfs:cvmfs "$mnt"
+  # The domain config turns the CDN on only when this value is DIRECT.
   printf '%s\n' 'CVMFS_CLIENT_PROFILE=single' 'CVMFS_HTTP_PROXY=DIRECT' \
     "CVMFS_CACHE_BASE=$mnt" "CVMFS_QUOTA_LIMIT=$quota" | sudo tee /etc/cvmfs/default.local >/dev/null
   sudo cvmfs_config umount || true # setup mounts the default cache; the image is the cache
@@ -150,7 +150,7 @@ boot_one() {
   timeout 40m vng --run "$work/$1.bzImage" --name eessi --cpus 4 --memory 8G \
     --disable-microvm --rwdir "$out" \
     --exec "EESSI_MODE=$mode EESSI_SIDE=$1 EESSI_RECORD=$out/boot.jsonl EESSI_FRAME=$work/frame EESSI_REPO=$repo EESSI_QUOTA=$(cat "$imgdir/quota") EESSI_CACHE_MNT=$mnt EESSI_XDG=$out/xdg $repo/ci/eessi/measure" \
-    --qemu-opts="-cpu host -drive if=none,id=cvmfscache,file=$img,format=raw,cache.direct=on,aio=native,snapshot=on" \
+    --qemu-opts="-enable-kvm -cpu host -drive if=none,id=cvmfscache,file=$img,format=raw,cache.direct=on,aio=native,snapshot=on" \
     --qemu-opts="-device virtio-blk-pci,drive=cvmfscache,serial=cvmfscache"
 }
 summarize() {
