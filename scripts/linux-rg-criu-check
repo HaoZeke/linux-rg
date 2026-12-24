@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prove a kernel config has the CRIU knobs from https://criu.org/Linux_kernel.
-# Each argument is a file. With no arguments, the profile overlays in this
-# tree are checked, or the installed copies when this tree is not present.
+# Each argument is a file. With no arguments, the overlays of this checkout
+# that take config.seat in are checked, or the installed profile.
 # A missing file is SKIP. A missing or different key is FAIL.
 set -euo pipefail
 
@@ -19,13 +19,11 @@ source "$lib"
 
 repo=$(cd -- "$here/.." && pwd)
 if [[ $# -eq 0 ]]; then
-  if [[ -f $repo/rgx1gen11.config ]]; then
-    set -- "$repo/rgx1gen11.config" "$repo/rgam5terra.config" "$repo/rgSURFLat.config" "$repo/rglat5340.config"
+  if [[ -f $repo/config.seat ]]; then
+    mapfile -t configs < <(grep -lx '# include config.seat' "$repo"/*.config)
+    set -- "${configs[@]}"
   else
-    set -- /usr/share/linux-rg/profiles/rgx1gen11.config \
-      /usr/share/linux-rg/profiles/rgam5terra.config \
-      /usr/share/linux-rg/profiles/rgSURFLat.config \
-      /usr/share/linux-rg/profiles/rglat5340.config
+    set -- /usr/share/linux-rg/profiles/*.config
   fi
 fi
 
@@ -68,9 +66,10 @@ for cfg in "$@"; do
     result SKIP "criu-${base}" "missing" "readable"
     continue
   fi
+  text=$(config_lines "$cfg")
   for key in "${need[@]}"; do
     symbol=${key%%=*}
-    if grep -Fqx -- "$key" "$cfg"; then
+    if grep -Fqx -- "$key" <<<"$text"; then
       result ok "criu-${base}-${symbol}" "$key" "$key"
     else
       result FAIL "criu-${base}-${symbol}" "missing" "$key"

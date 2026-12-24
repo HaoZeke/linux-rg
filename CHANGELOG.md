@@ -3,6 +3,29 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## 7.3.11.arch1-2
+
+The sources of 7.3.11.arch1-1 with other configurations and other package
+contents.
+
+### Kernel
+
+- The laptop kernels have the options back that a build from a module list had
+  dropped with the driver above them: long file names on CD images, compressed
+  files on NTFS, ACLs over NFSv3, and force feedback of Logitech devices.
+
+### Package
+
+- `generic` is a profile for any x86-64 machine: Arch's configuration with 19
+  options changed. A build takes it when the machine has no overlay of its own.
+- What the overlays share stands in `generic.config` and `config.seat`, and an
+  overlay holds only what its machine needs.
+- A package holds the programs and settings of its own profile. Until now it
+  held those of all four machines.
+- `provides` names a module only when the profile builds it.
+- `source=()` lists the four files that are downloaded. Patches and programs
+  come from the checkout, where git has their checksums.
+
 ## 7.3.11.arch1-1
 
 Linux 7.3.11 with Arch's patch, after 7.2.9.arch1-1. This is the first version

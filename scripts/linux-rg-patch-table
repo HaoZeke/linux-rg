@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Print the numbered patch table, or check the copy in README.md.
 
-The rows follow PKGBUILD source=() order. Only names that match
-NNNN-*.patch are included. The subject cell is the Subject: line with
-the [PATCH] prefix removed. The origin cell is the From: field, then the first sentence of the
-body when the header has one, then a non-zero commit id from the
-leading "From <sha>" line.
+The rows follow _patches in PKGBUILD. The subject cell is the Subject:
+line with the [PATCH] prefix removed. The origin cell is the From: field,
+then the first sentence of the body when the header has one, then a
+non-zero commit id from the leading "From <sha>" line.
 
 A bare unified diff has no mail header. Its row says "no Subject
 header" and "no origin", so adding a header later changes the row and
@@ -24,9 +23,6 @@ from pathlib import Path
 BEGIN = "<!-- linux-rg-patch-table:begin -->"
 END = "<!-- linux-rg-patch-table:end -->"
 
-ARRAY_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\}")
-PATCH_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.patch")
-PATCH_NAME = re.compile(r"[0-9]{4}-[A-Za-z0-9._-]+\.patch")
 SUBJECT_PREFIX = re.compile(r"^\[PATCH[^\]]*\]\s*")
 MBOX_FROM = re.compile(r"^From \S+ ")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -45,26 +41,11 @@ def repo_root_from_script() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
-def array_lines(pkgbuild: str, name: str) -> list[str]:
-    match = re.search(rf"^{re.escape(name)}=\((.*?)^\)\s*$", pkgbuild, re.M | re.S)
-    if not match:
-        raise SystemExit(f"PKGBUILD has no {name} array")
-    return [line.split("#", 1)[0] for line in match.group(1).splitlines()]
-
-
 def patch_names(pkgbuild: str) -> list[str]:
-    names: list[str] = []
-    for line in array_lines(pkgbuild, "source"):
-        # source=() may name the patches itself or hold "${_patches[@]}".
-        reference = ARRAY_REFERENCE.search(line)
-        entries = array_lines(pkgbuild, reference.group(1)) if reference else [line]
-        for entry in entries:
-            names.extend(
-                token
-                for token in PATCH_TOKEN.findall(entry)
-                if PATCH_NAME.fullmatch(token)
-            )
-    return names
+    match = re.search(r"^_patches=\((.*?)^\)", pkgbuild, re.M | re.S)
+    if not match:
+        raise SystemExit("PKGBUILD has no _patches array")
+    return re.sub(r"#.*", "", match.group(1)).split()
 
 
 def first_paragraph(body: list[str]) -> str:
@@ -160,7 +141,7 @@ def render(root: Path) -> str:
         subject, origin = parse_patch(path)
         rows.append((name[:4], subject, origin))
     if not rows:
-        raise SystemExit("PKGBUILD names no numbered patch")
+        raise SystemExit("PKGBUILD names no patch")
     lines = [
         "| Number | What it does | Origin |",
         "| --- | --- | --- |",

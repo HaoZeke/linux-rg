@@ -15,10 +15,6 @@
 set -euo pipefail
 
 profile=${LINUX_RG_PROFILE:-rgx1gen11}
-case "$profile" in
-  rgx1gen11|rgam5terra|rgSURFLat|rglat5340) ;;
-  *) printf 'unsupported linux-rg profile: %s\n' "$profile" >&2; exit 2 ;;
-esac
 
 # The default work directory is named from pkgver. LINUX_RG_ROOT overrides
 # it and does not need a PKGBUILD of its own. The version is read from

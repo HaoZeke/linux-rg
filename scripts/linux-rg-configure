@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Write the .config of a profile into a kernel tree, or print the profile.
+#
+#   scripts/linux-rg-configure TREE PROFILE
+#   scripts/linux-rg-configure --print PROFILE
+#
+# A profile is generic.config, then every file that PROFILE.config takes in
+# with a line "# include FILE", then PROFILE.config. Where two of them set
+# one option, the later one counts. The tree gets Arch's configuration with
+# the profile on top.
+#
+# With PROFILE.lsmod, the output of lsmod, only the modules in it and those
+# of the profile are built, at most LINUX_RG_MODULE_BUDGET (1500) of them.
+# LINUX_RG_LOCALMODCONFIG=0 ignores the list.
+#
+# A line of the profile that the kernel does not take is an error.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+
+# The lines of several configurations. The last value of an option stays.
+merge() {
+  awk '
+    /^# CONFIG_[A-Za-z0-9_]+ is not set$/ { key = $2 }
+    /^CONFIG_[A-Za-z0-9_]+=/ { key = $0; sub(/=.*/, "", key) }
+    { line[NR] = $0 }
+    key in last { delete line[last[key]] }
+    key != "" { last[key] = NR; key = "" }
+    END { for (i = 1; i <= NR; i++) if (i in line) print line[i] }
+  ' "$@"
+}
+
+if (($# != 2)); then
+  sed -n '2,5s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+  exit 2
+fi
+profile=$2
+if [[ ! -f $repo/$profile.config ]]; then
+  echo "there is no $profile.config for this profile" >&2
+  exit 1
+fi
+files=("$repo/generic.config")
+if [[ $profile != generic ]]; then
+  while read -r name; do
+    files+=("$repo/$name")
+  done < <(sed -n 's/^# include //p' "$repo/$profile.config")
+  files+=("$repo/$profile.config")
+fi
+if [[ $1 == --print ]]; then
+  merge "${files[@]}"
+  exit
+fi
+
+cd -- "$1"
+arch=$repo/config.x86_64
+modules=$repo/$profile.lsmod
+[[ ${LINUX_RG_LOCALMODCONFIG:-1} != 0 && -f $modules ]] || modules=
+cp -- "$arch" .config
+if [[ -n $modules ]]; then
+  # At the end of its input it takes the default for what it would ask.
+  make -s LSMOD="$modules" localmodconfig </dev/null >/dev/null
+fi
+# localmodconfig forgets the options below a module that it leaves out. They
+# come back with Arch's values, for a module that the profile turns on again.
+merge <(grep -v '=m$' "$arch") .config "${files[@]}" >.config.new
+mv .config.new .config
+make -s olddefconfig >/dev/null
+
+known=$(grep -rhoE --include='Kconfig*' '^\s*(menu)?config\s+\w+' . | awk '{ print "CONFIG_" $2 }')
+missed=0
+while IFS= read -r line; do
+  if grep -qxF -- "$line" .config; then
+    continue
+  fi
+  key=$(grep -oE 'CONFIG_\w+' <<<"$line")
+  got=$(grep "^$key=" .config || true)
+  if ! grep -qxF -- "$key" <<<"$known"; then
+    echo "$profile: $key is no option of this kernel" >&2
+  elif [[ $line == '#'* && -z $got ]]; then
+    # Hidden, so it is off.
+    continue
+  else
+    echo "$profile: $line was not taken, the result has ${got:-nothing}" >&2
+  fi
+  missed=1
+done < <(merge "${files[@]}" | grep -E '^CONFIG_\w+=|^# CONFIG_\w+ is not set$')
+((missed == 0)) || exit 1
+
+count=$(grep -c '=m$' .config || true)
+echo "$profile: $count modules"
+if [[ -n $modules ]] && ((count > ${LINUX_RG_MODULE_BUDGET:-1500})); then
+  echo "$profile: more modules than LINUX_RG_MODULE_BUDGET allows" >&2
+  exit 1
+fi

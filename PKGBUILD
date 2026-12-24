@@ -1,10 +1,11 @@
-# Maintainer: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
+# Maintainer: Rohit Goswami <rgoswami@ieee.org>
+# Contributor: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
 
 pkgbase=linux-rg
 pkgver=7.3.11.arch1
-pkgrel=1
-pkgdesc='Linux kernel for linux-rg machine profiles'
-url='https://github.com/archlinux/linux'
+pkgrel=2
+pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
+url='https://github.com/HaoZeke/linux-rg'
 arch=(
   x86_64
 )
@@ -29,7 +30,6 @@ makedepends=(
   xz
   zlib
   zstd
-
 )
 options=(
   !debug
@@ -37,8 +37,7 @@ options=(
 )
 _srcname=linux-${pkgver%.*}
 _srctag=v${pkgver%.*}-${pkgver##*.}
-# Carry series, in apply order. Dropping a patch is this one line
-# plus its sha256sums and b2sums entries.
+# The patches of this tree, in the order they are applied.
 _patches=(
   0001-bore-cachy.patch
   0003-bbr3-zen.patch
@@ -53,52 +52,12 @@ _patches=(
   0035-tcp-bbrrg.patch
 )
 
+# What is downloaded. The rest comes from this checkout, where git has the
+# checksum of every file.
 source=(
   https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
-  $url/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
-  "${_patches[@]}"
-  rgx1gen11.config
-  rgam5terra.config
-  rgSURFLat.config
-  rglat5340.config
-  os_linux_rg.png
-  asa-router
-  asa-router.service
-  80-linux-rg.preset
-  50-linux-rg-grokos.conf
-  80-linux-rg-grokos-sessiond.conf
-  rg-terra-power
-  linux-rg-check-lib
-  rgam5terra-memory-check
-  rgam5terra-nvme-check
-  rgam5terra-thermal-check
-  rgx1gen11-ax211-check
-  rgx1gen11-memory-check
-  rgx1gen11-pstore-check
-  rgx1gen11-idle-check
-  rgx1gen11-gpu-check
-  rgx1gen11-sof-check
-  rgx1gen11-nvme-check
-  rgx1gen11-hibernate-check
-  rgx1gen11-hibernate-image-size
-  rgx1gen11-hibernate-image-size.service
-  rgx1gen11-s0ix-preflight
-  rgx1gen11-s0ix-tool-sync
-  rgx1gen11-boot-check
-  rgx1gen11-live-check
-  linux-rg-dkms-skip.conf
-  rgx1gen11-iwlwifi.conf
-  rgx1gen11-btusb.conf
-  rgSURFLat-iwlwifi.conf
-  rgSURFLat-btusb.conf
-  rglat5340-iwlwifi.conf
-  rglat5340-btusb.conf
-  51-linux-rg-net-rglat5340.conf
-  51-linux-rg-net-rgSURFLat.conf
-  51-linux-rg-net-rgam5terra.conf
-  rgam5terra-nvidia.conf
+  https://github.com/archlinux/linux/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
 )
-source_x86_64=(config.x86_64)
 validpgpkeys=(
   ABAF11C65A2970B130ABE3C479BE3E4300411886  # Linus Torvalds
   647F28654894E3BD457199BE38DBBDC86092693E  # Greg Kroah-Hartman
@@ -107,121 +66,34 @@ validpgpkeys=(
 sha256sums=('8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e'
             'SKIP'
             '14785d889ab2fca72ad3ecb28ea4b6ffb8bce42f9b7bc58a4d6b27c245c98887'
-            'SKIP'
-            '4655eb5beb5900f11d1d8963c79127a91527e51251d7fe4c478cb92e21147744'
-            '08a85f4da287a9bb446bcda3057824c3a5c135bca0122654968cf9ba08ef41c5'
-            'c81f126432e9583ac71a90355fe9390982d7e82d097b63a4b1ca211f5adf0421'
-            '487d54857415dd6dbbf1e666ef501f927bc4f9559c62b44e304f3613cbe0b9d1'
-            '9855d5c48e747bebebcfad1bbe8976d2a3ac985686fda76562bc932c43df3ba7'
-            'ca78359f5f6ec01db2ab53063c0c865abc8c85560bddfea30dc6ddea9d656bb9'
-            '50d21c1d69cf17f853fffcf2271cbd7fca22b78aff16166457a5b56dc7ee0ac9'
-            '22d44216db96677500ce648f246690fb599e208659bec315331bc5e314abbdb7'
-            '5e7bcba9584ddd1ff6b6fc936310a66e1c375241a46f86f9e91c40ecb3d6c9fe'
-            'eb342d4233622d66eab68dd613a2942a2204a9ed09fe799f0988a1a3e6d9678d'
-            'c239b5bb15d22c7ae4e9e393ae991551b46edd67d2daef72403a1d08e96e3c4b'
-            '1fc96b191ffc069f259d4477bb355a52846fb9b1defd1207e7a340c16b25313d'
-            '0b83cb6d3a2eb02774eda98e8006d5bf53da24144768d04909a9fa25038fd77b'
-            '86f6115ba874a32bf844c87eab1c4a36b43def8ec1e5c5cde284b035630a9b31'
-            '5729059d33447991932e0d275cb1f1f229710caaee700bce906a9610b21030f1'
-            '72a8dcd7d2fb934152a4608641abb2638dbedbf41a4ab614be227f1752384e1f'
-            '2e918ea8f7a24395a0dc22526fb98da1e752078bf29924a3e8e7a4514f29d5ab'
-            'b78b8998d5b876bde214188f6af17444b667c848b17b0c68adcbfa2dbcefc5ae'
-            '9e1da6ad76ac419bc08fddd80aa0f584d66015247e59c228680aa6d510d6e338'
-            '679db61df802494e7df6a86600d8c205cd49a58f7ac19097a5d0aaf66af84faf'
-            '50c578bd558d3c32def5cd6d4c84d49356d83e54b00415b5584529d0a8a3b9d9'
-            '61d09bad4bf124fe047cf7d2afeb0d10460761f7f80b3fb985cd7bbdeaec0a2c'
-            'dcff5bf51e91fd9c520ee61bef0e5c1f50da429bce31d2495b5e37d9228ad4a0'
-            '37f5fe7d4e6ce9fed8ccd9ed66c7747aa96b14104c95a9496fe8a3bfb024417a'
-            '8f5565bcdafb2642484a4cfdf5f59abca261224a392ae62bdea87eba8f39adda'
-            '4f502354bda160f38d3fc3efdea36c173847d41507e96c11e4add64c9fccde02'
-            '3f9ee7af3e57b941d9b2c1619e03543b9b0b8aa7d5ddce87bb0e56a17a72fb51'
-            'c2e1d4bf2216edc5a2c094f03f0753fb8265d7e7cc173c72b1a26bcbef6f91a5'
-            '59fa8daba444dba2982f3c0c54c16ec56c43be43d2e8942269c60766afbef88d'
-            '51ac743798882f771eb5b3293e12a3c4216808dafb388ced2f9e58948ed23fa0'
-            'a90aaceaec71e381cb8a9375fa5b4d03d07f78aab508039627399ac95fbe4456'
-            '92658c2405731fe98d83519d222085911c0c759dee43df9d42783d12497329ef'
-            '670e46ead5d26463bcf9e585664e7d0b9ffd12c12d95b3de05b941df48effb80'
-            '0e3c7bbfb12440ddba3ceb56281024c9a817a7e55fe34c15c7afb584fda7b747'
-            'ea33da5db83296ee3313a060b746e11c184fbb3b60cfe5f5d52fe6d87523ae75'
-            '99737bbda3820841aa904a95599cd126a974de262e340dca231b9b8cf8a4758c'
-            '362125e01d9f5ea151608764a53b99a8d622f7c9e16c55ca7f754526618c8d0a'
-            '63a20745ab5033adc7aec9b814c8fac60036e3d22c08101e145d9d86a68e1174'
-            'c3e9a79144648b000ab2572fd935c7627cd626ef6150c6afaf2d9e77667c6f6b'
-            '25a1778b9101b7d8152855a82db63cdaf517c395275b31ada20f146038dadff6'
-            '272b50159134b7530a76ca42a16d0a4faf6c879348d14d1acac62068513d55f1'
-            'eb14f84910f2184ddd78831bac8b7df60d483f1379be01a8db653429257e6f83'
-            '771f1f05390143df0c5a921f939ebe53f957becadb1ac9b7405f1fbe09178a30'
-            '5e44e52c04684465894117a4bbbeb1b278331fc0e99202abe10910621f901f51'
-            'c9d5e39e34874b6498df1faca7699b45672a2c8cb62444a7f277a7d59081f26a'
-            'b9087c0fcdbdc74883c06930db7c43d277c3ffb99cc7f95cb4e5627db9268451'
-            'd6730fced60e78998d990207d399b3487daf058db3b9e5a2b27aa833133d4560'
-            '83892a0c30060320ac205df9f9ca48a5a1b12387139cacc24c5a9299734e8944'
-            '2135df238020218e5f739749d890d8ebfd84c7fa2289be002be66a41773eba21'
-            'e160ee4a69b5695252ef4847a3ae8aa1070e36eb1b97ad2c1e68e894c34f79f9'
-            'ff29e5618ea5100bd7938b0da57edcce340f9202773a9ae1f07c62c8e6fcf5d3')
-sha256sums_x86_64=('8e739a0709bb257d9b6fc5311d314417c80ffb54b493ea9986f27865cfe15a23')
+            'SKIP')
 b2sums=('6fa6e6d31484c33c51e5c3f3952231c9255efacf1e7bbc13dce380eb58f149b1be93a106b5aef7a98c1e7c9393f0b70631028a0118cf4c57d9636d0f22d26e7a'
         'SKIP'
         '35da2aadc36735e5895efeaecd5c34ae43c22e27a102613217f4ca323c0c00f2d5eb8b45ea27456596a43bfa9ef6611eefb4c54c8c5eb5004b81d6359df517ee'
-        'SKIP'
-        '9c99b93f34b97bd536557dee3491f281bde282589d59e8602e1d9dad6b61271c90a82ef27276c37c4dca3e010550cb13474014497e7617ac64536faf87c33f8c'
-        '4b6dc02a6753880b8fdaca9060e6962abd745f878dc119e828a13d4c599f12aed09d7678ea08a5569f91b9b5b2d7185e2730aaa471f8357eceea37df269bc742'
-        '00bfce1b59663a7a68ca9f52973904698d82071267c3a1f75c83456d4fe1a454546d042a952cf6d85e140b606f42494b4f00b18fb9bdef020e52feb94148b66a'
-        '617bf4677525e0f65f17ad74a7985ec59e55bd367ba739bf513d1c68bdb4ae3727844de8dfb861c4b47cc0e57bcae978024a5cf1989e7be85d5acd4e98b4dcae'
-        '784e7dc3417867b61bec8dd3d6745f3f2a525d22aae8a52038d17241647887fdfde874171c91bd624f9874ad385cf67ca2b3977fbf832070f47e52e672cdd237'
-        'd3d7426f0a5cf89d4ff88c481235fe16072bf5220c055d5f56a2237fba30ac52b70d64815ea2a8c8e24d42a58428369ad6a63a7158ec2ca2462cdfaf012b4ff0'
-        '7b6d56995943c4f52a717188306d78f136c8f7d953f8449cfa357ea3fd9088733d3a20f503dcd2f719597fcfa5f2acdbc64536b3d0532a6207760e2e2664536d'
-        '672a1af37c23ec9494145d04e8c755713d7438d10608852e7ec1a32c14229ad2e94e53697b7b891b6039871ae5ce0ac05c6660eff0c868e0c6ee33d5dc848b07'
-        'e26dfd856ec6993362825b5c3ff28fa70cfe30bd1ee49d201e2395b017fd21ce3a6178fb122bd45cb8decfa73410f56fbc7d7910b88945deccc122c2a5beaf26'
-        '971c9b8021f749348444ba3dfc1943ed83b204a366d21994dbe1268252258adfb1000368d58e3de6d934e60de85610af9313f1f032a4d33cb4573821c09a9d55'
-        '68f317d8bffdf1401ba060c62d05453ba24510622785797f05492508afaf7830191003df5bc0719bb94e4ea5518522ec598187d408f6856641057280f67f567b'
-        '5173f7ee4a6647b76d2245465dfdaf4e119321c3d74757620179b7ce157e9dbfd831983d07dde69ddf69b9dbd292ef604afc9ceaca9bf5bce3a4ce0c4ed623d1'
-        '03283035aadf8fba3b62dfdf2dac156585f7ba0a9ed9fd11c736d05f3750901d7b9ab252c3629a3a83c649d7fadf2e0ee401a9cb9a276937a5705555a87d5e6e'
-        '417a844c5e93e8f426e3b05a862ab62c83b3f3dca36331c5612d45a5494a64dee57617b76a4ed6a4772885fbc9d14420f2ba8413862f4feec58e16e71a82cee9'
-        '7f8d9fafb4366015a7c6906943745734b0bc2c002448ea2e3eba45248caa8dabf85ac0db4ed80cc8c4788b98fcb15b60df729241054d48d584001eb959a2e664'
-        '064a62fc3b63c501cf369e65fb0d9e89d1e87348f373051f37c3ed23630fd77b2b90efc351c2a37663be18d488e623b19e3f25b4922343ab4cfe937224938d93'
-        '4c1c99f077c1b54b6852177b7a573d955eb7015593eb8c070e4c76a68f5130469f82f285c872dfc7c9af262bdaa148c99c0cc062cca3e0948cf815c2090153a7'
-        'dda31ebcc2c93e88fa51d5fc7a73ccc4c79fa1b6a4438a1351d3c2db5b5f5bbc53cdc8204b9fc2ea91445c99c23af27422b005328abf748618f0c251d23c435a'
-        '6b91287d917c2b192712d90548010ddcadad4c0b3c927916827a44d955f797eadef27daf806053570ae59201558199599a0aaffe93a353422d6e3a5d57211437'
-        '5de509332b5706b384762321e37d4129e444fe3beb183ae772efea1b22455083c765e107ca74410eb0f282346d87c98ecb1a1b997ca5a7afd339fe6ec1811e5f'
-        '268f2f0274be974e5deb544a9c014477afd89974ae1bdb25445718c71c4033b324d89663badb0e718e040b7feb509d170da7eeabcb9016391a92feafae61de33'
-        '1f0d6cea348f43cae33829779e31658e2082d721ec2b999b5a681cf601536025f9a99db6ee6f112551ecbea994b99d4be07cf8b2e525cf2552ec3e1b26e91b44'
-        '3e03a2e56a1aebacb84983fe0ff4f3e79f5511a0431a5f25bdb14d76c14df39acc165ceb9fab9890aa725d2373fdcf8eacc8e95859a7a2c73b02340930928210'
-        '5883d71003e573d4397f7ff0cac36582f59b3bc315ed02e8f42558c25748248d3c86a60380ed084e98419872bf1bd9754651f9b5b25c9a9bc43abe6652d53746'
-        '79b17f9df1d8bf86f3b1de2ab8210609768f48bcfaf50e4d6b2b479ce19a02da8cbec5b1f3d061d3e385cacf0acf954638a8cfd63987f456a3283ec5b3a98afd'
-        'd388bdb3aa6bb4dcd581cc1d102dc3f86c5a4cbf439de408248bbf8ca82c0263521c60201d70c020b755e5a2130d61a741779b2bf7667d88c3cc66ade8ee75c2'
-        'af9603b8f649cb23128617c78eff1b83f4908e8ac4d96b45ef6833fcc41bdfd90ef6d5db7e4cba8f620c01ab6626ba537bade41062dc03f61e91f50dc2abafcc'
-        '9436b2df8fc1c2dd56b2f256831c1d410e3e7290614d9261a4258010f52dfb3331cb6eccf79e34c89c393b5da36dcece3a72165a8dd44b47d380946445b7f5f8'
-        'a27bbf34f2b12ea77ec33656645d42d8df18230f698e8e8c6b0ac7e6c1b2cd7dffb0ad5f789504b127de74cfe2587e6d57e793afc920f59ce3870c81e8b16101'
-        '246474dc0c3013e194f7430be060d672ffb45badf6ebe5985bdc259a5c9ac88677db5201e0b200826fe77a992a10de1fcf46cfaf3af48d557ac00eb1b4b1cbc1'
-        '2ed3b22e7cf119c06190195208a9f366dac74525104a941377d21daff746c69cae43bde95362e32f69a47bd3720652f9571bb7c9c90e0bceca8c08cb640535a9'
-        '63e64386ba3a943a92486545d8aedf0940598228fb02b8a89a3967d4992eff8022cc94a2d8c75cb39021352c7aaee48f9204c007907ce9bca98cd3085c9f30bb'
-        '38f697ad691ffe12c1e37765dcecb8d004c06bafc9d74eeea0064a99200d1ed90b0601446c67077e4aa6f268356c561d74a49d097ec30bdbf3b0f3e1a2bc2e52'
-        'a9d2f3d5a3c2d301e1fa5fb33a9574c5eb2aa8707cd05d93d994d91e3ed08879d7eff65c487629bd7a0bef3b2eb15ee603cdd0ad609377e02d0ba6dfd85a34f4'
-        '98c251ca930db3fea81e264a71ba01042a760ed6dee1c9912cd75f0ad153f339a524423addaf084439c7ff0a8877862be6392e0e3d07f7c759ad0abb9a1ee921'
-        '9f8a4de0a246894ecef55637f6c7d13aa01b37f03a92e0b5647e0dae7e16ec3d8a3faeafd907d8455ecd1a6dfd2b59efbb8a1572aed5a7a7084812e76418abb5'
-        'b9356766201ae80b1be1f4586e39ed408a1d1688c0da98839844113b16a54d8ea2659c7a24330001c061f2f3da1f1d55748bd60fe10baf3939f1e8a78327533d'
-        'be92f29175cc6e186680764b74eafd2f803d202414e92e96ca40924b75a976dd2c076f43c3b16d78cc5f33ced7cb36b7d72b268b4ffc529a5ad768206df78415'
-        '5d726d47499f40e4c1e5ca2f2c9c6eece1e032070a31bac780b40ce894457b43a1dd370a90b69f3ac0f7d3c3c3a23e502e4ea48576c6ba1915b7f64212fb96a0'
-        'b669559481a9d7bf07bf6a7b192f45a4126ff9384618db2a6862807d778da01d3f81832a61b3cde354e4ff49b4f03471c1d01315173714a34935e403553b4c63'
-        '7531daae38358fb62b066843a01b8150479acdbeac8b191b735f7027c55a3da2d46e9cdefd34760e3d8382ee7b2fe06e202e6493a47a6d7ba40f13d55877ec5d'
-        '0117f8ce0e4373613e872706d8aa9e4a9dcbf94a0a7f9c95d162d07eb7aff7b3c3a4b95fbfd80d26d254dac66dd6b3a93b1d0fac299dce065e008a51aa665ac7'
-        '97626e88f0449d285cf9339d410f2aaea0c493e616792f5dd4f159d77254c36917a872de15f1dd31e7ab77fef794d7a5f53f33e5d56bd058492ae9535fb7b32d'
-        'fef00b78f93e23cbecd49761e5cbafddeb6b344e4a2e81dcbe72f25ec0602e7f09d68ea12f92dcbbd835e60f779f6a978de5681695613c7688713865a960c104'
-        '18920cecb8487b06dc67651b37fb1b6cab0fb0ee9d4bfeb6a170070e2a77c9bdc4bc378291558e6e721e3006cec5a9d4756a96bfce8de7a77c648a1d46d5643a'
-        'e9003d1b0ed94288aa98f8c0da69e2cc4f054902180e9d39389026acd3c34e13ae3d51b87380106239389dadf52e9f3b1183ebc49b44a77287f7d1c6dd230cfa'
-        '793b7bb2e30be1714aa006c454cf6eda3084e2d07f3eece34556323b2277fde1b64246b32461f1343dc4c033f108869aa35495669009d3a0f321a5b4d118f671'
-        'fd299b281cd739756f7650585c55e8144ad5b1067232e272f6e89580a0ff99bc51d5cc6c8c21539cb8256ce90aa43d7a3ce90b2a5366ad577f303209d6665c9e'
-        '77c1ed2f06c892ec3aa66c6bb55ea46fa308390905cde33417427a4750e712571d90eaf501ceb56ebdbea6cb3bbc782f44225c2e2d00aa2707bf88d5e901c3c4'
-        '27f4a06618adca57d64c8a9f8f20a6909d96d3d89e4f38419e0f0fd940308c27412cfac190b5d5d724b5d0fc11e3c7479670f89585cd0fb17fc2e73bd775503f'
-        'eff9fd360fcf2299deea61132a10818f7a674811fbe74848bcb405773e97e8dee5db2aa1ad1b2681504ea0a6e78e10e209522f42754ea7f84294832b12330c16')
-b2sums_x86_64=('5c6d37995ea2016220876beee7e609e10347219f2decfccbf46bee3a3b46714aad83b37421e7e7deee7a912275e11310ec4847220ab1aa20d9026c3e134f80c0')
+        'SKIP')
 
 # https://www.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc
 
 export KBUILD_BUILD_HOST=archlinux
 export KBUILD_BUILD_USER=$pkgbase
 export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
+
+# LINUX_RG_PROFILE names the overlay. Without it, this machine's own
+# overlay when there is one, else the one that fits any machine.
+_linux_rg_profile() {
+  local name=${LINUX_RG_PROFILE:-$(uname -n)}
+  [[ -n ${LINUX_RG_PROFILE:-} || -f $startdir/$name.config ]] || name=generic
+  if [[ ! -f $startdir/$name.config ]]; then
+    echo "there is no $name.config for this profile" >&2
+    return 1
+  fi
+  echo "$name"
+}
+
+# Whether the configured tree builds CONFIG_$1.
+_linux_rg_builds() {
+  grep -qE "^CONFIG_$1=[ym]$" .config
+}
 
 _linux_rg_apply_path_remap() {
   local map_path
@@ -244,12 +116,9 @@ prepare() {
   echo "Setting version..."
   echo "-$pkgrel" > localversion.10-pkgrel
   echo "${pkgbase#linux}" > localversion.20-pkgname
-  local linux_rg_profile=${LINUX_RG_PROFILE:-rgx1gen11}
-  case "$linux_rg_profile" in
-    rgx1gen11|rgam5terra|rgSURFLat|rglat5340) ;;
-    *) echo "unsupported linux-rg profile: $linux_rg_profile" >&2; exit 1 ;;
-  esac
-  echo "Using linux-rg profile: $linux_rg_profile"
+  local profile
+  profile=$(_linux_rg_profile) || exit 1
+  echo "Using linux-rg profile: $profile"
 
   # -F0 rejects context that does not match. Stop at the first failure
   # so a later patch cannot land on a half-applied tree.
@@ -262,99 +131,14 @@ prepare() {
   fi
   for src in "${_patches[@]}"; do
     echo "Applying patch $src..."
-    if ! patch -Np1 -F0 --batch --forward < "../$src"; then
+    if ! patch -Np1 -F0 --batch --forward < "$startdir/$src"; then
       printf 'failed to apply %s\n' "$src" >&2
       exit 1
     fi
   done
 
   echo "Setting config..."
-  cp ../config.$CARCH .config
-  local localmodconfig=${LINUX_RG_LOCALMODCONFIG:-1}
-  local lsmod_snapshot="$startdir/$linux_rg_profile.lsmod"
-  if [[ $localmodconfig = 1 && -s $lsmod_snapshot ]]; then
-    echo "Applying $linux_rg_profile module allowlist..."
-    # Its oldconfig asks for each new symbol on a terminal; at the end of the
-    # input it takes the default.
-    make LSMOD="$lsmod_snapshot" localmodconfig </dev/null
-  fi
-  echo "Applying $linux_rg_profile config..."
-  while IFS= read -r rg_cfg; do
-    case "$rg_cfg" in "") continue ;; esac
-    if [[ "$rg_cfg" =~ ^\#\ CONFIG_([A-Za-z0-9_]+)\ is\ not\ set$ ]]; then
-      scripts/config --disable "${BASH_REMATCH[1]}"
-    elif [[ "$rg_cfg" =~ ^\#.*$ ]]; then
-      continue
-    elif [[ "$rg_cfg" =~ ^CONFIG_([A-Za-z0-9_]+)=(y|m)$ ]]; then
-      if [[ "${BASH_REMATCH[2]}" == y ]]; then
-        scripts/config --enable "${BASH_REMATCH[1]}"
-      else
-        scripts/config --module "${BASH_REMATCH[1]}"
-      fi
-    elif [[ "$rg_cfg" =~ ^CONFIG_([A-Za-z0-9_]+)=\"(.*)\"$ ]]; then
-      scripts/config --set-str "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-    elif [[ "$rg_cfg" =~ ^CONFIG_([A-Za-z0-9_]+)=([0-9]+)$ ]]; then
-      scripts/config --set-val "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-    else
-      echo "unsupported $linux_rg_profile config line: $rg_cfg" >&2
-      exit 1
-    fi
-  done < "../$linux_rg_profile.config"
-  make olddefconfig
-  # A line of the overlay that is not in the result means a missing tool or a
-  # changed dependency. Without pahole, for one, the schedulers of sched_ext go.
-  local dropped=0
-  while IFS= read -r rg_cfg; do
-    case "$rg_cfg" in
-      "# CONFIG_"*" is not set") rg_cfg=${rg_cfg#\# }; ! grep -q "^${rg_cfg%% *}=" .config ;;
-      CONFIG_*) grep -qxF -- "$rg_cfg" .config ;;
-    esac || { echo "$linux_rg_profile.config: olddefconfig did not take: $rg_cfg" >&2; dropped=1; }
-  done < "../$linux_rg_profile.config"
-  (( dropped == 0 )) || exit 1
-  if ! grep -q '^CONFIG_SOCK_CGROUP_DATA=y' .config; then
-    echo "CONFIG_SOCK_CGROUP_DATA dropped after olddefconfig" >&2
-    exit 1
-  fi
-  if ! grep -qE '^CONFIG_NFT_SOCKET=[ym]$' .config; then
-    echo "CONFIG_NFT_SOCKET dropped after olddefconfig" >&2
-    exit 1
-  fi
-  if ! grep -qE '^CONFIG_NETFILTER_XT_MATCH_CGROUP=[ym]$' .config; then
-    echo "CONFIG_NETFILTER_XT_MATCH_CGROUP dropped after olddefconfig" >&2
-    exit 1
-  fi
-  if ! grep -qE '^CONFIG_CRYPTO_CRYPTD=[ym]$' .config; then
-    echo "CONFIG_CRYPTO_CRYPTD dropped after olddefconfig" >&2
-    exit 1
-  fi
-  # The routing helpers' network stack. A snapshot taken without the tunnels
-  # and policy rules loaded lets localmodconfig drop these; refuse to build a
-  # kernel whose network planes would come up dead.
-  local rg_net_opt
-  for rg_net_opt in NF_TABLES_INET NF_CONNTRACK NFT_COMPAT NFT_CT NFT_REJECT NFT_REJECT_INET \
-      NFT_FIB_INET NFT_NAT NFT_MASQ NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_OWNER \
-      NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_CONNTRACK NET_CLS_CGROUP WIREGUARD \
-      VETH TUN IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES; do
-    if ! grep -qE "^CONFIG_${rg_net_opt}=[ym]$" .config; then
-      echo "CONFIG_${rg_net_opt} dropped after olddefconfig" >&2
-      exit 1
-    fi
-  done
-  local module_count module_budget
-  module_count=$(grep -c '^CONFIG_.*=m$' .config || :)
-  case "$linux_rg_profile" in
-    rgx1gen11|rgSURFLat|rglat5340) module_budget=${LINUX_RG_MODULE_BUDGET:-1500} ;;
-    *) module_budget=${LINUX_RG_MODULE_BUDGET:-0} ;;
-  esac
-  if (( module_budget > 0 )); then
-    echo "$linux_rg_profile module config count: $module_count / $module_budget"
-    if (( module_count > module_budget )); then
-      echo "$linux_rg_profile module config count exceeds budget" >&2
-      echo "set LINUX_RG_MODULE_BUDGET to an explicit higher value for broad builds" >&2
-      exit 1
-    fi
-  fi
-  diff -u ../config.$CARCH .config || :
+  "$startdir/scripts/linux-rg-configure" "$PWD" "$profile"
 
   make -s kernelrelease > version
   echo "Prepared $pkgbase version $(<version)"
@@ -370,7 +154,6 @@ build() {
 }
 
 _package() {
-  pkgdesc="The $pkgdesc kernel and modules"
   depends=(
     coreutils
     initramfs
@@ -388,25 +171,11 @@ _package() {
     'v4l2loopback-utils: utilities to control v4l2loopback devices'
     'wireless-regdb: to set the correct wireless channels of your country'
   )
-  provides=(
-    DDCCI-MODULE
-    KSMBD-MODULE
-    NTSYNC-MODULE
-    V4L2LOOPBACK-MODULE
-    VIRTUALBOX-GUEST-MODULES
-    WIREGUARD-MODULE
-  )
-  replaces=(
-    virtualbox-guest-modules-arch
-    wireguard-arch
-  )
-  backup=(
-    etc/dkms/ddcci.conf
-    etc/dkms/v4l2loopback.conf
-  )
 
   cd $_srcname
   local modulesdir="$pkgdir/usr/lib/modules/$(<version)"
+  local profile
+  profile=$(_linux_rg_profile) || exit 1
 
   echo "Installing boot image..."
   # systemd expects to find the kernel here to allow hibernation
@@ -414,102 +183,91 @@ _package() {
   install -Dm644 "$(make -s image_name)" "$modulesdir/vmlinuz"
 
   # Used by mkinitcpio to name the kernel
-  install -Dm644 "$srcdir/rgx1gen11.config" "$pkgdir/usr/share/linux-rg/profiles/rgx1gen11.config"
-  install -Dm644 "$srcdir/rgam5terra.config" "$pkgdir/usr/share/linux-rg/profiles/rgam5terra.config"
-  install -Dm644 "$srcdir/rgSURFLat.config" "$pkgdir/usr/share/linux-rg/profiles/rgSURFLat.config"
-  install -Dm644 "$srcdir/rglat5340.config" "$pkgdir/usr/share/linux-rg/profiles/rglat5340.config"
-  install -Dm644 "$srcdir/os_linux_rg.png" "$pkgdir/usr/share/linux-rg/refind/os_linux_rg.png"
   echo "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
 
   echo "Installing modules..."
   ZSTD_CLEVEL=19 make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
     DEPMOD=/usr/bin/true modules_install  # Pacman hooks regenerate module indices.
 
-  install -Dm755 "$srcdir/asa-router" "$pkgdir/usr/bin/asa-router"
-  install -Dm644 "$srcdir/asa-router.service" \
-    "$pkgdir/usr/lib/systemd/system/asa-router.service"
-  install -Dm644 "$srcdir/80-linux-rg.preset" \
-    "$pkgdir/usr/lib/systemd/system-preset/80-linux-rg.preset"
-  install -Dm644 "$srcdir/50-linux-rg-grokos.conf" \
-    "$pkgdir/usr/lib/sysctl.d/50-linux-rg-grokos.conf"
-  local linux_rg_net_profile=${LINUX_RG_PROFILE:-rgx1gen11}
-  case "$linux_rg_net_profile" in
-    rglat5340|rgSURFLat|rgam5terra)
-      install -Dm644 "$srcdir/51-linux-rg-net-${linux_rg_net_profile}.conf" \
-        "$pkgdir/usr/lib/sysctl.d/51-linux-rg-net-${linux_rg_net_profile}.conf"
-      ;;
-  esac
-  install -Dm644 "$srcdir/51-linux-rg-net-rglat5340.conf" \
-    "$pkgdir/usr/share/linux-rg/net/51-linux-rg-net-rglat5340.conf"
-  install -Dm644 "$srcdir/51-linux-rg-net-rgSURFLat.conf" \
-    "$pkgdir/usr/share/linux-rg/net/51-linux-rg-net-rgSURFLat.conf"
-  install -Dm644 "$srcdir/51-linux-rg-net-rgam5terra.conf" \
-    "$pkgdir/usr/share/linux-rg/net/51-linux-rg-net-rgam5terra.conf"
-  install -Dm644 "$srcdir/80-linux-rg-grokos-sessiond.conf" \
-    "$pkgdir/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf"
-  install -Dm755 "$startdir/scripts/linux-rg-grokos-sessiond-check" \
-    "$pkgdir/usr/bin/linux-rg-grokos-sessiond-check"
-  install -Dm755 "$startdir/scripts/linux-rg-grokos-seat-check" \
-    "$pkgdir/usr/bin/linux-rg-grokos-seat-check"
-  install -Dm755 "$startdir/scripts/linux-rg-criu-check" \
-    "$pkgdir/usr/bin/linux-rg-criu-check"
-  install -Dm755 "$startdir/scripts/rgx1gen11-network-policy-check" \
-    "$pkgdir/usr/bin/rgx1gen11-network-policy-check"
-  install -Dm755 "$startdir/scripts/linux-rg-grokos-tune-check" \
-    "$pkgdir/usr/bin/linux-rg-grokos-tune-check"
-  install -Dm755 "$startdir/scripts/linux-rg-asa-router-check" \
-    "$pkgdir/usr/bin/linux-rg-asa-router-check"
-  install -Dm755 "$startdir/scripts/linux-rg-bench" "$pkgdir/usr/bin/linux-rg-bench"
-  install -Dm755 "$srcdir/linux-rg-frame" "$pkgdir/usr/lib/linux-rg/linux-rg-frame"
-  install -Dm755 "$srcdir/rg-terra-power" "$pkgdir/usr/bin/rg-terra-power"
-  # The check programs source this file from their own directory.
-  install -Dm644 "$srcdir/linux-rg-check-lib" "$pkgdir/usr/bin/linux-rg-check-lib"
-  install -Dm755 "$srcdir/rgam5terra-memory-check" "$pkgdir/usr/bin/rgam5terra-memory-check"
-  install -Dm755 "$srcdir/rgam5terra-nvme-check" "$pkgdir/usr/bin/rgam5terra-nvme-check"
-  install -Dm755 "$srcdir/rgam5terra-thermal-check" "$pkgdir/usr/bin/rgam5terra-thermal-check"
-  install -Dm755 "$srcdir/rgx1gen11-ax211-check" "$pkgdir/usr/bin/rgx1gen11-ax211-check"
-  install -Dm755 "$srcdir/rgx1gen11-memory-check" "$pkgdir/usr/bin/rgx1gen11-memory-check"
-  install -Dm755 "$srcdir/rgx1gen11-pstore-check" "$pkgdir/usr/bin/rgx1gen11-pstore-check"
-  install -Dm755 "$srcdir/rgx1gen11-idle-check" "$pkgdir/usr/bin/rgx1gen11-idle-check"
-  install -Dm755 "$srcdir/rgx1gen11-gpu-check" "$pkgdir/usr/bin/rgx1gen11-gpu-check"
-  install -Dm755 "$srcdir/rgx1gen11-sof-check" "$pkgdir/usr/bin/rgx1gen11-sof-check"
-  install -Dm755 "$srcdir/rgx1gen11-nvme-check" "$pkgdir/usr/bin/rgx1gen11-nvme-check"
-  install -Dm755 "$srcdir/rgx1gen11-hibernate-check" "$pkgdir/usr/bin/rgx1gen11-hibernate-check"
-  install -Dm755 "$srcdir/rgx1gen11-hibernate-image-size" "$pkgdir/usr/bin/rgx1gen11-hibernate-image-size"
-  install -Dm644 "$srcdir/rgx1gen11-hibernate-image-size.service" \
-    "$pkgdir/usr/lib/systemd/system/rgx1gen11-hibernate-image-size.service"
-  install -Dm755 "$srcdir/rgx1gen11-s0ix-preflight" "$pkgdir/usr/bin/rgx1gen11-s0ix-preflight"
-  install -Dm755 "$srcdir/rgx1gen11-s0ix-tool-sync" "$pkgdir/usr/bin/rgx1gen11-s0ix-tool-sync"
-  install -Dm755 "$srcdir/rgx1gen11-boot-check" "$pkgdir/usr/bin/rgx1gen11-boot-check"
-  install -Dm755 "$srcdir/rgx1gen11-live-check" "$pkgdir/usr/bin/rgx1gen11-live-check"
-  install -Dm644 "$srcdir/rgx1gen11-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf"
-  install -Dm644 "$srcdir/rgx1gen11-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rgx1gen11-btusb.conf"
-  install -Dm644 "$srcdir/rgSURFLat-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rgSURFLat-iwlwifi.conf"
-  install -Dm644 "$srcdir/rgSURFLat-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rgSURFLat-btusb.conf"
-  install -Dm644 "$srcdir/rglat5340-iwlwifi.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-iwlwifi.conf"
-  install -Dm644 "$srcdir/rglat5340-btusb.conf" "$pkgdir/usr/lib/modprobe.d/rglat5340-btusb.conf"
-  # nouveau stays available on the Intel profiles. The blacklist is the
-  # rgam5terra NVIDIA install.
-  if [[ $linux_rg_net_profile == rgam5terra ]]; then
-    install -Dm644 "$srcdir/rgam5terra-nvidia.conf" \
-      "$pkgdir/usr/lib/modprobe.d/rgam5terra-nvidia.conf"
-  fi
-  # dkms reads /etc/dkms/MODULE.conf after the module's own dkms.conf. These
-  # files leave out the drivers that this kernel builds in its own tree.
-  local driver
-  for driver in DDCCI:ddcci V4L2_LOOPBACK:v4l2loopback; do
-    if grep -qE "^CONFIG_${driver%%:*}=[ym]$" .config; then
-      install -Dm644 "$srcdir/linux-rg-dkms-skip.conf" \
-        "$pkgdir/etc/dkms/${driver#*:}.conf"
-    fi
-  done
-
   # remove build link
   rm "$modulesdir"/build
+
+  # Modules that other packages ask for by name. dkms reads
+  # /etc/dkms/MODULE.conf after the module's own dkms.conf; these files leave
+  # out the drivers that this kernel builds in its own tree.
+  if _linux_rg_builds DDCCI; then
+    provides+=(DDCCI-MODULE)
+    backup+=(etc/dkms/ddcci.conf)
+    install -Dm644 "$startdir/linux-rg-dkms-skip.conf" "$pkgdir/etc/dkms/ddcci.conf"
+  fi
+  if _linux_rg_builds SMB_SERVER; then
+    provides+=(KSMBD-MODULE)
+  fi
+  if _linux_rg_builds NTSYNC; then
+    provides+=(NTSYNC-MODULE)
+  fi
+  if _linux_rg_builds V4L2_LOOPBACK; then
+    provides+=(V4L2LOOPBACK-MODULE)
+    backup+=(etc/dkms/v4l2loopback.conf)
+    install -Dm644 "$startdir/linux-rg-dkms-skip.conf" "$pkgdir/etc/dkms/v4l2loopback.conf"
+  fi
+  if _linux_rg_builds VBOXGUEST; then
+    provides+=(VIRTUALBOX-GUEST-MODULES)
+  fi
+  if _linux_rg_builds WIREGUARD; then
+    provides+=(WIREGUARD-MODULE)
+  fi
+
+  echo "Installing the programs..."
+  install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
+    "$startdir/scripts/linux-rg-bench"
+  install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
+  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
+  install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
+  install -d "$pkgdir/usr/share/linux-rg/profiles"
+  "$startdir/scripts/linux-rg-configure" --print "$profile" \
+    > "$pkgdir/usr/share/linux-rg/profiles/$profile.config"
+
+  # What the overlays with config.seat share.
+  if grep -qx '# include config.seat' "$startdir/$profile.config"; then
+    install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
+    install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 "$startdir/80-linux-rg.preset"
+    install -Dm644 "$startdir/80-linux-rg-grokos-sessiond.conf" \
+      "$pkgdir/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf"
+    # The check programs source this file from their own directory.
+    install -Dt "$pkgdir/usr/bin" -m644 "$startdir/linux-rg-check-lib"
+    install -Dt "$pkgdir/usr/bin" -m755 \
+      "$startdir/scripts/linux-rg-asa-router-check" \
+      "$startdir/scripts/linux-rg-criu-check" \
+      "$startdir/scripts/linux-rg-grokos-seat-check" \
+      "$startdir/scripts/linux-rg-grokos-sessiond-check" \
+      "$startdir/scripts/linux-rg-grokos-tune-check" \
+      "$startdir/scripts/rgx1gen11-network-policy-check"
+  fi
+
+  # What one machine needs is named PROFILE-NAME.
+  local file name
+  for file in "$startdir/$profile"-*; do
+    [[ -e $file ]] || continue
+    name=${file##*/}
+    case $name in
+      *-selftest) ;;
+      *.conf) install -Dt "$pkgdir/usr/lib/modprobe.d" -m644 "$file" ;;
+      *.service) install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$file" ;;
+      *) install -Dt "$pkgdir/usr/bin" -m755 "$file" ;;
+    esac
+  done
+  file=$startdir/51-linux-rg-net-$profile.conf
+  if [[ -e $file ]]; then
+    install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$file"
+  fi
+  if [[ $profile == rgam5terra ]]; then
+    install -Dt "$pkgdir/usr/bin" -m755 "$startdir/rg-terra-power"
+  fi
 }
 
 _package-headers() {
-  pkgdesc="Headers and scripts for building modules for the $pkgdesc kernel"
+  pkgdesc="Headers and scripts for building modules for the $pkgbase kernel"
   depends=(
     binutils
     glibc
@@ -626,7 +384,7 @@ _package-headers() {
 }
 
 _package-docs() {
-  pkgdesc="Documentation for the $pkgdesc kernel"
+  pkgdesc="Documentation for the $pkgbase kernel"
 
   cd $_srcname
   local builddir="$pkgdir/usr/lib/modules/$(<version)/build"
