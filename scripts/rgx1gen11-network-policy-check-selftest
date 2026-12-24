@@ -45,7 +45,7 @@ expect_rc 0 'ok config-source-rgam5terra.config' "$check" "$repo/rgam5terra.conf
 expect_rc 0 'ok config-source-rgSURFLat.config' "$check" "$repo/rgSURFLat.config"
 expect_rc 0 'ok sysctl-rglat5340-networkmanager found=NetworkManager expected=NetworkManager' "$check"
 
-cp "$repo/rglat5340.config" "$tmp/rglat5340.config"
+"$repo/scripts/linux-rg-configure" --print rglat5340 >"$tmp/rglat5340.config"
 expect_rc 0 'ok config-rglat5340-CONFIG_DEFAULT_TCP_CONG found=cubic expected=cubic' \
   "$check" "$tmp/rglat5340.config"
 sed '/^CONFIG_NFT_REJECT=/d' "$tmp/rglat5340.config" >"$tmp/rglat5340.config.bad"
@@ -54,13 +54,13 @@ expect_rc 1 'FAIL config-rglat5340-CONFIG_NFT_REJECT found=missing expected=y|m'
   "$check" "$tmp/rglat5340.config"
 
 mkdir -p "$tmp/hw"
-sed 's/^# CONFIG_IWLWIFI is not set$/CONFIG_IWLWIFI=m/' "$repo/rgam5terra.config" >"$tmp/hw/rgam5terra.config"
+"$repo/scripts/linux-rg-configure" --print rgam5terra | sed 's/^# CONFIG_IWLWIFI is not set$/CONFIG_IWLWIFI=m/' >"$tmp/hw/rgam5terra.config"
 expect_rc 1 'FAIL config-rgam5terra-CONFIG_IWLWIFI found=CONFIG_IWLWIFI=m expected=# CONFIG_IWLWIFI is not set' \
   "$check" "$tmp/hw/rgam5terra.config"
 
 mkdir -p "$tmp/sys"
 cp "$repo"/51-linux-rg-net-*.conf "$tmp/sys/"
-cp "$repo/rglat5340.config" "$tmp/sys/rglat5340.config"
+"$repo/scripts/linux-rg-configure" --print rglat5340 >"$tmp/sys/rglat5340.config"
 sed -i 's/NetworkManager/NotNetworkManager/g' "$tmp/sys/51-linux-rg-net-rglat5340.conf"
 expect_rc 1 'FAIL sysctl-rglat5340-networkmanager found=missing expected=NetworkManager' \
   "$check" "$tmp/sys/rglat5340.config"
@@ -83,7 +83,7 @@ expect_rc 0 'ok nft-socket found=kernel/net/netfilter/nft_socket.ko expected=nft
 
 # An overlay must not pin the option. A full configuration may contain it.
 mkdir -p "$tmp/pin"
-{ cat "$repo/rgx1gen11.config"; printf 'CONFIG_IP_ROUTE_CLASSID=y\n'; } >"$tmp/pin/rgx1gen11.config"
+{ "$repo/scripts/linux-rg-configure" --print rgx1gen11; printf 'CONFIG_IP_ROUTE_CLASSID=y\n'; } >"$tmp/pin/rgx1gen11.config"
 expect_rc 1 'FAIL config-rgx1gen11-CONFIG_IP_ROUTE_CLASSID found=pinned expected=unset' \
   "$check" "$tmp/pin/rgx1gen11.config"
 mkdir -p "$tmp/proc"
@@ -91,7 +91,7 @@ gzip -c "$tmp/pin/rgx1gen11.config" >"$tmp/proc/config.gz"
 expect_rc 0 'ok config-source found='"$tmp/proc/config.gz"' expected=running-kernel' \
   "$check" --live --proc-root "$tmp/proc" --modules "$tmp/empty"
 
-gzip -c "$repo/rgx1gen11.config" >"$tmp/proc/config.gz"
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | gzip -c >"$tmp/proc/config.gz"
 printf 'CONFIG_DEFAULT_TCP_CONG="cubic"\n' >"$tmp/decoy-overlay"
 mkdir -p "$tmp/decoy"
 printf 'CONFIG_IWLWIFI=n\n' >"$tmp/decoy/rgx1gen11.config"
@@ -100,7 +100,7 @@ printf 'CONFIG_IWLWIFI=n\n' >"$tmp/decoy/rgx1gen11.config"
   expect_rc 0 'ok config-source found='"$tmp/proc/config.gz"' expected=running-kernel' \
     "$check" --live --proc-root "$tmp/proc" --modules "$tmp/empty"
 )
-sed 's/^CONFIG_IWLWIFI=m$/CONFIG_IWLWIFI=n/' "$repo/rgx1gen11.config" | gzip -c >"$tmp/proc/config.gz"
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 | sed 's/^CONFIG_IWLWIFI=m$/CONFIG_IWLWIFI=n/' | gzip -c >"$tmp/proc/config.gz"
 (
   cd "$tmp/decoy"
   expect_rc 1 'FAIL config-rgx1gen11-CONFIG_IWLWIFI found=CONFIG_IWLWIFI=n expected=y|m' \

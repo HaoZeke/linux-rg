@@ -82,12 +82,29 @@ read_trimmed() {
   trim "$(<"$path")"
 }
 
+# The lines of a configuration. An overlay in a checkout is read together
+# with the files below it, any other file as it is.
+config_lines() {
+  local path=$1
+  local configure
+  configure=$(dirname -- "$path")/scripts/linux-rg-configure
+  if [[ -x $configure ]]; then
+    "$configure" --print "$(basename -- "$path" .config)"
+  else
+    cat -- "$path"
+  fi
+}
+
 want_config_file() {
   local config_path=$1
   local symbol=$2
   local want=$3
   local got
-  got=$(grep -E "^(# )?${symbol}(=| is not set)" "$config_path" | tail -n 1 || true)
+  if [[ $config_path != "${config_text_path:-}" ]]; then
+    config_text_path=$config_path
+    config_text=$(config_lines "$config_path")
+  fi
+  got=$(grep -E "^(# )?${symbol}(=| is not set)" <<<"$config_text" | tail -n 1 || true)
   if [[ $got == "$want" ]]; then
     result ok "config-${symbol}" "$got" "$want"
   elif [[ -n $got ]]; then

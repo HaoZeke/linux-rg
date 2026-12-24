@@ -119,10 +119,10 @@ sha256sums=('8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e'
             '5e7bcba9584ddd1ff6b6fc936310a66e1c375241a46f86f9e91c40ecb3d6c9fe'
             'eb342d4233622d66eab68dd613a2942a2204a9ed09fe799f0988a1a3e6d9678d'
             'c239b5bb15d22c7ae4e9e393ae991551b46edd67d2daef72403a1d08e96e3c4b'
-            '1fc96b191ffc069f259d4477bb355a52846fb9b1defd1207e7a340c16b25313d'
-            '0b83cb6d3a2eb02774eda98e8006d5bf53da24144768d04909a9fa25038fd77b'
-            '86f6115ba874a32bf844c87eab1c4a36b43def8ec1e5c5cde284b035630a9b31'
-            '5729059d33447991932e0d275cb1f1f229710caaee700bce906a9610b21030f1'
+            '745d41e8d9d1daf0d93f73d60bb431e80ae2e998d5623716ef42317ec9179d06'
+            '222853bcb96e9fea2b116e56ee08d019c38e3f856a21d77786d23d6f5479f908'
+            'd1b79a4117f721255307bfdf24f6753c778658da9776d93c809d7f43845e8817'
+            'c32eb9b90cc68c6dbf9e00a30ae6c65a4aa3a13b03c27f335ac12a2baca50c75'
             '72a8dcd7d2fb934152a4608641abb2638dbedbf41a4ab614be227f1752384e1f'
             '2e918ea8f7a24395a0dc22526fb98da1e752078bf29924a3e8e7a4514f29d5ab'
             'b78b8998d5b876bde214188f6af17444b667c848b17b0c68adcbfa2dbcefc5ae'
@@ -130,7 +130,7 @@ sha256sums=('8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e'
             '679db61df802494e7df6a86600d8c205cd49a58f7ac19097a5d0aaf66af84faf'
             '50c578bd558d3c32def5cd6d4c84d49356d83e54b00415b5584529d0a8a3b9d9'
             '61d09bad4bf124fe047cf7d2afeb0d10460761f7f80b3fb985cd7bbdeaec0a2c'
-            'dcff5bf51e91fd9c520ee61bef0e5c1f50da429bce31d2495b5e37d9228ad4a0'
+            'f52381d88319d952273d8d3745477efcd98023c678c9414d6e0d465055ca5d1f'
             '37f5fe7d4e6ce9fed8ccd9ed66c7747aa96b14104c95a9496fe8a3bfb024417a'
             '8f5565bcdafb2642484a4cfdf5f59abca261224a392ae62bdea87eba8f39adda'
             '4f502354bda160f38d3fc3efdea36c173847d41507e96c11e4add64c9fccde02'
@@ -175,10 +175,10 @@ b2sums=('6fa6e6d31484c33c51e5c3f3952231c9255efacf1e7bbc13dce380eb58f149b1be93a10
         'e26dfd856ec6993362825b5c3ff28fa70cfe30bd1ee49d201e2395b017fd21ce3a6178fb122bd45cb8decfa73410f56fbc7d7910b88945deccc122c2a5beaf26'
         '971c9b8021f749348444ba3dfc1943ed83b204a366d21994dbe1268252258adfb1000368d58e3de6d934e60de85610af9313f1f032a4d33cb4573821c09a9d55'
         '68f317d8bffdf1401ba060c62d05453ba24510622785797f05492508afaf7830191003df5bc0719bb94e4ea5518522ec598187d408f6856641057280f67f567b'
-        '5173f7ee4a6647b76d2245465dfdaf4e119321c3d74757620179b7ce157e9dbfd831983d07dde69ddf69b9dbd292ef604afc9ceaca9bf5bce3a4ce0c4ed623d1'
-        '03283035aadf8fba3b62dfdf2dac156585f7ba0a9ed9fd11c736d05f3750901d7b9ab252c3629a3a83c649d7fadf2e0ee401a9cb9a276937a5705555a87d5e6e'
-        '417a844c5e93e8f426e3b05a862ab62c83b3f3dca36331c5612d45a5494a64dee57617b76a4ed6a4772885fbc9d14420f2ba8413862f4feec58e16e71a82cee9'
-        '7f8d9fafb4366015a7c6906943745734b0bc2c002448ea2e3eba45248caa8dabf85ac0db4ed80cc8c4788b98fcb15b60df729241054d48d584001eb959a2e664'
+        '345e58b6b558fe5b6ed275cd5979198517a42f74d80bb9ffbeb3a853b3d05c593026f09db48d78ae9c684ba8b41ee07e334231423f8ead09850e936e0bf59a9f'
+        'cfa95f4df7e4892de242ced2d7d13e93f87bb4368f0e5ea4af523b4ac27de7389957aea4efec3d4610b662ecc19a525216d8d80adea4d281a9f3dced86eefa07'
+        '84d783850256e87621f01b3ef0a01a760b3917ea1b850b265cf0be00f94b951022e9ff4e6eff57f093372710cef7a5ea69feeda3e2789a4373b542f4c19e764f'
+        '34f4f0f80963478d18c4afb165d8a6b5d50555069b98402b0425390e35eec41920edbc6cffcc1c46f08c2a08c2e1f935e05f24ea73893b338d113f348f3c09d3'
         '064a62fc3b63c501cf369e65fb0d9e89d1e87348f373051f37c3ed23630fd77b2b90efc351c2a37663be18d488e623b19e3f25b4922343ab4cfe937224938d93'
         '4c1c99f077c1b54b6852177b7a573d955eb7015593eb8c070e4c76a68f5130469f82f285c872dfc7c9af262bdaa148c99c0cc062cca3e0948cf815c2090153a7'
         'dda31ebcc2c93e88fa51d5fc7a73ccc4c79fa1b6a4438a1351d3c2db5b5f5bbc53cdc8204b9fc2ea91445c99c23af27422b005328abf748618f0c251d23c435a'
@@ -186,7 +186,7 @@ b2sums=('6fa6e6d31484c33c51e5c3f3952231c9255efacf1e7bbc13dce380eb58f149b1be93a10
         '5de509332b5706b384762321e37d4129e444fe3beb183ae772efea1b22455083c765e107ca74410eb0f282346d87c98ecb1a1b997ca5a7afd339fe6ec1811e5f'
         '268f2f0274be974e5deb544a9c014477afd89974ae1bdb25445718c71c4033b324d89663badb0e718e040b7feb509d170da7eeabcb9016391a92feafae61de33'
         '1f0d6cea348f43cae33829779e31658e2082d721ec2b999b5a681cf601536025f9a99db6ee6f112551ecbea994b99d4be07cf8b2e525cf2552ec3e1b26e91b44'
-        '3e03a2e56a1aebacb84983fe0ff4f3e79f5511a0431a5f25bdb14d76c14df39acc165ceb9fab9890aa725d2373fdcf8eacc8e95859a7a2c73b02340930928210'
+        '65685102cce7f5f0cf90764965defbb1601b1e6907d4c09ae06313bef5c4e863c2e1b764892c5694040e6ac5b686d0bcabbf8a21936b1c0379f5af92773a531b'
         '5883d71003e573d4397f7ff0cac36582f59b3bc315ed02e8f42558c25748248d3c86a60380ed084e98419872bf1bd9754651f9b5b25c9a9bc43abe6652d53746'
         '79b17f9df1d8bf86f3b1de2ab8210609768f48bcfaf50e4d6b2b479ce19a02da8cbec5b1f3d061d3e385cacf0acf954638a8cfd63987f456a3283ec5b3a98afd'
         'd388bdb3aa6bb4dcd581cc1d102dc3f86c5a4cbf439de408248bbf8ca82c0263521c60201d70c020b755e5a2130d61a741779b2bf7667d88c3cc66ade8ee75c2'
@@ -223,6 +223,18 @@ export KBUILD_BUILD_HOST=archlinux
 export KBUILD_BUILD_USER=$pkgbase
 export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
 
+# LINUX_RG_PROFILE names the overlay. Without it, this machine's own
+# overlay when there is one, else the one that fits any machine.
+_linux_rg_profile() {
+  local name=${LINUX_RG_PROFILE:-$(uname -n)}
+  [[ -n ${LINUX_RG_PROFILE:-} || -f $startdir/$name.config ]] || name=generic
+  if [[ ! -f $startdir/$name.config ]]; then
+    echo "there is no $name.config for this profile" >&2
+    return 1
+  fi
+  echo "$name"
+}
+
 _linux_rg_apply_path_remap() {
   local map_path
   local map_paths=(
@@ -244,12 +256,9 @@ prepare() {
   echo "Setting version..."
   echo "-$pkgrel" > localversion.10-pkgrel
   echo "${pkgbase#linux}" > localversion.20-pkgname
-  local linux_rg_profile=${LINUX_RG_PROFILE:-rgx1gen11}
-  case "$linux_rg_profile" in
-    rgx1gen11|rgam5terra|rgSURFLat|rglat5340) ;;
-    *) echo "unsupported linux-rg profile: $linux_rg_profile" >&2; exit 1 ;;
-  esac
-  echo "Using linux-rg profile: $linux_rg_profile"
+  local profile
+  profile=$(_linux_rg_profile) || exit 1
+  echo "Using linux-rg profile: $profile"
 
   # -F0 rejects context that does not match. Stop at the first failure
   # so a later patch cannot land on a half-applied tree.
@@ -269,92 +278,7 @@ prepare() {
   done
 
   echo "Setting config..."
-  cp ../config.$CARCH .config
-  local localmodconfig=${LINUX_RG_LOCALMODCONFIG:-1}
-  local lsmod_snapshot="$startdir/$linux_rg_profile.lsmod"
-  if [[ $localmodconfig = 1 && -s $lsmod_snapshot ]]; then
-    echo "Applying $linux_rg_profile module allowlist..."
-    # Its oldconfig asks for each new symbol on a terminal; at the end of the
-    # input it takes the default.
-    make LSMOD="$lsmod_snapshot" localmodconfig </dev/null
-  fi
-  echo "Applying $linux_rg_profile config..."
-  while IFS= read -r rg_cfg; do
-    case "$rg_cfg" in "") continue ;; esac
-    if [[ "$rg_cfg" =~ ^\#\ CONFIG_([A-Za-z0-9_]+)\ is\ not\ set$ ]]; then
-      scripts/config --disable "${BASH_REMATCH[1]}"
-    elif [[ "$rg_cfg" =~ ^\#.*$ ]]; then
-      continue
-    elif [[ "$rg_cfg" =~ ^CONFIG_([A-Za-z0-9_]+)=(y|m)$ ]]; then
-      if [[ "${BASH_REMATCH[2]}" == y ]]; then
-        scripts/config --enable "${BASH_REMATCH[1]}"
-      else
-        scripts/config --module "${BASH_REMATCH[1]}"
-      fi
-    elif [[ "$rg_cfg" =~ ^CONFIG_([A-Za-z0-9_]+)=\"(.*)\"$ ]]; then
-      scripts/config --set-str "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-    elif [[ "$rg_cfg" =~ ^CONFIG_([A-Za-z0-9_]+)=([0-9]+)$ ]]; then
-      scripts/config --set-val "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-    else
-      echo "unsupported $linux_rg_profile config line: $rg_cfg" >&2
-      exit 1
-    fi
-  done < "../$linux_rg_profile.config"
-  make olddefconfig
-  # A line of the overlay that is not in the result means a missing tool or a
-  # changed dependency. Without pahole, for one, the schedulers of sched_ext go.
-  local dropped=0
-  while IFS= read -r rg_cfg; do
-    case "$rg_cfg" in
-      "# CONFIG_"*" is not set") rg_cfg=${rg_cfg#\# }; ! grep -q "^${rg_cfg%% *}=" .config ;;
-      CONFIG_*) grep -qxF -- "$rg_cfg" .config ;;
-    esac || { echo "$linux_rg_profile.config: olddefconfig did not take: $rg_cfg" >&2; dropped=1; }
-  done < "../$linux_rg_profile.config"
-  (( dropped == 0 )) || exit 1
-  if ! grep -q '^CONFIG_SOCK_CGROUP_DATA=y' .config; then
-    echo "CONFIG_SOCK_CGROUP_DATA dropped after olddefconfig" >&2
-    exit 1
-  fi
-  if ! grep -qE '^CONFIG_NFT_SOCKET=[ym]$' .config; then
-    echo "CONFIG_NFT_SOCKET dropped after olddefconfig" >&2
-    exit 1
-  fi
-  if ! grep -qE '^CONFIG_NETFILTER_XT_MATCH_CGROUP=[ym]$' .config; then
-    echo "CONFIG_NETFILTER_XT_MATCH_CGROUP dropped after olddefconfig" >&2
-    exit 1
-  fi
-  if ! grep -qE '^CONFIG_CRYPTO_CRYPTD=[ym]$' .config; then
-    echo "CONFIG_CRYPTO_CRYPTD dropped after olddefconfig" >&2
-    exit 1
-  fi
-  # The routing helpers' network stack. A snapshot taken without the tunnels
-  # and policy rules loaded lets localmodconfig drop these; refuse to build a
-  # kernel whose network planes would come up dead.
-  local rg_net_opt
-  for rg_net_opt in NF_TABLES_INET NF_CONNTRACK NFT_COMPAT NFT_CT NFT_REJECT NFT_REJECT_INET \
-      NFT_FIB_INET NFT_NAT NFT_MASQ NETFILTER_XT_MATCH_COMMENT NETFILTER_XT_MATCH_OWNER \
-      NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_CONNTRACK NET_CLS_CGROUP WIREGUARD \
-      VETH TUN IP_MULTIPLE_TABLES IPV6_MULTIPLE_TABLES; do
-    if ! grep -qE "^CONFIG_${rg_net_opt}=[ym]$" .config; then
-      echo "CONFIG_${rg_net_opt} dropped after olddefconfig" >&2
-      exit 1
-    fi
-  done
-  local module_count module_budget
-  module_count=$(grep -c '^CONFIG_.*=m$' .config || :)
-  case "$linux_rg_profile" in
-    rgx1gen11|rgSURFLat|rglat5340) module_budget=${LINUX_RG_MODULE_BUDGET:-1500} ;;
-    *) module_budget=${LINUX_RG_MODULE_BUDGET:-0} ;;
-  esac
-  if (( module_budget > 0 )); then
-    echo "$linux_rg_profile module config count: $module_count / $module_budget"
-    if (( module_count > module_budget )); then
-      echo "$linux_rg_profile module config count exceeds budget" >&2
-      echo "set LINUX_RG_MODULE_BUDGET to an explicit higher value for broad builds" >&2
-      exit 1
-    fi
-  fi
-  diff -u ../config.$CARCH .config || :
+  "$startdir/scripts/linux-rg-configure" "$PWD" "$profile"
 
   make -s kernelrelease > version
   echo "Prepared $pkgbase version $(<version)"

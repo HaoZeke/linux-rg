@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# linux-rg-configure on a small tree, then what every profile here keeps.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# A checkout with one machine.
+mkdir -p "$work"/{bin,scripts,tree}
+cp "$repo/scripts/linux-rg-configure" "$work/scripts/"
+configure=$work/scripts/linux-rg-configure
+cat >"$work/config.x86_64" <<'EOF'
+CONFIG_BASE=y
+CONFIG_DISC=m
+CONFIG_DISC_LONG_NAMES=y
+CONFIG_SPARE=m
+EOF
+cat >"$work/generic.config" <<'EOF'
+# shared
+CONFIG_BASE=y
+CONFIG_GOVERNOR="slow"
+CONFIG_NOISE=y
+EOF
+cat >"$work/config.desk" <<'EOF'
+CONFIG_GOVERNOR="fast"
+# CONFIG_HIDDEN is not set
+# CONFIG_NOISE is not set
+EOF
+cat >"$work/box.config" <<'EOF'
+# one machine
+# include config.desk
+CONFIG_DISC=m
+CONFIG_NOISE=m
+EOF
+echo 'Module Size Used by' >"$work/box.lsmod"
+
+# Its kernel. localmodconfig drops the modules and the switch below one of
+# them. olddefconfig gives that switch the default of Kconfig when it has no
+# line, and leaves out what is hidden, unknown, or named in REFUSED.
+printf 'config %s\n\tbool\n' BASE DISC DISC_LONG_NAMES GOVERNOR HIDDEN NOISE \
+  SPARE >"$work/tree/Kconfig"
+cat >"$work/bin/make" <<'EOF'
+#!/usr/bin/env bash
+case ${*: -1} in
+  localmodconfig) sed -i '/^CONFIG_DISC/d; /^CONFIG_SPARE/d' .config ;;
+  olddefconfig)
+    sed -i -E "/CONFIG_(HIDDEN|TYPO|${REFUSED:-HIDDEN})\>/d" .config
+    grep -q 'CONFIG_DISC_LONG_NAMES' .config \
+      || echo '# CONFIG_DISC_LONG_NAMES is not set' >>.config
+    ;;
+esac
+EOF
+chmod +x "$work/bin/make"
+run() { PATH=$work/bin:$PATH "$configure" "$work/tree" "$@"; }
+has() { grep -qxF -- "$1" "$work/tree/.config"; }
+refuses() {
+  local said=$1
+  shift
+  if "$@" >"$work/out" 2>&1; then
+    fail "accepted what should give: $said"
+  fi
+  grep -qxF -- "$said" "$work/out" || fail "did not say: $said"
+}
+
+# The later file counts, and an option has one line.
+diff - <("$configure" --print box) <<'EOF' || fail "the files do not merge"
+# shared
+CONFIG_BASE=y
+CONFIG_GOVERNOR="fast"
+# CONFIG_HIDDEN is not set
+# one machine
+# include config.desk
+CONFIG_DISC=m
+CONFIG_NOISE=m
+EOF
+
+# A module that the machine turns on again has its switches from Arch.
+[[ $(run box) == 'box: 2 modules' ]] || fail "the module count"
+has 'CONFIG_DISC=m' || fail "the module of the overlay is missing"
+has 'CONFIG_DISC_LONG_NAMES=y' || fail "the switch below it is forgotten"
+! has 'CONFIG_SPARE=m' || fail "the module list is ignored"
+LINUX_RG_LOCALMODCONFIG=0 run box >/dev/null
+has 'CONFIG_SPARE=m' || fail "LINUX_RG_LOCALMODCONFIG=0 still uses the list"
+run generic >/dev/null
+has 'CONFIG_SPARE=m' || fail "a profile without a list lost a module"
+
+refuses 'there is no other.config for this profile' run other
+refuses 'box: CONFIG_NOISE=m was not taken, the result has nothing' \
+  env REFUSED=NOISE PATH="$work/bin:$PATH" "$configure" "$work/tree" box
+refuses 'box: more modules than LINUX_RG_MODULE_BUDGET allows' \
+  env LINUX_RG_MODULE_BUDGET=1 PATH="$work/bin:$PATH" "$configure" "$work/tree" box
+echo 'CONFIG_TYPO=y' >>"$work/box.config"
+refuses 'box: CONFIG_TYPO is no option of this kernel' run box
+
+# The profiles of this checkout. A file names what differs from the files
+# below it, and nothing that they say already.
+options() { grep -E '^CONFIG_\w+=|^# CONFIG_\w+ is not set$' "$@"; }
+cp "$repo"/config.* "$repo"/*.config "$work/"
+for file in "$repo"/config.seat "$repo"/*.config; do
+  name=$(basename -- "$file")
+  [[ $name != generic.config ]] || continue
+  { grep '^# include ' "$file" || true; } >"$work/below.config"
+  again=$("$configure" --print below | grep -xFf <(options "$file") || true)
+  [[ -z $again ]] || fail "$name repeats $again"
+done
+
+# What programs from CernVM-FS and from containers need, and the firewall.
+for file in "$repo"/*.config; do
+  name=$(basename -- "$file" .config)
+  text=$("$configure" --print "$name")
+  for line in CONFIG_FUSE_PASSTHROUGH=y CONFIG_AUTOFS_FS=y CONFIG_USER_NS=y \
+    CONFIG_SQUASHFS=m CONFIG_EROFS_FS=m CONFIG_CROSS_MEMORY_ATTACH=y \
+    CONFIG_NFT_SOCKET=m CONFIG_CRYPTO_CRYPTD=m CONFIG_SCHED_CLASS_EXT=y; do
+    grep -qxF -- "$line" <<<"$text" || fail "$name lost $line"
+  done
+done
+
+# generic is Arch's configuration with the patches, BBRv3, and fq.
+[[ ! -e $repo/generic.lsmod ]] || fail "generic has a module list"
+for line in CONFIG_DEFAULT_TCP_CONG='"bbr3"' CONFIG_DEFAULT_NET_SCH='"fq"'; do
+  grep -qxF -- "$line" "$repo/generic.config" || fail "generic lost $line"
+done
+if grep -q HUGEPAGE "$repo/generic.config"; then
+  fail "generic sets huge pages"
+fi
+
+echo ok

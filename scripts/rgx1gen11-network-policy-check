@@ -25,7 +25,6 @@ live=0
 module_root=
 proc_root=/proc
 configs=()
-running_tmp=
 sysctl_seen=
 
 usage() {
@@ -64,32 +63,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ${#configs[@]} -eq 0 && $live -eq 0 ]]; then
-  if [[ -r $repo/rgx1gen11.config ]]; then
-    configs=(
-      "$repo/rgx1gen11.config"
-      "$repo/rgam5terra.config"
-      "$repo/rgSURFLat.config"
-      "$repo/rglat5340.config"
-    )
+  if [[ -r $repo/generic.config ]]; then
+    configs=("$repo"/*.config)
   else
-    configs=(
-      /usr/share/linux-rg/profiles/rgx1gen11.config
-      /usr/share/linux-rg/profiles/rgam5terra.config
-      /usr/share/linux-rg/profiles/rgSURFLat.config
-      /usr/share/linux-rg/profiles/rglat5340.config
-    )
+    configs=(/usr/share/linux-rg/profiles/*.config)
   fi
 fi
 
-cleanup() {
-  if [[ -n $running_tmp ]]; then
-    rm -f -- "$running_tmp"
-  fi
-}
-trap cleanup EXIT
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
 
-# Symbols prepare() refuses to ship without. A three-symbol fixture still
-# passes the classifier and does not select a TCP default.
+# Symbols every profile keeps. A three-symbol fixture still passes
+# the classifier and does not select a TCP default.
 routing_symbols=(
   NF_TABLES_INET
   NF_CONNTRACK
@@ -224,7 +209,7 @@ check_config() {
   local config=$1
   local slug=$2
   local kind=$3
-  local base
+  local base body
   config_label=$slug
   base=$(basename "$config")
   if [[ ! -r $config ]]; then
@@ -232,12 +217,15 @@ check_config() {
     return
   fi
   result ok "config-source-${base}" "$config" "$slug"
-  require_line "$config" CONFIG_SOCK_CGROUP_DATA 'CONFIG_SOCK_CGROUP_DATA=y'
-  require_enabled "$config" CONFIG_NFT_SOCKET
-  require_enabled "$config" CONFIG_NETFILTER_XT_MATCH_CGROUP
-  if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$config"; then
-    check_routing "$config" "$slug" "$kind"
-    check_hardware "$config" "$slug"
+  # The path stays the label, and the caller finds sysctl files beside it.
+  body=$tmp/lines
+  config_lines "$config" >"$body"
+  require_line "$body" CONFIG_SOCK_CGROUP_DATA 'CONFIG_SOCK_CGROUP_DATA=y'
+  require_enabled "$body" CONFIG_NFT_SOCKET
+  require_enabled "$body" CONFIG_NETFILTER_XT_MATCH_CGROUP
+  if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$body"; then
+    check_routing "$body" "$slug" "$kind"
+    check_hardware "$body" "$slug"
   fi
 }
 
@@ -344,10 +332,9 @@ for config in "${configs[@]}"; do
 done
 
 if [[ $live -eq 1 ]]; then
-  running_tmp=$(mktemp)
-  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+  if source_path=$(load_running_config "$proc_root" "$tmp/running"); then
     result ok config-source "$source_path" "running-kernel"
-    check_config "$running_tmp" rgx1gen11 running
+    check_config "$tmp/running" rgx1gen11 running
   else
     result SKIP config-source "missing" "running-kernel"
   fi
