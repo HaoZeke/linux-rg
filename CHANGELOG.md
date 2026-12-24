@@ -19,7 +19,7 @@ and other package contents.
 
 ### Package
 
-- `generic` is a profile for any x86-64 machine: Arch's configuration with 19
+- `generic` is a profile for any x86-64 machine: Arch's configuration with 15
   options changed. A build takes it when the machine has no overlay of its own.
 - What the overlays share stands in `generic.config` and `config.seat`, and an
   overlay holds only what its machine needs.

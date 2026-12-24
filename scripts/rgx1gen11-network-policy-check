@@ -96,8 +96,6 @@ routing_symbols=(
   IPV6_MULTIPLE_TABLES
   TCP_CONG_BBR
   TCP_CONG_BBR3
-  NET_SCH_FQ
-  DEFAULT_FQ
 )
 
 require_line() {
@@ -150,6 +148,18 @@ require_string() {
   fi
 }
 
+require_unset() {
+  local config=$1
+  local key=$2
+  local got
+  got=$(grep -E "^(# )?${key}(=| is not set)" "$config" | tail -n 1 || true)
+  if [[ -z $got ]]; then
+    result ok "config-${config_label}-${key}" "unset" "unset"
+  else
+    result FAIL "config-${config_label}-${key}" "$got" "unset"
+  fi
+}
+
 # rglat5340 stays on cubic. The other profiles default to bbr3.
 check_tcp_default() {
   local config=$1
@@ -166,6 +176,30 @@ check_tcp_default() {
   esac
 }
 
+# generic leaves the queue of a network device to Arch. The seat overlays
+# keep fq as the kernel default.
+check_qdisc_default() {
+  local config=$1
+  local slug=$2
+  local kind=$3
+  case $slug in
+    generic)
+      if [[ $kind == overlay ]]; then
+        require_unset "$config" CONFIG_DEFAULT_NET_SCH
+        require_unset "$config" CONFIG_NET_SCH_FQ
+        require_unset "$config" CONFIG_DEFAULT_FQ
+        require_unset "$config" CONFIG_DEFAULT_FQ_CODEL
+      fi
+      ;;
+    *)
+      require_string "$config" CONFIG_DEFAULT_NET_SCH fq
+      require_line "$config" CONFIG_NET_SCH_FQ 'CONFIG_NET_SCH_FQ=y'
+      require_line "$config" CONFIG_DEFAULT_FQ 'CONFIG_DEFAULT_FQ=y'
+      require_line "$config" CONFIG_DEFAULT_FQ_CODEL '# CONFIG_DEFAULT_FQ_CODEL is not set'
+      ;;
+  esac
+}
+
 # IP_ROUTE_CLASSID has no prompt. Another option selects it, so an overlay
 # line for it does nothing. A full configuration may contain it.
 check_routing() {
@@ -174,7 +208,7 @@ check_routing() {
   local kind=$3
   local key
   check_tcp_default "$config" "$slug"
-  require_string "$config" CONFIG_DEFAULT_NET_SCH fq
+  check_qdisc_default "$config" "$slug" "$kind"
   for key in "${routing_symbols[@]}"; do
     require_enabled "$config" "CONFIG_${key}"
   done
