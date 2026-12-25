@@ -63,6 +63,7 @@ block does not match.
 | 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. |
 | 0035 | tcp_bbrrg: BBRv3 for lines with random loss | linux-rg <linux-rg@local>: A module made from tcp_bbr3.c of 0003 that does not take every lost packet for a full queue. |
 | 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
+| 0044 | firmware: dmi: add opt-in boot-time DMI/SMBIOS profile overwrite | linux-rg <linux-rg@local>: Add opt-in early boot kernel command-line parameters (dmi_profile=<name> and dmi_warp=1\|0\|<name>) that replace dmi_ident[] and the exposed SMBIOS table with a valid, checksummed synthetic SMBIOS 3.0 table before sysfs and kernel DMI consumers run. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

@@ -381,14 +381,49 @@ check_idle() {
 	[ "$entries" -gt 100 ] || fail "CPU 1 went idle $entries times"
 }
 
+# Opt-in DMI/SMBIOS profile overwrite: default boots keep firmware DMI intact,
+# while dmi_profile= / dmi_warp= boots expose a valid synthetic SMBIOS 3.0 table.
+check_dmi_warp() {
+	mode=default
+	read -r cmdline </proc/cmdline
+	for arg in $cmdline; do
+		case "$arg" in
+		dmi_profile=generic|dmi_warp=1|dmi_warp=on|dmi_warp=generic)
+			mode=generic
+			;;
+		dmi_profile=pc|dmi_warp=pc)
+			mode=pc
+			;;
+		dmi_profile=off|dmi_profile=none|dmi_warp=0|dmi_warp=off|dmi_warp=none)
+			mode=default
+			;;
+		esac
+	done
+	if [ "$mode" = default ]; then
+		dmi-warp-test default
+	else
+		dmi-warp-test profile "$mode"
+	fi
+}
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
+parts="bpf asa bore adios tcp memory loopback fuse idle dmi_warp"
+read -r cmdline </proc/cmdline
+for arg in $cmdline; do
+	case "$arg" in
+	linux_rg_parts=*)
+		parts=$(printf '%s' "${arg#linux_rg_parts=}" | tr ',' ' ')
+		;;
+	esac
+done
+
 failed=0
-for part in bpf asa bore adios tcp memory loopback fuse idle; do
+for part in $parts; do
 	(
 		set -eu
 		"check_$part"
