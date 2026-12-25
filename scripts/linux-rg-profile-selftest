@@ -174,13 +174,16 @@ grep -q 'grokos-goal' asa-router && fail "asa-router still walks grokos-goal-" |
 
 # The profile keeps what its machine needs.
 surf=$(profile_text rgSURFLat)
-for key in CONFIG_DELL_LAPTOP=m CONFIG_DRM_I915=m CONFIG_IWLWIFI=m CONFIG_SND_SOC_SOF_INTEL_TGL=m; do
+for key in CONFIG_DELL_LAPTOP=m CONFIG_DRM_I915=m CONFIG_IWLWIFI=m \
+  CONFIG_SND_SOC_SOF_INTEL_TGL=m CONFIG_SND_SOC_SOF_ALDERLAKE=m; do
   grep -Fqx -- "$key" <<<"$surf" || fail "rgSURFLat missing $key"
 done
 grep -q THINKPAD_ACPI <<<"$surf" && fail "rgSURFLat should not pin THINKPAD_ACPI" || true
 
 lat=$(profile_text rglat5340)
-for key in CONFIG_DELL_LAPTOP=m CONFIG_DRM_I915=m CONFIG_IWLWIFI=m CONFIG_SND_SOC_SOF_INTEL_TGL=m CONFIG_BTRFS_FS=y CONFIG_DM_CRYPT=m; do
+for key in CONFIG_DELL_LAPTOP=m CONFIG_DRM_I915=m CONFIG_IWLWIFI=m \
+  CONFIG_SND_SOC_SOF_INTEL_TGL=m CONFIG_SND_SOC_SOF_ALDERLAKE=m \
+  CONFIG_BTRFS_FS=y CONFIG_DM_CRYPT=m; do
   grep -Fqx -- "$key" <<<"$lat" || fail "rglat5340 missing $key"
 done
 grep -Fqx -- '# CONFIG_SND_SOC_INTEL_AVS is not set' <<<"$lat" || fail "rglat5340 must disable SND_SOC_INTEL_AVS"
@@ -202,9 +205,36 @@ for key in CONFIG_INT340X_THERMAL=m CONFIG_INTEL_ISH_HID=m CONFIG_USB4=m \
 done
 
 x1=$(profile_text rgx1gen11)
+grep -Fqx -- 'CONFIG_SND_SOC_SOF_ALDERLAKE=m' <<<"$x1" || fail "rgx1gen11 missing SOF Alder Lake"
 grep -Fqx -- 'CONFIG_LENOVO_WMI_HOTKEY_UTILITIES=m' <<<"$x1" || fail "rgx1gen11 missing Lenovo hotkeys"
 grep -Fqx -- '# CONFIG_VIDEO_INTEL_IPU6 is not set' <<<"$x1" || fail "rgx1gen11 must leave IPU6 off"
 grep -Fqx -- 'CONFIG_SOFTLOCKUP_DETECTOR=y' <<<"$x1" || fail "rgx1gen11 missing soft lockup"
+
+# AX211 does not use the DVM or MLD firmware, UART Bluetooth, or the
+# IPU bridge. Those pins stayed after localmodconfig only because the
+# overlay asked for them.
+pmc_line='options intel_pmc_core warn_on_s0ix_failures=1'
+for name in rglat5340 rgSURFLat rgx1gen11; do
+  for key in CONFIG_IWLDVM=m CONFIG_IWLMLD=m CONFIG_BT_HCIUART=m \
+    CONFIG_BT_HCIUART_INTEL=y CONFIG_INTEL_SKL_INT3472=m CONFIG_IPU_BRIDGE=m; do
+    if grep -qxF -- "$key" "$repo_root/$name.config"; then
+      fail "$name still pins $key"
+    fi
+  done
+  grep -qxF -- "$pmc_line" "$repo_root/$name-pmc.conf" \
+    || fail "$name lost the pmc warning"
+  grep -qxF -- '# CONFIG_SND_SOC_SOF_AMD_TOPLEVEL is not set' \
+    "$repo_root/$name.config" || fail "$name still builds AMD SOF"
+  if grep -E '^[[:space:]]*options[[:space:]].*bt_coex_active' \
+    "$repo_root/$name-iwlwifi.conf" >/dev/null; then
+    fail "$name iwlwifi drop-in sets bt_coex_active"
+  fi
+done
+for name in generic rgam5terra; do
+  if [[ -e $repo_root/$name-pmc.conf ]]; then
+    fail "$name has a pmc drop-in"
+  fi
+done
 
 # Every path that PKGBUILD takes from this checkout by name is there.
 # A directory, such as the warp userspace tree, counts.
