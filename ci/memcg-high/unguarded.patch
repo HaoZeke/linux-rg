@@ -1,0 +1,46 @@
+Take the order of 7.4 for charges from reclaim back into 0075. This is for
+ci/memcg-high only: high_work then queues itself, and the probe has to see it.
+
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2767,6 +2767,7 @@ static void memcg_enforce_high(struct me
+ 	 * overrun while the task remains in the kernel.
+ 	 */
+ 	if (current->memcg_nr_pages_over_high > MEMCG_CHARGE_BATCH &&
++	    !(current->flags & PF_MEMALLOC) &&
+ 	    gfpflags_allow_blocking(gfp_mask))
+ 		__mem_cgroup_handle_over_high(gfp_mask);
+ }
+@@ -2791,21 +2792,6 @@ retry:
+ 	if (consume_stock(memcg, nr_pages))
+ 		return ret;
+ 
+-	/*
+-	 * Reclaim may need memory to free memory. Let it go over the
+-	 * limits for a while rather than fail or OOM kill. Doing this
+-	 * before trying the limits also skips memory.high, so the
+-	 * high_work worker can't queue itself from its own reclaim.
+-	 */
+-	if (unlikely(current->flags & PF_MEMALLOC)) {
+-		/* Find the cgroup this charge puts over its limit, if any. */
+-		for (mem_over_limit = memcg; mem_over_limit;
+-		     mem_over_limit = parent_mem_cgroup(mem_over_limit))
+-			if (mem_cgroup_margin(mem_over_limit) < nr_pages)
+-				break;
+-		goto force;
+-	}
+-
+ 	if (!allow_spinning)
+ 		/* Avoid the refill and flush of the older stock */
+ 		batch = nr_pages;
+@@ -2828,6 +2814,9 @@ retry:
+ 		goto retry;
+ 	}
+ 
++	if (unlikely(current->flags & PF_MEMALLOC))
++		goto force;
++
+ 	if (unlikely(task_in_memcg_oom(current)))
+ 		goto nomem;
+ 

@@ -85,6 +85,7 @@ _patches=(
   0070-fs-inotify-restrict-unreadable-child.patch
   0071-drm-rust-edid-privacy-scrubber.patch
   0074-landlock-tsync-drop-exec-update-lock.patch
+  0075-mm-memcontrol-memory-high-kthread-zswap-fix.patch
   0077-fs-device-sidechannel-restrict.patch
   0078-hardening-aslr-brk-stack-ro-after-init.patch
   0079-input-block-evdev-rcu-detach-no-part-scan.patch

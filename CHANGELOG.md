@@ -70,6 +70,13 @@ reason for each patch.
   threads slept in `vfork()`, and `ps` and `top` of root waited for it in
   `/proc/PID/stat`. The call does not take that lock any more.
 
+- `0075` makes `memory.high` hold for memory that a kernel thread or a task of
+  another cgroup charges, for example khugepaged or `process_vm_writev()`. The
+  kernel worker `high_work` reclaims the charged cgroup, and the thread or the
+  caller does not wait. A write through a loop device from a cgroup over its
+  limit no longer sleeps for up to two seconds at a time. These are five
+  commits from the mm pull for 7.5.
+
 - `0077` adds `fs.device_sidechannel_restrict`, default 1. `stat` on a
   character or block device returns the ctime in place of the atime and the
   mtime, unless the caller has `CAP_MKNOD` or `CAP_SYS_TTY_CONFIG`. A

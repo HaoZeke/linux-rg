@@ -121,6 +121,7 @@ block does not match.
 | 0070 | inotify: optionally hide events on files the watcher cannot read | linux-rg <linux-rg@local>: inotify_add_watch() wants read permission on what it watches. |
 | 0071 | drm: hide the serial number of a monitor from unprivileged reads | linux-rg <linux-rg@local>: Every program can read the EDID of a connected monitor at /sys/class/drm/card*-*/edid. |
 | 0074 | landlock: serialize TSYNC without exec_update_lock | Christian Brauner <brauner@kernel.org>: Backport of the upstream commits 111ba87e521a ("landlock: use TASK_IDLE in the TSYNC task work"), 504648012463 ("landlock: wait for the TSYNC siblings in TASK_IDLE"), a739eede4a0a ("landlock: serialize TSYNC without exec_update_lock") and a66d6f5a7e08 ("selftests/landlock: add a TSYNC test with a sibling in vfork()"). commit a739eede4a0a |
+| 0075 | memcg: clean up memory.high enforcement | Shakeel Butt <shakeel.butt@linux.dev>: Five upstream commits of the mm pull for 7.5, the v2 series "memcg: clean up memory.high enforcement", as one patch. commit c9359f2b66a7 |
 | 0077 | fs: hide the times and events of devices from other users | linux-rg <linux-rg@local>: Based on "restrict device timing side channels" in linux-hardened. stat() takes no permission on a device, so every user can see when a tty was last read and written. |
 | 0078 | hardening: sub-page brk/argv ASLR, stack entropy, and __ro_after_init metadata | linux-rg <linux-rg@local>: Harden userspace ASLR and move init-only kernel metadata and sysctl bounds into read-only kernel memory. |
 | 0079 | Input, block: free evdev clients after RCU, and add block.no_part_scan | linux-rg <linux-rg@local>: Two small changes, after "Input: evdev - use call_rcu when detaching client" by Kenny Levinsen in the zen tree and "block: add no_part_scan module parameter" by Rusty Bird in the Qubes OS kernel. |
@@ -376,6 +377,7 @@ drop-ins.
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
+- `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
