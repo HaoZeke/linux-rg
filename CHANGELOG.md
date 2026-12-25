@@ -20,6 +20,10 @@ reason for each patch.
   while it is on cannot read the host's clocks through KVM: the clock pairing
   hypercall fails, the wall clock and system time MSRs raise `#GP`, and
   kvmclock is no longer offered.
+- `0052` limits how long KVM polls when a vCPU halts, to 10 us in place of
+  200 us, on an efficiency core and everywhere while `kvm.low_power_mode` is
+  set. `kvm.halt_poll_ns_low_power` changes the limit. Nothing sets
+  `low_power_mode` on battery yet.
 - `0053` adds `kernel.dmi_restrict`, default 1. A task without
   `CAP_SYS_ADMIN` in the initial user namespace gets `EACCES` from
   `product_uuid`, `product_serial`, `board_serial`, `chassis_serial`,
