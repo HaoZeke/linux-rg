@@ -48,6 +48,16 @@ reason for each patch.
   user that is not its descendant, and gets `EACCES`. `CAP_SYS_PTRACE` and
   `PR_SET_PTRACER` still give access. `ps` still lists every process, but
   `lsof` and `nsenter` need root for unrelated processes.
+- `0064` adds `cpu.bore_burst_scale` to the cpu controller of cgroup v2, the
+  BORE penalty of the threads in a cgroup in percent, from 0 to 400. The
+  default 100 changes nothing.
+  - At 0 the threads have no penalty, for example those of a local language
+    model. Above 100 the penalty grows faster, up to the same maximum.
+  - Above 100 the workers of `io_uring` and vhost have a penalty too. `0050`
+    exempts them everywhere else.
+  - A new cgroup starts with the value of its parent.
+  - The penalty counts between the threads of one cgroup. To give a cgroup more
+    of the CPU than its siblings, set `cpu.weight`.
 
 ### Machines
 
@@ -71,6 +81,8 @@ reason for each patch.
   - The Linux guest without kvmclock gets the frequency of the TSC on its
     command line. It gave up the TSC before, and on slow runners its boot did
     not finish in the 120 seconds that it has.
+- `ci/bore-cgroup-scale` compares the scores of the same loop and of a busy
+  `io_uring` worker in cgroups with different scales, in a KVM guest.
 
 ## 7.4-6 - 2026-12-25
 

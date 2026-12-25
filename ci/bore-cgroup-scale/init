@@ -1,0 +1,240 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It runs the same loop in
+# cgroups with different values of cpu.bore_burst_scale and reads the score that
+# BORE gives it. Each line that is not what it has to be is a FAIL.
+export PATH=/bin
+cg=/sys/fs/cgroup
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check TEXT COMMAND...: the command succeeds
+check() {
+	text=$1
+	shift
+	if "$@"; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+# scale GROUP [VALUE]: writes or reads the file of a group
+scale() {
+	if [ $# -eq 2 ]; then
+		(echo "$2" >"$cg/$1/cpu.bore_burst_scale") 2>/tmp/error
+	else
+		cat "$cg/$1/cpu.bore_burst_scale" 2>&1
+	fi
+}
+
+# refused GROUP VALUE: the write fails with EINVAL and changes nothing
+refused() {
+	before=$(scale "$1")
+	! scale "$1" "$2" || return 1
+	grep -q 'Invalid argument' /tmp/error && [ "$(scale "$1")" = "$before" ]
+}
+
+accepted() { scale "$1" "$2" && [ "$(scale "$1")" = "$2" ]; }
+
+score() { awk '$1 == "bore.score" { print $3 }' "/proc/$1/sched"; }
+
+# In tenths of a millisecond, how long a thread has run.
+runtime() {
+	awk '$1 == "se.sum_exec_runtime" { printf "%d\n", $3 * 10 }' "/proc/$1/sched"
+}
+
+# A loop without a pause, in GROUP and on CPU. Its pid is left in $pid.
+start_loop() {
+	taskset -c "$2" sh -c "echo \$\$ >$cg/$1/cgroup.procs; while :; do :; done" &
+	pid=$!
+}
+
+# A busy worker of io_uring, in GROUP and on CPU. The pid of its program is left
+# in $program, that of the worker in $worker.
+start_worker() {
+	rm -f /tmp/worker
+	taskset -c "$2" sh -c "echo \$\$ >$cg/$1/cgroup.procs
+		exec bore-worker-vcpu-test hold 60" >/tmp/worker &
+	program=$!
+	until grep -q flags= /tmp/worker 2>/dev/null; do usleep 20000; done
+	cat /tmp/worker
+	worker=$(sed -n 's/^worker=\([0-9]*\) .*/\1/p' /tmp/worker)
+	flags=$(sed -n 's/.*flags=//p' /tmp/worker)
+	check "$1: the thread is a PF_USER_WORKER" [ $((flags & 0x4000)) -ne 0 ]
+	check "$1: the worker is in this cgroup" \
+		grep -q "/$1\$" "/proc/$worker/cgroup"
+}
+
+stop() {
+	kill "$@"
+	wait "$@" 2>/dev/null
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t cgroup2 cgroup2 $cg
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+for name in sched_bore sched_burst_penalty_offset sched_burst_penalty_scale; do
+	echo "kernel.$name = $(cat /proc/sys/kernel/$name)"
+done
+echo '+cpu +cpuset' >$cg/cgroup.subtree_control
+mkdir $cg/llm $cg/default $cg/swarm
+
+title 'cpu.bore_burst_scale'
+ls -l $cg/llm/cpu.bore_burst_scale 2>&1
+echo "a new cgroup: $(scale llm)"
+check 'the default is 100' [ "$(scale llm)" = 100 ]
+check 'the root cgroup has no such file' [ ! -e $cg/cpu.bore_burst_scale ]
+for value in 0 1 300 400; do
+	check "$value is accepted" accepted llm $value
+done
+# 65636 is 100 in 16 bits.
+for value in 401 -1 65636 max; do
+	check "$value is refused with EINVAL" refused llm $value
+	cat /tmp/error
+done
+check 'llm: 0' accepted llm 0
+check 'swarm: 300' accepted swarm 300
+
+echo '+cpu' >$cg/swarm/cgroup.subtree_control
+mkdir $cg/swarm/agent
+check 'a new cgroup starts with the 300 of its parent' [ "$(scale swarm/agent)" = 300 ]
+check 'it takes another value' accepted swarm/agent 200
+scale swarm 100
+check 'a change of the parent does not reach it' [ "$(scale swarm/agent)" = 200 ]
+rmdir $cg/swarm/agent
+echo '-cpu' >$cg/swarm/cgroup.subtree_control
+scale swarm 300
+
+title 'the same loop in three cgroups, each on a CPU of its own'
+start_loop llm 1; llm=$pid
+start_loop default 2; default=$pid
+start_loop swarm 3; swarm=$pid
+echo 'seconds  score in llm (0)  default (100)  swarm (300)'
+most=0
+for second in 1 2 3 4 5; do
+	sleep 1
+	a=$(score $llm) b=$(score $default) c=$(score $swarm)
+	[ "$a" -le "$most" ] || most=$a
+	printf '%7d  %16d  %13d  %11d\n' $second "$a" "$b" "$c"
+done
+check 'at 0 the score is always 0' [ "$most" -eq 0 ]
+check 'at 100 the loop has a score' [ "$b" -gt 0 ]
+check 'at 300 the score is more than twice as high' [ "$c" -gt $((2 * b)) ]
+check 'at 300 the score is at most 39' [ "$c" -le 39 ]
+
+title 'a loop that goes on takes the scale of its cgroup over'
+b=$(score $default)
+scale default 0; sleep 1
+echo "default from 100 to 0: $b, then $(score $default)"
+check 'no score is left' [ "$(score $default)" -eq 0 ]
+scale default 300; sleep 1
+echo "default to 300: $(score $default)"
+check 'the score is that of 300' [ "$(score $default)" -gt $((2 * b)) ]
+scale default 100; sleep 1
+echo "default to 100: $(score $default)"
+check 'the score is that of 100' \
+	[ "$(score $default)" -ge "$b" -a "$(score $default)" -le $((b + 3)) ]
+echo "$swarm" >$cg/default/cgroup.procs; sleep 1
+echo "the loop of swarm moves to default: $c, then $(score $swarm)"
+check 'the score of 300 stays behind' [ "$(score $swarm)" -le $((c / 2)) ]
+echo "$swarm" >$cg/llm/cgroup.procs; sleep 1
+echo "it moves to llm: $(score $swarm)"
+check 'no score is left' [ "$(score $swarm)" -eq 0 ]
+stop $llm $default $swarm
+
+title 'the same loop in three cgroups, all on one CPU'
+start_loop llm 1; llm=$pid
+start_loop default 1; default=$pid
+start_loop swarm 1; swarm=$pid
+sleep 4
+a=$(runtime $llm) b=$(runtime $default) c=$(runtime $swarm)
+sleep 6
+a=$(($(runtime $llm) - a)) b=$(($(runtime $default) - b)) c=$(($(runtime $swarm) - c))
+all=$((a + b + c))
+echo "scores: llm $(score $llm), default $(score $default), swarm $(score $swarm)"
+echo "share of the CPU in %: llm $((100 * a / all)), default $((100 * b / all)), swarm $((100 * c / all))"
+for ran in $a $b $c; do
+	check 'cpu.weight alone sets the share of a cgroup' \
+		[ $((100 * ran / all)) -ge 28 -a $((100 * ran / all)) -le 38 ]
+done
+stop $llm $default $swarm
+
+# A new process starts from the average of its siblings, so the penalties of the
+# loops above are left to expire. At 200 a score that was scaled twice is 39.
+title 'a child does not get the scale of its parent twice'
+rm -f /tmp/go
+sleep 1
+scale swarm 200
+taskset -c 1 sh -c "echo \$\$ >$cg/swarm/cgroup.procs
+	while [ ! -e /tmp/go ]; do :; done
+	taskset -c 2 sh -c 'while :; do :; done' &
+	echo \$! >/tmp/child; wait" &
+parent=$!
+sleep 1
+before=$(score $parent)
+touch /tmp/go
+until [ -s /tmp/child ]; do usleep 5000; done
+child=$(cat /tmp/child)
+usleep 20000
+after=$(score "$child")
+echo "parent $before, child $after"
+# The parent runs on until it forks, so its own score rises a little.
+check 'the child has about the score of its parent' \
+	[ "$after" -gt 0 -a "$after" -le $((before + 5)) -a "$after" -lt 39 ]
+stop $parent
+kill "$child"
+scale swarm 300
+
+title 'a busy worker of io_uring'
+for group in default swarm; do
+	start_worker $group 2
+	for second in 1 2 3; do
+		sleep 1
+		now=$(score "$worker")
+		echo "$group ($(scale $group)): score of the worker after $second s: $now"
+	done
+	if [ $group = default ]; then
+		check 'at 100 the worker is exempt' [ "$now" -eq 0 ]
+	else
+		check 'at 300 the worker has a penalty' [ "$now" -gt 0 ]
+		scale $group 100; usleep 500000
+		echo "$group to 100: $(score "$worker")"
+		check 'at 100 it is exempt again' [ "$(score "$worker")" -eq 0 ]
+		scale $group 101; sleep 2
+		echo "$group to 101: $(score "$worker")"
+		check 'at 101 it is not' [ "$(score "$worker")" -gt 0 ]
+		scale $group 300
+	fi
+	stop $program
+done
+
+# The kernel warns when the counts of the penalties in a queue are off as it
+# empties, and when a lock is missing.
+title 'tasks move, fork and change their policy while the scales change'
+guest-helper churn 10 $cg/llm $cg/default $cg/swarm &
+churn=$!
+changes=0
+while kill -0 $churn 2>/dev/null; do
+	for value in 0 100 300 50 400 101; do
+		for group in llm default swarm; do
+			scale $group $value && changes=$((changes + 1))
+			value=$(((value + 137) % 401))
+		done
+		usleep 20000
+	done
+done
+echo "$changes changes"
+check 'no process failed' wait $churn
+check 'the scales changed' [ "$changes" -ge 18 ]
+check 'the empty cgroups are removed' rmdir $cg/llm $cg/default $cg/swarm
+
+echo
+echo "bore-cgroup-scale test: $failed checks failed"
+poweroff -f

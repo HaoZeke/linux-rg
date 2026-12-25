@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] sched/bore: scale the burst penalty per cgroup
+
+BORE gives a penalty to each thread that computes without a pause. It cannot
+tell a compiler in the background from the inference of a local language
+model, which someone waits for. The sysctls that set the penalty hold for the
+whole machine.
+
+cpu.bore_burst_scale of cgroup v2 is the penalty of the threads in a cgroup, in
+percent: 100 is that of BORE, 0 is none, and up to 400 it grows faster, to the
+same maximum. A new cgroup starts with the value of its parent, so a value on a
+slice reaches the scopes that are made in it later. A thread takes a new value
+over when it next runs, as it does with the sysctls.
+
+The stored penalties of a thread do not contain the scale. It is applied once,
+where the score and the count for the limit of the neighbours come from them,
+so a thread that moves to another cgroup, or that inherits the penalty of its
+parent, is not scaled twice. That limit and the cap for virtual CPUs hold
+after the scale.
+
+The workers of io_uring and vhost had no penalty anywhere, so a program could
+leave its work to them and avoid its own. In a cgroup above 100 they now have
+one like any other thread. At 100 and below nothing changes for them, and
+other kernel threads never get a penalty.
+
+The penalty still counts only between the threads of one cgroup, and for
+whether a thread that wakes up may preempt the running one. It does not change
+how much of the CPU a cgroup gets against its siblings; that is cpu.weight.
+
+set_load_weight() runs in sched_fork() before the child has a reference to a
+group, so it leaves the count of the child alone there. task_fork_bore() sets it
+once the group is known.
+
+The score of a loop after 1 and 5 seconds, and of a busy io-wq worker after 3,
+from ci/bore-cgroup-scale:
+
+                          before   scale 0   scale 100   scale 300
+  loop, after 1 s             10         0          10          31
+  loop, after 5 s             13         0          13          39
+  io-wq worker                 0         -           0          38
+---
+ Documentation/admin-guide/cgroup-v2.rst |  20 ++++++
+ kernel/sched/bore.c                     | 106 +++++++++++++++++++++++++++-----
+ kernel/sched/core.c                     |  38 +++++++++++-
+ kernel/sched/sched.h                    |   7 +++
+ 4 files changed, 155 insertions(+), 16 deletions(-)
+
+diff --git a/Documentation/admin-guide/cgroup-v2.rst b/Documentation/admin-guide/cgroup-v2.rst
+index 9e3c67b02..f517507c7 100644
+--- a/Documentation/admin-guide/cgroup-v2.rst
++++ b/Documentation/admin-guide/cgroup-v2.rst
+@@ -1291,6 +1291,26 @@ will be referred to. All time durations are in microseconds.
+ 	scheduler with the ``cgroup_set_idle`` callback depending on what the
+ 	callback actually does.
+ 
++  cpu.bore_burst_scale
++	A read-write single value file which exists on non-root cgroups
++	when CONFIG_SCHED_BORE is set.  The default is 100.
++
++	The burst penalty of BORE for the threads in this cgroup, as a
++	percentage in the range [0, 400].  At 0 they have no penalty.
++	Above 100 the penalty grows faster, up to the same maximum, and
++	the threads that io_uring and vhost start for a program get one
++	too.  At 100 and below those have none.
++
++	A thread takes a new value over when it next runs.  A new cgroup
++	starts with the value of its parent.  A later change of the parent
++	does not reach it, and the values of the ancestors are not
++	combined.
++
++	The penalty acts between the threads of one cgroup, and on whether
++	a thread that wakes up may preempt the one that runs.  How much CPU
++	time a cgroup gets against its siblings comes from cpu.weight
++	alone.
++
+ Memory
+ ------
+ 
+diff --git a/kernel/sched/bore.c b/kernel/sched/bore.c
+index a0ca6ef77..82a900d00 100644
+--- a/kernel/sched/bore.c
++++ b/kernel/sched/bore.c
+@@ -99,13 +99,65 @@ static inline u32 log2p1_u64_u32fp(u64 v, u8 fp) {
+ 	return exponent << fp | mantissa;
+ }
+ 
++/*
++ * cpu.bore_burst_scale of the group of @p, in percent. The group stays while the
++ * lock of the runqueue or RCU is held.
++ */
++static inline u32 task_burst_scale(struct task_struct *p)
++{
++#ifdef CONFIG_CGROUP_SCHED
++	return READ_ONCE(task_group(p)->bore_burst_scale);
++#else
++	return BORE_BURST_SCALE_DEFAULT;
++#endif
++}
++
++/*
++ * curr_penalty and prev_penalty do not contain the scale, only penalty and
++ * earned do. A task that moves to another group, or that starts with the
++ * penalties of others, is then scaled once, by the group that it is in.
++ */
++static inline u32 scale_penalty(struct task_struct *p, u32 penalty)
++{
++	u32 scale = task_burst_scale(p);
++
++	if (likely(scale == BORE_BURST_SCALE_DEFAULT))
++		return penalty;
++	return min_t(u32, MAX_BURST_PENALTY, penalty * scale / 100);
++}
++
++/* The highest penalty that scale_penalty() does not raise above @limit. */
++static inline u32 unscale_limit(struct task_struct *p, u32 limit)
++{
++	u32 scale = task_burst_scale(p);
++
++	if (likely(scale == BORE_BURST_SCALE_DEFAULT))
++		return limit;
++	if (!scale || limit >= MAX_BURST_PENALTY)
++		return MAX_BURST_PENALTY;
++	return min_t(u32, MAX_BURST_PENALTY, ((limit + 1) * 100 - 1) / scale);
++}
++
+ /*
+  * The kernel threads that work for a program, those of vhost and io_uring, get
+- * no penalty, like any other kernel thread.
++ * no penalty, like any other kernel thread. In a group with a scale above the
++ * default they get that of the program, which could otherwise leave its work to
++ * them.
+  */
+ static inline bool task_is_exempt(struct task_struct *p)
+ {
+-	return p->flags & (PF_KTHREAD | PF_USER_WORKER);
++	if (p->flags & PF_KTHREAD)
++		return true;
++	return (p->flags & PF_USER_WORKER) &&
++	       task_burst_scale(p) <= BORE_BURST_SCALE_DEFAULT;
++}
++
++/* What a task that starts from the penalty of @p inherits. */
++static inline u32 penalty_to_inherit(struct task_struct *p)
++{
++	if (task_is_exempt(p))
++		return 0;
++	return max(p->bore.curr_penalty, p->bore.prev_penalty);
+ }
+ 
+ /*
+@@ -205,7 +257,8 @@ static void update_penalty(struct task_struct *p) {
+ 	u8  prev_prio = effective_prio_bore(p);
+ 
+ 	if (ctx->vcpu) {
+-		u16 cap = READ_ONCE(sched_bore_vcpu_penalty_cap) << 8 | 0xff;
++		u16 cap = unscale_limit(p,
++			READ_ONCE(sched_bore_vcpu_penalty_cap) << 8 | 0xff);
+ 
+ 		/* Both, so that the cap outlasts the end of the burst. */
+ 		ctx->curr_penalty = min(ctx->curr_penalty, cap);
+@@ -214,7 +267,7 @@ static void update_penalty(struct task_struct *p) {
+ 
+ 	s32 diff = (s32)ctx->curr_penalty - (s32)ctx->prev_penalty;
+ 	u16 max_val = ctx->curr_penalty - (diff & (diff >> 31));
+-	ctx->penalty = task_is_exempt(p) ? 0 : max_val;
++	ctx->penalty = task_is_exempt(p) ? 0 : scale_penalty(p, max_val);
+ 
+ 	u8 new_prio = effective_prio_bore(p);
+ 	if (new_prio != prev_prio)
+@@ -224,7 +277,7 @@ static void update_penalty(struct task_struct *p) {
+ /*
+  * Record the score that the bursts of @p earned, before any limit. With limited
+  * scores in the counts, two tasks could hold each other down for good. The
+- * penalty does not apply to a kernel thread or a SCHED_IDLE task, so neither
++ * penalty does not apply to an exempt or a SCHED_IDLE task, so neither
+  * counts. The latter also gets so little of the CPU that its burst, and with it
+  * a low limit for its neighbours, could last for minutes.
+  * The rq lock is held if @p is queued.
+@@ -232,10 +285,10 @@ static void update_penalty(struct task_struct *p) {
+ static void update_earned(struct task_struct *p, u32 burst_penalty)
+ {
+ 	struct bore_ctx *ctx = &p->bore;
+-	u32 penalty = max_t(u32, burst_penalty, ctx->prev_penalty);
++	u32 penalty = scale_penalty(p, max_t(u32, burst_penalty, ctx->prev_penalty));
+ 	u8 earned = 0;
+ 
+-	if (penalty && !(p->flags & PF_KTHREAD) && !task_has_idle_policy(p))
++	if (penalty && !task_is_exempt(p) && !task_has_idle_policy(p))
+ 		earned = (penalty >> 8) + 1;
+ 	if (earned == ctx->earned)
+ 		return;
+@@ -277,10 +330,26 @@ static u32 burst_penalty_limit(struct task_struct *p)
+ 	return others ? __ffs64(others) << 8 | 0xff : MAX_BURST_PENALTY;
+ }
+ 
++/* A worker is exempt again once it leaves a group with a high scale. */
++static void forget_bursts(struct task_struct *p)
++{
++	struct bore_ctx *ctx = &p->bore;
++
++	ctx->burst_time = 0;
++	ctx->curr_penalty = 0;
++	ctx->prev_penalty = 0;
++	update_earned(p, 0);
++	update_penalty(p);
++}
++
+ void update_curr_bore(struct task_struct *p, u64 delta_exec) {
+ 	struct bore_ctx *ctx = &p->bore;
+ 	if (ctx->stop_update) return;
+-	if (task_is_exempt(p)) return;
++	if (task_is_exempt(p)) {
++		if (unlikely(ctx->burst_time || ctx->prev_penalty))
++			forget_bursts(p);
++		return;
++	}
+ 
+ 	/* A penalty from before the guest ran, or from a higher cap, ends here. */
+ 	ctx->vcpu |= task_runs_guest(p);
+@@ -291,10 +360,14 @@ void update_curr_bore(struct task_struct *p, u64 delta_exec) {
+ 	u32 burst_penalty = calc_burst_penalty(ctx->burst_time);
+ 
+ 	update_earned(p, burst_penalty);
+-	ctx->curr_penalty = min(burst_penalty, burst_penalty_limit(p));
+-
+-	/* The limit moves with the other tasks, so the penalty can also fall. */
+-	if (max(ctx->curr_penalty, ctx->prev_penalty) != ctx->penalty)
++	ctx->curr_penalty = min(burst_penalty,
++				unscale_limit(p, burst_penalty_limit(p)));
++
++	/*
++	 * The limit moves with the other tasks, and the scale with the group, so
++	 * the penalty can also fall.
++	 */
++	if (scale_penalty(p, max(ctx->curr_penalty, ctx->prev_penalty)) != ctx->penalty)
+ 		update_penalty(p);
+ }
+ 
+@@ -362,7 +435,7 @@ static void update_burst_cache(struct bore_bc *bc,
+ 		(u32)(((u64)total * bore_reciprocal_lut[count]) >> 32);
+ 
+ 	struct bore_bc new_bc = {
+-		.penalty = max(average, p->bore.penalty),
++		.penalty = max(average, penalty_to_inherit(p)),
+ 		.timestamp = now >> BORE_BC_TIMESTAMP_SHIFT
+ 	};
+ 	WRITE_ONCE(bc->value, new_bc.value);
+@@ -387,7 +460,7 @@ static void update_subtree_cache(struct task_struct *p, bool use_leaves, u64 now
+ 
+ 			if (!task_is_bore_eligible(sample)) continue;
+ 			count++;
+-			total += sample->bore.penalty;
++			total += penalty_to_inherit(sample);
+ 		}
+ 		thread = next_thread(thread);
+ 	} while (thread != p && ++thread_count < BURST_CACHE_THREAD_LIMIT);
+@@ -452,7 +525,7 @@ static u32 inherit_from_thread_group(struct task_struct *p, u64 now) {
+ 
+ 			if (!task_is_bore_eligible(sibling) || task_is_exempt(sibling)) continue;
+ 			count++;
+-			total += sibling->bore.penalty;
++			total += penalty_to_inherit(sibling);
+ 		}
+ 
+ 		update_burst_cache(bc, leader, count, total, now);
+@@ -525,6 +598,9 @@ void __init sched_init_bore(void) {
+ 		bore_reciprocal_lut[i] = (u32)div64_u64(0xffffffffULL + i, i);
+ 
+ 	reset_task_bore(&init_task);
++#ifdef CONFIG_CGROUP_SCHED
++	root_task_group.bore_burst_scale = BORE_BURST_SCALE_DEFAULT;
++#endif
+ 	update_inherit_type();
+ 
+ 	if (sched_credit_cap_us)
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 187ce461d..253e578cb 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -1580,7 +1580,13 @@ void set_load_weight(struct task_struct *p, bool update_load)
+ 	}
+ #ifdef CONFIG_SCHED_BORE
+ 	update_taken_bore(p);
+-	update_earned_bore(p);
++	/*
++	 * The task that sched_fork() makes still has the group of its parent as
++	 * dup_task_struct() copied it, without a reference, so the scale of that
++	 * group cannot be read. task_fork_bore() does this once the group is set.
++	 */
++	if (update_load)
++		update_earned_bore(p);
+ #endif /* CONFIG_SCHED_BORE */
+ 
+ 	/*
+@@ -9445,6 +9451,9 @@ struct task_group *sched_create_group(struct task_group *parent)
+ 
+ 	scx_tg_init(tg);
+ 	alloc_uclamp_sched_group(tg, parent);
++#ifdef CONFIG_SCHED_BORE
++	tg->bore_burst_scale = READ_ONCE(parent->bore_burst_scale);
++#endif /* CONFIG_SCHED_BORE */
+ 
+ 	return tg;
+ 
+@@ -10299,6 +10308,25 @@ static int cpu_idle_write_s64(struct cgroup_subsys_state *css,
+ }
+ #endif /* CONFIG_GROUP_SCHED_WEIGHT */
+ 
++#ifdef CONFIG_SCHED_BORE
++static u64 cpu_bore_burst_scale_read_u64(struct cgroup_subsys_state *css,
++					 struct cftype *cft)
++{
++	return READ_ONCE(css_tg(css)->bore_burst_scale);
++}
++
++/* A task takes the new scale over when it next runs, see update_curr_bore(). */
++static int cpu_bore_burst_scale_write_u64(struct cgroup_subsys_state *css,
++					  struct cftype *cft, u64 scale)
++{
++	if (scale > BORE_BURST_SCALE_MAX)
++		return -EINVAL;
++
++	WRITE_ONCE(css_tg(css)->bore_burst_scale, scale);
++	return 0;
++}
++#endif /* CONFIG_SCHED_BORE */
++
+ static struct cftype cpu_legacy_files[] = {
+ #ifdef CONFIG_GROUP_SCHED_WEIGHT
+ 	{
+@@ -10622,6 +10650,14 @@ static struct cftype cpu_files[] = {
+ 		.write = cpu_uclamp_max_write,
+ 	},
+ #endif /* CONFIG_UCLAMP_TASK_GROUP */
++#ifdef CONFIG_SCHED_BORE
++	{
++		.name = "bore_burst_scale",
++		.flags = CFTYPE_NOT_ON_ROOT,
++		.read_u64 = cpu_bore_burst_scale_read_u64,
++		.write_u64 = cpu_bore_burst_scale_write_u64,
++	},
++#endif /* CONFIG_SCHED_BORE */
+ 	{ }	/* terminate */
+ };
+ 
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index e30096758..bb5f3c093 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -483,6 +483,11 @@ struct task_group {
+ 	int			idle;
+ #endif
+ 
++#ifdef CONFIG_SCHED_BORE
++	/* The BORE penalty of the tasks in this group, in percent. */
++	u16			bore_burst_scale;
++#endif
++
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 	/* runqueue "owned" by this group on each CPU */
+ 	struct cfs_rq __percpu	*cfs_rq;
+@@ -686,6 +691,8 @@ struct balance_callback {
+ 
+ #ifdef CONFIG_SCHED_BORE
+ #define BORE_NR_SCORES		40
++#define BORE_BURST_SCALE_DEFAULT	100
++#define BORE_BURST_SCALE_MAX		400
+ #endif /* CONFIG_SCHED_BORE */
+ 
+ /* Fair scheduling SCHED_{NORMAL,BATCH,IDLE} related fields in a runqueue: */

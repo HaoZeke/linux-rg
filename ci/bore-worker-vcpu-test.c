@@ -4,13 +4,15 @@
  * penalty that the scheduler gives them. scripts/linux-rg-boot-guest judges it.
  *
  *   bore-worker-vcpu-test worker          a worker of io_uring
+ *   bore-worker-vcpu-test hold SECONDS    one that is busy for so long, from a
+ *                                         thread without a penalty
  *   bore-worker-vcpu-test busy SECONDS    a vCPU whose guest never halts
  *   bore-worker-vcpu-test halt SECONDS    a vCPU whose guest halts between two
  *                                         interrupts that are 20 ms apart
  *
- * Each of them starts from a thread that has the full penalty. The caller sets
- * the sysctls so that this takes about a second. Exit status 3 means that this
- * machine has no KVM.
+ * The others start from a thread that has the full penalty. The caller sets the
+ * sysctls so that this takes about a second. Exit status 3 means that this
+ * machine has no KVM. ci/bore-cgroup-scale uses "hold".
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -127,21 +129,18 @@ static int find_worker(void)
 }
 
 /*
- * The kernel hands the reads to a worker, because they are marked as
- * asynchronous. They are linked, so one worker does all of them, and /dev/zero
- * never makes it wait. The parent does not sleep between its loop and the first
- * look at the worker, since a sleep would end its burst.
+ * Returns a ring with reads that wait for submit_reads(). The kernel hands them
+ * to a worker, because they are marked as asynchronous. They are linked, so one
+ * worker does all of them, and /dev/zero never makes it wait.
  */
-static int worker(void)
+static int prepare_reads(unsigned int reads)
 {
-	enum { READS = 32, PIECES = 1024, PIECE = 2 << 20 };
+	enum { PIECES = 1024, PIECE = 2 << 20 };
 	struct io_uring_params params = { 0 };
 	struct io_uring_sqe *sqes;
 	struct iovec *vec = calloc(PIECES, sizeof(*vec));
 	unsigned int *tail, *mask, *array;
-	int ring, zero, parent, tid, first, later = -1;
-	unsigned long flags;
-	double end;
+	int ring, zero;
 	char *sq, *data;
 
 	zero = open("/dev/zero", O_RDONLY);
@@ -152,7 +151,7 @@ static int worker(void)
 	for (int i = 0; i < PIECES; i++)
 		vec[i] = (struct iovec){ data, PIECE };
 
-	ring = syscall(__NR_io_uring_setup, READS, &params);
+	ring = syscall(__NR_io_uring_setup, reads, &params);
 	if (ring < 0)
 		die("io_uring_setup");
 	sq = mmap(NULL, params.sq_off.array + params.sq_entries * sizeof(*array),
@@ -165,27 +164,49 @@ static int worker(void)
 	tail = (unsigned int *)(sq + params.sq_off.tail);
 	mask = (unsigned int *)(sq + params.sq_off.ring_mask);
 	array = (unsigned int *)(sq + params.sq_off.array);
-	for (unsigned int i = 0; i < READS; i++) {
+	for (unsigned int i = 0; i < reads; i++) {
 		sqes[i] = (struct io_uring_sqe){
 			.opcode = IORING_OP_READV,
-			.flags = IOSQE_ASYNC | (i + 1 < READS ? IOSQE_IO_LINK : 0),
+			.flags = IOSQE_ASYNC | (i + 1 < reads ? IOSQE_IO_LINK : 0),
 			.fd = zero,
 			.addr = (unsigned long)vec,
 			.len = PIECES,
 		};
 		array[i & *mask] = i;
 	}
-	atomic_store((_Atomic unsigned int *)tail, READS);
+	atomic_store((_Atomic unsigned int *)tail, reads);
+	return ring;
+}
 
-	parent = earn_penalty();
-	if (syscall(__NR_io_uring_enter, ring, READS, 0, 0, NULL, 0) != READS)
+/* Returns the worker that does the reads. */
+static int submit_reads(int ring, unsigned int reads)
+{
+	double end = now() + 5;
+	int tid;
+
+	if (syscall(__NR_io_uring_enter, ring, reads, 0, 0, NULL, 0) != (long)reads)
 		die("io_uring_enter");
-	end = now() + 5;
 	do
 		tid = find_worker();
 	while (!tid && now() < end);
 	if (!tid)
 		die("no worker");
+	return tid;
+}
+
+/*
+ * The parent does not sleep between its loop and the first look at the worker,
+ * since a sleep would end its burst.
+ */
+static int worker(void)
+{
+	enum { READS = 32 };
+	int ring = prepare_reads(READS), parent, tid, first, later = -1;
+	unsigned long flags;
+	double end;
+
+	parent = earn_penalty();
+	tid = submit_reads(ring, READS);
 	first = score_of(tid);
 	flags = flags_of(tid);
 
@@ -199,6 +220,18 @@ static int worker(void)
 	}
 	printf("parent=%d first=%d later=%d flags=0x%lx\n", parent, first, later,
 	       flags);
+	return 0;
+}
+
+/* The caller looks at the worker. The reads take longer than the test. */
+static int hold(int seconds)
+{
+	enum { READS = 4096 };
+	int tid = submit_reads(prepare_reads(READS), READS);
+
+	printf("worker=%d flags=0x%lx\n", tid, flags_of(tid));
+	fflush(stdout);
+	sleep(seconds);
 	return 0;
 }
 
@@ -369,6 +402,8 @@ int main(int argc, char **argv)
 {
 	if (argc == 2 && !strcmp(argv[1], "worker"))
 		return worker();
+	if (argc == 3 && !strcmp(argv[1], "hold"))
+		return hold(atoi(argv[2]));
 	if (argc == 3 && !strcmp(argv[1], "busy"))
 		return vcpu(1, atoi(argv[2]));
 	if (argc == 3 && !strcmp(argv[1], "halt"))
