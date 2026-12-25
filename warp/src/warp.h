@@ -62,7 +62,7 @@ int wg_public_key(const char *ifname, unsigned char pub[32]);
 
 int hold_underlay_socket(const char *phys, const char *ip, unsigned port);
 int underlay_setup(const char *phys, const char *endpoint_ip, unsigned port,
-		   int sock_fd);
+		   unsigned kern_port, int sock_fd);
 int seal_command(const char *command);
 int seal_read(char *buf, size_t cap);
 

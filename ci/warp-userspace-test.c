@@ -50,7 +50,8 @@ static void note(const char *name, int ok, const char *detail)
 
 static int denied(int err)
 {
-	return err == EPERM || err == EAFNOSUPPORT || err == ENOENT;
+	return err == EPERM || err == EAFNOSUPPORT || err == ENOENT ||
+	       err == ENOKEY;
 }
 
 static const char *ename(int err)
@@ -61,6 +62,8 @@ static const char *ename(int err)
 		return "EAFNOSUPPORT";
 	if (err == ENOENT)
 		return "ENOENT";
+	if (err == ENOKEY)
+		return "ENOKEY";
 	return "OTHER";
 }
 
@@ -72,7 +75,7 @@ static void expect_fail(const char *name, int rc, int err)
 		note(name, 0, "succeeded");
 		return;
 	}
-	snprintf(detail, sizeof(detail), "%s", ename(err));
+	snprintf(detail, sizeof(detail), "%s %d", ename(err), err);
 	note(name, denied(err), detail);
 }
 
