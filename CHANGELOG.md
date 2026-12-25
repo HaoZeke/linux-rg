@@ -44,6 +44,13 @@ reason for each patch.
   threads slept in `vfork()`, and `ps` and `top` of root waited for it in
   `/proc/PID/stat`. The call does not take that lock any more.
 
+- `0077` adds `fs.device_sidechannel_restrict`, default 1. `stat` on a
+  character or block device returns the ctime in place of the atime and the
+  mtime, unless the caller has `CAP_MKNOD` or `CAP_SYS_TTY_CONFIG`. A
+  device that everyone may read or write sends no inotify or fanotify event
+  for a read or a write. Before, every user could see, in steps of 8
+  seconds, when another user typed into a tty. `w` without privilege shows
+  no usable idle time while the switch is 1.
 - `0078` hardens userspace ASLR and moves init-only kernel metadata and sysctl
   bounds into read-only kernel memory. `arch_randomize_brk()` adds sub-page
   randomization to `mm->brk` while preserving the `>= PAGE_SIZE` gap after

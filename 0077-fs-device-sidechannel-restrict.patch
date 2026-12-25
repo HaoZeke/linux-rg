@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] fs: hide the times and events of devices from other users
+
+Based on "restrict device timing side channels" in linux-hardened. stat()
+takes no permission on a device, so every user can see when a tty was last
+read and written. The tty layer moves these times at most every 8 seconds,
+which still tells when another user types and when not.
+
+fs.device_sidechannel_restrict, 1 by default, returns the ctime in place
+of the atime and the mtime of a character or block device. CAP_MKNOD and
+CAP_SYS_TTY_CONFIG in the initial user namespace still get the real times.
+While it is 1, a device that everyone may read or write sends no inotify or
+fanotify event for a read or a write.
+
+This differs from linux-hardened in three ways. That patch hides the times
+only of devices that everyone may read or write, and a pty has mode 0620 or
+0600, so it left out the ttys of other users. It replaces the times where
+they are filled in, once for multigrain inodes and once for others; here
+one place in vfs_getattr_nosec() does it after either. It also has no
+exception for CAP_SYS_TTY_CONFIG, without which systemd-logind takes a
+tty session in use for an idle one.
+
+---
+diff --git a/Documentation/admin-guide/sysctl/fs.rst b/Documentation/admin-guide/sysctl/fs.rst
+index 8775ab208..0b01eab28 100644
+--- a/Documentation/admin-guide/sysctl/fs.rst
++++ b/Documentation/admin-guide/sysctl/fs.rst
+@@ -76,6 +76,26 @@ they help speeding up rejection of non-existing files provided
+ by the users.
+ 
+ 
++device_sidechannel_restrict
++---------------------------
++
++Hides when a character or block device was last read or written. A tty is
++such a device, and its times tell when somebody types.
++
++== ====================================================================
++0  ``stat`` returns the real times, and a watch on a device reports each
++   read and write.
++1  ``stat`` returns the ctime in place of the atime and the mtime, unless
++   the caller has ``CAP_MKNOD`` or ``CAP_SYS_TTY_CONFIG`` in the initial
++   user namespace. A device that everyone may read or write sends no
++   ``IN_ACCESS``, ``IN_MODIFY``, ``FAN_ACCESS`` or ``FAN_MODIFY``. This
++   is the default.
++== ====================================================================
++
++Events for open, close and attribute changes do not change. The owner of a
++tty is not exempt, so ``w`` without privilege shows no usable idle time.
++Writing takes ``CAP_SYS_ADMIN``.
++
+ file-max & file-nr
+ ------------------
+ 
+diff --git a/fs/stat.c b/fs/stat.c
+index e5b5a9d3c..b48319e2e 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -16,6 +16,7 @@
+ #include <linux/security.h>
+ #include <linux/cred.h>
+ #include <linux/syscalls.h>
++#include <linux/sysctl.h>
+ #include <linux/pagemap.h>
+ #include <linux/compat.h>
+ #include <linux/iversion.h>
+@@ -29,6 +30,68 @@
+ #include "internal.h"
+ #include "mount.h"
+ 
++/*
++ * Hide the times of character and block devices from tasks without privilege,
++ * and send no inotify or fanotify event for a read or a write of one that
++ * everyone may open. A tty changes its times while somebody types.
++ */
++int device_sidechannel_restrict __read_mostly = 1;
++EXPORT_SYMBOL(device_sidechannel_restrict);
++
++#ifdef CONFIG_SYSCTL
++static int device_sidechannel_sysctl(const struct ctl_table *table, int dir,
++				     void *buf, size_t *lenp, loff_t *ppos)
++{
++	if (SYSCTL_USER_TO_KERN(dir) && !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	return proc_dointvec_minmax(table, dir, buf, lenp, ppos);
++}
++
++static const struct ctl_table device_sidechannel_table[] = {
++	{
++		.procname	= "device_sidechannel_restrict",
++		.data		= &device_sidechannel_restrict,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= device_sidechannel_sysctl,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++};
++
++static int __init init_fs_device_sidechannel_sysctl(void)
++{
++	register_sysctl_init("fs", device_sidechannel_table);
++	return 0;
++}
++fs_initcall(init_fs_device_sidechannel_sysctl);
++#endif /* CONFIG_SYSCTL */
++
++/*
++ * stat() needs no permission on the device itself, so the mode of the inode
++ * does not matter here. CAP_MKNOD can make a node of its own for any device.
++ * A session manager with CAP_SYS_TTY_CONFIG needs the atime of a tty to know
++ * how long a session has been idle.
++ *
++ * A caller that asked for neither ctime nor mtime of a multigrain inode has
++ * no ctime in @stat, so take it from the inode. That does not mark the ctime
++ * as queried, which is right for a value that was not asked for.
++ */
++static void stat_hide_device_times(const struct inode *inode, struct kstat *stat)
++{
++	if (!inode_is_sidechannel_device(inode))
++		return;
++	if (capable_noaudit(CAP_MKNOD) || capable_noaudit(CAP_SYS_TTY_CONFIG))
++		return;
++
++	if (stat->result_mask & STATX_CTIME)
++		stat->atime = stat->ctime;
++	else
++		stat->atime = inode_get_ctime(inode);
++	if (stat->result_mask & STATX_MTIME)
++		stat->mtime = stat->ctime;
++}
++
+ /**
+  * fill_mg_cmtime - Fill in the mtime and ctime and flag ctime as QUERIED
+  * @stat: where to store the resulting values
+@@ -223,6 +286,8 @@ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
+ 		generic_fillattr(idmap, request_mask, inode, stat);
+ 	}
+ 
++	stat_hide_device_times(inode, stat);
++
+ 	/*
+ 	 * If this is a block device inode, override the filesystem attributes
+ 	 * with the block device specific parameters that need to be obtained
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+index 016eeea5d..33df2540f 100644
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -3683,4 +3683,14 @@ static inline bool extensible_ioctl_valid(unsigned int cmd_a,
+ 	return true;
+ }
+ 
++extern int device_sidechannel_restrict;
++
++/* Whether fs.device_sidechannel_restrict applies to this inode. */
++static inline bool inode_is_sidechannel_device(const struct inode *inode)
++{
++	if (!S_ISCHR(inode->i_mode) && !S_ISBLK(inode->i_mode))
++		return false;
++	return READ_ONCE(device_sidechannel_restrict);
++}
++
+ #endif /* _LINUX_FS_H */
+diff --git a/include/linux/fsnotify.h b/include/linux/fsnotify.h
+index a4a29b365..8e1f2a191 100644
+--- a/include/linux/fsnotify.h
++++ b/include/linux/fsnotify.h
+@@ -124,6 +124,16 @@ static inline int fsnotify_file(struct file *file, __u32 mask)
+ 	if (FMODE_FSNOTIFY_NONE(file->f_mode))
+ 		return 0;
+ 
++	/*
++	 * A watch on a device needs read permission, and an event for each read
++	 * and write tells when somebody else uses it. __fsnotify_parent() keeps
++	 * these events from a watch on the directory.
++	 */
++	if ((mask & (FS_ACCESS | FS_MODIFY)) &&
++	    inode_is_sidechannel_device(file_inode(file)) &&
++	    (file_inode(file)->i_mode & 0006))
++		return 0;
++
+ 	return fsnotify_path(&file->f_path, mask);
+ }
+ 
