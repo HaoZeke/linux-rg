@@ -12,6 +12,8 @@ reason for each patch.
 - `rgx1gen11-damon-reclaim` is the opt-in switch for DAMON reclaim on the
   32 GiB X1. It stays off at boot. `ci/damon-reclaim` records reclaim
   counters and active-set latency in a KVM guest with the switch off and on.
+  The cold buffer is anonymous. Latency samples cover the hold from
+  `min_age` onward.
 
 ## 7.3.11.arch1-3
 

@@ -152,8 +152,10 @@ The profile stays off at boot. `enable`, `disable`, `status`, and
 `rollback` read `/sys/module/damon_reclaim/parameters/` and, when it is
 there, `/sys/kernel/mm/damon/admin`. `ci/damon-reclaim/run.sh` runs the
 same switch in a KVM guest: a cold anonymous buffer beside a small active
-set, once with reclaim off and once with it on. The guest records reclaim
-counters and active-set latency.
+set, once with reclaim off and once with it on. The cold buffer is
+anonymous. Latency samples are paced across the hold and scored from
+the profile's min_age onward. The guest records reclaim counters,
+active-set faults, cold refaults, and active-set latency.
 
 ## Where the rest is
 
