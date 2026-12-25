@@ -6,8 +6,9 @@
 #
 # TREE is the source tree that scripts/linux-rg-ci-replay leaves. The
 # configuration is defconfig, kvm_guest.config, guest.config and the fragments.
-# WORKDIR keeps the build and serial.log. MEMORY (2G), TIMEOUT (900 seconds)
-# and the accelerators come from the environment. KVM is tried first.
+# WORKDIR keeps the build and serial.log. MEMORY (2G) and TIMEOUT (900
+# seconds) come from the environment. QEMU tries KVM, then the software
+# accelerator.
 set -euo pipefail
 
 usage='usage: ci/tailscale/run.sh TREE WORKDIR [FRAGMENT]...'
