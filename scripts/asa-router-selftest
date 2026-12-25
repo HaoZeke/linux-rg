@@ -293,24 +293,72 @@ grep -qx 'start -s scx_bpfland' "$log" || fail "AC loader log: $(<"$log")"
 out=$("$router" --power-source 2>&1) || fail "same AC again: $out"
 grep -qx 'ASA: power unchanged' <<<"$out" || fail "repeated AC: $out"
 [[ $(wc -l <"$log") -eq 1 ]] || fail "repeated AC loaded again: $(<"$log")"
+ac_lines=$(wc -l <"$log")
 printf '1\n' >"$power_root/devices/platform/dock.0/docked"
 out=$("$router" --power-source 2>&1) || fail "dock: $out"
 grep -qx 'ASA: power dock' <<<"$out" || fail "dock class: $out"
-grep -qx 'switch -s scx_bpfland' "$log" || fail "dock must switch: $(<"$log")"
+[[ $(wc -l <"$log") -eq $ac_lines ]] || fail "dock reloaded the running scheduler: $(<"$log")"
 printf '0\n' >"$power_root/devices/platform/dock.0/docked"
 out=$("$router" --power-source 2>&1) || fail "undock: $out"
 grep -qx 'ASA: power ac' <<<"$out" || fail "undock class: $out"
+[[ $(wc -l <"$log") -eq $ac_lines ]] || fail "undock reloaded the running scheduler: $(<"$log")"
+echo scx_p2dq >"$asa/recommended_scheduler"
+printf '1\n' >"$power_root/devices/platform/dock.0/docked"
+out=$("$router" --power-source 2>&1) || fail "dock switch: $out"
+grep -qx 'switch -s scx_p2dq' "$log" || fail "dock did not switch scheduler: $(<"$log")"
+# A refused load must not record the class, or the next event looks unchanged.
+saved=$(<"$ASA_POWER_STATE")
+: >"$tmp/refuse"
+echo scx_bpfland >"$asa/recommended_scheduler"
+printf '0\n' >"$power_root/devices/platform/dock.0/docked"
+rc=0
+out=$("$router" --power-source 2>&1) || rc=$?
+[[ $rc -eq 1 ]] || fail "failed power load exit $rc: $out"
+[[ $(<"$ASA_POWER_STATE") == "$saved" ]] || fail "failed load recorded the class"
+rm -f "$tmp/refuse"
+out=$("$router" --power-source 2>&1) || fail "power retry: $out"
+grep -qx 'ASA: power ac' <<<"$out" || fail "power retry class: $out"
+grep -qx 'switch -s scx_bpfland' "$log" || fail "power retry did not switch: $(<"$log")"
+# USB-C / USB-PD is AC. A missing sysfs node must not abort the read.
+echo 0 >"$asa/enabled"
+mkdir -p "$power_root/class/power_supply/USB_PD"
+printf 'USB_PD\n' >"$power_root/class/power_supply/USB_PD/type"
+printf '1\n' >"$power_root/class/power_supply/USB_PD/online"
+printf '0\n' >"$power_root/class/power_supply/AC/online"
+printf 'battery\n' >"$ASA_POWER_STATE"
+out=$("$router" --power-source 2>&1) || fail "USB_PD: $out"
+grep -qx 'ASA: power ac' <<<"$out" || fail "USB_PD class: $out"
+printf '1\n' >"$power_root/class/power_supply/AC/online"
+rm -rf "$power_root/class/power_supply/USB_PD"
+echo 1 >"$asa/enabled"
 rules=$repo/80-linux-rg-asa.rules
 [[ -f $rules ]] || fail "missing udev rules"
-grep -qF 'ENV{SYSTEMD_WANTS}+="asa-router-power.service"' "$rules" \
+grep -qF 'RUN+="/usr/bin/systemctl --no-block start asa-router-power.service"' "$rules" \
 	|| fail "udev rules must start the power unit"
 grep -qF 'ENV{POWER_SUPPLY_ONLINE}=="[01]"' "$rules" \
 	|| fail "udev rules must match charger online"
+grep -qF 'ENV{POWER_SUPPLY_TYPE}=="USB*"' "$rules" \
+	|| fail "udev rules must match USB-C and USB-PD"
+grep -qF 'ENV{POWER_SUPPLY_TYPE}=="Wireless"' "$rules" \
+	|| fail "udev rules must match a wireless supply"
 grep -qF 'ATTR{docked}=="[01]"' "$rules" || fail "udev rules must match a dock"
-if grep -v '^[[:space:]]*#' "$rules" | grep -q 'SUBSYSTEM=="kernel"\|capacity\|RUN+='; then
+if grep -q 'SYSTEMD_WANTS' "$rules"; then
+	fail "udev rules must not use SYSTEMD_WANTS"
+fi
+if grep -v '^[[:space:]]*#' "$rules" | grep -q 'SUBSYSTEM=="kernel"\|capacity'; then
 	fail "udev rules match more than a power source or a dock"
 fi
-udevadm verify --no-summary "$rules" || fail "udevadm verify"
+if grep -v '^[[:space:]]*#' "$rules" | grep 'RUN+=' \
+	| grep -qvF 'RUN+="/usr/bin/systemctl --no-block start asa-router-power.service"'
+then
+	fail "udev rules run more than the power unit"
+fi
+if command -v udevadm >/dev/null 2>&1; then
+	udevadm verify --no-summary "$rules" || fail "udevadm verify"
+fi
+if grep -qx 'RuntimeDirectory=asa-router' "$unit"; then
+	fail "router unit must not own the sleep runtime directory"
+fi
 grep -q 'asa-router-power.service' "$repo/PKGBUILD" \
 	|| fail "PKGBUILD missing asa-router-power.service"
 grep -q '80-linux-rg-asa.rules' "$repo/PKGBUILD" \
@@ -343,10 +391,15 @@ for line in \
 	'WantedBy=sleep.target' \
 	'RemainAfterExit=yes' \
 	'StopWhenUnneeded=yes' \
-	'RuntimeDirectory=asa-router'
+	'RuntimeDirectory=asa-router' \
+	'RuntimeDirectoryPreserve=yes' \
+	'TimeoutStopSec=30' \
+	'KillMode=control-group'
 do
 	grep -qx "$line" "$sleep_unit" || fail "sleep unit missing $line"
 done
+grep -qx 'TimeoutStartSec=20' "$repo/asa-router-power.service" \
+	|| fail "power unit missing TimeoutStartSec"
 grep -qx 'ConditionPathExists=!/run/asa-router/sleep' \
 	"$repo/asa-router-power.service" \
 	|| fail "power unit must not run during sleep"
@@ -390,6 +443,8 @@ hook_lines=$(wc -l <"$log")
 out=$("$router" --power-source 2>&1) || fail "power during sleep: $out"
 grep -qx 'ASA: power deferred' <<<"$out" || fail "power during sleep: $out"
 [[ $(wc -l <"$log") -eq $hook_lines ]] || fail "power during sleep called the loader"
+[[ $(<"$ASA_POWER_STATE") == ac ]] || fail "sleep recorded a power class"
+printf '0\n' >"$power_root/devices/platform/dock.0/docked"
 out=$("$router" --resume 2>&1) || fail "resume hook: $out"
 grep -qx 'ASA: resumed scx_bpfland' <<<"$out" || fail "resume hook: $out"
 grep -qx 'ASA: loaded scx_bpfland' <<<"$out" || fail "resume did not load: $out"
@@ -479,7 +534,7 @@ grep -q scx_lavd "$tmp/running" || fail "failed switch dropped the running sched
 rm -f "$tmp/refuse"
 
 mkdir -p "$tmp/empty"
-for cmd in sleep id cat; do
+for cmd in sleep id cat mkdir rm; do
 	ln -s "$(command -v "$cmd")" "$tmp/empty/$cmd"
 done
 : >"$log"
@@ -495,19 +550,204 @@ grep -qx 'switch scx_p2dq' "$log" || fail "fallback client did not switch: $(<"$
 echo disabled >"$state"
 out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty "$router" --fair 2>&1) \
 	|| fail "absent loader: $out"
-grep -qx 'ASA: scx_loader absent; fair class' <<<"$out" || fail "absent loader: $out"
+grep -qx 'ASA: fair class' <<<"$out" || fail "absent loader: $out"
 echo enabled >"$state"
 rc=0
-out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty SCX_WAIT_ATTEMPTS=2 \
-	"$router" --fair 2>&1) || rc=$?
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty "$router" --fair 2>&1) || rc=$?
 [[ $rc -eq 1 ]] || fail "absent loader while enabled exit $rc: $out"
-grep -q 'sched_ext still enabled' <<<"$out" || fail "absent loader wait: $out"
+grep -q 'fair class not restored' <<<"$out" || fail "absent loader while enabled: $out"
 echo scx_p2dq >"$asa/recommended_scheduler"
 rc=0
 out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty "$router" --once 2>&1) || rc=$?
 [[ $rc -eq 1 ]] || fail "absent switch exit $rc: $out"
 grep -q 'scx_loader absent' <<<"$out" || fail "absent switch message: $out"
 grep -q 'ASA: loaded' <<<"$out" && fail "absent switch reported a load: $out" || true
+echo disabled >"$state"
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty "$router" --sleep 2>&1) \
+	|| fail "absent sleep: $out"
+grep -qx 'ASA: fair class' <<<"$out" || fail "absent sleep output: $out"
+[[ $(<"$ASA_RUN/sleep") == none ]] || fail "absent sleep flag: $(<"$ASA_RUN/sleep")"
+rm -f "$ASA_RUN/sleep" "$ASA_RUN/enabled-was"
 printf 'ok scx_loader scx_bpfland scx_p2dq\n'
+
+# Real scxctl get text, then the system-bus client, including a busctl
+# that is installed while org.scx.Loader is not.
+pretty=$tmp/pretty-loader
+cat >"$pretty" <<EOF
+#!/bin/bash
+case \$1 in
+get)
+	if [[ -f $tmp/pretty-stopped ]]; then
+		echo "no scx scheduler running"
+	elif [[ -f $tmp/pretty-now ]]; then
+		cat "$tmp/pretty-now"
+	else
+		echo "no scx scheduler running"
+	fi
+	;;
+stop)
+	echo stop >>"$log"
+	touch "$tmp/pretty-stopped"
+	rm -f "$tmp/running"
+	echo disabled >"$state"
+	echo stopped
+	;;
+start|switch)
+	printf '%s\n' "\$*" >>"$log"
+	rm -f "$tmp/pretty-stopped"
+	echo enabled >"$state"
+	;;
+*)
+	echo "bad verb \$1" >&2
+	exit 1
+	;;
+esac
+EOF
+chmod +x "$pretty"
+: >"$log"
+rm -f "$tmp/running"
+echo 'running Bpfland in Auto mode' >"$tmp/pretty-now"
+echo 1 >"$asa/enabled"
+echo disabled >"$state"
+out=$(SCX_LOADER=$pretty "$router" --sleep 2>&1) || fail "pretty sleep: $out"
+[[ $(<"$ASA_RUN/sleep") == scx_bpfland ]] || fail "pretty sleep flag: $(<"$ASA_RUN/sleep")"
+echo 'running P2DQ in Auto mode' >"$tmp/pretty-now"
+rm -f "$tmp/pretty-stopped" "$ASA_RUN/sleep" "$ASA_RUN/enabled-was"
+echo 1 >"$asa/enabled"
+out=$(SCX_LOADER=$pretty "$router" --sleep 2>&1) || fail "pretty p2dq sleep: $out"
+[[ $(<"$ASA_RUN/sleep") == scx_p2dq ]] || fail "pretty p2dq flag: $(<"$ASA_RUN/sleep")"
+out=$(SCX_LOADER=$pretty "$router" --resume 2>&1) || fail "pretty resume: $out"
+grep -qx 'ASA: resumed scx_p2dq' <<<"$out" || fail "pretty resume: $out"
+grep -q -- '-s scx_p2dq' "$log" || fail "pretty resume did not load p2dq: $(<"$log")"
+rm -f "$ASA_RUN/sleep"
+printf 'ok scxctl-name\n'
+
+# A stop that has not returned yet must not leave sampling off if killed.
+slow=$tmp/slow-loader
+cat >"$slow" <<EOF
+#!/bin/bash
+case \$1 in
+get) echo "running Bpfland in Auto mode" ;;
+stop) echo stopping >>"$log"; sleep 30; echo stopped ;;
+*) echo "bad verb \$1" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$slow"
+: >"$log"
+echo 1 >"$asa/enabled"
+echo enabled >"$state"
+setsid env SCX_LOADER=$slow "$router" --sleep >"$tmp/term-out" 2>&1 &
+term_pid=$!
+for ((i = 0; i < 50; i++)); do
+	[[ -f $ASA_RUN/sleep ]] && break
+	sleep 0.1
+done
+[[ -f $ASA_RUN/sleep ]] || fail "sleep did not write a flag before TERM"
+kill -TERM -- -"$term_pid"
+wait "$term_pid" || true
+[[ ! -e $ASA_RUN/sleep ]] || fail "TERM left the sleep flag"
+grep -qx 1 "$asa/enabled" || fail "TERM left sampling off"
+printf 'ok sleep-term\n'
+
+bus=$tmp/busctl
+mkdir -p "$tmp/busbin"
+cat >"$bus" <<EOF
+#!/bin/bash
+args=()
+while [[ \$# -gt 0 ]]; do
+	case \$1 in
+	--system | --no-pager | --no-legend) shift ;;
+	--timeout=*) shift ;;
+	*) args+=("\$1"); shift ;;
+	esac
+done
+set -- "\${args[@]}"
+printf '%s\n' "\$*" >>"$log"
+case \$1 in
+list)
+	if [[ -e $tmp/no-loader ]]; then
+		exit 0
+	fi
+	echo "org.scx.Loader - - - (activatable) - - -"
+	;;
+get-property)
+	if [[ -f $tmp/bus-current ]]; then
+		cat "$tmp/bus-current"
+	else
+		printf '%s\n' 's "unknown"'
+	fi
+	;;
+call)
+	if [[ \$4 != org.scx.Loader || \$5 == *.* ]]; then
+		echo "bad call \$*" >&2
+		exit 1
+	fi
+	case \$5 in
+	StartScheduler)
+		printf 's "%s"\n' "\$7" >"$tmp/bus-current"
+		echo enabled >"$state"
+		;;
+	SwitchScheduler)
+		if [[ -e $tmp/refuse ]]; then
+			echo "switch refused" >&2
+			exit 1
+		fi
+		printf 's "%s"\n' "\$7" >"$tmp/bus-current"
+		echo enabled >"$state"
+		;;
+	StopScheduler)
+		printf '%s\n' 's "unknown"' >"$tmp/bus-current"
+		echo disabled >"$state"
+		;;
+	*)
+		echo "bad method \$5" >&2
+		exit 1
+		;;
+	esac
+	;;
+*)
+	echo "bad busctl \$1" >&2
+	exit 1
+	;;
+esac
+EOF
+chmod +x "$bus"
+ln -s "$bus" "$tmp/busbin/busctl"
+: >"$log"
+rm -f "$tmp/bus-current" "$tmp/no-loader" "$tmp/refuse"
+echo disabled >"$state"
+echo scx_bpfland >"$asa/recommended_scheduler"
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH="$tmp/busbin:/usr/bin:/bin" \
+	"$router" --once 2>&1) || fail "bus start: $out"
+printf '%s\n' "$out"
+grep -qx 'ASA: loaded scx_bpfland' <<<"$out" || fail "bus start output: $out"
+grep -Fqx 'call org.scx.Loader /org/scx/Loader org.scx.Loader StartScheduler su scx_bpfland 0' "$log" \
+	|| fail "bus start args: $(<"$log")"
+grep -qF 'org.scx.Loader.StartScheduler' "$log" && fail "bus start used a dotted method" || true
+echo scx_p2dq >"$asa/recommended_scheduler"
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH="$tmp/busbin:/usr/bin:/bin" \
+	"$router" --once 2>&1) || fail "bus switch: $out"
+printf '%s\n' "$out"
+grep -qx 'ASA: loaded scx_p2dq' <<<"$out" || fail "bus switch output: $out"
+grep -Fqx 'call org.scx.Loader /org/scx/Loader org.scx.Loader SwitchScheduler su scx_p2dq 0' "$log" \
+	|| fail "bus switch args: $(<"$log")"
+: >"$tmp/refuse"
+echo scx_bpfland >"$asa/recommended_scheduler"
+rc=0
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH="$tmp/busbin:/usr/bin:/bin" \
+	"$router" --once 2>&1) || rc=$?
+[[ $rc -eq 1 ]] || fail "bus failed switch exit $rc: $out"
+grep -q 'ASA: loaded' <<<"$out" && fail "bus failed switch reported a load: $out" || true
+rm -f "$tmp/refuse"
+: >"$tmp/no-loader"
+echo disabled >"$state"
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH="$tmp/busbin:/usr/bin:/bin" \
+	"$router" --probe 2>&1) || fail "bus absent probe: $out"
+grep -qx 'SCX_LOADER=absent' <<<"$out" || fail "bus without the service: $out"
+grep -qx 'SCX_PROTO=absent' <<<"$out" || fail "bus without the service proto: $out"
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH="$tmp/busbin:/usr/bin:/bin" \
+	"$router" --fair 2>&1) || fail "bus absent fair: $out"
+grep -qx 'ASA: fair class' <<<"$out" || fail "bus absent fair: $out"
+printf 'ok bus scx_bpfland scx_p2dq\n'
 
 echo ok

@@ -26,23 +26,26 @@ reason for each patch.
 
 ### Package
 
-- `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
-  `scx_rusty`. A path, a flag, or any other name is refused. On exit it
-  returns to the fair class, and the unit is sandboxed. `--fair` waits
-  until sched_ext reports disabled. The loader returns as soon as it
-  accepts the stop.
-- `80-linux-rg-asa.rules` starts the router for a charger or a dock, not
-  for a battery percentage. The same power class twice does not reload a
-  scheduler.
+- `80-linux-rg-asa.rules` starts the power unit with
+  `systemctl --no-block` when mains, USB (including USB-C and USB-PD) or
+  a wireless supply changes `online`, or when a dock changes. A battery
+  percentage does not match. The same power class twice does not reload a
+  scheduler, and a class is recorded only after that load succeeds.
 - `asa-router-sleep.service` returns to the fair class before suspend and
   waits until sched_ext is disabled. On resume it loads the allowlisted
-  scheduler that was running. The router does not load while that is in
-  progress.
-- Scheduler changes go through `scx_loader`. `scxctl` is the client, and
-  the system bus is used when that client is missing. A missing service
-  or a failed switch stays on the fair class. `scx_bpfland` and
-  `scx_p2dq` are the schedulers the router is built to switch; `scx_lavd`
-  and `scx_rusty` stay allowed.
+  scheduler that was running, including the name `scxctl get` prints.
+  The router does not load while that is in progress. The sleep unit
+  keeps `/run/asa-router` when it stops, and the router does not remove it.
+- Scheduler changes go through `scx_loader`. `scxctl` is the client. The
+  system bus is used when that client is missing and `org.scx.Loader` is
+  on the bus. A missing service leaves the fair class in place when
+  sched_ext is already disabled. A failed switch does too. `scx_bpfland`
+  and `scx_p2dq` are the schedulers the router is built to switch;
+  `scx_lavd` and `scx_rusty` stay allowed.
+- `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
+  `scx_rusty`. A path, a flag, or any other name is refused. On exit it
+  returns to the fair class and waits until sched_ext says disabled, and
+  the unit is sandboxed.
 
 ### Tools
 
