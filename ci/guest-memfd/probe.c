@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -107,6 +108,17 @@ static void fail(const char *format, ...)
 	va_end(args);
 	printf("\n");
 	exit(1);
+}
+
+/* rdinit is already in the initramfs, so the kernel does not mount
+ * devtmpfs. KVM creates /dev/kvm on that filesystem. */
+static void mount_dev(void)
+{
+	if (mkdir("/dev", 0755) != 0 && errno != EEXIST)
+		fail("mkdir /dev: %s", strerror(errno));
+	if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0 &&
+	    errno != EBUSY)
+		fail("mount /dev: %s", strerror(errno));
 }
 
 static void power_off(void)
@@ -666,6 +678,7 @@ int main(void)
 		fail("uname: %s", strerror(errno));
 	printf("guest_memfd: release %s\n", name.release);
 	printf("guest_memfd: page_size %ld\n", page_size);
+	mount_dev();
 
 	kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
 	if (kvm < 0)
