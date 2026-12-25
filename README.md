@@ -111,6 +111,7 @@ block does not match.
 | 0055 | HID: i2c-hid: keep the bus of ELAN devices active on the Latitude 5340 | linux-rg <linux-rg@local>: The touchscreen ELAN900C and the touchpad 04F3:328E of the Dell Latitude 5340 freeze when the LPSS I2C controller above them is runtime suspended. |
 | 0056 | privacy: restrict sensor and Wi-Fi scan reads, drop EUI-64 by default | linux-rg <linux-rg@local>: A program without privilege can find out where a machine is from three places that 7.4 leaves open. |
 | 0057 | net: hold sockets to the device or the VRF they are bound to | linux-rg <linux-rg@local>: A program without privilege can leave the device or the VRF that its socket is bound to in four ways. |
+| 0060 | mm: restrict page cache eviction and probes to writable files | linux-rg <linux-rg@local>: Stop a task from evicting or probing the page cache of a file that it could not open for writing, while vm.pagecache_sidechannel_restrict is 1, the default. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -361,3 +362,4 @@ drop-ins.
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
+- `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine

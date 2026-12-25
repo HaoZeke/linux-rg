@@ -5,6 +5,16 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0060` adds `vm.pagecache_sidechannel_restrict`, 1 by default. A process
+  that neither owns a file nor could write it can no longer evict its pages
+  or ask which are cached. `POSIX_FADV_DONTNEED` and `POSIX_FADV_RANDOM`
+  return 0 and do nothing on it, and a read with `RWF_NOWAIT` waits for the
+  data instead of returning `EAGAIN`, also through io_uring. Nothing changes
+  on files the process owns or could write. 0 restores the behavior of
+  mainline. The time that a read takes still tells whether a page was cached.
+
 ## 7.4-6 - 2026-12-25
 
 ### Kernel
