@@ -257,14 +257,29 @@ def clearsign_body(text):
     return payload + ("\n" if payload else "")
 
 
-def signer_fingerprints(status):
-    found = []
+def gnupg_records(status):
+    """Structured status-fd records. A key uid on another line is not one."""
+    records = []
     for line in status.splitlines():
-        parts = line.split()
-        if "VALIDSIG" not in parts:
+        if line.startswith("[GNUPG:] "):
+            records.append(line[len("[GNUPG:] ") :])
+    return records
+
+
+def status_has(status, token):
+    for record in gnupg_records(status):
+        if record == token or record.startswith(token + " "):
+            return True
+    return False
+
+
+def signer_fingerprints(status):
+    """Fingerprints from `[GNUPG:] VALIDSIG` records only."""
+    found = []
+    for record in gnupg_records(status):
+        if not record.startswith("VALIDSIG "):
             continue
-        fields = parts[parts.index("VALIDSIG") + 1 :]
-        for field in fields:
+        for field in record.split()[1:]:
             if re.fullmatch(r"[0-9A-Fa-f]{40}", field):
                 found.append(field.upper())
     return found
@@ -307,8 +322,10 @@ def gpg_status(path, text):
             stderr=subprocess.PIPE,
             check=False,
         )
-        status = result.stdout + "\n" + result.stderr
-        if "BADSIG" in status:
+        # status-fd only. stderr repeats the key uid, and a uid can contain
+        # the text of a VALIDSIG record.
+        status = result.stdout
+        if status_has(status, "BADSIG"):
             die("sha256sums.asc has a bad OpenPGP signature", 1)
         fingerprint = trusted_fingerprint(status)
         if fingerprint and result.returncode == 0 and plain.is_file():
@@ -316,16 +333,15 @@ def gpg_status(path, text):
         if signer_fingerprints(status) and not fingerprint:
             shown = signer_fingerprints(status)[0]
             die(f"sha256sums.asc signer {shown} is not a kernel.org release key", 1)
-        if "GOODSIG" in status and not fingerprint:
+        if status_has(status, "GOODSIG") and not fingerprint:
             die("sha256sums.asc signer is not a kernel.org release key", 1)
         key = ""
-        match = re.search(r"NO_PUBKEY\s+([0-9A-F]+)", status)
-        if match:
-            key = match.group(1)
-        elif "NO_PUBKEY" in status or "ERRSIG" in status or "No public key" in status:
-            found = re.search(r"using [A-Z0-9]+ key ([0-9A-F]+)", status)
-            key = found.group(1) if found else ""
-        if key or "NO_PUBKEY" in status or "ERRSIG" in status:
+        for record in gnupg_records(status):
+            if record.startswith("NO_PUBKEY "):
+                parts = record.split()
+                key = parts[1] if len(parts) > 1 else ""
+                break
+        if key or status_has(status, "NO_PUBKEY") or status_has(status, "ERRSIG"):
             warn(
                 "kernel.org signing key "
                 + (key or "is not in the keyring")

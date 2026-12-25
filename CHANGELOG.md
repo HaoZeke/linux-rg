@@ -12,14 +12,16 @@ reason for each patch.
   CNA and keeps the ones that affect this package. A fix that is in a newer
   `7.4.y` names that release and the upstream commit from the ledger `.dyad`
   pair. A fix that is in a later mainline, with no `7.4.y` tarball yet, is
-  pending. A fix that exists only on an older stable branch is `stable-only`
-  and needs review; it is not a backport. A closed affected range ending at
+  pending. A fix is `stable-only` only when every published fix version
+  is strictly older than the package; a fix on a newer branch stays
+  pending. A closed affected range ending at
   a released version counts as fixed in that version. `programFiles` paths
   are matched to `config.x86_64` as built-in, module, disabled, or unknown.
   Always-built files such as `fs/namespace.c` stay visible with
   `--only-enabled`.
 - `linux-rg-stable-bump` checks `sha256sums.asc` for a `7.4.y` release. The
-  signature counts only for a kernel.org release key. Hashes are taken from
+  signature counts only when a `[GNUPG:] VALIDSIG` status record names a
+  kernel.org release key. Hashes are taken from
   the signed body. The tarball or `patch-7.4.y.xz` hash is checked either
   way. The default is `--dry-run`. `--apply` writes `pkgver`, `pkgrel`, the
   checksums, and `.SRCINFO` together, and only after
