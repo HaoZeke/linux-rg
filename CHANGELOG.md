@@ -3,12 +3,29 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
-## Unreleased
+## 7.4-1
 
+### Kernel
+
+- Linux 7.4 from kernel.org, because Arch has not tagged it yet. `0000` is
+  Arch's switch `kernel.unprivileged_userns_clone`, so nothing is lost.
+- `0001`, `0003`, `0018`, `0035` and `0036` are ported to 7.4. The other patches
+  changed only in line numbers and headers.
 - `0039` holds an IPv4 socket to the device or VRF that it is bound to.
   `IP_PKTINFO` could name any other device, also for a program without
   privilege, and gets `EINVAL` now as in IPv6. The patch is written for mainline.
   `docs/patches.org` says which programs it can break.
+- `0040` and `0041` stop two false kills by the multi-gen LRU with `min_ttl_ms`:
+  one while memory is free but fragmented, one with many small cgroups.
+- Linux 7.4 brings the SMT-aware choice of an idle CPU, so no patch is needed.
+  On these machines it changes nothing by default; `docs/patches.org` has the
+  reason.
+
+### Tools
+
+- The scripts accept a version that Arch has not tagged.
+- The boot test checks both cases of `min_ttl_ms` and the switch for user
+  namespaces.
 
 ## 7.3.11.arch1-3
 
