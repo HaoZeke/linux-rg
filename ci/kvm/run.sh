@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 # Test the KVM of a patched tree: which clocks of the host a guest can read,
-# and how long KVM polls when a vCPU halts.
+# whether it learns that the host is busy, and how long KVM polls when a vCPU
+# halts.
 #
 #   run.sh build TREE OUT
 #   run.sh guest OUT WORKDIR
 #   run.sh check CONSOLE
+#   run.sh check-without-0062 CONSOLE
 #
 # The kernel from TREE runs in a virtual machine, and its KVM runs the guests.
 # So the machine needs nested virtualization. ACCEL=tcg emulates an AMD
 # processor with SVM instead; that is slow, and its times mean nothing. Nested
 # paging is off there: QEMU 8.2 ignores it while the guest has paging off.
 # WORKDIR/console has the output. check fails unless it is that of a kernel
-# with 0051 and 0052.
+# with 0051, 0052 and 0062. check-without-0062 fails unless the tests of 0062
+# tell a kernel without that patch apart.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 fault='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
@@ -105,11 +108,41 @@ expect() {
 	fi
 }
 
+# steal_open PART: the guest gets steal time.
+steal_open() {
+	expect "$1: steal time is offered" 1 "$1" 'SUPPORTED_CPUID: KVM_FEATURE_STEAL_TIME set$'
+	expect "$1: the capability is there" 1 "$1" 'KVM_CAP_STEAL_TIME: 1 for /dev/kvm, 1 for the VM$'
+	expect "$1: the guest sees the bit" 1 "$1" 'sets the bit: KVM_FEATURE_STEAL_TIME set$'
+	expect "$1: a write is accepted" 1 "$1" 'wrmsr MSR_KVM_STEAL_TIME: accepted$'
+	expect "$1: the guest learns that the host is busy" 1 "$1" 'KVM wrote a steal time of [1-9][0-9]+ ms$'
+}
+
+# poll_irq PART ANSWER: the ANSWER of KVM_HC_VAPIC_POLL_IRQ to a guest for which
+# KVM enforces that it has no feature, and 0 to the others.
+poll_irq() {
+	expect "$1: KVM_HC_VAPIC_POLL_IRQ answers without enforcement" 1 "$1" 'not enforced: KVM_HC_VAPIC_POLL_IRQ: 0$'
+	expect "$1: KVM_HC_VAPIC_POLL_IRQ answers with PV_UNHALT" 1 "$1" 'enforced, PV_UNHALT: KVM_HC_VAPIC_POLL_IRQ: 0$'
+	expect "$1: KVM_HC_VAPIC_POLL_IRQ without a feature: ${2%% *}" 1 "$1" "no feature: KVM_HC_VAPIC_POLL_IRQ: $2"
+	expect "$1: the other hypercalls without a feature" 2 "$1" 'no feature: (KVM_HC_KICK_CPU|a number .*): -1000 '
+}
+
+check-without-0062() {
+	local start='steal time, as the kernel starts'
+	console=$1
+	steal_open "$start"
+	expect "$start: a Linux guest has steal time" 1 "$start" 'linux: KVM_FEATURE_STEAL_TIME set$'
+	poll_irq "$start" '0 *$'
+	expect "no hide_host_steal_time" 0 machine '^hide_host_steal_time$'
+	return "$failed"
+}
+
 check() {
 	local start='clock, as the kernel starts' hidden='clock, hide_host_wallclock=1'
 	local ignore='clock, ignore_msrs=1 as well' again='clock, hide_host_wallclock=0 again'
 	local low='halt polling, low_power_mode=1' own='halt polling, a VM with its own limit'
 	local core='halt polling, CPU 1 is an efficiency core' part
+	local latch='steal time, the parameter changes while a VM exists'
+	local steal='steal time, hide_host_steal_time=1'
 	console=$1
 	expect "halt polling, as the kernel starts: 200 us" 1 'halt polling, as the kernel starts' \
 		'setting asis .*halt_poll_ns 200000 '
@@ -129,6 +162,25 @@ check() {
 	done
 	expect "$hidden: a Linux guest has no KVM PTP clock" 1 "$hidden" 'linux: no KVM PTP clock'
 	expect "$hidden: a Linux guest keeps its own time" 1 "$hidden" 'CLOCK_REALTIME 15790[45]'
+	for part in 'steal time, as the kernel starts' 'steal time, hide_host_steal_time=0 again'; do
+		steal_open "$part"
+		poll_irq "$part" '-1000 \(-KVM_ENOSYS\)$'
+	done
+	for part in 'steal time, hide_host_steal_time=1' 'steal time, ignore_msrs=1 as well'; do
+		expect "$part: steal time is not offered" 1 "$part" 'SUPPORTED_CPUID: KVM_FEATURE_STEAL_TIME clear$'
+		expect "$part: the capability is gone" 1 "$part" 'KVM_CAP_STEAL_TIME: 0 for /dev/kvm, 0 for the VM$'
+		expect "$part: the guest does not see the bit" 1 "$part" 'sets the bit: KVM_FEATURE_STEAL_TIME clear$'
+		expect "$part: a write raises #GP" 1 "$part" 'wrmsr MSR_KVM_STEAL_TIME: #GP$'
+		expect "$part: a read raises #GP" 1 "$part" 'rdmsr MSR_KVM_STEAL_TIME: #GP$'
+		expect "$part: KVM writes no steal time" 1 "$part" 'KVM wrote nothing$'
+		poll_irq "$part" '-1000 \(-KVM_ENOSYS\)$'
+	done
+	# With ignore_msrs, KVM reports success for a write that it drops.
+	expect "$steal: userspace can reset the MSR and not enable it" 1 "$steal" 'write 0 ok, read ok, enable refused$'
+	expect "$steal: a Linux guest has no steal time" 1 "$steal" 'linux: KVM_FEATURE_STEAL_TIME clear$'
+	expect "$steal: a Linux guest reports no fault" 0 "$steal" 'unchecked|WARNING|Oops|panic'
+	expect "$latch: a VM keeps steal time" 1 "$latch" 'with 0, now 1: .*: accepted$'
+	expect "$latch: a VM stays without it" 1 "$latch" 'with 1, now 0: .*: #GP$'
 	expect "$low: the limit is off" 2 "$low" 'setting 0:10000 .*halt_poll_ns 200000 '
 	expect "$low: 10 us" 1 "$low" 'setting 1:10000 .*halt_poll_ns  10000 '
 	expect "$low: 80 us" 1 "$low" 'setting 1:80000 .*halt_poll_ns  80000 '
@@ -143,9 +195,9 @@ check() {
 }
 
 case ${1:-}/$# in
-build/3 | guest/3 | check/2) "$@" ;;
+build/3 | guest/3 | check/2 | check-without-0062/2) "$@" ;;
 *)
-	sed -n '5,7s/^# *//p' "$0" >&2
+	sed -n '6,9s/^# *//p' "$0" >&2
 	exit 2
 	;;
 esac

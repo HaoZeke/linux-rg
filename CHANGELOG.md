@@ -5,6 +5,21 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0062` adds `kvm.hide_host_steal_time`, off by default. A VM that is
+  created while it is on does not learn how long its vCPUs waited for a CPU
+  of the host: `KVM_FEATURE_STEAL_TIME` is left out of CPUID, and
+  `MSR_KVM_STEAL_TIME` raises `#GP`.
+- `0062` also makes `KVM_HC_VAPIC_POLL_IRQ` return `-KVM_ENOSYS` when the
+  VMM enabled `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` and the guest has no
+  `KVM_FEATURE_PV_UNHALT`. It returned 0 to every guest before.
+
+### Tools
+
+- `ci/kvm/run.sh` tests `0062`. The workflow also boots a kernel without
+  that patch and checks that the tests tell the two apart.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel
