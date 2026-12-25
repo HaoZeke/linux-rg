@@ -34,6 +34,20 @@ When `<profile>.lsmod` exists, `localmodconfig` runs first
 (`LINUX_RG_LOCALMODCONFIG=0` skips it). The three laptop profiles then refuse
 the build if the module count exceeds 1500, unless `LINUX_RG_MODULE_BUDGET`
 is set higher. `rgam5terra` has no snapshot in the tree and no module cap.
+`generic.config` pins the virtual machine drivers a module list misses, so
+a laptop image keeps KVM for Intel and AMD, bridge and macvtap, VFIO,
+virtio guest drivers, 9p, e1000, and device-mapper snapshots and thin
+pools. `warp-guest.config` is applied later and still turns passthrough,
+9p, and virtio-vsock off.
+
+`binfmt_misc` is built in, so `qemu-user-static` can register a handler.
+`qemu-system-riscv64` on these x86_64 machines is a user program and uses
+the same tun, bridge, and vhost devices as any other system emulator.
+Intel VFIO passthrough needs `intel_iommu=on iommu=pt` on the kernel
+command line. VT-d is built and stays off until that is set. Do not mark
+a `virbr`, `veth`, or `tap` device as a Warp underlay NIC. Guest traffic
+is forwarded out the physical device, and an underlay device cannot move
+to another network namespace.
 
 The machine overlays share PSI, MGLRU (`min_ttl_ms` 1000 at boot), zswap
 (zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. `rgx1gen11`, `rgSURFLat`, and

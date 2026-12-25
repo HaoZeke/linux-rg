@@ -3,6 +3,32 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## Unreleased
+
+### Kernel
+
+- `generic.config` pins the virtual machine drivers a captured module list
+  drops: KVM for Intel and AMD, bridge and macvtap, VFIO, virtio guest
+  drivers, 9p, e1000, device-mapper snapshots and thin pools, vhost-scsi,
+  vhost-vdpa, and legacy iptables NAT. `warp-guest.config` still turns
+  off passthrough, 9p, and virtio-vsock.
+
+### Tools
+
+- `linux-rg-vm-pins-selftest` checks those pins and the guest exclusions.
+- `linux-rg-vm-guest-test` boots the `rgx1gen11` profile under KVM and
+  checks that virtio-net attaches, and that macvtap, vfio-pci, 9p, and
+  thin provisioning load. It also registers a `binfmt_misc` handler.
+  The hosted image leaves debug info, Rust, and module compression off
+  so it can be linked and loaded.
+
+### Docs
+
+- Intel passthrough needs `intel_iommu=on iommu=pt`. `binfmt_misc` is
+  built in, so a user-mode emulator can register a handler.
+  `qemu-system-riscv64` is a user program on these machines. A Warp
+  underlay device must not be a `virbr`, `veth`, or `tap` interface.
+
 ## 7.4-2 - 2026-12-25
 
 ### Kernel

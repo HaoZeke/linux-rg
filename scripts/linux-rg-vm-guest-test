@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Boot the rgx1gen11 profile under KVM and ask the guest about virtio-net,
+# four modules, and a binfmt_misc registration.
+#
+#   scripts/linux-rg-vm-guest-test TREE WORKDIR
+#   scripts/linux-rg-vm-guest-test --expect-missing TREE WORKDIR
+#
+# TREE is a patched kernel tree. The profile is applied with
+# linux-rg-configure, then debug info, Rust, and module compression
+# are turned off. The image can be linked, and a module loader that
+# does not decompress zstd can still read the modules. The pins are
+# checked again after that. --expect-missing is
+# the tree from before those lines were pinned:
+# virtio-net does not attach and the four modules do not load.
+# binfmt_misc is built in either way.
+#
+# The guest log is WORKDIR/proof.log. TIMEOUT (240 seconds) bounds QEMU.
+# /dev/kvm must exist and be writable. There is no software fallback.
+set -euo pipefail
+
+expect=present
+if [[ ${1:-} == --expect-missing ]]; then
+  expect=missing
+  shift
+fi
+
+usage='usage: linux-rg-vm-guest-test [--expect-missing] TREE WORKDIR'
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tree=$(cd -- "${1:?$usage}" && pwd)
+mkdir -p -- "${2:?$usage}"
+work=$(cd -- "$2" && pwd)
+
+die() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+# What the guest must be able to load when the pins are in the profile.
+modules=(macvtap vfio_pci 9pnet_virtio dm_thin_pool)
+symbols=(
+  CONFIG_VIRTIO_NET
+  CONFIG_MACVTAP
+  CONFIG_VFIO_PCI
+  CONFIG_NET_9P_VIRTIO
+  CONFIG_DM_THIN_PROVISIONING
+)
+
+symbol_state() {
+  local key=$1 line
+  line=$(grep -E "^${key}=[ym]$" "$tree/.config" || true)
+  if [[ -n $line ]]; then
+    printf '%s\n' "$line"
+    return
+  fi
+  line=$(grep -x "# ${key} is not set" "$tree/.config" || true)
+  if [[ -n $line ]]; then
+    printf '%s\n' "$line"
+    return
+  fi
+  printf '%s absent\n' "$key"
+}
+
+[[ -e /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is missing or not writable"
+command -v busybox >/dev/null || die "missing busybox"
+command -v modprobe >/dev/null || die "missing modprobe"
+command -v qemu-system-x86_64 >/dev/null || die "missing qemu-system-x86_64"
+
+"$repo/scripts/linux-rg-configure" "$tree" rgx1gen11
+(
+  cd "$tree"
+  ./scripts/config \
+    --enable DEBUG_INFO_NONE \
+    --disable DEBUG_INFO_DWARF5 \
+    --disable DEBUG_INFO_DWARF4 \
+    --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+    --disable DEBUG_INFO \
+    --disable DEBUG_INFO_BTF \
+    --disable RUST \
+    --disable MODULE_COMPRESS \
+    --disable MODULE_COMPRESS_GZIP \
+    --disable MODULE_COMPRESS_XZ \
+    --disable MODULE_COMPRESS_ZSTD
+  make olddefconfig
+)
+
+for key in "${symbols[@]}"; do
+  state=$(symbol_state "$key")
+  if [[ $expect == present ]]; then
+    [[ $state == "$key"=m || $state == "$key"=y ]] || die "$state, want it built"
+  else
+    [[ $state == "$key"=m || $state == "$key"=y ]] && die "$state is built"
+  fi
+done
+
+jobs=$(nproc)
+if grep -q '^CONFIG_RUST=y$' "$tree/.config" && ((jobs > 2)); then
+  jobs=2
+fi
+make -C "$tree" ARCH=x86 -j"$jobs" bzImage modules
+
+stage=$work/stage
+rm -rf -- "$stage"
+mkdir -p "$stage"/{bin,dev,proc,sys,tmp}
+install "$(command -v busybox)" "$stage/bin/busybox"
+for name in sh mount grep ls cat poweroff; do
+  ln -s busybox "$stage/bin/$name"
+done
+modprobe_bin=$(readlink -f "$(command -v modprobe)")
+install "$modprobe_bin" "$stage/bin/modprobe"
+ldd "$modprobe_bin" | grep -o '/[^ ]*' | while read -r lib; do
+  install -D "$lib" "$stage$lib"
+done
+make -C "$tree" ARCH=x86 INSTALL_MOD_PATH="$stage" modules_install
+[[ -d $stage/lib/modules ]] || die "modules were not installed"
+
+cat >"$stage/init" <<'EOF'
+#!/bin/sh
+PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /proc/sys/fs/binfmt_misc
+mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+
+modprobe virtio_net >/dev/null 2>&1 || true
+bound=
+if [ -d /sys/bus/virtio/drivers/virtio_net ]; then
+  for node in /sys/bus/virtio/drivers/virtio_net/*; do
+    name=${node##*/}
+    case $name in
+    virtio*) bound=1 ;;
+    esac
+  done
+fi
+if [ -n "$bound" ]; then
+  nic=
+  for node in /sys/class/net/*; do
+    name=${node##*/}
+    [ "$name" = lo ] && continue
+    nic=$name
+    break
+  done
+  echo "vm-guest virtio_net=${nic:-present}"
+else
+  echo "vm-guest virtio_net=absent"
+fi
+
+for module in macvtap vfio_pci 9pnet_virtio dm_thin_pool; do
+  if modprobe "$module" >/dev/null 2>&1; then
+    echo "vm-guest modprobe $module=ok"
+  else
+    echo "vm-guest modprobe $module=fail"
+  fi
+done
+
+# The entry file names the handler, and its text starts with enabled.
+# It does not repeat the name.
+if printf '%s\n' ':rgtest:M::\x7fRG::/bin/true:' >/proc/sys/fs/binfmt_misc/register \
+  && grep -q '^enabled$' /proc/sys/fs/binfmt_misc/rgtest 2>/dev/null; then
+  echo "vm-guest binfmt_misc=registered"
+else
+  echo "vm-guest binfmt_misc=fail"
+fi
+echo "vm-guest result=done"
+poweroff -f
+EOF
+chmod 755 "$stage/init"
+
+(
+  cd "$stage"
+  find . | cpio -o -H newc -R 0:0 --quiet | gzip
+) >"$work/initramfs.gz"
+
+raw=$work/serial.raw
+clean=$work/serial.log
+: >"$raw"
+cmd=(
+  qemu-system-x86_64
+  -accel kvm
+  -cpu max
+  -smp 2
+  -m 2G
+  -nic user,model=virtio-net-pci
+  -display none
+  -monitor none
+  -no-reboot
+  -serial "file:$raw"
+  -kernel "$tree/arch/x86/boot/bzImage"
+  -initrd "$work/initramfs.gz"
+  -append "console=ttyS0,115200 panic=1 oops=panic loglevel=7"
+)
+status=0
+timeout --kill-after=20 "${TIMEOUT:-240}" "${cmd[@]}" >"$work/qemu.err" 2>&1 || status=$?
+tr -d '\r' <"$raw" >"$clean"
+
+{
+  printf 'expect: %s\n' "$expect"
+  printf 'modules: %s\n' "$(grep -c '=m$' "$tree/.config")"
+  printf 'rust: %s\n' "$(symbol_state CONFIG_RUST)"
+  printf 'compress: %s\n' "$(symbol_state CONFIG_MODULE_COMPRESS)"
+  for key in "${symbols[@]}"; do
+    symbol_state "$key"
+  done
+  printf 'command:'
+  printf ' %q' "${cmd[@]}"
+  printf '\n'
+  printf 'qemu-status: %s\n' "$status"
+  printf '%s\n' '--- qemu ---'
+  cat "$work/qemu.err"
+  printf '%s\n' '--- guest ---'
+  cat "$clean"
+} >"$work/proof.log"
+
+if grep -qE 'Oops|BUG:|KASAN:|UBSAN:|Kernel panic' "$clean"; then
+  die "the guest reported a fault, see $work/proof.log"
+fi
+
+want_mod=fail
+if [[ $expect == present ]]; then
+  want_mod=ok
+fi
+if [[ $expect == present ]]; then
+  grep -qxE 'vm-guest virtio_net=eth[0-9]+' "$clean" || die "virtio_net did not attach"
+else
+  grep -qxF 'vm-guest virtio_net=absent' "$clean" || die "virtio_net was present"
+fi
+for module in "${modules[@]}"; do
+  grep -qxF "vm-guest modprobe $module=$want_mod" "$clean" ||
+    die "modprobe $module was not $want_mod"
+done
+grep -qxF 'vm-guest binfmt_misc=registered' "$clean" || die "binfmt_misc was not registered"
+grep -qxF 'vm-guest result=done' "$clean" || die "the guest did not finish"
+printf 'vm-guest: %s\n' "$expect"

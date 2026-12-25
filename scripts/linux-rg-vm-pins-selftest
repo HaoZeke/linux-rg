@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# The virtual machine lines in generic.config survive a module list, and
+# warp-guest.config still turns passthrough, 9p, and virtio-vsock off.
+# linux-rg-configure applies the profile after localmodconfig, so this
+# merge is what a new .lsmod cannot drop. No kernel tree.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+configure=$repo/scripts/linux-rg-configure
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# What every profile except the minimal guest must keep.
+pins=(
+  CONFIG_KVM=m
+  CONFIG_KVM_INTEL=m
+  CONFIG_KVM_AMD=m
+  CONFIG_BRIDGE=m
+  CONFIG_BRIDGE_NETFILTER=m
+  CONFIG_MACVTAP=m
+  CONFIG_NETFILTER_XT_MATCH_PHYSDEV=m
+  CONFIG_VFIO=m
+  CONFIG_VFIO_IOMMU_TYPE1=m
+  CONFIG_VFIO_PCI=m
+  CONFIG_VIRTIO_NET=m
+  CONFIG_VIRTIO_BALLOON=m
+  CONFIG_VIRTIO_INPUT=m
+  CONFIG_VIRTIO_MMIO=m
+  CONFIG_HW_RANDOM_VIRTIO=m
+  CONFIG_DRM_VIRTIO_GPU=m
+  CONFIG_VIRTIO_VSOCKETS=m
+  CONFIG_NET_9P=m
+  CONFIG_NET_9P_VIRTIO=m
+  CONFIG_9P_FS=m
+  CONFIG_E1000=m
+  CONFIG_E1000E=m
+  CONFIG_DM_SNAPSHOT=m
+  CONFIG_DM_THIN_PROVISIONING=m
+  CONFIG_TARGET_CORE=m
+  CONFIG_VDPA=m
+  CONFIG_VHOST_SCSI=m
+  CONFIG_VHOST_VDPA=m
+  CONFIG_IP_NF_IPTABLES=m
+  CONFIG_IP_NF_IPTABLES_LEGACY=m
+  CONFIG_IP_NF_NAT=m
+  CONFIG_IP_NF_TARGET_MASQUERADE=m
+)
+
+# The later file wins. These stay off in the minimal guest.
+guest_off=(
+  '# CONFIG_VFIO is not set'
+  '# CONFIG_VFIO_IOMMU_TYPE1 is not set'
+  '# CONFIG_VFIO_PCI is not set'
+  '# CONFIG_VIRTIO_FS is not set'
+  '# CONFIG_9P_FS is not set'
+  '# CONFIG_NET_9P is not set'
+  '# CONFIG_NET_9P_VIRTIO is not set'
+  '# CONFIG_VIRTIO_VSOCKETS is not set'
+)
+
+kept() {
+  local text=$1 line=$2
+  grep -qxF -- "$line" <<<"$text"
+}
+
+for profile in generic rgam5terra rglat5340 rgSURFLat rgx1gen11; do
+  text=$("$configure" --print "$profile")
+  for line in "${pins[@]}"; do
+    kept "$text" "$line" || fail "$profile lost $line"
+  done
+  for line in "${guest_off[@]}"; do
+    if kept "$text" "$line"; then
+      fail "$profile turns off $line"
+    fi
+  done
+done
+
+text=$("$configure" --print warp-guest)
+for line in "${guest_off[@]}"; do
+  kept "$text" "$line" || fail "warp-guest lost $line"
+done
+for line in "${pins[@]}"; do
+  case $line in
+  CONFIG_VFIO=* | CONFIG_VFIO_IOMMU_TYPE1=* | CONFIG_VFIO_PCI=* | \
+    CONFIG_NET_9P=* | CONFIG_NET_9P_VIRTIO=* | CONFIG_9P_FS=* | \
+    CONFIG_VIRTIO_VSOCKETS=*)
+    if kept "$text" "$line"; then
+      fail "warp-guest kept $line"
+    fi
+    ;;
+  *)
+    kept "$text" "$line" || fail "warp-guest lost $line"
+    ;;
+  esac
+done
+
+echo ok
