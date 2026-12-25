@@ -71,6 +71,13 @@ reason for each patch.
   `const` in `.rodata`. `vm.mmap_rnd_bits=28` restores gcc-13
   ThreadSanitizer, and `vm.mmap_rnd_compat_bits=8` restores the full
   32-bit contiguous address window while keeping the 8 MiB stack floor.
+- `0083` adds `madvise(MADV_WIPEONRELEASE)`, number 26, for private anonymous
+  memory on 64-bit kernels. The kernel zeroes the pages of the range when it
+  frees them, after `munmap()`, exit, a fatal signal or `MADV_DONTNEED`, also
+  with `init_on_free=0`. `MADV_KEEPONRELEASE`, 27, takes the advice back.
+  `smaps` shows `wl` in `VmFlags`, and `pgwipeonrelease` in `/proc/vmstat`
+  counts the pages. Swap is not covered, so a program with keys also needs
+  `mlock()`. Mainline may give both numbers to something else.
 
 ### Tools
 

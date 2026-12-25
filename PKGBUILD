@@ -85,6 +85,7 @@ _patches=(
   0077-fs-device-sidechannel-restrict.patch
   0078-hardening-aslr-brk-stack-ro-after-init.patch
   0082-yama-relational-ptrace-mode-read.patch
+  0083-mm-madv-wipeonrelease.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

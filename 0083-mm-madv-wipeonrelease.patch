@@ -1,0 +1,575 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm: add MADV_WIPEONRELEASE to zero private pages when freed
+
+After the series that Matthew Garrett posted in April 2019 (v4, "mm: add
+MADV_WIPEONRELEASE"), written again for folios:
+https://lists.openwall.net/linux-kernel/2019/04/29/927
+
+A page that a process gives up keeps its contents until something else
+takes it. init_on_alloc=1 clears it only then, and init_on_free=1 clears
+every page of the machine. A process that is killed cannot clear its keys
+by itself.
+
+madvise(MADV_WIPEONRELEASE), number 26, sets VM_WIPEONRELEASE, VMA bit 44,
+on private anonymous memory. The kernel then zeroes the pages of the range
+when it frees them: after munmap(), exit, a fatal signal, MADV_DONTNEED,
+copy-on-write, swap-out, migration, or a collapse to a huge page.
+MADV_KEEPONRELEASE, 27, removes the flag. Files, shared memory and hugetlb
+give EINVAL, and so does a 32-bit kernel. A child inherits the flag. smaps
+shows it as "wl", and pgwipeonrelease in /proc/vmstat counts the pages.
+
+The two numbers and the VMA bit are free in 7.4. Mainline may give them to
+something else, so a program should look for "wl" in smaps.
+
+The 2019 series cleared the page in page_remove_rmap() with the last
+mapping. That is too early. Swap-out and migration drop the mappings first
+and copy the page afterwards, and a pipe or a device that has a reference
+from get_user_pages() still reads or writes it. So the removal of a mapping
+only marks the folio, and __free_pages_prepare() clears it, as it does for
+init_on_free=1. No reference is left at that point, and the page is not on
+a free list yet.
+
+- The mark is PG_private_2, which only the page cache used. A new flag
+  would take a bit from the access counter of the multi-gen LRU with
+  CONFIG_MAXSMP, where page->flags is full. folio_has_private() ignores it
+  on anonymous folios.
+- The mark is per folio and stays until the folio is freed. The last
+  process to unmap a shared page need not have the advice. A split of the
+  folio and a migration copy the mark.
+- A copy that is dropped before it is mapped has no mark. Copy-on-write,
+  khugepaged and migration clear theirs on that path.
+- The per-CPU batches of the LRU and of mlock hold a reference to a small
+  folio until more folios follow, which may take forever on an idle CPU.
+  They are drained when a folio of the range enters one, and when the
+  advice is given. So a page fault there takes the LRU lock for each page.
+- UFFDIO_MOVE takes a page out of the range without removing a mapping, so
+  it sets the mark too.
+
+What this does not cover:
+
+- The swap device, and the copy that readahead from it leaves in the swap
+  cache. A page that was read back on one CPU and is freed on another can
+  also wait in the batch of the first. mlock() keeps the pages out of swap.
+- munmap() of a part of a large folio. The part is cleared when the folio
+  is split or freed. Nobody else can get the page before that.
+- Memory of a device (ZONE_DEVICE), and copies that a program or the
+  kernel made of the data.
+
+The advice costs one clear_page() for each page that is freed. A range
+without it costs a few tests of vm_flags when a mapping comes or goes.
+
+---
+ Documentation/filesystems/proc.rst           |  1 +
+ arch/alpha/include/uapi/asm/mman.h           |  3 ++
+ arch/mips/include/uapi/asm/mman.h            |  3 ++
+ arch/parisc/include/uapi/asm/mman.h          |  3 ++
+ arch/xtensa/include/uapi/asm/mman.h          |  3 ++
+ fs/proc/task_mmu.c                           |  1 +
+ include/linux/mm.h                           |  3 ++
+ include/linux/page-flags.h                   |  8 ++++-
+ include/linux/vm_event_item.h                |  1 +
+ include/trace/events/mmflags.h               |  7 +++++
+ include/uapi/asm-generic/mman-common.h       |  3 ++
+ mm/folio.c                                   |  1 +
+ mm/huge_memory.c                             |  3 ++
+ mm/internal.h                                | 46 ++++++++++++++++++++++++++++
+ mm/khugepaged.c                              |  4 ++-
+ mm/madvise.c                                 | 19 ++++++++++++
+ mm/memory.c                                  |  9 +++++-
+ mm/migrate.c                                 | 18 +++++++----
+ mm/page_alloc.c                              |  7 +++++
+ mm/rmap.c                                    |  3 ++
+ mm/userfaultfd.c                             |  1 +
+ mm/vmstat.c                                  |  1 +
+ tools/include/uapi/asm-generic/mman-common.h |  3 ++
+ 23 files changed, 142 insertions(+), 9 deletions(-)
+
+diff --git a/Documentation/filesystems/proc.rst b/Documentation/filesystems/proc.rst
+index 0cdf8dd656a1..1d7a89de26ca 100644
+--- a/Documentation/filesystems/proc.rst
++++ b/Documentation/filesystems/proc.rst
+@@ -597,6 +597,7 @@ encoded manner. The codes are the following:
+     sf    synchronous page fault
+     ar    architecture specific flag
+     wf    wipe on fork
++    wl    wipe on release
+     dd    do not include area into core dump
+     sd    soft dirty flag
+     mm    mixed map area
+diff --git a/arch/alpha/include/uapi/asm/mman.h b/arch/alpha/include/uapi/asm/mman.h
+index 1e700468a685..a0331339eb3f 100644
+--- a/arch/alpha/include/uapi/asm/mman.h
++++ b/arch/alpha/include/uapi/asm/mman.h
+@@ -78,6 +78,9 @@
+ 
+ #define MADV_COLLAPSE	25		/* Synchronous hugepage collapse */
+ 
++#define MADV_WIPEONRELEASE 26		/* Zero pages when they are freed */
++#define MADV_KEEPONRELEASE 27		/* Undo MADV_WIPEONRELEASE */
++
+ #define MADV_GUARD_INSTALL 102		/* fatal signal on access to range */
+ #define MADV_GUARD_REMOVE 103		/* unguard range */
+ 
+diff --git a/arch/mips/include/uapi/asm/mman.h b/arch/mips/include/uapi/asm/mman.h
+index b700dae28c48..f871b43fb4ea 100644
+--- a/arch/mips/include/uapi/asm/mman.h
++++ b/arch/mips/include/uapi/asm/mman.h
+@@ -105,6 +105,9 @@
+ 
+ #define MADV_COLLAPSE	25		/* Synchronous hugepage collapse */
+ 
++#define MADV_WIPEONRELEASE 26		/* Zero pages when they are freed */
++#define MADV_KEEPONRELEASE 27		/* Undo MADV_WIPEONRELEASE */
++
+ #define MADV_GUARD_INSTALL 102		/* fatal signal on access to range */
+ #define MADV_GUARD_REMOVE 103		/* unguard range */
+ 
+diff --git a/arch/parisc/include/uapi/asm/mman.h b/arch/parisc/include/uapi/asm/mman.h
+index aca942f1386c..19018bcc8faa 100644
+--- a/arch/parisc/include/uapi/asm/mman.h
++++ b/arch/parisc/include/uapi/asm/mman.h
+@@ -72,6 +72,9 @@
+ 
+ #define MADV_COLLAPSE	25		/* Synchronous hugepage collapse */
+ 
++#define MADV_WIPEONRELEASE 26		/* Zero pages when they are freed */
++#define MADV_KEEPONRELEASE 27		/* Undo MADV_WIPEONRELEASE */
++
+ #define MADV_HWPOISON     100		/* poison a page for testing */
+ #define MADV_SOFT_OFFLINE 101		/* soft offline page for testing */
+ 
+diff --git a/arch/xtensa/include/uapi/asm/mman.h b/arch/xtensa/include/uapi/asm/mman.h
+index aa64ab9109c5..22c2c1564b15 100644
+--- a/arch/xtensa/include/uapi/asm/mman.h
++++ b/arch/xtensa/include/uapi/asm/mman.h
+@@ -113,6 +113,9 @@
+ 
+ #define MADV_COLLAPSE	25		/* Synchronous hugepage collapse */
+ 
++#define MADV_WIPEONRELEASE 26		/* Zero pages when they are freed */
++#define MADV_KEEPONRELEASE 27		/* Undo MADV_WIPEONRELEASE */
++
+ #define MADV_GUARD_INSTALL 102		/* fatal signal on access to range */
+ #define MADV_GUARD_REMOVE 103		/* unguard range */
+ 
+diff --git a/fs/proc/task_mmu.c b/fs/proc/task_mmu.c
+index b87d3e86442d..b537bf2700a4 100644
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -1162,6 +1162,7 @@ static void show_smap_vma_flags(struct seq_file *m, struct vm_area_struct *vma)
+ #endif
+ #ifdef CONFIG_64BIT
+ 		[ilog2(VM_SEALED)] = "sl",
++		[ilog2(VM_WIPEONRELEASE)] = "wl",
+ #endif
+ 	};
+ 	size_t i;
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+index e26de2ec7b0d..037af6993356 100644
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -346,6 +346,7 @@ enum {
+ 	DECLARE_VMA_BIT(UFFD_MINOR, 41),
+ 	DECLARE_VMA_BIT(SEALED, 42),
+ 	DECLARE_VMA_BIT(UFFD_RWP, 43),
++	DECLARE_VMA_BIT(WIPEONRELEASE, 44),/* Zero pages when they are freed. */
+ 	/* Flags that reuse flags above. */
+ 	DECLARE_VMA_BIT_ALIAS(PKEY_BIT0, HIGH_ARCH_0),
+ 	DECLARE_VMA_BIT_ALIAS(PKEY_BIT1, HIGH_ARCH_1),
+@@ -523,9 +524,11 @@ enum {
+ #ifdef CONFIG_64BIT
+ #define VM_ALLOW_ANY_UNCACHED	INIT_VM_FLAG(ALLOW_ANY_UNCACHED)
+ #define VM_SEALED		INIT_VM_FLAG(SEALED)
++#define VM_WIPEONRELEASE	INIT_VM_FLAG(WIPEONRELEASE)
+ #else
+ #define VM_ALLOW_ANY_UNCACHED	VM_NONE
+ #define VM_SEALED		VM_NONE
++#define VM_WIPEONRELEASE	VM_NONE
+ #endif
+ #if defined(CONFIG_64BIT) || defined(CONFIG_PPC32)
+ #define VM_DROPPABLE		INIT_VM_FLAG(DROPPABLE)
+diff --git a/include/linux/page-flags.h b/include/linux/page-flags.h
+index b0ddc652e76c..7eea27e8d048 100644
+--- a/include/linux/page-flags.h
++++ b/include/linux/page-flags.h
+@@ -153,6 +153,9 @@ enum pageflags {
+ 	 */
+ 	PG_fscache = PG_private_2,	/* page backed by cache */
+ 
++	/* Anonymous memory: zero the folio when it is freed. */
++	PG_wipe_on_free = PG_private_2,
++
+ 	/* XEN */
+ 	/* Pinned in Xen as a read-only pagetable page. */
+ 	PG_pinned = PG_owner_priv_1,
+@@ -585,6 +588,7 @@ static __always_inline bool folio_test_private(const struct folio *folio)
+ }
+ 
+ FOLIO_FLAG(private_2, FOLIO_HEAD_PAGE)
++FOLIO_FLAG(wipe_on_free, FOLIO_HEAD_PAGE)
+ 
+ /* owner_2 can be set on tail pages for anon memory */
+ FOLIO_FLAG(owner_2, FOLIO_HEAD_PAGE)
+@@ -1233,7 +1237,9 @@ static inline bool folio_has_attached_private(const struct folio *folio)
+  */
+ static inline int folio_has_private(const struct folio *folio)
+ {
+-	return folio_has_attached_private(folio) || folio_test_private_2(folio);
++	/* On an anonymous folio, the bit of PG_private_2 is PG_wipe_on_free. */
++	return folio_has_attached_private(folio) ||
++	       (folio_test_private_2(folio) && !folio_test_anon(folio));
+ }
+ 
+ #undef PF_ANY
+diff --git a/include/linux/vm_event_item.h b/include/linux/vm_event_item.h
+index 2628ccda076a..9fcde3788b03 100644
+--- a/include/linux/vm_event_item.h
++++ b/include/linux/vm_event_item.h
+@@ -38,6 +38,7 @@ enum vm_event_item { PGPGIN, PGPGOUT, PSWPIN, PSWPOUT,
+ 		PGFREE, PGACTIVATE, PGDEACTIVATE, PGLAZYFREE,
+ 		PGFAULT, PGMAJFAULT,
+ 		PGLAZYFREED,
++		PGWIPEONRELEASE,
+ 		PGREUSE,
+ 		PGSCAN_DIRECT_THROTTLE,
+ #ifdef CONFIG_NUMA
+diff --git a/include/trace/events/mmflags.h b/include/trace/events/mmflags.h
+index 3c153b3ad845..6a5c551e02f9 100644
+--- a/include/trace/events/mmflags.h
++++ b/include/trace/events/mmflags.h
+@@ -202,6 +202,12 @@ IF_HAVE_PG_ARCH_3(arch_3)
+ # define IF_HAVE_VM_DROPPABLE(flag, name)
+ #endif
+ 
++#ifdef CONFIG_64BIT
++# define IF_HAVE_VM_WIPEONRELEASE(flag, name) {flag, name},
++#else
++# define IF_HAVE_VM_WIPEONRELEASE(flag, name)
++#endif
++
+ #ifdef CONFIG_ARCH_HAS_PKEYS
+ # define IF_HAVE_VM_PKEY(flag, name) {flag, name},
+ #if CONFIG_ARCH_PKEY_BITS > 3
+@@ -268,6 +274,7 @@ IF_HAVE_VM_SOFTDIRTY(VM_SOFTDIRTY,	"softdirty"	)		\
+ 	{VM_HUGEPAGE,			"hugepage"	},		\
+ 	{VM_NOHUGEPAGE,			"nohugepage"	},		\
+ IF_HAVE_VM_DROPPABLE(VM_DROPPABLE,	"droppable"	)		\
++IF_HAVE_VM_WIPEONRELEASE(VM_WIPEONRELEASE, "wipeonrelease")	\
+ IF_HAVE_VM_PKEY(VM_PKEY_BIT0,		"pkey_bit0")		\
+ IF_HAVE_VM_PKEY(VM_PKEY_BIT1,		"pkey_bit1")		\
+ IF_HAVE_VM_PKEY(VM_PKEY_BIT2,		"pkey_bit2")		\
+diff --git a/include/uapi/asm-generic/mman-common.h b/include/uapi/asm-generic/mman-common.h
+index ef1c27fa3c57..543381e2e54e 100644
+--- a/include/uapi/asm-generic/mman-common.h
++++ b/include/uapi/asm-generic/mman-common.h
+@@ -79,6 +79,9 @@
+ 
+ #define MADV_COLLAPSE	25		/* Synchronous hugepage collapse */
+ 
++#define MADV_WIPEONRELEASE 26		/* Zero pages when they are freed */
++#define MADV_KEEPONRELEASE 27		/* Undo MADV_WIPEONRELEASE */
++
+ #define MADV_GUARD_INSTALL 102		/* fatal signal on access to range */
+ #define MADV_GUARD_REMOVE 103		/* unguard range */
+ 
+diff --git a/mm/folio.c b/mm/folio.c
+index 7a3394e7c5dc..a9f34da6634c 100644
+--- a/mm/folio.c
++++ b/mm/folio.c
+@@ -535,6 +535,7 @@ void folio_add_lru_vma(struct folio *folio, struct vm_area_struct *vma)
+ 		mlock_new_folio(folio);
+ 	else
+ 		folio_add_lru(folio);
++	vma_wipe_drain_batches(vma);
+ }
+ 
+ /*
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 52a5f8582053..3c5ce9e68d37 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -3012,6 +3012,7 @@ int move_pages_huge_pmd(struct mm_struct *mm, pmd_t *dst_pmd, pmd_t *src_pmd, pm
+ 			goto unlock_ptls;
+ 		}
+ 
++		folio_mark_wipe_on_free(src_folio, src_vma);
+ 		folio_move_anon_rmap(src_folio, dst_vma);
+ 		src_folio->index = linear_anon_page_index(dst_vma, dst_addr);
+ 
+@@ -3857,6 +3858,8 @@ static void __split_folio_to_order(struct folio *folio, int old_order,
+ 				 (1L << PG_dirty) |
+ 				 (1L << PG_dropbehind) |
+ 				 LRU_GEN_MASK | LRU_REFS_MASK);
++		if (folio_needs_wipe_on_free(folio))
++			new_flags.f |= 1L << PG_wipe_on_free;
+ 
+ 		/*
+ 		 * Set PG_head before smp_wmb() and clear_compound_head().
+diff --git a/mm/internal.h b/mm/internal.h
+index 7f360bb2b6ab..46b2e3a4227d 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -719,6 +719,52 @@ static inline bool folio_needs_release(struct folio *folio)
+ 		(mapping && mapping_release_always(mapping));
+ }
+ 
++/*
++ * VM_WIPEONRELEASE: an anonymous folio that leaves such a VMA is marked, and
++ * __free_pages_prepare() zeroes it. Losing the last mapping is too early for
++ * that: swap-out and migration read the folio afterwards, and a pin from
++ * get_user_pages() can still write to it.
++ *
++ * The mark stays when the folio is still mapped elsewhere. Pages of
++ * ZONE_DEVICE do not return to the page allocator, so they get none.
++ */
++static inline void folio_mark_wipe_on_free(struct folio *folio,
++		const struct vm_area_struct *vma)
++{
++	if (unlikely(vma->vm_flags & VM_WIPEONRELEASE) &&
++	    folio_test_anon(folio) && !folio_is_zone_device(folio) &&
++	    !folio_test_wipe_on_free(folio))
++		folio_set_wipe_on_free(folio);
++}
++
++/*
++ * The per-CPU batches of the LRU and of mlock hold a reference to a small
++ * folio until enough others follow. That would delay the wipe for as long as
++ * the CPU is idle, so a folio of such a VMA does not stay in a batch. The page
++ * table lock keeps the caller on the CPU that has the folio in its batch.
++ */
++static inline void vma_wipe_drain_batches(const struct vm_area_struct *vma)
++{
++	if (unlikely(vma->vm_flags & VM_WIPEONRELEASE))
++		lru_add_drain();
++}
++
++static inline bool folio_needs_wipe_on_free(const struct folio *folio)
++{
++	return folio_test_anon(folio) && folio_test_wipe_on_free(folio);
++}
++
++/*
++ * A copy of such a folio that was never mapped has no mark, so it is zeroed
++ * before the only reference to it is dropped.
++ */
++static inline void folio_wipe_unused_copy(struct folio *folio,
++		const struct vm_area_struct *vma)
++{
++	if (unlikely(vma->vm_flags & VM_WIPEONRELEASE))
++		folio_zero_range(folio, 0, folio_size(folio));
++}
++
+ extern unsigned long highest_memmap_pfn;
+ 
+ /*
+diff --git a/mm/khugepaged.c b/mm/khugepaged.c
+index 964f78c3856b..2cfda7bb680f 100644
+--- a/mm/khugepaged.c
++++ b/mm/khugepaged.c
+@@ -1397,8 +1397,10 @@ static enum scan_result collapse_huge_page(struct mm_struct *mm,
+ 	result = __collapse_huge_page_copy(pte, folio, pmd, _pmd,
+ 					   vma, start_addr, pte_ptl,
+ 					   order, &compound_pagelist);
+-	if (unlikely(result != SCAN_SUCCEED))
++	if (unlikely(result != SCAN_SUCCEED)) {
++		folio_wipe_unused_copy(folio, vma);
+ 		goto out_up_write;
++	}
+ 
+ 	/*
+ 	 * The smp_wmb() inside __folio_mark_uptodate() ensures the
+diff --git a/mm/madvise.c b/mm/madvise.c
+index dd94747e8031..df456fdfba10 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -1428,6 +1428,18 @@ static int madvise_vma_behavior(struct madvise_behavior *madv_behavior)
+ 			return -EINVAL;
+ 		new_flags &= ~VM_WIPEONFORK;
+ 		break;
++	case MADV_WIPEONRELEASE:
++		/* The page cache and shared memory outlive a mapping. */
++		if (!vma_is_anonymous(vma) || vma->vm_file ||
++		    new_flags & VM_SHARED)
++			return -EINVAL;
++		/* Pages from before the advice may be in a batch of any CPU. */
++		lru_add_drain_all();
++		new_flags |= VM_WIPEONRELEASE;
++		break;
++	case MADV_KEEPONRELEASE:
++		new_flags &= ~VM_WIPEONRELEASE;
++		break;
+ 	case MADV_DONTDUMP:
+ 		new_flags |= VM_DONTDUMP;
+ 		break;
+@@ -1579,6 +1591,10 @@ madvise_behavior_valid(int behavior)
+ 	case MADV_DODUMP:
+ 	case MADV_WIPEONFORK:
+ 	case MADV_KEEPONFORK:
++#ifdef CONFIG_64BIT
++	case MADV_WIPEONRELEASE:
++	case MADV_KEEPONRELEASE:
++#endif
+ 	case MADV_GUARD_INSTALL:
+ 	case MADV_GUARD_REMOVE:
+ #ifdef CONFIG_MEMORY_FAILURE
+@@ -1975,6 +1991,9 @@ static int madvise_do_behavior(unsigned long start, size_t len_in,
+  *  MADV_WIPEONFORK - present the child process with zero-filled memory in this
+  *              range after a fork.
+  *  MADV_KEEPONFORK - undo the effect of MADV_WIPEONFORK
++ *  MADV_WIPEONRELEASE - zero the pages of this range when the kernel frees
++ *		them. Private anonymous memory only. A child inherits it.
++ *  MADV_KEEPONRELEASE - undo the effect of MADV_WIPEONRELEASE
+  *  MADV_HWPOISON - trigger memory error handler as if the given memory range
+  *		were corrupted by unrecoverable hardware memory failure.
+  *  MADV_SOFT_OFFLINE - try to soft-offline the given range of memory.
+diff --git a/mm/memory.c b/mm/memory.c
+index 7d09749c2676..b693bf075e88 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -4112,6 +4112,7 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 			 * from the second attempt.
+ 			 * The -EHWPOISON case will not be retried.
+ 			 */
++			folio_wipe_unused_copy(new_folio, vma);
+ 			folio_put(new_folio);
+ 			if (old_folio)
+ 				folio_put(old_folio);
+@@ -4213,8 +4214,12 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
+ 
+ 	mmu_notifier_invalidate_range_end(&range);
+ 
+-	if (new_folio)
++	if (new_folio) {
++		/* Another thread has resolved the fault first. */
++		if (!page_copied)
++			folio_wipe_unused_copy(new_folio, vma);
+ 		folio_put(new_folio);
++	}
+ 	if (old_folio) {
+ 		if (page_copied)
+ 			free_swap_cache(old_folio);
+@@ -5348,6 +5353,8 @@ check_folio:
+ 	set_ptes(vma->vm_mm, address, ptep, pte, nr_pages);
+ 	arch_do_swap_page_nr(vma->vm_mm, vma, address,
+ 			pte, pte, nr_pages);
++	/* The folio came from the swap cache, which did not know the VMA. */
++	vma_wipe_drain_batches(vma);
+ 
+ 	/*
+ 	 * Remove the swap entry and conditionally try to free up the swapcache.
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 7841968dd1f5..178fee7d0354 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -819,6 +819,9 @@ void folio_migrate_flags(struct folio *newfolio, struct folio *folio)
+ 	 */
+ 	if (folio_test_mappedtodisk(folio))
+ 		folio_set_mappedtodisk(newfolio);
++	/* A process that has unmapped the folio may have left the mark. */
++	if (folio_needs_wipe_on_free(folio) && !folio_is_zone_device(newfolio))
++		folio_set_wipe_on_free(newfolio);
+ 
+ 	/* Move dirty on pages not done by folio_migrate_mapping() */
+ 	if (folio_test_dirty(folio))
+@@ -898,12 +901,14 @@ static int __migrate_folio(struct address_space *mapping, struct folio *dst,
+ 		return -EAGAIN;
+ 
+ 	rc = folio_mc_copy(dst, src);
+-	if (unlikely(rc))
+-		return rc;
+-
+-	rc = __folio_migrate_mapping(mapping, dst, src, expected_count);
+-	if (rc)
++	if (likely(!rc))
++		rc = __folio_migrate_mapping(mapping, dst, src, expected_count);
++	if (unlikely(rc)) {
++		/* @dst goes back to the page allocator without a mark. */
++		if (folio_needs_wipe_on_free(src))
++			folio_zero_range(dst, 0, folio_size(dst));
+ 		return rc;
++	}
+ 
+ 	if (src_private)
+ 		folio_attach_private(dst, folio_detach_private(src));
+@@ -1423,7 +1428,8 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+ 	 * isolated from the unevictable LRU: but this case is the easiest.
+ 	 */
+ 	folio_add_lru(dst);
+-	if (old_folio_state & FOLIO_WAS_MLOCKED)
++	if (old_folio_state & FOLIO_WAS_MLOCKED ||
++	    folio_needs_wipe_on_free(dst))
+ 		lru_add_drain();
+ 
+ 	if (old_folio_state & FOLIO_WAS_MAPPED)
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 2fef4092c913..000a0edbf604 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1396,6 +1396,13 @@ static __always_inline bool __free_pages_prepare(struct page *page,
+ 	}
+ 	if (folio_test_anon(folio)) {
+ 		mod_mthp_stat(order, MTHP_STAT_NR_ANON, -1);
++		if (unlikely(folio_test_wipe_on_free(folio))) {
++			folio_clear_wipe_on_free(folio);
++			/* The poison pattern replaces the contents as well. */
++			if (!page_poisoning_enabled_static())
++				init = true;
++			count_vm_events(PGWIPEONRELEASE, 1 << order);
++		}
+ 		folio->mapping = NULL;
+ 	}
+ 	if (unlikely(page_has_type(page)))
+diff --git a/mm/rmap.c b/mm/rmap.c
+index 038435994b99..755e1c11791a 100644
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -1896,6 +1896,9 @@ static __always_inline void __folio_remove_rmap(struct folio *folio,
+ 	 */
+ 
+ 	munlock_vma_folio(folio, vma);
++	/* The caller still has its reference, so the folio is not free yet. */
++	folio_mark_wipe_on_free(folio, vma);
++	vma_wipe_drain_batches(vma);
+ }
+ 
+ /**
+diff --git a/mm/userfaultfd.c b/mm/userfaultfd.c
+index 086eb9f75481..d9debcae66ec 100644
+--- a/mm/userfaultfd.c
++++ b/mm/userfaultfd.c
+@@ -1305,6 +1305,7 @@ static long move_present_ptes(struct mm_struct *mm,
+ 			break;
+ 		}
+ 
++		folio_mark_wipe_on_free(src_folio, src_vma);
+ 		folio_move_anon_rmap(src_folio, dst_vma);
+ 		src_folio->index = linear_anon_page_index(dst_vma, dst_addr);
+ 
+diff --git a/mm/vmstat.c b/mm/vmstat.c
+index c6beac6be2bc..ff855947498a 100644
+--- a/mm/vmstat.c
++++ b/mm/vmstat.c
+@@ -1347,6 +1347,7 @@ const char * const vmstat_text[] = {
+ 	[I(PGFAULT)]				= "pgfault",
+ 	[I(PGMAJFAULT)]				= "pgmajfault",
+ 	[I(PGLAZYFREED)]			= "pglazyfreed",
++	[I(PGWIPEONRELEASE)]			= "pgwipeonrelease",
+ 
+ 	[I(PGREUSE)]				= "pgreuse",
+ 	[I(PGSCAN_DIRECT_THROTTLE)]		= "pgscan_direct_throttle",
+diff --git a/tools/include/uapi/asm-generic/mman-common.h b/tools/include/uapi/asm-generic/mman-common.h
+index ef1c27fa3c57..543381e2e54e 100644
+--- a/tools/include/uapi/asm-generic/mman-common.h
++++ b/tools/include/uapi/asm-generic/mman-common.h
+@@ -79,6 +79,9 @@
+ 
+ #define MADV_COLLAPSE	25		/* Synchronous hugepage collapse */
+ 
++#define MADV_WIPEONRELEASE 26		/* Zero pages when they are freed */
++#define MADV_KEEPONRELEASE 27		/* Undo MADV_WIPEONRELEASE */
++
+ #define MADV_GUARD_INSTALL 102		/* fatal signal on access to range */
+ #define MADV_GUARD_REMOVE 103		/* unguard range */
+ 
