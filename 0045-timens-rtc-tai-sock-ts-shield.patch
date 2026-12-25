@@ -1,0 +1,500 @@
+From: linux-rg <linux-rg@local>
+Subject: [PATCH] timens, net, rtc: shield adjtimex, socket timestamps, and RTC inside warped time namespaces
+
+Extend 0041-timens-realtime-tcp-ts-warp.patch to close remaining wall-clock
+and NTP side channels exposed to tasks inside a non-init time namespace
+while staying completely default-inert in init_time_ns.
+
+CLOCK_TAI and vDSO alignment:
+- Populate offset[CLOCK_REALTIME_ALARM] alongside CLOCK_REALTIME,
+  CLOCK_REALTIME_COARSE, and CLOCK_TAI in timens_setup_vdso_clock_data()
+  for complete realtime vDSO slot alignment.
+- Fast-path timens_has_realtime_offset() with an inline &init_time_ns
+  pointer check so init_time_ns callers avoid loading namespace offsets.
+
+adjtimex() / clock_adjtime() NTP leak shielding:
+- In do_adjtimex(), divert any non-init time namespace caller into
+  timens_adjtimex_read() before touching the global host timekeeper.
+- Only pure read-only queries (modes == 0 or ADJ_OFFSET_SS_READ) are
+  permitted; all other mode combinations, including ADJ_SETOFFSET combined
+  with ADJ_ADJTIME | ADJ_OFFSET_READONLY, return -EPERM (or -EINVAL when
+  ADJ_ADJTIME lacks ADJ_OFFSET_SINGLESHOT).
+- Scrub all host NTP discipline fields (offset, freq, maxerror, esterror,
+  status, constant, precision, tolerance, PPS metrics, and tai) to zero,
+  report USER_TICK_USEC, align time to the namespace's warped
+  CLOCK_REALTIME, and return TIME_OK so host oscillator drift, upstream
+  NTP state, and TAI offset are never leaked.
+
+Socket software wall-clock timestamps:
+- Apply the receiving task's warped time namespace realtime offset at the
+  userspace delivery boundary without mutating skb->tstamp or sk->sk_stamp
+  (so MSG_PEEK, cloned skbs, and repeated ioctls never double-shift):
+  - __sock_recv_timestamp() (SO_TIMESTAMP_NEW/OLD, SO_TIMESTAMPNS_NEW/OLD)
+  - tcp_recv_timestamp() (TCP / MPTCP / TCP_ZEROCOPY_RECEIVE)
+  - put_cmsg_scm_timestamping64() / put_cmsg_scm_timestamping()
+    (SO_TIMESTAMPING software slot ts[0] only; raw hardware ts[2] untouched)
+  - sock_gettstamp() (SIOCGSTAMP / SIOCGSTAMPNS ioctls)
+  - skb_get_tx_timestamp() (io_uring TX software timestamp delivery)
+
+RTC read/alarm/offset isolation:
+- Add rtc_timens_adjust_tm() in drivers/rtc/rtc-core.h to shift valid
+  rtc_time readings by the caller's realtime warp offset with clamping at
+  epoch 0, leaving kernel-internal rtc_read_time() callers on host UTC.
+- Apply rtc_timens_adjust_tm() across /dev/rtc* (RTC_RD_TIME,
+  RTC_ALM_READ, RTC_WKALM_RD), /sys/class/rtc/rtc* (date, time,
+  since_epoch, wakealarm), and /proc/driver/rtc.
+- Zero hardware calibration offsets (RTC_PARAM_CORRECTION, sysfs offset)
+  and reject RTC time, epoch, alarm, and parameter writes with -EPERM from
+  non-init time namespaces.
+
+---
+diff --git a/drivers/rtc/dev.c b/drivers/rtc/dev.c
+index be173c9..1b95dea 100644
+--- a/drivers/rtc/dev.c
++++ b/drivers/rtc/dev.c
+@@ -232,10 +232,18 @@ static long rtc_dev_ioctl(struct file *file,
+ 	case RTC_EPOCH_SET:
+ 	case RTC_SET_TIME:
+ 	case RTC_PARAM_SET:
+-		if (!capable(CAP_SYS_TIME))
++		if (timens_is_non_init())
++			err = -EPERM;
++		else if (!capable(CAP_SYS_TIME))
+ 			err = -EACCES;
+ 		break;
+ 
++	case RTC_ALM_SET:
++	case RTC_WKALM_SET:
++		if (timens_is_non_init())
++			err = -EPERM;
++		break;
++
+ 	case RTC_IRQP_SET:
+ 		if (arg > rtc->max_user_freq && !capable(CAP_SYS_RESOURCE))
+ 			err = -EACCES;
+@@ -270,6 +278,7 @@ static long rtc_dev_ioctl(struct file *file,
+ 		if (err < 0)
+ 			return err;
+ 
++		rtc_timens_adjust_tm(&alarm.time);
+ 		if (copy_to_user(uarg, &alarm.time, sizeof(tm)))
+ 			err = -EFAULT;
+ 		return err;
+@@ -333,6 +342,7 @@ static long rtc_dev_ioctl(struct file *file,
+ 		if (err < 0)
+ 			return err;
+ 
++		rtc_timens_adjust_tm(&tm);
+ 		if (copy_to_user(uarg, &tm, sizeof(tm)))
+ 			err = -EFAULT;
+ 		return err;
+@@ -389,6 +399,7 @@ static long rtc_dev_ioctl(struct file *file,
+ 		if (err < 0)
+ 			return err;
+ 
++		rtc_timens_adjust_tm(&alarm.time);
+ 		if (copy_to_user(uarg, &alarm, sizeof(alarm)))
+ 			err = -EFAULT;
+ 		return err;
+@@ -414,7 +425,7 @@ static long rtc_dev_ioctl(struct file *file,
+ 			err = rtc_read_offset(rtc, &offset);
+ 			mutex_lock(&rtc->ops_lock);
+ 			if (err == 0)
+-				param.svalue = offset;
++				param.svalue = timens_is_non_init() ? 0 : offset;
+ 			break;
+ 		}
+ 		default:
+diff --git a/drivers/rtc/proc.c b/drivers/rtc/proc.c
+index cbcdbb1..b340c9c 100644
+--- a/drivers/rtc/proc.c
++++ b/drivers/rtc/proc.c
+@@ -46,6 +46,7 @@ static int rtc_proc_show(struct seq_file *seq, void *offset)
+ 
+ 	err = rtc_read_time(rtc, &tm);
+ 	if (err == 0) {
++		rtc_timens_adjust_tm(&tm);
+ 		seq_printf(seq,
+ 			   "rtc_time\t: %ptRt\n"
+ 			   "rtc_date\t: %ptRd\n",
+@@ -54,6 +55,7 @@ static int rtc_proc_show(struct seq_file *seq, void *offset)
+ 
+ 	err = rtc_read_alarm(rtc, &alrm);
+ 	if (err == 0) {
++		rtc_timens_adjust_tm(&alrm.time);
+ 		seq_printf(seq, "alrm_time\t: %ptRt\n", &alrm.time);
+ 		seq_printf(seq, "alrm_date\t: %ptRd\n", &alrm.time);
+ 		seq_printf(seq, "alarm_IRQ\t: %s\n",
+diff --git a/drivers/rtc/rtc-core.h b/drivers/rtc/rtc-core.h
+index 4b10a1b..5796c45 100644
+--- a/drivers/rtc/rtc-core.h
++++ b/drivers/rtc/rtc-core.h
+@@ -1,4 +1,25 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/rtc.h>
++#include <linux/time_namespace.h>
++
++static inline void rtc_timens_adjust_tm(struct rtc_time *tm)
++{
++	struct timespec64 ts;
++
++	if (likely(!timens_has_realtime_offset()))
++		return;
++
++	if (rtc_valid_tm(tm))
++		return;
++
++	ts.tv_sec = rtc_tm_to_time64(tm);
++	ts.tv_nsec = 0;
++	timens_add_realtime(&ts);
++	if (ts.tv_sec < 0)
++		ts.tv_sec = 0;
++	rtc_time64_to_tm(ts.tv_sec, tm);
++}
++
+ #ifdef CONFIG_RTC_INTF_DEV
+ 
+ extern void __init rtc_dev_init(void);
+diff --git a/drivers/rtc/sysfs.c b/drivers/rtc/sysfs.c
+index 4ab05e1..b644abf 100644
+--- a/drivers/rtc/sysfs.c
++++ b/drivers/rtc/sysfs.c
+@@ -39,6 +39,7 @@ date_show(struct device *dev, struct device_attribute *attr, char *buf)
+ 	if (retval)
+ 		return retval;
+ 
++	rtc_timens_adjust_tm(&tm);
+ 	return sysfs_emit(buf, "%ptRd\n", &tm);
+ }
+ static DEVICE_ATTR_RO(date);
+@@ -53,6 +54,7 @@ time_show(struct device *dev, struct device_attribute *attr, char *buf)
+ 	if (retval)
+ 		return retval;
+ 
++	rtc_timens_adjust_tm(&tm);
+ 	return sysfs_emit(buf, "%ptRt\n", &tm);
+ }
+ static DEVICE_ATTR_RO(time);
+@@ -67,6 +69,7 @@ since_epoch_show(struct device *dev, struct device_attribute *attr, char *buf)
+ 	if (retval)
+ 		return retval;
+ 
++	rtc_timens_adjust_tm(&tm);
+ 	return sysfs_emit(buf, "%lld\n", rtc_tm_to_time64(&tm));
+ }
+ static DEVICE_ATTR_RO(since_epoch);
+@@ -138,8 +141,10 @@ wakealarm_show(struct device *dev, struct device_attribute *attr, char *buf)
+ 	if (retval)
+ 		return retval;
+ 
+-	if (alm.enabled)
++	if (alm.enabled) {
++		rtc_timens_adjust_tm(&alm.time);
+ 		return sysfs_emit(buf, "%lld\n", rtc_tm_to_time64(&alm.time));
++	}
+ 
+ 	return 0;
+ }
+@@ -156,6 +161,9 @@ wakealarm_store(struct device *dev, struct device_attribute *attr,
+ 	const char *buf_ptr;
+ 	int adjust = 0;
+ 
++	if (timens_is_non_init())
++		return -EPERM;
++
+ 	/* Only request alarms that trigger in the future.  Disable them
+ 	 * by writing another time, e.g. 0 meaning Jan 1 1970 UTC.
+ 	 */
+@@ -221,6 +229,9 @@ offset_show(struct device *dev, struct device_attribute *attr, char *buf)
+ 	if (retval)
+ 		return retval;
+ 
++	if (timens_is_non_init())
++		offset = 0;
++
+ 	return sysfs_emit(buf, "%ld\n", offset);
+ }
+ 
+@@ -231,6 +242,9 @@ offset_store(struct device *dev, struct device_attribute *attr,
+ 	ssize_t retval;
+ 	long offset;
+ 
++	if (timens_is_non_init())
++		return -EPERM;
++
+ 	retval = kstrtol(buf, 10, &offset);
+ 	if (retval == 0)
+ 		retval = rtc_set_offset(to_rtc_device(dev), offset);
+diff --git a/include/linux/time_namespace.h b/include/linux/time_namespace.h
+index 9eedcd7..e9df953 100644
+--- a/include/linux/time_namespace.h
++++ b/include/linux/time_namespace.h
+@@ -85,9 +85,12 @@ static inline bool timens_is_non_init(void)
+ 
+ static inline bool timens_has_realtime_offset(void)
+ {
+-	struct timens_offsets *ns_offsets = &current->nsproxy->time_ns->offsets;
++	struct time_namespace *ns = current->nsproxy->time_ns;
++
++	if (likely(ns == &init_time_ns))
++		return false;
+ 
+-	return ns_offsets->realtime.tv_sec || ns_offsets->realtime.tv_nsec;
++	return ns->offsets.realtime.tv_sec || ns->offsets.realtime.tv_nsec;
+ }
+ 
+ static inline void timens_add_realtime(struct timespec64 *ts)
+diff --git a/kernel/time/namespace_vdso.c b/kernel/time/namespace_vdso.c
+index f91bb5f..7befa3a 100644
+--- a/kernel/time/namespace_vdso.c
++++ b/kernel/time/namespace_vdso.c
+@@ -64,6 +64,7 @@ static void timens_setup_vdso_clock_data(struct vdso_clock *vc,
+ 	vc->clock_mode			= VDSO_CLOCKMODE_TIMENS;
+ 	offset[CLOCK_REALTIME]		= realtime;
+ 	offset[CLOCK_REALTIME_COARSE]	= realtime;
++	offset[CLOCK_REALTIME_ALARM]	= realtime;
+ 	offset[CLOCK_TAI]		= realtime;
+ 	offset[CLOCK_MONOTONIC]		= monotonic;
+ 	offset[CLOCK_MONOTONIC_RAW]	= monotonic;
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+index aef415c..e92fe00 100644
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -3048,6 +3048,36 @@ static int __do_adjtimex(struct tk_data *tkd, struct __kernel_timex *txc,
+ 	return ret;
+ }
+ 
++static int timens_adjtimex_read(struct __kernel_timex *txc)
++{
++	struct timespec64 ts;
++	unsigned int modes = txc->modes;
++
++	/*
++	 * Non-init time namespaces may only issue pure read-only queries.
++	 * Reject any mutating mode, including ADJ_SETOFFSET combined with
++	 * ADJ_ADJTIME | ADJ_OFFSET_READONLY, and scrub host NTP discipline
++	 * fields so the host oscillator, stratum, and TAI state are hidden.
++	 */
++	if (modes != 0 &&
++	    modes != (ADJ_ADJTIME | ADJ_OFFSET_SINGLESHOT | ADJ_OFFSET_READONLY)) {
++		if ((modes & ADJ_ADJTIME) && !(modes & ADJ_OFFSET_SINGLESHOT))
++			return -EINVAL;
++		return -EPERM;
++	}
++
++	ktime_get_real_ts64(&ts);
++	timens_add_realtime(&ts);
++
++	memset(txc, 0, sizeof(*txc));
++	txc->modes = modes;
++	txc->tick = USER_TICK_USEC;
++	txc->time.tv_sec = ts.tv_sec;
++	txc->time.tv_usec = ts.tv_nsec / NSEC_PER_USEC;
++
++	return TIME_OK;
++}
++
+ /**
+  * do_adjtimex() - Accessor function to NTP __do_adjtimex function
+  * @txc:	Pointer to kernel_timex structure containing NTP parameters
+@@ -3057,29 +3087,13 @@ int do_adjtimex(struct __kernel_timex *txc)
+ 	struct adjtimex_result result = { };
+ 	int ret;
+ 
+-	if (timens_is_non_init() &&
+-	    (txc->modes & ADJ_ADJTIME ? !(txc->modes & ADJ_OFFSET_READONLY) : !!txc->modes))
+-		return -EPERM;
++	if (unlikely(timens_is_non_init()))
++		return timens_adjtimex_read(txc);
+ 
+ 	ret = __do_adjtimex(&tk_core, txc, &result);
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	if (timens_has_realtime_offset()) {
+-		struct timespec64 ts = {
+-			.tv_sec = txc->time.tv_sec,
+-			.tv_nsec = (txc->status & STA_NANO) ?
+-				   txc->time.tv_usec :
+-				   txc->time.tv_usec * NSEC_PER_USEC,
+-		};
+-
+-		timens_add_realtime(&ts);
+-		txc->time.tv_sec = ts.tv_sec;
+-		txc->time.tv_usec = (txc->status & STA_NANO) ?
+-				    ts.tv_nsec :
+-				    ts.tv_nsec / NSEC_PER_USEC;
+-	}
+-
+ 	if (txc->modes & ADJ_SETOFFSET)
+ 		audit_tk_injoffset(result.delta);
+ 
+diff --git a/net/core/scm.c b/net/core/scm.c
+index f0d44ec..9d076d9 100644
+--- a/net/core/scm.c
++++ b/net/core/scm.c
+@@ -26,6 +26,7 @@
+ #include <uapi/linux/pidfd.h>
+ #include <linux/pidfs.h>
+ #include <linux/nsproxy.h>
++#include <linux/time_namespace.h>
+ #include <linux/slab.h>
+ #include <linux/errqueue.h>
+ #include <linux/io_uring.h>
+@@ -315,11 +316,15 @@ int put_cmsg_notrunc(struct msghdr *msg, int level, int type, int len,
+ void put_cmsg_scm_timestamping64(struct msghdr *msg, struct scm_timestamping_internal *tss_internal)
+ {
+ 	struct scm_timestamping64 tss;
++	bool shift_sw = unlikely(timens_has_realtime_offset());
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(tss.ts); i++) {
+ 		struct timespec64 tv = ktime_to_timespec64(tss_internal->ts[i]);
+ 
++		if (unlikely(shift_sw && i == 0 && tss_internal->ts[0]))
++			timens_add_realtime(&tv);
++
+ 		tss.ts[i].tv_sec = tv.tv_sec;
+ 		tss.ts[i].tv_nsec = tv.tv_nsec;
+ 	}
+@@ -331,11 +336,15 @@ EXPORT_SYMBOL(put_cmsg_scm_timestamping64);
+ void put_cmsg_scm_timestamping(struct msghdr *msg, struct scm_timestamping_internal *tss_internal)
+ {
+ 	struct scm_timestamping tss;
++	bool shift_sw = unlikely(timens_has_realtime_offset());
+ 	int i;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(tss.ts); i++) {
+ 		struct timespec64 tv = ktime_to_timespec64(tss_internal->ts[i]);
+ 
++		if (unlikely(shift_sw && i == 0 && tss_internal->ts[0]))
++			timens_add_realtime(&tv);
++
+ 		tss.ts[i].tv_sec = tv.tv_sec;
+ 		tss.ts[i].tv_nsec = tv.tv_nsec;
+ 	}
+diff --git a/net/core/sock.c b/net/core/sock.c
+index 4e10987..d146e7a 100644
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -111,6 +111,7 @@
+ #include <linux/init.h>
+ #include <linux/highmem.h>
+ #include <linux/user_namespace.h>
++#include <linux/time_namespace.h>
+ #include <linux/static_key.h>
+ #include <linux/memcontrol.h>
+ #include <linux/prefetch.h>
+@@ -3941,6 +3942,8 @@ int sock_gettstamp(struct socket *sock, void __user *userstamp,
+ 		sock_write_timestamp(sk, kt);
+ 		ts = ktime_to_timespec64(kt);
+ 	}
++	if (unlikely(timens_has_realtime_offset()))
++		timens_add_realtime(&ts);
+ 
+ 	if (timeval)
+ 		ts.tv_nsec /= 1000;
+diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+index cef11af..09cdef4 100644
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -263,6 +263,7 @@
+ #include <linux/cache.h>
+ #include <linux/err.h>
+ #include <linux/time.h>
++#include <linux/time_namespace.h>
+ #include <linux/slab.h>
+ #include <linux/errqueue.h>
+ #include <linux/static_key.h>
+@@ -2382,6 +2383,9 @@ void tcp_recv_timestamp(struct msghdr *msg, const struct sock *sk,
+ 		if (sock_flag(sk, SOCK_RCVTSTAMP)) {
+ 			struct timespec64 tv = ktime_to_timespec64(tss->ts[0]);
+ 
++			if (unlikely(timens_has_realtime_offset()))
++				timens_add_realtime(&tv);
++
+ 			if (sock_flag(sk, SOCK_RCVTSTAMPNS)) {
+ 				if (new_tstamp) {
+ 					struct __kernel_timespec kts = {
+diff --git a/net/socket.c b/net/socket.c
+index 13b4755..48bc3ca 100644
+--- a/net/socket.c
++++ b/net/socket.c
+@@ -84,6 +84,7 @@
+ #include <linux/audit.h>
+ #include <linux/wireless.h>
+ #include <linux/nsproxy.h>
++#include <linux/time_namespace.h>
+ #include <linux/magic.h>
+ #include <linux/slab.h>
+ #include <linux/xattr.h>
+@@ -957,8 +958,11 @@ int skb_get_tx_timestamp(struct sk_buff *skb, struct sock *sk,
+ 	int if_index = 0;
+ 
+ 	if ((tsflags & SOF_TIMESTAMPING_SOFTWARE) &&
+-	    ktime_to_timespec64_cond(skb->tstamp, ts))
++	    ktime_to_timespec64_cond(skb->tstamp, ts)) {
++		if (unlikely(current->nsproxy && timens_has_realtime_offset()))
++			timens_add_realtime(ts);
+ 		return SOF_TIMESTAMPING_TX_SOFTWARE;
++	}
+ 
+ 	if (!(tsflags & SOF_TIMESTAMPING_RAW_HARDWARE) ||
+ 	    skb_is_swtx_tstamp(skb, false))
+@@ -1001,33 +1005,46 @@ void __sock_recv_timestamp(struct msghdr *msg, struct sock *sk,
+ 	}
+ 
+ 	if (need_software_tstamp) {
++		struct timespec64 ts = ktime_to_timespec64(skb->tstamp);
++
++		if (unlikely(timens_has_realtime_offset()))
++			timens_add_realtime(&ts);
++
+ 		if (!sock_flag(sk, SOCK_RCVTSTAMPNS)) {
+ 			if (new_tstamp) {
+-				struct __kernel_sock_timeval tv;
++				struct __kernel_sock_timeval tv = {
++					.tv_sec = ts.tv_sec,
++					.tv_usec = ts.tv_nsec / 1000,
++				};
+ 
+-				skb_get_new_timestamp(skb, &tv);
+ 				put_cmsg(msg, SOL_SOCKET, SO_TIMESTAMP_NEW,
+ 					 sizeof(tv), &tv);
+ 			} else {
+-				struct __kernel_old_timeval tv;
++				struct __kernel_old_timeval tv = {
++					.tv_sec = ts.tv_sec,
++					.tv_usec = ts.tv_nsec / 1000,
++				};
+ 
+-				skb_get_timestamp(skb, &tv);
+ 				put_cmsg(msg, SOL_SOCKET, SO_TIMESTAMP_OLD,
+ 					 sizeof(tv), &tv);
+ 			}
+ 		} else {
+ 			if (new_tstamp) {
+-				struct __kernel_timespec ts;
++				struct __kernel_timespec kts = {
++					.tv_sec = ts.tv_sec,
++					.tv_nsec = ts.tv_nsec,
++				};
+ 
+-				skb_get_new_timestampns(skb, &ts);
+ 				put_cmsg(msg, SOL_SOCKET, SO_TIMESTAMPNS_NEW,
+-					 sizeof(ts), &ts);
++					 sizeof(kts), &kts);
+ 			} else {
+-				struct __kernel_old_timespec ts;
++				struct __kernel_old_timespec ots = {
++					.tv_sec = ts.tv_sec,
++					.tv_nsec = ts.tv_nsec,
++				};
+ 
+-				skb_get_timestampns(skb, &ts);
+ 				put_cmsg(msg, SOL_SOCKET, SO_TIMESTAMPNS_OLD,
+-					 sizeof(ts), &ts);
++					 sizeof(ots), &ots);
+ 			}
+ 		}
+ 	}

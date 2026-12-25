@@ -59,6 +59,7 @@ _patches=(
   0042-netns-request-key-bt-vhci.patch
   0043-warp-lsm-underlay-allowlist.patch
   0044-dmi-profile-overwrite.patch
+  0045-timens-rtc-tai-sock-ts-shield.patch
 
 )
 
