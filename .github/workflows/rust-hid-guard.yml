@@ -1,0 +1,130 @@
+name: rust hid guard
+
+# Two kernels with the patches of this commit, one with CONFIG_RUST=y and one
+# without, in KVM guests that make HID devices through /dev/uhid. The Rust guard
+# refuses malformed report descriptors and, when it is told to, new keyboards.
+# The kernel without Rust has empty hooks and shows what 7.4 does by itself.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '00*-hid-*.patch'
+      - '00*-rust-*.patch'
+      - config.x86_64
+      - 'ci/rust-hid-guard/**'
+      - .github/workflows/rust-hid-guard.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: rust-hid-guard-${{ hashFiles('*.patch', 'ci/rust-hid-guard/**') }}
+          restore-keys: rust-hid-guard-
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          # bindgen loads libclang. pahole is for the BTF of the package configuration.
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev zstd cpio \
+            busybox-static qemu-system-x86 ccache dwarves libclang-dev
+          if [ ! -c /dev/kvm ]; then
+            echo "this runner has no /dev/kvm" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Oldest Rust and bindgen that this kernel takes
+        id: tools
+        run: |
+          set -euo pipefail
+          tree=$(echo ~/replay/linux-*)
+          for tool in rustc bindgen; do
+            version=$("$tree/scripts/min-tool-version.sh" "$tool")
+            echo "$tool=$version" | tee -a "$GITHUB_OUTPUT"
+          done
+      - uses: cargo-bins/cargo-binstall@b4b85e1d341d443a4bb416f02d568412764d84f6 # main
+      - name: Install Rust and bindgen
+        env:
+          RUST_VERSION: ${{ steps.tools.outputs.rustc }}
+          BINDGEN_VERSION: ${{ steps.tools.outputs.bindgen }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src
+          cargo binstall --no-confirm "bindgen-cli@$BINDGEN_VERSION" ||
+            cargo install --locked "bindgen-cli@$BINDGEN_VERSION"
+          rustup default "$RUST_VERSION"
+      - name: Kernel finds Rust
+        run: |
+          rustc --version
+          bindgen --version
+          make -s -C ~/replay/linux-* rustavailable
+      - name: Build with the guard
+        run: |
+          export PATH=/usr/lib/ccache:$PATH
+          ci/rust-hid-guard/run.sh build ~/replay/linux-* ~/guard guard
+      - name: Build without Rust
+        run: |
+          export PATH=/usr/lib/ccache:$PATH
+          ci/rust-hid-guard/run.sh build ~/replay/linux-* ~/stub stub
+      - name: Devices with the guard
+        run: |
+          set -o pipefail
+          mkdir -p ~/records
+          {
+            set -x
+            git rev-parse HEAD
+            rustc --version
+            bindgen --version
+            grep -E 'CONFIG_(RUST|RG_RUST_HID_GUARD|UHID)\b' ~/guard/.config
+            ci/rust-hid-guard/run.sh guest ~/guard ~/records/guard guard
+          } 2>&1 | tee ~/records/guard.log
+      - name: Devices without the guard
+        run: |
+          set -o pipefail
+          {
+            set -x
+            git rev-parse HEAD
+            grep -E 'CONFIG_(RUST|RG_RUST_HID_GUARD|UHID)\b' ~/stub/.config
+            ci/rust-hid-guard/run.sh guest ~/stub ~/records/stub stub
+          } 2>&1 | tee ~/records/stub.log
+      - name: The objects of the package have no warning and cannot panic
+        run: |
+          set -o pipefail
+          ci/rust-hid-guard/run.sh package ~/replay/linux-* ~/package-w1.log
+      - name: Summary
+        if: always()
+        run: |
+          for name in guard stub; do
+            [ -f ~/records/$name ] || continue
+            { echo "$name"; echo '```'; cat ~/records/$name; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          done
+      - name: Keep the records and the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-hid-guard
+          path: |
+            ~/records/*
+            ~/stub/w1.log
+            ~/package-w1.log

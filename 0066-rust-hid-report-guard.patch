@@ -1,0 +1,956 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] HID: check report descriptors in Rust, lock out new keyboards
+
+A device that is plugged in sends the HID core a program of up to 4 KiB, the
+report descriptor, and a C parser in the kernel runs it. A device can also
+call itself a keyboard and type commands into the session (BadUSB).
+
+Read each descriptor with a parser in safe Rust before the C parser reads it.
+It does not allocate and cannot panic. The only unsafe block makes a slice
+from the pointer and the size, after a check of both. It refuses with -EINVAL:
+
+- short and long items that end behind the descriptor, and long items with a
+  reserved prefix
+- End Collection without a collection, a collection that stays open, and more
+  than 16 collections inside each other
+- Pop without a Push, a Push that stays open, and more than 16 Push items
+- fields of more than HID_MAX_BUFFER_SIZE - 1 bytes, with the product of
+  Report Size and Report Count checked for overflow
+- empty descriptors and those above HID_MAX_DESCRIPTOR_SIZE
+
+The C parser of 7.4 refuses most of these as well, at the point where it finds
+them. It accepts a Push that stays open and collections nested deeper than 16.
+hid.rg_hid_reject_malformed=0 goes back to that, for a device that needs it.
+
+With hid.rg_hid_lock_new_keyboards=1, a device that is attached from then on
+and can type is refused with -EACCES. The default is 0. A device can type when
+it has an application collection Generic Desktop Keyboard or Keypad at any
+depth, or an input field with usages of the Keyboard page in any collection,
+because hid-input maps those to keys too. A device is refused as a whole, so a
+receiver for a mouse and a keyboard does not attach. A keyboard from before the
+lock can be probed again. Consumer and system control keys do not count.
+
+hid_open_report() asks the guard after HID-BPF and report_fixup(), because
+these repair malformed descriptors and can add a keyboard. The scan for the
+group of a device comes before that and reads the bytes of the device, so it
+skips a malformed descriptor, and the device stays in the generic group.
+
+The parser is exported with #[export], which checks its signature against the
+C header. Without CONFIG_RUST the hooks are empty inline functions.
+
+There is no upstream commit.
+
+---
+diff --git a/drivers/hid/Kconfig b/drivers/hid/Kconfig
+index 2481bc01c..7b28bd878 100644
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -42,6 +42,32 @@ config HID_BATTERY_STRENGTH
+ 	that support this feature) through power_supply class so that userspace
+ 	tools, such as upower, can display it.
+ 
++config RG_RUST_HID_GUARD
++	bool "Check HID report descriptors in Rust before they are parsed"
++	depends on RUST && HID
++	default y
++	help
++	  A report descriptor is a small program that a USB, Bluetooth, I2C or
++	  user-space device sends to the kernel. With this option a parser
++	  written in safe Rust reads each descriptor before the C parser of
++	  the HID core does, and a descriptor with truncated items, unbalanced
++	  collections, an unbalanced Push and Pop stack or oversized fields is
++	  refused with -EINVAL.
++
++	  hid.rg_hid_lock_new_keyboards=1 also refuses, with -EACCES, every
++	  device that can type and is attached while it is set. Devices that
++	  are already there keep working, and so do new mice, touchpads and
++	  game controllers. It is 0 by default.
++
++	  hid.rg_hid_reject_malformed=0 leaves malformed descriptors to the C
++	  parser again, for a device that only works that way.
++
++	  Both can be changed in /sys/module/hid/parameters, where
++	  rg_hid_descriptors_validated, rg_hid_malformed_rejected and
++	  rg_hid_keyboards_blocked count what the guard did.
++
++	  If unsure, say Y.
++
+ config HIDRAW
+ 	bool "/dev/hidraw raw HID device support"
+ 	help
+diff --git a/drivers/hid/Makefile b/drivers/hid/Makefile
+index 43a8eb0f3..20597a0d6 100644
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -5,6 +5,7 @@
+ hid-y			:= hid-core.o hid-input.o hid-quirks.o
+ hid-$(CONFIG_DEBUG_FS)		+= hid-debug.o
+ hid-$(CONFIG_HID_HAPTIC)	+= hid-haptic.o
++hid-$(CONFIG_RG_RUST_HID_GUARD)	+= rg_hid_guard.o rg_hid_policy.o
+ 
+ obj-$(CONFIG_HID_BPF)		+= bpf/
+ 
+diff --git a/drivers/hid/hid-core.c b/drivers/hid/hid-core.c
+index 4a47deb9d..6f315a915 100644
+--- a/drivers/hid/hid-core.c
++++ b/drivers/hid/hid-core.c
+@@ -32,6 +32,7 @@
+ #include <linux/hiddev.h>
+ #include <linux/hid-debug.h>
+ #include <linux/hidraw.h>
++#include <linux/rg_hid_guard.h>
+ 
+ #include "hid-ids.h"
+ 
+@@ -960,6 +961,10 @@ static int hid_scan_report(struct hid_device *hid)
+ 		end = start + hid->bpf_rsize;
+ 	}
+ 
++	/* A malformed report descriptor is not scanned and stays generic. */
++	if (!rg_hid_guard_may_scan(start, end - start))
++		end = start;
++
+ 	/*
+ 	 * The parsing is simpler than the one in hid_open_report() as we should
+ 	 * be robust against hid errors. Those errors will be raised by
+@@ -1387,7 +1392,9 @@ int hid_open_report(struct hid_device *device)
+ 	device->rdesc = start;
+ 	device->rsize = size;
+ 
+-	error = hid_parse_collections(device);
++	error = rg_hid_guard_check(device);
++	if (!error)
++		error = hid_parse_collections(device);
+ 	if (error) {
+ 		hid_close_report(device);
+ 		return error;
+@@ -3056,6 +3063,8 @@ int hid_add_device(struct hid_device *hdev)
+ 	 */
+ 	hid_set_group(hdev);
+ 
++	rg_hid_guard_attach(hdev);
++
+ 	hdev->id = atomic_inc_return(&id);
+ 
+ 	/* XXX hack, any other cleaner solution after the driver core
+diff --git a/drivers/hid/rg_hid_guard.rs b/drivers/hid/rg_hid_guard.rs
+new file mode 100644
+index 000000000..ddcf2d691
+--- /dev/null
++++ b/drivers/hid/rg_hid_guard.rs
+@@ -0,0 +1,554 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++//! Check of HID report descriptors ahead of the C parser of the HID core.
++//!
++//! [`parse`] walks the items of a descriptor once, over a byte slice, without `unsafe` and
++//! without allocating. It refuses what no parser should have to handle, and it tells whether the
++//! device can type. It reads items the way `hid-core.c` does, also where that differs from the
++//! specification, because a difference between the two parsers would be a way around this one.
++//!
++//! Its answer is a precondition. The C parser still applies all of its own checks.
++//!
++//! Reference: Device Class Definition for Human Interface Devices (HID), version 1.11,
++//! section 6.2.2.
++
++use kernel::{
++    bindings,
++    prelude::*, //
++};
++
++const MAX_COLLECTION_DEPTH: usize = bindings::RG_HID_MAX_COLLECTION_DEPTH as usize;
++const MAX_GLOBAL_STACK: usize = bindings::RG_HID_MAX_GLOBAL_STACK as usize;
++const MAX_FIELD_BITS: u32 = bindings::RG_HID_MAX_FIELD_BITS;
++const MAX_DESCRIPTOR_SIZE: usize = bindings::HID_MAX_DESCRIPTOR_SIZE as usize;
++
++/// `HID_MAX_USAGES`: the C parser cuts a longer range of usages to this many.
++const MAX_USAGES: u32 = 12288;
++
++const LONG_ITEM_PREFIX: u8 = 0xfe;
++const TAG_LONG: u8 = 0xf;
++
++const COLLECTION_APPLICATION: u32 = 0x01;
++const INPUT_CONSTANT: u32 = 0x01;
++
++const PAGE_GENERIC_DESKTOP: u32 = 0x01;
++const PAGE_KEYBOARD: u32 = 0x07;
++const USAGE_KEYBOARD: u32 = 0x06;
++const USAGE_KEYPAD: u32 = 0x07;
++
++/// Why a descriptor is malformed.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u32)]
++enum Fault {
++    Empty = bindings::rg_hid_fault_RG_HID_FAULT_EMPTY,
++    TooLong = bindings::rg_hid_fault_RG_HID_FAULT_TOO_LONG,
++    ShortItem = bindings::rg_hid_fault_RG_HID_FAULT_SHORT_ITEM,
++    LongItem = bindings::rg_hid_fault_RG_HID_FAULT_LONG_ITEM,
++    CollectionUnderflow = bindings::rg_hid_fault_RG_HID_FAULT_COLLECTION_UNDERFLOW,
++    CollectionDepth = bindings::rg_hid_fault_RG_HID_FAULT_COLLECTION_DEPTH,
++    CollectionOpen = bindings::rg_hid_fault_RG_HID_FAULT_COLLECTION_OPEN,
++    PopUnderflow = bindings::rg_hid_fault_RG_HID_FAULT_POP_UNDERFLOW,
++    PushOverflow = bindings::rg_hid_fault_RG_HID_FAULT_PUSH_OVERFLOW,
++    PushOpen = bindings::rg_hid_fault_RG_HID_FAULT_PUSH_OPEN,
++    FieldBits = bindings::rg_hid_fault_RG_HID_FAULT_FIELD_BITS,
++}
++
++/// The items that the guard acts on.
++#[derive(Clone, Copy)]
++enum Item {
++    Input(u32),
++    /// Output or Feature.
++    OtherField,
++    Collection(u32),
++    EndCollection,
++    OtherMain,
++    UsagePage(u32),
++    ReportSize(u32),
++    ReportCount(u32),
++    Push,
++    Pop,
++    Usage(LocalUsage),
++    UsageMinimum(u32),
++    UsageMaximum(LocalUsage),
++    /// Anything that changes neither the balance nor the usages, long items included.
++    Other,
++}
++
++/// The data of a usage item, and whether it names its own usage page.
++#[derive(Clone, Copy)]
++struct LocalUsage {
++    value: u32,
++    has_page: bool,
++}
++
++/// Takes one item from the front of `data` and returns it with the bytes behind it.
++///
++/// Returns `None` at the end of the descriptor.
++fn next_item(data: &[u8]) -> Option<Result<(Item, &[u8]), Fault>> {
++    let (&prefix, rest) = data.split_first()?;
++
++    // `fetch_item()` goes by the tag alone, so that `0xf1` is a long item too.
++    if prefix >> 4 == TAG_LONG {
++        return Some(long_item(prefix, rest).ok_or(Fault::LongItem));
++    }
++
++    Some(short_item(prefix, rest).ok_or(Fault::ShortItem))
++}
++
++fn long_item(prefix: u8, rest: &[u8]) -> Option<(Item, &[u8])> {
++    if prefix != LONG_ITEM_PREFIX {
++        return None;
++    }
++
++    let (&[size, _tag], rest) = rest.split_first_chunk()?;
++
++    Some((Item::Other, rest.get(usize::from(size)..)?))
++}
++
++fn short_item(prefix: u8, rest: &[u8]) -> Option<(Item, &[u8])> {
++    let (value, rest) = match prefix & 0x3 {
++        0 => (0, rest),
++        1 => {
++            let (bytes, rest) = rest.split_first_chunk()?;
++            (u32::from(u8::from_le_bytes(*bytes)), rest)
++        }
++        2 => {
++            let (bytes, rest) = rest.split_first_chunk()?;
++            (u32::from(u16::from_le_bytes(*bytes)), rest)
++        }
++        _ => {
++            let (bytes, rest) = rest.split_first_chunk()?;
++            (u32::from_le_bytes(*bytes), rest)
++        }
++    };
++    let usage = LocalUsage {
++        value,
++        has_page: prefix & 0x3 == 0x3,
++    };
++
++    // The prefix without its size: four bits of tag and two bits of type.
++    let item = match prefix & 0xfc {
++        // Main items.
++        0x80 => Item::Input(value),
++        0x90 | 0xb0 => Item::OtherField,
++        0xa0 => Item::Collection(value & 0xff),
++        0xc0 => Item::EndCollection,
++        // Global items.
++        0x04 => Item::UsagePage(value & 0xffff),
++        0x74 => Item::ReportSize(value),
++        0x94 => Item::ReportCount(value),
++        0xa4 => Item::Push,
++        0xb4 => Item::Pop,
++        // Local items.
++        0x08 => Item::Usage(usage),
++        0x18 => Item::UsageMinimum(value),
++        0x28 => Item::UsageMaximum(usage),
++        // The rest of the main items has type 0.
++        other if other & 0x0c == 0 => Item::OtherMain,
++        _ => Item::Other,
++    };
++
++    Some((item, rest))
++}
++
++/// The global items that Push saves and Pop restores.
++#[derive(Clone, Copy, Default)]
++struct Globals {
++    usage_page: u32,
++    report_size: u32,
++    report_count: u32,
++}
++
++/// What the usages since the last main item can stand for.
++///
++/// A usage of one or two bytes takes its page from the last Usage Page item, and the C parser
++/// looks at that page twice, at the usage and again at the main item. Either page counts here.
++#[derive(Clone, Copy, Default)]
++struct Locals {
++    minimum: u32,
++    /// Generic Desktop Keyboard or Keypad.
++    keyboard: bool,
++    /// Anything on the Keyboard/Keypad page.
++    keys: bool,
++    /// The ID of Keyboard or Keypad, with the page still open.
++    keyboard_id: bool,
++    /// Any usage with the page still open.
++    any_id: bool,
++}
++
++impl Locals {
++    /// Adds the usages from `first` to `last`, both included.
++    fn add(&mut self, first: u32, last: u32, has_page: bool, usage_page: u32) {
++        let overlaps = |low: u32, high: u32| first <= high && low <= last;
++        let on_page = |page: u32, id: u32| (page << 16) | id;
++
++        if has_page {
++            self.keyboard |= overlaps(
++                on_page(PAGE_GENERIC_DESKTOP, USAGE_KEYBOARD),
++                on_page(PAGE_GENERIC_DESKTOP, USAGE_KEYPAD),
++            );
++            self.keys |= overlaps(on_page(PAGE_KEYBOARD, 0), on_page(PAGE_KEYBOARD, 0xffff));
++            return;
++        }
++
++        self.any_id = true;
++        // The C parser counts in 32 bits and then drops the upper half, so a range can wrap from
++        // 0xffff to 0. It is far shorter than 0x10000, so it wraps at most once.
++        let page = first >> 16;
++        self.keyboard_id |= [page, page.saturating_add(1).min(0xffff)]
++            .into_iter()
++            .any(|page| overlaps(on_page(page, USAGE_KEYBOARD), on_page(page, USAGE_KEYPAD)));
++        self.resolve(usage_page);
++    }
++
++    /// Completes the open usages with `usage_page`.
++    fn resolve(&mut self, usage_page: u32) {
++        self.keyboard |= self.keyboard_id && usage_page == PAGE_GENERIC_DESKTOP;
++        self.keys |= self.any_id && usage_page == PAGE_KEYBOARD;
++    }
++}
++
++/// What is known after the items read so far.
++#[derive(Default)]
++struct Parser {
++    globals: Globals,
++    stack: [Globals; MAX_GLOBAL_STACK],
++    pushed: usize,
++    locals: Locals,
++    collections: usize,
++    keyboard: bool,
++}
++
++impl Parser {
++    fn item(&mut self, item: Item) -> Result<(), Fault> {
++        match item {
++            Item::UsagePage(page) => self.globals.usage_page = page,
++            Item::ReportSize(size) => self.globals.report_size = size,
++            Item::ReportCount(count) => self.globals.report_count = count,
++            Item::Push => {
++                let slot = self.stack.get_mut(self.pushed);
++                *slot.ok_or(Fault::PushOverflow)? = self.globals;
++                self.pushed = self.pushed.saturating_add(1);
++            }
++            Item::Pop => {
++                let top = self.pushed.checked_sub(1).ok_or(Fault::PopUnderflow)?;
++                self.globals = *self.stack.get(top).ok_or(Fault::PopUnderflow)?;
++                self.pushed = top;
++            }
++            Item::Usage(usage) => self.locals.add(
++                usage.value,
++                usage.value,
++                usage.has_page,
++                self.globals.usage_page,
++            ),
++            Item::UsageMinimum(minimum) => self.locals.minimum = minimum,
++            Item::UsageMaximum(maximum) => {
++                // The C parser cuts a range that is too long, and reads one that ends before it
++                // starts as such a range.
++                let first = self.locals.minimum;
++                let count = maximum.value.wrapping_sub(first).min(MAX_USAGES);
++                self.locals.add(
++                    first,
++                    first.saturating_add(count),
++                    maximum.has_page,
++                    self.globals.usage_page,
++                );
++            }
++            Item::Other => {}
++            Item::Input(_)
++            | Item::OtherField
++            | Item::Collection(_)
++            | Item::EndCollection
++            | Item::OtherMain => {
++                self.main_item(item)?;
++                self.locals = Locals::default();
++            }
++        }
++
++        Ok(())
++    }
++
++    fn main_item(&mut self, item: Item) -> Result<(), Fault> {
++        self.locals.resolve(self.globals.usage_page);
++
++        match item {
++            Item::Collection(kind) => {
++                if self.collections >= MAX_COLLECTION_DEPTH {
++                    return Err(Fault::CollectionDepth);
++                }
++                self.collections = self.collections.saturating_add(1);
++                // Not only at the top level: hid-input looks at every application collection.
++                self.keyboard |= kind == COLLECTION_APPLICATION && self.locals.keyboard;
++            }
++            Item::EndCollection => {
++                self.collections = self
++                    .collections
++                    .checked_sub(1)
++                    .ok_or(Fault::CollectionUnderflow)?;
++            }
++            Item::Input(flags) => {
++                self.field()?;
++                // hid-input maps these to keys in any collection, so that a device that calls
++                // itself a mouse can type as well.
++                self.keyboard |= flags & INPUT_CONSTANT == 0 && self.locals.keys;
++            }
++            Item::OtherField => self.field()?,
++            _ => {}
++        }
++
++        Ok(())
++    }
++
++    /// Checks the size of the field that a main item declares.
++    fn field(&self) -> Result<(), Fault> {
++        self.globals
++            .report_size
++            .checked_mul(self.globals.report_count)
++            .filter(|&bits| bits <= MAX_FIELD_BITS)
++            .map(|_| ())
++            .ok_or(Fault::FieldBits)
++    }
++
++    /// Checks what has to hold behind the last item.
++    fn end(&self) -> Result<(), Fault> {
++        if self.collections != 0 {
++            return Err(Fault::CollectionOpen);
++        }
++        if self.pushed != 0 {
++            return Err(Fault::PushOpen);
++        }
++
++        Ok(())
++    }
++}
++
++/// Reads the whole descriptor.
++///
++/// Returns whether the device can type, or the first fault and its offset.
++fn parse(rdesc: &[u8]) -> Result<bool, (Fault, usize)> {
++    if rdesc.is_empty() {
++        return Err((Fault::Empty, 0));
++    }
++    if rdesc.len() > MAX_DESCRIPTOR_SIZE {
++        return Err((Fault::TooLong, MAX_DESCRIPTOR_SIZE));
++    }
++
++    let mut parser = Parser::default();
++    let mut data = rdesc;
++
++    while let Some(next) = next_item(data) {
++        let offset = rdesc.len().saturating_sub(data.len());
++        let (item, rest) = next.map_err(|fault| (fault, offset))?;
++
++        parser.item(item).map_err(|fault| (fault, offset))?;
++        data = rest;
++    }
++
++    parser.end().map_err(|fault| (fault, rdesc.len()))?;
++
++    Ok(parser.keyboard)
++}
++
++/// Reads a report descriptor for `rg_hid_policy.c`.
++///
++/// A null pointer counts as an empty descriptor.
++///
++/// # Safety
++///
++/// `rdesc` must be null or valid for reads of `size` bytes, which nobody writes to during the
++/// call.
++#[export]
++pub unsafe extern "C" fn rg_hid_guard_parse(
++    rdesc: *const u8,
++    size: usize,
++) -> bindings::rg_hid_verdict {
++    let result = if rdesc.is_null() || size == 0 {
++        Err((Fault::Empty, 0))
++    } else if size > MAX_DESCRIPTOR_SIZE {
++        Err((Fault::TooLong, MAX_DESCRIPTOR_SIZE))
++    } else {
++        // SAFETY: `rdesc` is not null, so the caller guarantees that it is valid for reads of
++        // `size` bytes that do not change. `size` is at most `MAX_DESCRIPTOR_SIZE`, far below
++        // `isize::MAX`.
++        parse(unsafe { core::slice::from_raw_parts(rdesc, size) })
++    };
++
++    match result {
++        Ok(keyboard) => bindings::rg_hid_verdict {
++            fault: bindings::rg_hid_fault_RG_HID_FAULT_NONE,
++            offset: size as u32,
++            keyboard,
++        },
++        Err((fault, offset)) => bindings::rg_hid_verdict {
++            fault: fault as u32,
++            offset: offset as u32,
++            keyboard: false,
++        },
++    }
++}
++
++#[kunit_tests(rg_hid_guard)]
++mod tests {
++    use super::*;
++
++    /// The keyboard of the boot protocol, HID 1.11 appendix B.1.
++    const KEYBOARD: [u8; 63] = [
++        0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00, 0x25,
++        0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x05,
++        0x75, 0x01, 0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91,
++        0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65,
++        0x81, 0x00, 0xc0,
++    ];
++
++    /// The mouse of the boot protocol, HID 1.11 appendix B.2.
++    const MOUSE: [u8; 50] = [
++        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29,
++        0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05,
++        0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95,
++        0x02, 0x81, 0x06, 0xc0, 0xc0,
++    ];
++
++    fn fault(rdesc: &[u8]) -> Option<Fault> {
++        parse(rdesc).err().map(|(fault, _)| fault)
++    }
++
++    #[test]
++    fn boot_devices() {
++        assert_eq!(parse(&KEYBOARD), Ok(true));
++        assert_eq!(parse(&MOUSE), Ok(false));
++    }
++
++    #[test]
++    fn every_truncation_is_a_fault() {
++        for rdesc in [&KEYBOARD[..], &MOUSE[..]] {
++            // The first collection starts at offset 4.
++            for len in 5..rdesc.len() {
++                assert!(parse(&rdesc[..len]).is_err());
++            }
++        }
++    }
++
++    #[test]
++    fn short_items_need_their_data() {
++        assert_eq!(parse(&[0x05]), Err((Fault::ShortItem, 0)));
++        assert_eq!(parse(&[0xc4, 0x26, 0xff]), Err((Fault::ShortItem, 1)));
++        assert_eq!(parse(&[0x27, 0xff, 0xff, 0xff]), Err((Fault::ShortItem, 0)));
++        assert_eq!(parse(&[0x27, 0xff, 0xff, 0xff, 0x7f]), Ok(false));
++    }
++
++    #[test]
++    fn long_items_need_their_data() {
++        assert_eq!(fault(&[0xfe]), Some(Fault::LongItem));
++        assert_eq!(fault(&[0xfe, 0x00]), Some(Fault::LongItem));
++        assert_eq!(fault(&[0xfe, 0x02, 0x10, 0x00]), Some(Fault::LongItem));
++        assert_eq!(fault(&[0xf1, 0x00, 0x00]), Some(Fault::LongItem));
++        assert_eq!(fault(&[0xfe, 0x02, 0x10, 0x00, 0x00]), None);
++    }
++
++    #[test]
++    fn collections_balance() {
++        assert_eq!(fault(&[0xc0]), Some(Fault::CollectionUnderflow));
++        assert_eq!(
++            fault(&[0xa1, 0x01, 0xc0, 0xc0]),
++            Some(Fault::CollectionUnderflow)
++        );
++        assert_eq!(fault(&[0xa1, 0x01]), Some(Fault::CollectionOpen));
++
++        // Collections without data, closed again.
++        let mut nested = [0xc0; 34];
++        nested[..17].fill(0xa0);
++        assert_eq!(fault(&nested[1..33]), None);
++        assert_eq!(fault(&nested), Some(Fault::CollectionDepth));
++    }
++
++    #[test]
++    fn push_and_pop_balance() {
++        assert_eq!(fault(&[0xb4]), Some(Fault::PopUnderflow));
++        assert_eq!(fault(&[0xa4]), Some(Fault::PushOpen));
++
++        let mut nested = [0xb4; 34];
++        nested[..17].fill(0xa4);
++        assert_eq!(fault(&nested[1..33]), None);
++        assert_eq!(fault(&nested), Some(Fault::PushOverflow));
++    }
++
++    #[test]
++    fn fields_have_a_limit() {
++        // 0x10000 * 0x10000 is 0 in 32 bits.
++        let wraps = [
++            0x77, 0x00, 0x00, 0x01, 0x00, 0x97, 0x00, 0x00, 0x01, 0x00, 0x81, 0x02,
++        ];
++        assert_eq!(parse(&wraps), Err((Fault::FieldBits, 10)));
++        // 8 * 16383 bits fit, 8 * 16384 do not.
++        assert_eq!(fault(&[0x75, 0x08, 0x96, 0xff, 0x3f, 0x91, 0x02]), None);
++        assert_eq!(
++            fault(&[0x75, 0x08, 0x96, 0x00, 0x40, 0xb1, 0x02]),
++            Some(Fault::FieldBits)
++        );
++    }
++
++    #[test]
++    fn keyboards_in_disguise() {
++        // Keypad.
++        assert_eq!(parse(&[0x05, 0x01, 0x09, 0x07, 0xa1, 0x01, 0xc0]), Ok(true));
++        // The page in the usage itself.
++        let extended = [0x0b, 0x06, 0x00, 0x01, 0x00, 0xa1, 0x01, 0xc0];
++        assert_eq!(parse(&extended), Ok(true));
++        // The page behind the usage.
++        assert_eq!(parse(&[0x09, 0x06, 0x05, 0x01, 0xa1, 0x01, 0xc0]), Ok(true));
++        // The page from Pop.
++        let popped = [
++            0x05, 0x01, 0xa4, 0x05, 0x0c, 0xb4, 0x09, 0x06, 0xa1, 0x01, 0xc0,
++        ];
++        assert_eq!(parse(&popped), Ok(true));
++        // A range of usages.
++        let range = [0x05, 0x01, 0x19, 0x06, 0x29, 0x06, 0xa1, 0x01, 0xc0];
++        assert_eq!(parse(&range), Ok(true));
++        // Inside a vendor collection.
++        let nested = [
++            0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x02, 0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0xc0,
++            0xc0,
++        ];
++        assert_eq!(parse(&nested), Ok(true));
++        // A mouse with a key.
++        let mouse = [
++            0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x05, 0x07, 0x09, 0x04, 0x75, 0x08, 0x95, 0x01,
++            0x81, 0x00, 0xc0,
++        ];
++        assert_eq!(parse(&mouse), Ok(true));
++    }
++
++    #[test]
++    fn other_devices_do_not_type() {
++        // A physical collection, and a usage from before the last main item.
++        assert_eq!(
++            parse(&[0x05, 0x01, 0x09, 0x06, 0xa1, 0x00, 0xc0]),
++            Ok(false)
++        );
++        let stale = [0x05, 0x01, 0x09, 0x06, 0xa1, 0x00, 0xc0, 0xa1, 0x01, 0xc0];
++        assert_eq!(parse(&stale), Ok(false));
++        // Usage 6 of the consumer page.
++        assert_eq!(
++            parse(&[0x05, 0x0c, 0x09, 0x06, 0xa1, 0x01, 0xc0]),
++            Ok(false)
++        );
++        // Key usages in padding, and in an LED report.
++        let padding = [0x05, 0x07, 0x09, 0x04, 0x75, 0x08, 0x95, 0x01, 0x81, 0x01];
++        assert_eq!(parse(&padding), Ok(false));
++        let output = [0x05, 0x07, 0x09, 0x04, 0x75, 0x08, 0x95, 0x01, 0x91, 0x02];
++        assert_eq!(parse(&output), Ok(false));
++    }
++
++    #[test]
++    fn size_limits() {
++        assert_eq!(parse(&[]), Err((Fault::Empty, 0)));
++
++        // SAFETY: A null pointer is allowed.
++        let verdict = unsafe { rg_hid_guard_parse(core::ptr::null(), 1) };
++        assert_eq!(verdict.fault, bindings::rg_hid_fault_RG_HID_FAULT_EMPTY);
++
++        // SAFETY: Only the size is looked at, because it is above the limit.
++        let verdict = unsafe { rg_hid_guard_parse(MOUSE.as_ptr(), MAX_DESCRIPTOR_SIZE + 1) };
++        assert_eq!(verdict.fault, bindings::rg_hid_fault_RG_HID_FAULT_TOO_LONG);
++    }
++}
+diff --git a/drivers/hid/rg_hid_policy.c b/drivers/hid/rg_hid_policy.c
+new file mode 100644
+index 000000000..8ee45c8e5
+--- /dev/null
++++ b/drivers/hid/rg_hid_policy.c
+@@ -0,0 +1,143 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * What the HID core does with the verdict of rg_hid_guard.rs: the parameters,
++ * the counters and the messages.
++ */
++
++#define pr_fmt(fmt) KBUILD_MODNAME ": rg_hid_guard: " fmt
++
++#include <linux/atomic.h>
++#include <linux/build_bug.h>
++#include <linux/device.h>
++#include <linux/hid.h>
++#include <linux/moduleparam.h>
++#include <linux/printk.h>
++#include <linux/ratelimit.h>
++#include <linux/rg_hid_guard.h>
++#include <linux/sysfs.h>
++
++static_assert(RG_HID_MAX_FIELD_BITS == (HID_MAX_BUFFER_SIZE - 1) * 8);
++
++static bool rg_hid_reject_malformed = true;
++module_param(rg_hid_reject_malformed, bool, 0644);
++MODULE_PARM_DESC(rg_hid_reject_malformed,
++		 "Refuse malformed report descriptors before they are parsed (default: true)");
++
++static bool rg_hid_lock_new_keyboards;
++module_param(rg_hid_lock_new_keyboards, bool, 0644);
++MODULE_PARM_DESC(rg_hid_lock_new_keyboards,
++		 "Refuse devices that can type and are attached from now on (default: false)");
++
++static atomic_long_t descriptors_validated = ATOMIC_LONG_INIT(0);
++static atomic_long_t malformed_rejected = ATOMIC_LONG_INIT(0);
++static atomic_long_t keyboards_blocked = ATOMIC_LONG_INIT(0);
++
++static int rg_hid_counter_get(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%ld\n", atomic_long_read(kp->arg));
++}
++
++static const struct kernel_param_ops rg_hid_counter_ops = {
++	.get = rg_hid_counter_get,
++};
++
++module_param_cb(rg_hid_descriptors_validated, &rg_hid_counter_ops,
++		&descriptors_validated, 0444);
++MODULE_PARM_DESC(rg_hid_descriptors_validated,
++		 "Report descriptors without a fault, those of blocked keyboards included");
++module_param_cb(rg_hid_malformed_rejected, &rg_hid_counter_ops,
++		&malformed_rejected, 0444);
++MODULE_PARM_DESC(rg_hid_malformed_rejected, "Report descriptors refused as malformed");
++module_param_cb(rg_hid_keyboards_blocked, &rg_hid_counter_ops,
++		&keyboards_blocked, 0444);
++MODULE_PARM_DESC(rg_hid_keyboards_blocked, "Probes of new keyboards refused by the lock");
++
++static const char * const rg_hid_faults[] = {
++	[RG_HID_FAULT_NONE]			= "no fault",
++	[RG_HID_FAULT_EMPTY]			= "empty descriptor",
++	[RG_HID_FAULT_TOO_LONG]			= "descriptor too long",
++	[RG_HID_FAULT_SHORT_ITEM]		= "truncated short item",
++	[RG_HID_FAULT_LONG_ITEM]		= "malformed long item",
++	[RG_HID_FAULT_COLLECTION_UNDERFLOW]	= "End Collection without a collection",
++	[RG_HID_FAULT_COLLECTION_DEPTH]		= "collections nested too deep",
++	[RG_HID_FAULT_COLLECTION_OPEN]		= "collection not closed",
++	[RG_HID_FAULT_POP_UNDERFLOW]		= "Pop without a Push",
++	[RG_HID_FAULT_PUSH_OVERFLOW]		= "too many Push items",
++	[RG_HID_FAULT_PUSH_OPEN]		= "Push without a Pop",
++	[RG_HID_FAULT_FIELD_BITS]		= "Report Size times Report Count too large",
++};
++
++/**
++ * rg_hid_guard_may_scan - whether the C parser may look for a device group
++ *
++ * @rdesc: a report descriptor as the device or HID-BPF gave it
++ * @size: its size
++ *
++ * The HID core scans the descriptor of a new device to choose its driver. No
++ * driver has repaired it at that point, so a fault is not an error yet and is
++ * neither counted nor logged. rg_hid_guard_check() decides about the device.
++ */
++bool rg_hid_guard_may_scan(const u8 *rdesc, size_t size)
++{
++	return !READ_ONCE(rg_hid_reject_malformed) ||
++	       rg_hid_guard_parse(rdesc, size).fault == RG_HID_FAULT_NONE;
++}
++
++/**
++ * rg_hid_guard_attach - note whether new keyboards are refused
++ *
++ * @hdev: a device that is about to be added
++ *
++ * A device is new when it is added while the lock is set. A keyboard from
++ * before the lock keeps its right to be probed, because the core probes it
++ * again when a special driver for it is loaded.
++ */
++void rg_hid_guard_attach(struct hid_device *hdev)
++{
++	if (READ_ONCE(rg_hid_lock_new_keyboards))
++		hdev->status |= HID_STAT_RG_KEYBOARD_LOCK;
++}
++
++/**
++ * rg_hid_guard_check - decide whether the C parser may read a descriptor
++ *
++ * @hdev: a device whose rdesc and rsize are what the C parser reads next
++ *
++ * rdesc is dev_rdesc after HID-BPF and the report_fixup() of the driver. Both
++ * exist to repair malformed descriptors, and both can turn another device into
++ * a keyboard, so the guard has to look at their result.
++ *
++ * Return: 0, -EINVAL for a malformed descriptor, or -EACCES for a new keyboard
++ * while the lock is set.
++ */
++int rg_hid_guard_check(struct hid_device *hdev)
++{
++	bool locked = (hdev->status & HID_STAT_RG_KEYBOARD_LOCK) &&
++		      READ_ONCE(rg_hid_lock_new_keyboards);
++	struct rg_hid_verdict verdict;
++
++	verdict = rg_hid_guard_parse(hdev->rdesc, hdev->rsize);
++
++	if (verdict.fault != RG_HID_FAULT_NONE) {
++		/* The lock cannot tell what a malformed descriptor describes. */
++		if (!locked && !READ_ONCE(rg_hid_reject_malformed))
++			return 0;
++
++		atomic_long_inc(&malformed_rejected);
++		pr_warn_ratelimited("%s: malformed report descriptor refused: %s at offset %u of %u\n",
++				    dev_name(&hdev->dev), rg_hid_faults[verdict.fault],
++				    verdict.offset, hdev->rsize);
++		return -EINVAL;
++	}
++
++	atomic_long_inc(&descriptors_validated);
++
++	if (locked && verdict.keyboard) {
++		atomic_long_inc(&keyboards_blocked);
++		pr_warn_ratelimited("%s: new keyboard refused, rg_hid_lock_new_keyboards is set\n",
++				    dev_name(&hdev->dev));
++		return -EACCES;
++	}
++
++	return 0;
++}
+diff --git a/include/linux/hid.h b/include/linux/hid.h
+index 8d17b7416..f6c6c7a58 100644
+--- a/include/linux/hid.h
++++ b/include/linux/hid.h
+@@ -611,6 +611,7 @@ struct hid_output_fifo {
+ #define HID_STAT_PARSED		BIT(1)
+ #define HID_STAT_DUP_DETECTED	BIT(2)
+ #define HID_STAT_REPROBED	BIT(3)
++#define HID_STAT_RG_KEYBOARD_LOCK	BIT(5)	/* attached while new keyboards were refused */
+ 
+ struct hid_input {
+ 	struct list_head list;
+diff --git a/include/linux/rg_hid_guard.h b/include/linux/rg_hid_guard.h
+new file mode 100644
+index 000000000..7e71cf2fc
+--- /dev/null
++++ b/include/linux/rg_hid_guard.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Check of HID report descriptors ahead of the C parser of the HID core.
++ */
++#ifndef _LINUX_RG_HID_GUARD_H
++#define _LINUX_RG_HID_GUARD_H
++
++#include <linux/types.h>
++#include <uapi/linux/hid.h>
++
++struct hid_device;
++
++/* Limits of the guard. The C parser has its own, which stay in force. */
++#define RG_HID_MAX_COLLECTION_DEPTH	16
++#define RG_HID_MAX_GLOBAL_STACK		16
++/* The bits of a report of HID_MAX_BUFFER_SIZE bytes without its report ID. */
++#define RG_HID_MAX_FIELD_BITS		131064
++
++/* Why a descriptor is malformed. */
++enum rg_hid_fault {
++	RG_HID_FAULT_NONE,
++	RG_HID_FAULT_EMPTY,
++	RG_HID_FAULT_TOO_LONG,
++	RG_HID_FAULT_SHORT_ITEM,
++	RG_HID_FAULT_LONG_ITEM,
++	RG_HID_FAULT_COLLECTION_UNDERFLOW,
++	RG_HID_FAULT_COLLECTION_DEPTH,
++	RG_HID_FAULT_COLLECTION_OPEN,
++	RG_HID_FAULT_POP_UNDERFLOW,
++	RG_HID_FAULT_PUSH_OVERFLOW,
++	RG_HID_FAULT_PUSH_OPEN,
++	RG_HID_FAULT_FIELD_BITS,
++};
++
++/**
++ * struct rg_hid_verdict - what the Rust parser found
++ *
++ * @fault: the first fault, or RG_HID_FAULT_NONE
++ * @offset: offset of the item with the fault, or the size of the descriptor
++ * @keyboard: the device can type; only complete without a fault
++ */
++struct rg_hid_verdict {
++	enum rg_hid_fault fault;
++	u32 offset;
++	bool keyboard;
++};
++
++#ifdef CONFIG_RG_RUST_HID_GUARD
++
++/* rg_hid_guard.rs */
++struct rg_hid_verdict rg_hid_guard_parse(const u8 *rdesc, size_t size);
++
++/* rg_hid_policy.c */
++bool rg_hid_guard_may_scan(const u8 *rdesc, size_t size);
++void rg_hid_guard_attach(struct hid_device *hdev);
++int rg_hid_guard_check(struct hid_device *hdev);
++
++#else
++
++static inline bool rg_hid_guard_may_scan(const u8 *rdesc, size_t size)
++{
++	return true;
++}
++
++static inline void rg_hid_guard_attach(struct hid_device *hdev)
++{
++}
++
++static inline int rg_hid_guard_check(struct hid_device *hdev)
++{
++	return 0;
++}
++
++#endif /* CONFIG_RG_RUST_HID_GUARD */
++
++#endif /* _LINUX_RG_HID_GUARD_H */
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 3791af0aa..b36c3787f 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -111,6 +111,11 @@
+ #include <drm/drm_panic_helper.h>
+ #endif
+ 
++#if defined(CONFIG_RG_RUST_HID_GUARD)
++// Used by `#[export]` in `drivers/hid/rg_hid_guard.rs`.
++#include <linux/rg_hid_guard.h>
++#endif
++
+ /* `bindgen` gets confused at certain things. */
+ const size_t RUST_CONST_HELPER_ARCH_SLAB_MINALIGN = ARCH_SLAB_MINALIGN;
+ const size_t RUST_CONST_HELPER_ARCH_KMALLOC_MINALIGN = ARCH_KMALLOC_MINALIGN;
