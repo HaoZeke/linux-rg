@@ -44,25 +44,51 @@ root=$(fake_pci 0000:00:04.0 0x030000 vga)
 expect_fail 'physical PCI' "$vm" --passthrough 0000:00:04.0 --sysfs "$root" --kernel /tmp/bzImage
 
 expect_fail 'multiple of 1000' "$vm" --dry-run --kernel /tmp/bzImage --tsc-frequency 1500
+expect_fail 'leading zero' "$vm" --dry-run --kernel /tmp/bzImage --tsc-frequency 08000
+expect_fail 'leading zero' "$vm" --dry-run --kernel /tmp/bzImage --tsc-frequency 01750
+expect_fail 'needs a value' "$vm" --dry-run --kernel /tmp/bzImage --mtu
+expect_fail 'mtu' "$vm" --dry-run --kernel /tmp/bzImage --mtu '1420,romfile=/etc/passwd'
+expect_fail 'rtc-base' "$vm" --dry-run --kernel /tmp/bzImage --rtc-base '2020-01-15T00:00:00,clock=host'
+expect_fail 'PCI address' "$vm" --passthrough not-a-bdf --kernel /tmp/bzImage
+expect_fail 'needs --tree' "$vm" build
+expect_fail 'needs --kernel' "$vm" run
 expect_fail 'display server' env -u DISPLAY "$vm" --dry-run --gpu --kernel /tmp/bzImage --workdir "$tmp/gpu"
 expect_fail 'Wi-Fi and NIC' "$vm" --dry-run --kernel /tmp/bzImage -- --device vfio-pci,host=0000:01:00.0
 expect_fail 'Wi-Fi and NIC' "$vm" --dry-run --kernel /tmp/bzImage -- -nic user
+expect_fail 'Wi-Fi and NIC' "$vm" --dry-run --kernel /tmp/bzImage -- --nic user
+expect_fail 'Wi-Fi and NIC' "$vm" --dry-run --kernel /tmp/bzImage -- -netdev user,id=u0
+expect_fail 'refused' "$vm" --dry-run --kernel /tmp/bzImage -- -virtfs local,path=/
+expect_fail 'refused' "$vm" --dry-run --kernel /tmp/bzImage -- -device usb-host,vendorid=0x1234
+expect_fail 'refused' "$vm" --dry-run --kernel /tmp/bzImage -- -device vhost-user-fs-pci
+expect_fail 'refused' "$vm" --dry-run --kernel /tmp/bzImage -- -readconfig /tmp/x
+expect_fail 'refused' "$vm" --dry-run --kernel /tmp/bzImage -- -rtc base=utc
+expect_fail 'refused' "$vm" --dry-run --kernel /tmp/bzImage -- -cpu host
 
 out=$("$vm" --dry-run --accel tcg --kernel /tmp/bzImage --workdir "$tmp/dry" --tsc-frequency 2000000000)
 for needle in virtio-net-pci host_mtu=1420 virtio-gpu-pci 'display none' \
 	'smbios type=0' 'smbios type=1' 'smbios type=2' 'smbios type=3' \
-	clock=vm accel=tcg no-kvmclock tsc-frequency=2000000000 \
+	clock=vm accel=tcg no-kvmclock tsc-frequency=2000000000 qemu64 \
+	'-sandbox on' \
 	52:54:00:77:77:02 WarpGuest WARP-GUEST-0000; do
 	grep -q -F -- "$needle" <<<"$out" || fail "dry-run missing $needle"
 done
-if grep -q -E 'vfio-pci|pci-assign|-nic |bridge' <<<"$out"; then
+grep -q -E -- '-runas|-run-with' <<<"$out" || fail "dry-run does not drop privileges"
+if grep -q -E -- 'vfio-pci|pci-assign|-nic |bridge|-cpu host|romfile' <<<"$out"; then
 	fail "dry-run names a forbidden device"
 fi
 
 for key in '# CONFIG_WLAN is not set' '# CONFIG_CFG80211 is not set' \
-	'# CONFIG_BT is not set' '# CONFIG_VFIO is not set' \
+	'# CONFIG_BT is not set' '# CONFIG_WWAN is not set' '# CONFIG_NFC is not set' \
+	'# CONFIG_IEEE802154 is not set' '# CONFIG_RFKILL is not set' \
+	'# CONFIG_VFIO is not set' '# CONFIG_VIRTIO_FS is not set' \
+	'# CONFIG_9P_FS is not set' '# CONFIG_NET_9P is not set' \
+	'# CONFIG_VIRTIO_VSOCKETS is not set' '# CONFIG_USB_SUPPORT is not set' \
+	'# CONFIG_PTP_1588_CLOCK_KVM is not set' '# CONFIG_PTP_1588_CLOCK_VMCLOCK is not set' \
+	'# CONFIG_VIRTIO_RTC is not set' \
 	'# CONFIG_DEVMEM is not set' '# CONFIG_PROC_KCORE is not set' \
-	'# CONFIG_KEXEC is not set' CONFIG_VIRTIO_NET=m CONFIG_DRM_VIRTIO_GPU=m \
+	'# CONFIG_KEXEC is not set' '# CONFIG_KEXEC_FILE is not set' \
+	'# CONFIG_KEXEC_HANDOVER is not set' \
+	CONFIG_VIRTIO_NET=m CONFIG_DRM_VIRTIO_GPU=m \
 	CONFIG_DRM_VIRTIO_GPU_KMS=y CONFIG_KVM_GUEST=y \
 	CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY=y; do
 	grep -Fqx -- "$key" "$repo/warp-guest.config" || fail "profile missing $key"
