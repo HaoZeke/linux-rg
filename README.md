@@ -115,6 +115,7 @@ block does not match.
 | 0063 | mm/madvise: allow remote cold and pageout hints to a ptrace-capable caller | linux-rg <linux-rg@local>: process_madvise() on another process needs CAP_SYS_NICE for every hint. |
 | 0064 | sched/bore: scale the burst penalty per cgroup | linux-rg <linux-rg@local>: BORE gives a penalty to each thread that computes without a pause. |
 | 0066 | HID: check report descriptors in Rust, lock out new keyboards | linux-rg <linux-rg@local>: A device that is plugged in sends the HID core a program of up to 4 KiB, the report descriptor, and a C parser in the kernel runs it. |
+| 0080 | mm/slub: check a random canary behind every slab object | linux-rg <linux-rg@local>: Put a word behind every slab object with CONFIG_SLAB_CANARY, which is off by default, and stop with a BUG when it changed. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
 <!-- linux-rg-patch-table:end -->
 
@@ -370,3 +371,4 @@ drop-ins.
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
+- `.github/workflows/slab-canary.yml` -- overflows, double frees and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it

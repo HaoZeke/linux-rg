@@ -16,6 +16,12 @@ reason for each patch.
 - `0059` also adds level 3 to `kernel.perf_event_paranoid`:
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
+- `0080` adds `CONFIG_SLAB_CANARY`, off by default. It puts a random word
+  behind every slab object and stops with a BUG when an overflow, a second
+  free or a free to the wrong cache changed it or left it in the wrong state.
+  It comes from linux-hardened, with the fixes of GrapheneOS for
+  `kfree_rcu()`, NUMA, KASAN and bulk allocation. The objects of power-of-two
+  kmalloc caches take twice the memory with it.
 
 ### Tools
 
