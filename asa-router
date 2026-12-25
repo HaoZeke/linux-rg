@@ -89,18 +89,25 @@ loader_pid=
 capture_file=
 CAPTURED=
 run_capture() {
-	local outf rc=0
-	# A private name, so a test PATH does not have to provide mktemp.
-	outf=${TMPDIR:-/tmp}/asa-router.$BASHPID.$RANDOM
-	: >"$outf" || return 1
-	capture_file=$outf
-	"$@" >"$outf" 2>&1 &
+	local rc=0
+	# mktemp is O_EXCL. The caller is often a command substitution, which
+	# does not keep this shell's traps, so the cleanup has to live here.
+	capture_file=$(mktemp "${TMPDIR:-/tmp}/asa-router.XXXXXX") || return 1
+	if [[ $BASHPID -ne $$ ]]; then
+		trap 'rm -f -- "${capture_file:-}"; capture_file=' EXIT
+		trap 'rm -f -- "${capture_file:-}"; capture_file=; exit 130' INT
+		trap 'rm -f -- "${capture_file:-}"; capture_file=; exit 143' TERM
+	fi
+	"$@" >"$capture_file" 2>&1 &
 	loader_pid=$!
 	wait "$loader_pid" || rc=$?
 	loader_pid=
-	CAPTURED=$(<"$outf") || true
-	rm -f -- "$outf"
+	CAPTURED=$(<"$capture_file") || true
+	rm -f -- "$capture_file"
 	capture_file=
+	if [[ $BASHPID -ne $$ ]]; then
+		trap - EXIT INT TERM
+	fi
 	return "$rc"
 }
 
@@ -201,7 +208,15 @@ bus_stop() {
 
 asa_client() {
 	case $loader_mode in
-	scxctl | loader) client_forward "$@" ;;
+	scxctl) client_forward "$@" ;;
+	# restore_fair asks for get. The loader verb for that query is current.
+	loader)
+		if [[ ${1:-} == get ]]; then
+			client_forward current
+		else
+			client_forward "$@"
+		fi
+		;;
 	bus)
 		case $1 in
 		get) bus_query ;;

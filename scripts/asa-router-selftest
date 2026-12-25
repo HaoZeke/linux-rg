@@ -212,9 +212,9 @@ grep -qx 0 "$asa/enabled" || fail "watch refusal must stop sampling"
 # Watch mode, once with the python watcher and once with the shell's. A plain
 # file sends no event, so the timeouts drive both.
 mkdir "$tmp/bin"
-# rm is what the loader uses to drop the scheduler on stop. python stays
-# off this path so the second pass uses the shell watcher.
-for tool in cat id sleep rm; do ln -s "$(command -v "$tool")" "$tmp/bin/$tool"; done
+# rm drops the scheduler on stop. mktemp names the loader's capture file.
+# python stays off this path so the second pass uses the shell watcher.
+for tool in cat id sleep rm mktemp; do ln -s "$(command -v "$tool")" "$tmp/bin/$tool"; done
 for path in "$PATH" "$tmp/bin"; do
 	rm -f "$tmp/running"
 	: >"$log"
@@ -330,6 +330,16 @@ out=$("$router" --power-source 2>&1) || fail "USB_PD: $out"
 grep -qx 'ASA: power ac' <<<"$out" || fail "USB_PD class: $out"
 printf '1\n' >"$power_root/class/power_supply/AC/online"
 rm -rf "$power_root/class/power_supply/USB_PD"
+# The sleep unit's StateDirectory is where resume writes this file.
+saved_power=$ASA_POWER_STATE
+unset ASA_POWER_STATE
+export STATE_DIRECTORY=$tmp/statedir
+out=$("$router" --power-source 2>&1) || fail "state directory power: $out"
+grep -qx 'ASA: power ac' <<<"$out" || fail "state directory power: $out"
+grep -qx ac "$STATE_DIRECTORY/power-source" \
+	|| fail "state directory file missing"
+unset STATE_DIRECTORY
+export ASA_POWER_STATE=$saved_power
 echo 1 >"$asa/enabled"
 rules=$repo/80-linux-rg-asa.rules
 [[ -f $rules ]] || fail "missing udev rules"
@@ -393,6 +403,7 @@ for line in \
 	'StopWhenUnneeded=yes' \
 	'RuntimeDirectory=asa-router' \
 	'RuntimeDirectoryPreserve=yes' \
+	'StateDirectory=asa-router' \
 	'TimeoutStopSec=30' \
 	'KillMode=control-group'
 do
@@ -469,6 +480,7 @@ cat >"$scx_loader" <<EOF
 #!/bin/bash
 case \$1 in
 current)
+	echo current >>"$log"
 	if [[ -f $tmp/running ]]; then
 		cat "$tmp/running"
 	else
@@ -532,9 +544,29 @@ grep -q 'ASA: loaded' <<<"$out" && fail "failed switch reported a load: $out" ||
 grep -q 'not loaded' <<<"$out" || fail "failed switch message: $out"
 grep -q scx_lavd "$tmp/running" || fail "failed switch dropped the running scheduler"
 rm -f "$tmp/refuse"
+# --fair asks the loader for current. get is the scxctl verb.
+rm -f "$tmp/running"
+echo disabled >"$state"
+: >"$log"
+out=$(SCX_PROTO=loader SCX_LOADER=$scx_loader "$router" --fair 2>&1) \
+	|| fail "loader fair while idle: $out"
+grep -qx 'ASA: fair class' <<<"$out" || fail "loader fair while idle: $out"
+grep -qx current "$log" || fail "loader fair did not query current: $(<"$log")"
+grep -qx stop "$log" && fail "loader fair stopped an idle scheduler: $(<"$log")" || true
+grep -qx get "$log" && fail "loader fair sent get: $(<"$log")" || true
+echo 'running scx_bpfland' >"$tmp/running"
+echo enabled >"$state"
+: >"$log"
+out=$(SCX_PROTO=loader SCX_LOADER=$scx_loader "$router" --fair 2>&1) \
+	|| fail "loader fair while running: $out"
+grep -qx 'ASA: fair class' <<<"$out" || fail "loader fair while running: $out"
+grep -qx current "$log" || fail "loader fair skipped current: $(<"$log")"
+grep -qx stop "$log" || fail "loader fair did not stop: $(<"$log")"
+grep -q 'bad verb' <<<"$out" && fail "loader fair rejected the query: $out" || true
+[[ $(<"$state") == disabled ]] || fail "loader fair left sched_ext enabled"
 
 mkdir -p "$tmp/empty"
-for cmd in sleep id cat mkdir rm; do
+for cmd in sleep id cat mkdir rm mktemp; do
 	ln -s "$(command -v "$cmd")" "$tmp/empty/$cmd"
 done
 : >"$log"
@@ -636,7 +668,8 @@ chmod +x "$slow"
 : >"$log"
 echo 1 >"$asa/enabled"
 echo enabled >"$state"
-setsid env SCX_LOADER=$slow "$router" --sleep >"$tmp/term-out" 2>&1 &
+mkdir -p "$tmp/term-tmp"
+setsid env TMPDIR=$tmp/term-tmp SCX_LOADER=$slow "$router" --sleep >"$tmp/term-out" 2>&1 &
 term_pid=$!
 for ((i = 0; i < 50; i++)); do
 	[[ -f $ASA_RUN/sleep ]] && break
@@ -647,6 +680,8 @@ kill -TERM -- -"$term_pid"
 wait "$term_pid" || true
 [[ ! -e $ASA_RUN/sleep ]] || fail "TERM left the sleep flag"
 grep -qx 1 "$asa/enabled" || fail "TERM left sampling off"
+left=$(find "$tmp/term-tmp" -mindepth 1 -print)
+[[ -z $left ]] || fail "TERM left a capture file: $left"
 printf 'ok sleep-term\n'
 
 bus=$tmp/busctl
