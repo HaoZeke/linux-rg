@@ -7,7 +7,6 @@ export LC_ALL=C
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 low=$repo/linux-rg-kvm-low-power
 wall=$repo/linux-rg-kvm-wallclock
-chmod 755 "$low" "$wall"
 low_rule=$repo/80-linux-rg-kvm-low-power.rules
 wall_rule=$repo/80-linux-rg-kvm-wallclock.rules
 service=$repo/linux-rg-kvm-wallclock.service
@@ -20,11 +19,15 @@ fail() {
   exit 1
 }
 
+[[ -x $low && -x $wall ]] || fail "helpers are not executable"
+
 grep -q 'ACTION=="add|change"' "$low_rule" || fail "mains rule misses add and change"
 grep -q 'SUBSYSTEM=="power_supply"' "$low_rule" || fail "mains rule misses power_supply"
 grep -q 'ENV{POWER_SUPPLY_TYPE}=="Mains"' "$low_rule" || fail "mains rule misses Mains"
 grep -q 'ENV{POWER_SUPPLY_ONLINE}=="\[01\]"' "$low_rule" || fail "mains rule misses online"
 grep -q 'RUN+="/usr/lib/udev/linux-rg-kvm-low-power"' "$low_rule" || fail "mains rule misses its helper"
+grep -Fqx 'ACTION=="add", SUBSYSTEM=="module", KERNEL=="kvm", RUN+="/usr/lib/udev/linux-rg-kvm-low-power"' "$low_rule" ||
+  fail "kvm module add does not run the helper"
 if grep -v '^#' "$low_rule" | grep -q 'Battery'; then
   fail "mains rule matches a battery"
 fi
@@ -67,6 +70,17 @@ reset_param
 supply ADP1 Mains 0
 run_low
 [[ $(cat "$param") == 1 ]] || fail "offline mains left low_power_mode at $(cat "$param")"
+
+# The module add rule runs this helper with no power-supply properties.
+reset_param
+supply ADP1 Mains 0
+env -u POWER_SUPPLY_TYPE -u POWER_SUPPLY_ONLINE LINUX_RG_SYSFS_ROOT=$root "$low"
+[[ $(cat "$param") == 1 ]] || fail "kvm module add on battery left low_power_mode at $(cat "$param")"
+
+printf '1\n' >"$param"
+supply ADP1 Mains 1
+env -u POWER_SUPPLY_TYPE -u POWER_SUPPLY_ONLINE LINUX_RG_SYSFS_ROOT=$root "$low"
+[[ $(cat "$param") == 0 ]] || fail "kvm module add on mains left low_power_mode at $(cat "$param")"
 
 printf '9\n' >"$param"
 supply ADP1 Mains 1
@@ -127,7 +141,7 @@ if [ "${1:-}" = is-enabled ]; then
 fi
 exit 0
 EOF
-chmod 755 "$tmp/bin/systemctl" "$low" "$wall"
+chmod 755 "$tmp/bin/systemctl"
 export PATH="$tmp/bin:$PATH"
 export LOG=$tmp/log
 

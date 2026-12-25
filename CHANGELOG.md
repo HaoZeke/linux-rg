@@ -5,6 +5,11 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0052` evaluates `raw_smp_processor_id()` once when it checks whether
+  the current CPU is an efficiency core.
+
 ### Machines
 
 - The laptop packages (`rglat5340`, `rgx1gen11`, `rgSURFLat`) install
@@ -13,6 +18,10 @@ reason for each patch.
   to 0 when one is online. The helper does nothing when `kvm` is not
   loaded or the parameter is absent. `generic` and `rgam5terra` do not
   install the rule.
+- The same rule runs the helper when the `kvm` module is added. A boot
+  on battery, or a reload of `kvm` while on battery, that loads the
+  module after the power-supply coldplug sets `low_power_mode` to 1.
+  Mains that is already online sets it to 0.
 
 ### Tools
 
