@@ -3,6 +3,10 @@
 #
 #   scripts/linux-rg-configure TREE PROFILE
 #   scripts/linux-rg-configure --print PROFILE
+#   scripts/linux-rg-configure --check
+#   scripts/linux-rg-configure --make-args
+#   scripts/linux-rg-configure --config-fragment
+#   scripts/linux-rg-configure --stamp-headers DIR
 #
 # A profile is generic.config, then every file that PROFILE.config takes in
 # with a line "# include FILE", then PROFILE.config. Where two of them set
@@ -14,6 +18,14 @@
 # LINUX_RG_LOCALMODCONFIG=0 ignores the list.
 #
 # A line of the profile that the kernel does not take is an error.
+#
+# LINUX_RG_LLVM=1 builds with Clang (LLVM=1 LLVM_IAS=1). LINUX_RG_LTO=thin
+# selects Clang ThinLTO and requires LINUX_RG_LLVM=1. LINUX_RG_AUTOFDO_PROFILE
+# names a readable AutoFDO profile, enables CONFIG_AUTOFDO_CLANG, and passes
+# CLANG_AUTOFDO_PROFILE. Unset, the GCC configuration is left as it is.
+# --make-args prints one make argument per line. --config-fragment prints
+# the Kconfig lines. --stamp-headers records the toolchain in a headers tree
+# so an out-of-tree module, including a dkms build, uses Clang too.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -30,8 +42,168 @@ merge() {
   ' "$@"
 }
 
+# Refuse a toolchain request this script cannot carry out.
+linux_rg_check_toolchain() {
+  local llvm=${LINUX_RG_LLVM:-} lto=${LINUX_RG_LTO:-} prof
+  if [[ -n $llvm && $llvm != 1 ]]; then
+    echo "LINUX_RG_LLVM must be 1 or unset, not ${llvm}" >&2
+    exit 1
+  fi
+  if [[ -n $lto && $lto != thin ]]; then
+    echo "LINUX_RG_LTO must be thin or unset, not ${lto}" >&2
+    exit 1
+  fi
+  if [[ -n $lto && $llvm != 1 ]]; then
+    echo "LINUX_RG_LTO=thin requires LINUX_RG_LLVM=1" >&2
+    exit 1
+  fi
+  if [[ -v LINUX_RG_AUTOFDO_PROFILE ]]; then
+    prof=${LINUX_RG_AUTOFDO_PROFILE}
+    if [[ -z $prof || ! -f $prof || ! -r $prof ]]; then
+      echo "LINUX_RG_AUTOFDO_PROFILE is not a readable file: ${prof:-<empty>}" >&2
+      exit 1
+    fi
+    if [[ $llvm != 1 ]]; then
+      echo "LINUX_RG_AUTOFDO_PROFILE requires LINUX_RG_LLVM=1" >&2
+      exit 1
+    fi
+    linux_rg_profile_path >/dev/null
+  fi
+}
+
+# Absolute profile path. Make runs from more than one directory.
+linux_rg_profile_path() {
+  local abs
+  abs=$(realpath -- "$LINUX_RG_AUTOFDO_PROFILE")
+  case $abs in
+    *[[:space:]]*|*'#'*|*$'$'*|*'`'*)
+      echo "LINUX_RG_AUTOFDO_PROFILE has characters make would split: ${abs}" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s\n' "$abs"
+}
+
+# One make argument per line. Empty when the GCC build is in force.
+linux_rg_make_args() {
+  local abs
+  [[ ${LINUX_RG_LLVM:-} == 1 ]] || return 0
+  printf '%s\n' 'LLVM=1' 'LLVM_IAS=1'
+  if [[ -v LINUX_RG_AUTOFDO_PROFILE ]]; then
+    abs=$(linux_rg_profile_path)
+    printf 'CLANG_AUTOFDO_PROFILE=%s\n' "$abs"
+  fi
+}
+
+# Kconfig lines for the requested Clang features. Empty for a GCC build,
+# and empty for Clang without ThinLTO or a profile.
+linux_rg_config_fragment() {
+  if [[ ${LINUX_RG_LLVM:-} == 1 && ${LINUX_RG_LTO:-} == thin ]]; then
+    printf '%s\n' \
+      '# CONFIG_LTO_NONE is not set' \
+      '# CONFIG_LTO_CLANG_FULL is not set' \
+      'CONFIG_LTO_CLANG_THIN=y' \
+      '# CONFIG_LTO_CLANG_THIN_DIST is not set'
+  fi
+  if [[ -v LINUX_RG_AUTOFDO_PROFILE ]]; then
+    printf '%s\n' 'CONFIG_AUTOFDO_CLANG=y'
+  fi
+}
+
+# A disabled fragment line landed when the option is off or absent.
+# An enabled line landed only when it is present unchanged.
+linux_rg_fragment_landed() {
+  local line=$1 key got
+  if grep -qxF -- "$line" .config; then
+    return 0
+  fi
+  key=$(grep -oE 'CONFIG_[A-Za-z0-9_]+' <<<"$line")
+  got=$(grep -E "^${key}=|^# ${key} is not set$" .config || true)
+  if [[ $line == '# '* && -z $got ]]; then
+    return 0
+  fi
+  echo "$profile: $line was not taken, the result has ${got:-nothing}" >&2
+  return 1
+}
+
+# Record Clang in the headers tree. dkms reads .kernelvariables for CC and
+# appends LLVM=1 when vmlinux's comment or .config says the kernel is Clang.
+# The Makefile default covers a make that does not pass LLVM=1, which is how
+# nvidia-open-dkms builds an out-of-tree module.
+linux_rg_stamp_headers() {
+  local dir=$1 mk inc kv line tmp
+  [[ -d $dir ]] || {
+    echo "headers stamp: ${dir} is not a directory" >&2
+    exit 1
+  }
+  [[ ${LINUX_RG_LLVM:-} == 1 ]] || return 0
+  mk=$dir/Makefile
+  [[ -f $mk ]] || {
+    echo "headers stamp: no Makefile in ${dir}" >&2
+    exit 1
+  }
+  inc=$dir/linux-rg-toolchain.mk
+  kv=$dir/.kernelvariables
+  cat >"$inc" <<'EOF'
+# This kernel was built with Clang. Out-of-tree modules use that toolchain
+# unless the make command line names another.
+LLVM ?= 1
+LLVM_IAS ?= 1
+EOF
+  cat >"$kv" <<'EOF'
+# dkms includes this file and reads CC from it.
+CC=clang
+LD=ld.lld
+AR=llvm-ar
+NM=llvm-nm
+OBJCOPY=llvm-objcopy
+OBJDUMP=llvm-objdump
+READELF=llvm-readelf
+STRIP=llvm-strip
+EOF
+  chmod 644 "$inc" "$kv"
+  line='include $(dir $(lastword $(MAKEFILE_LIST)))linux-rg-toolchain.mk'
+  if ! grep -qxF -- "$line" "$mk"; then
+    tmp=$(mktemp)
+    {
+      printf '%s\n' \
+        '# Out-of-tree modules follow the toolchain of this kernel.' \
+        "$line"
+      cat -- "$mk"
+    } >"$tmp"
+    chmod 644 "$tmp"
+    mv -- "$tmp" "$mk"
+  fi
+}
+
+case ${1:-} in
+  --check)
+    (($# == 1)) || { echo "usage: linux-rg-configure --check" >&2; exit 2; }
+    linux_rg_check_toolchain
+    exit 0
+    ;;
+  --make-args)
+    (($# == 1)) || { echo "usage: linux-rg-configure --make-args" >&2; exit 2; }
+    linux_rg_check_toolchain
+    linux_rg_make_args
+    exit 0
+    ;;
+  --config-fragment)
+    (($# == 1)) || { echo "usage: linux-rg-configure --config-fragment" >&2; exit 2; }
+    linux_rg_check_toolchain
+    linux_rg_config_fragment
+    exit 0
+    ;;
+  --stamp-headers)
+    (($# == 2)) || { echo "usage: linux-rg-configure --stamp-headers DIR" >&2; exit 2; }
+    linux_rg_check_toolchain
+    linux_rg_stamp_headers "$2"
+    exit 0
+    ;;
+esac
+
 if (($# != 2)); then
-  sed -n '2,5s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
+  sed -n '2,9s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" >&2
   exit 2
 fi
 profile=$2
@@ -51,20 +223,33 @@ if [[ $1 == --print ]]; then
   exit
 fi
 
+linux_rg_check_toolchain
+
 cd -- "$1"
 arch=$repo/config.x86_64
 modules=$repo/$profile.lsmod
 [[ ${LINUX_RG_LOCALMODCONFIG:-1} != 0 && -f $modules ]] || modules=
+kmake_args=()
+while IFS= read -r arg; do
+  [[ -n $arg ]] && kmake_args+=("$arg")
+done < <(linux_rg_make_args)
+kmake() { make "${kmake_args[@]}" "$@"; }
+
 cp -- "$arch" .config
 if [[ -n $modules ]]; then
   # At the end of its input it takes the default for what it would ask.
-  make -s LSMOD="$modules" localmodconfig </dev/null >/dev/null
+  kmake -s LSMOD="$modules" localmodconfig </dev/null >/dev/null
 fi
 # localmodconfig forgets the options below a module that it leaves out. They
 # come back with Arch's values, for a module that the profile turns on again.
-merge <(grep -v '=m$' "$arch") .config "${files[@]}" >.config.new
+frag=$(mktemp)
+trap 'rm -f "$frag"' EXIT
+linux_rg_config_fragment >"$frag"
+merge_inputs=("${files[@]}")
+[[ -s $frag ]] && merge_inputs+=("$frag")
+merge <(grep -v '=m$' "$arch") .config "${merge_inputs[@]}" >.config.new
 mv .config.new .config
-make -s olddefconfig >/dev/null
+kmake -s olddefconfig >/dev/null
 
 known=$(grep -rhoE --include='Kconfig*' '^\s*(menu)?config\s+\w+' . | awk '{ print "CONFIG_" $2 }')
 missed=0
@@ -84,6 +269,10 @@ while IFS= read -r line; do
   fi
   missed=1
 done < <(merge "${files[@]}" | grep -E '^CONFIG_\w+=|^# CONFIG_\w+ is not set$')
+while IFS= read -r line; do
+  [[ $line =~ ^CONFIG_ || $line == '# CONFIG_'* ]] || continue
+  linux_rg_fragment_landed "$line" || missed=1
+done <"$frag"
 ((missed == 0)) || exit 1
 
 count=$(grep -c '=m$' .config || true)

@@ -140,3 +140,24 @@ modprobe file already sets. The checker rejects
 =CONFIG_HIBERNATION=y= is on. No resume offset is shipped for this machine.
 =amd-ucode= belongs in the initramfs. Rollback is the stock menu entry.
 =dkms status= lists the kernels that have the NVIDIA modules.
+
+* Clang ThinLTO and AutoFDO
+
+The package builds with GCC unless =LINUX_RG_LLVM=1=. That passes
+=LLVM=1 LLVM_IAS=1= through prepare, build, and package. The headers
+package then carries the same toolchain: its Makefile defaults =LLVM=1=,
+and =.kernelvariables= names clang for dkms. =nvidia-open-dkms= builds
+against those headers with =LLVM=1=. =LINUX_RG_LTO=thin= turns on
+=CONFIG_LTO_CLANG_THIN= and turns off =CONFIG_LTO_NONE=. It refuses to
+run unless =LINUX_RG_LLVM=1=. =LINUX_RG_AUTOFDO_PROFILE= is a readable
+profile file. The build turns on =CONFIG_AUTOFDO_CLANG= and passes
+=CLANG_AUTOFDO_PROFILE=. A missing file stops the build.
+
+Record a real workload here with the hardware last-branch record, then
+rebuild. =vmlinux= is the unstripped image from the build being measured,
+not the stripped copy in the headers package. =create_llvm_prof= is the
+AutoFDO converter, v0.30.1 or later.
+
+: perf record -b -e br_inst_retired.near_taken:k -a -o kernel.perf -- WORKLOAD
+: create_llvm_prof --binary=vmlinux --profile=kernel.perf --format=extbinary --out=kernel.afdo
+: LINUX_RG_PROFILE=rgam5terra LINUX_RG_LLVM=1 LINUX_RG_LTO=thin LINUX_RG_AUTOFDO_PROFILE=$PWD/kernel.afdo makepkg -s

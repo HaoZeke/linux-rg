@@ -29,6 +29,14 @@ reason for each patch.
   `qemu-system-riscv64` is a user program on these machines. A Warp
   underlay device must not be a `virbr`, `veth`, or `tap` interface.
 
+### Package
+
+- Opt-in Clang ThinLTO and AutoFDO. `LINUX_RG_LLVM=1` passes `LLVM=1`
+  and `LLVM_IAS=1`. `LINUX_RG_LTO=thin` selects `CONFIG_LTO_CLANG_THIN`
+  and requires that switch. `LINUX_RG_AUTOFDO_PROFILE` names a readable
+  profile. Unset, the GCC build stays as it is. The headers package
+  records the toolchain for out-of-tree modules.
+
 ## 7.4-2 - 2026-12-25
 
 ### Kernel

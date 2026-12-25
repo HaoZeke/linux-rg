@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# LINUX_RG_LLVM, LINUX_RG_LTO, and LINUX_RG_AUTOFDO_PROFILE: validation,
+# make arguments, the Kconfig fragment, and headers toolchain metadata.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+configure=$repo/scripts/linux-rg-configure
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+unset LINUX_RG_LLVM LINUX_RG_LTO LINUX_RG_AUTOFDO_PROFILE || true
+
+refuses() {
+  local said=$1
+  shift
+  if "$@" >"$work/out" 2>&1; then
+    fail "accepted what should give: $said"
+  fi
+  grep -Fqx -- "$said" "$work/out" || fail "did not say: $said"
+}
+
+# A GCC build asks for nothing.
+"$configure" --check
+[[ -z $("$configure" --make-args) ]] || fail "GCC make arguments are not empty"
+[[ -z $("$configure" --config-fragment) ]] || fail "GCC fragment is not empty"
+
+env LINUX_RG_LLVM=1 LINUX_RG_LTO=thin "$configure" --config-fragment >"$work/frag"
+diff -u - "$work/frag" <<'EOF' || fail "ThinLTO fragment"
+# CONFIG_LTO_NONE is not set
+# CONFIG_LTO_CLANG_FULL is not set
+CONFIG_LTO_CLANG_THIN=y
+# CONFIG_LTO_CLANG_THIN_DIST is not set
+EOF
+diff -u - <(env LINUX_RG_LLVM=1 "$configure" --make-args) <<'EOF' || fail "Clang make arguments"
+LLVM=1
+LLVM_IAS=1
+EOF
+[[ -z $(env LINUX_RG_LLVM=1 "$configure" --config-fragment) ]] || fail "Clang without ThinLTO changed the config"
+
+refuses 'LINUX_RG_LTO=thin requires LINUX_RG_LLVM=1' \
+  env LINUX_RG_LTO=thin "$configure" --check
+refuses 'LINUX_RG_LTO must be thin or unset, not full' \
+  env LINUX_RG_LLVM=1 LINUX_RG_LTO=full "$configure" --check
+refuses 'LINUX_RG_LLVM must be 1 or unset, not yes' \
+  env LINUX_RG_LLVM=yes "$configure" --check
+refuses 'LINUX_RG_AUTOFDO_PROFILE is not a readable file: <empty>' \
+  env LINUX_RG_AUTOFDO_PROFILE= "$configure" --check
+refuses "LINUX_RG_AUTOFDO_PROFILE is not a readable file: $work/missing.afdo" \
+  env LINUX_RG_AUTOFDO_PROFILE="$work/missing.afdo" "$configure" --check
+mkdir -p "$work/not-a-file"
+refuses "LINUX_RG_AUTOFDO_PROFILE is not a readable file: $work/not-a-file" \
+  env LINUX_RG_LLVM=1 LINUX_RG_AUTOFDO_PROFILE="$work/not-a-file" "$configure" --check
+printf 'x\n' >"$work/my prof"
+spaced=$(realpath -- "$work/my prof")
+refuses "LINUX_RG_AUTOFDO_PROFILE has characters make would split: ${spaced}" \
+  env LINUX_RG_LLVM=1 LINUX_RG_AUTOFDO_PROFILE="$work/my prof" "$configure" --check
+printf 'samples\n' >"$work/kernel.afdo"
+refuses 'LINUX_RG_AUTOFDO_PROFILE requires LINUX_RG_LLVM=1' \
+  env LINUX_RG_AUTOFDO_PROFILE="$work/kernel.afdo" "$configure" --check
+
+abs=$(realpath -- "$work/kernel.afdo")
+env LINUX_RG_LLVM=1 LINUX_RG_LTO=thin LINUX_RG_AUTOFDO_PROFILE="$work/kernel.afdo" \
+  "$configure" --make-args >"$work/args"
+diff -u - "$work/args" <<EOF || fail "AutoFDO make arguments"
+LLVM=1
+LLVM_IAS=1
+CLANG_AUTOFDO_PROFILE=${abs}
+EOF
+env LINUX_RG_LLVM=1 LINUX_RG_LTO=thin LINUX_RG_AUTOFDO_PROFILE="$work/kernel.afdo" \
+  "$configure" --config-fragment >"$work/frag"
+diff -u - "$work/frag" <<'EOF' || fail "AutoFDO fragment"
+# CONFIG_LTO_NONE is not set
+# CONFIG_LTO_CLANG_FULL is not set
+CONFIG_LTO_CLANG_THIN=y
+# CONFIG_LTO_CLANG_THIN_DIST is not set
+CONFIG_AUTOFDO_CLANG=y
+EOF
+
+# Headers. A GCC stamp changes nothing. A Clang stamp is what dkms and a
+# plain module make both read, and stamping twice does not duplicate it.
+gccdir=$work/gcc-headers
+mkdir -p "$gccdir"
+printf 'all:\n\t@printf untouched\n' >"$gccdir/Makefile"
+before=$(cksum "$gccdir/Makefile")
+"$configure" --stamp-headers "$gccdir"
+[[ $(cksum "$gccdir/Makefile") == "$before" ]] || fail "GCC stamp edited the Makefile"
+[[ ! -e $gccdir/linux-rg-toolchain.mk && ! -e $gccdir/.kernelvariables ]] || fail "GCC stamp added toolchain files"
+
+clangdir=$work/clang-headers
+mkdir -p "$clangdir"
+cat >"$clangdir/Makefile" <<'EOF'
+all:
+	@printf '%s %s\n' "$(LLVM)" "$(LLVM_IAS)"
+EOF
+refuses "headers stamp: $work/empty is not a directory" \
+  env LINUX_RG_LLVM=1 "$configure" --stamp-headers "$work/empty"
+mkdir -p "$work/empty"
+refuses "headers stamp: no Makefile in $work/empty" \
+  env LINUX_RG_LLVM=1 "$configure" --stamp-headers "$work/empty"
+env LINUX_RG_LLVM=1 "$configure" --stamp-headers "$clangdir"
+env LINUX_RG_LLVM=1 "$configure" --stamp-headers "$clangdir"
+includes=$(grep -cF 'include $(dir $(lastword $(MAKEFILE_LIST)))linux-rg-toolchain.mk' "$clangdir/Makefile")
+[[ $includes == 1 ]] || fail "include line count is $includes"
+got=$(env -u LLVM -u LLVM_IAS make -C "$clangdir" -s)
+[[ $got == '1 1' ]] || fail "module make did not default to LLVM=1 LLVM_IAS=1, got: $got"
+cc=$(printf '%s\n' 'show-%:' $'\t@echo $($*)' "include $clangdir/.kernelvariables" | make -f - show-CC)
+[[ $cc == clang ]] || fail "dkms would read CC=$cc"
+grep -qxF 'LD=ld.lld' "$clangdir/.kernelvariables" || fail "dkms metadata missed ld.lld"
+grep -qxF 'LLVM ?= 1' "$clangdir/linux-rg-toolchain.mk" || fail "toolchain file missed LLVM"
+grep -qxF 'LLVM_IAS ?= 1' "$clangdir/linux-rg-toolchain.mk" || fail "toolchain file missed LLVM_IAS"
+
+# The configure path passes the arguments into make and keeps the fragment.
+mkdir -p "$work"/{bin,scripts,tree}
+cp "$configure" "$work/scripts/"
+fake=$work/scripts/linux-rg-configure
+cat >"$work/config.x86_64" <<'EOF'
+CONFIG_BASE=y
+CONFIG_LTO_NONE=y
+CONFIG_DISC=m
+EOF
+printf 'CONFIG_BASE=y\n' >"$work/generic.config"
+printf 'CONFIG_BASE=y\n' >"$work/box.config"
+printf 'config %s\n\tbool\n' BASE LTO_NONE >"$work/tree/Kconfig"
+cat >"$work/bin/make" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${MAKE_LOG:?}"
+target=${*: -1}
+has_llvm=0
+for arg in "$@"; do
+  [[ $arg == LLVM=1 ]] && has_llvm=1
+done
+case $target in
+  olddefconfig)
+    if [[ $has_llvm == 0 ]]; then
+      grep -v -E '^(CONFIG_LTO_CLANG_THIN|CONFIG_AUTOFDO_CLANG)=' .config >.config.tmp || true
+      mv .config.tmp .config
+    fi
+    ;;
+esac
+EOF
+chmod +x "$work/bin/make"
+run_fake() {
+  : >"$work/make.log"
+  MAKE_LOG=$work/make.log PATH=$work/bin:$PATH "$fake" "$work/tree" box
+}
+out=$(run_fake)
+[[ $out == 'box: 1 modules' ]] || fail "default configure said: $out"
+grep -qxF 'CONFIG_LTO_NONE=y' "$work/tree/.config" || fail "GCC configure dropped LTO_NONE"
+grep -q 'CONFIG_LTO_CLANG_THIN' "$work/tree/.config" && fail "GCC configure enabled ThinLTO"
+grep -q 'LLVM=1' "$work/make.log" && fail "GCC configure passed LLVM=1"
+
+out=$(LINUX_RG_LLVM=1 LINUX_RG_LTO=thin run_fake)
+[[ $out == 'box: 1 modules' ]] || fail "ThinLTO configure said: $out"
+grep -qxF 'CONFIG_LTO_CLANG_THIN=y' "$work/tree/.config" || fail "ThinLTO did not land"
+grep -q '^CONFIG_LTO_NONE=y' "$work/tree/.config" && fail "ThinLTO left LTO_NONE set"
+grep -q 'LLVM=1' "$work/make.log" || fail "ThinLTO configure did not pass LLVM=1"
+grep -q 'LLVM_IAS=1' "$work/make.log" || fail "ThinLTO configure did not pass LLVM_IAS=1"
+
+out=$(LINUX_RG_LLVM=1 LINUX_RG_LTO=thin LINUX_RG_AUTOFDO_PROFILE="$work/kernel.afdo" run_fake)
+grep -qxF 'CONFIG_AUTOFDO_CLANG=y' "$work/tree/.config" || fail "AutoFDO did not land"
+grep -q "CLANG_AUTOFDO_PROFILE=${abs}" "$work/make.log" || fail "AutoFDO profile was not passed"
+[[ $out == 'box: 1 modules' ]] || fail "AutoFDO configure said: $out"
+
+printf 'ok\n'

@@ -21,6 +21,8 @@ makedepends=(
   glibc
   libelf
   libgcc
+  lld
+  llvm
   openssl
   pahole
   perl
@@ -139,7 +141,23 @@ _linux_rg_apply_path_remap() {
   done
 }
 
+# Kernel make. LINUX_RG_LLVM=1 adds LLVM=1 and LLVM_IAS=1, and a profile
+# adds CLANG_AUTOFDO_PROFILE. With those unset this is plain make, so the
+# GCC build does not change.
+_linux_rg_kmake() {
+  local -a tool=() arg
+  local list
+  list=$(mktemp)
+  "$startdir/scripts/linux-rg-configure" --make-args >"$list"
+  while IFS= read -r arg; do
+    [[ -n $arg ]] && tool+=("$arg")
+  done <"$list"
+  rm -f "$list"
+  make "${tool[@]}" "$@"
+}
+
 prepare() {
+  "$startdir/scripts/linux-rg-configure" --check
   cd $_srcname
 
   echo "Setting version..."
@@ -166,15 +184,15 @@ prepare() {
   echo "Setting config..."
   "$startdir/scripts/linux-rg-configure" "$PWD" "$profile"
 
-  make -s kernelrelease > version
+  _linux_rg_kmake -s kernelrelease > version
   echo "Prepared $pkgbase version $(<version)"
 }
 
 build() {
   cd $_srcname
   _linux_rg_apply_path_remap
-  make all
-  make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
+  _linux_rg_kmake all
+  _linux_rg_kmake -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
   gcc $CPPFLAGS $CFLAGS $LDFLAGS -pthread \
     -o "$srcdir/linux-rg-frame" "$startdir/bench/linux-rg-frame.c"
   gcc $CPPFLAGS $CFLAGS -Wall -Wextra $LDFLAGS \
@@ -218,13 +236,13 @@ _package() {
   echo "Installing boot image..."
   # systemd expects to find the kernel here to allow hibernation
   # https://github.com/systemd/systemd/commit/edda44605f06a41fb86b7ab8128dcf99161d2344
-  install -Dm644 "$(make -s image_name)" "$modulesdir/vmlinuz"
+  install -Dm644 "$(_linux_rg_kmake -s image_name)" "$modulesdir/vmlinuz"
 
   # Used by mkinitcpio to name the kernel
   echo "$pkgbase" | install -Dm644 /dev/stdin "$modulesdir/pkgbase"
 
   echo "Installing modules..."
-  ZSTD_CLEVEL=19 make INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
+  ZSTD_CLEVEL=19 _linux_rg_kmake INSTALL_MOD_PATH="$pkgdir/usr" INSTALL_MOD_STRIP=1 \
     DEPMOD=/usr/bin/true modules_install  # Pacman hooks regenerate module indices.
 
   # remove build link
@@ -375,6 +393,11 @@ _package-headers() {
     zstd
   )
   provides=(LINUX-HEADERS)
+  # The headers of an LLVM build need the same compiler for out-of-tree
+  # modules. A GCC build does not gain these dependencies.
+  if [[ ${LINUX_RG_LLVM:-} == 1 ]]; then
+    depends+=(clang lld llvm)
+  fi
 
   cd $_srcname
   _linux_rg_apply_path_remap
@@ -393,6 +416,9 @@ _package-headers() {
   # the load ("disagrees about version of symbol").
   install -Dt "$builddir" -m644 .config Makefile Module.symvers System.map \
     localversion.* version vmlinux tools/bpf/bpftool/vmlinux.h
+  # Clang builds: Makefile defaults LLVM=1, and .kernelvariables names clang
+  # for dkms. A GCC build leaves the installed Makefile untouched.
+  "$startdir/scripts/linux-rg-configure" --stamp-headers "$builddir"
   install -Dt "$builddir/kernel" -m644 kernel/Makefile
   install -Dt "$builddir/arch/$karch" -m644 arch/$karch/Makefile
   cp -t "$builddir" -a --no-preserve=ownership scripts
@@ -435,7 +461,7 @@ _package-headers() {
   fi
 
   echo "Installing unstripped VDSO..."
-  make INSTALL_MOD_PATH="$pkgdir/usr" vdso_install \
+  _linux_rg_kmake INSTALL_MOD_PATH="$pkgdir/usr" vdso_install \
     link=  # Suppress build-id symlinks
 
   echo "Removing unneeded architectures..."

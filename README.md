@@ -106,6 +106,32 @@ LINUX_RG_PROFILE=rgx1gen11 makepkg -s
 
 Use `rglat5340`, `rgSURFLat`, or `rgam5terra` for the other machines.
 
+## Clang ThinLTO and AutoFDO
+
+The default build uses GCC and leaves `CONFIG_LTO_NONE` set. `LINUX_RG_LLVM=1`
+passes `LLVM=1 LLVM_IAS=1` to prepare, build, and package. The headers package
+then defaults out-of-tree modules to that toolchain, and dkms reads the same
+choice, so `nvidia-open-dkms` builds with `LLVM=1`. `LINUX_RG_LTO=thin` selects
+`CONFIG_LTO_CLANG_THIN` and turns `CONFIG_LTO_NONE` off. It stops unless
+`LINUX_RG_LLVM=1`. `LINUX_RG_AUTOFDO_PROFILE` is a readable profile. The build
+enables `CONFIG_AUTOFDO_CLANG` and passes `CLANG_AUTOFDO_PROFILE`. A missing
+file stops the build. `clang`, `lld`, and `llvm` are build dependencies.
+
+On rgam5terra, build once with Clang ThinLTO, boot it, and record a real
+workload with the hardware last-branch record. `vmlinux` is the unstripped
+image from that build. Convert the record and rebuild:
+
+```sh
+perf record -b -e br_inst_retired.near_taken:k -a -o kernel.perf -- WORKLOAD
+create_llvm_prof --binary=vmlinux --profile=kernel.perf \
+  --format=extbinary --out=kernel.afdo
+LINUX_RG_PROFILE=rgam5terra LINUX_RG_LLVM=1 LINUX_RG_LTO=thin \
+  LINUX_RG_AUTOFDO_PROFILE="$PWD/kernel.afdo" makepkg -s
+```
+
+`create_llvm_prof` is the AutoFDO converter (v0.30.1 or later). The same steps
+are in `docs/rgam5terra.org`.
+
 ## Install beside the distribution kernel, and go back
 
 Keep the distribution `linux` package installed. Install the built packages
