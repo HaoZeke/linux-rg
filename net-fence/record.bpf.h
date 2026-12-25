@@ -20,7 +20,7 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, 256);
+	__uint(max_entries, FENCE_SEEN);
 	__type(key, struct fence_who);
 	__type(value, __u64);
 } seen SEC(".maps");

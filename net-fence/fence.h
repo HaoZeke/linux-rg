@@ -6,6 +6,7 @@
 #define FENCE_COMM 16
 #define FENCE_EXEMPT 16 /* users that the radio fence can leave out */
 #define FENCE_ALLOW 8 /* interfaces that one egress pin can name */
+#define FENCE_SEEN 256 /* entries of the list of who ran into a fence */
 #define FENCE_GENL_IDS 1024 /* GENL_MAX_ID + 1 */
 
 /* The ways that a fence closes. Each one has a counter. */
