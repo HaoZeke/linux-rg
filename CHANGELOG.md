@@ -42,6 +42,28 @@ reason for each patch.
   thresholds, portable AT keyboard probing, and EDAC DIMM slot names while
   enabled); EFI systab and kexec retain firmware SMBIOS addresses.
 
+### Package
+
+- `80-linux-rg-asa.rules` starts the power unit with
+  `systemctl --no-block` when mains, USB (including USB-C and USB-PD) or
+  a wireless supply changes `online`, or when a dock changes. A battery
+  percentage does not match. The same power class twice does not reload a
+  scheduler, and a class is recorded only after that load succeeds.
+- `asa-router-sleep.service` returns to the fair class before suspend and
+  waits until sched_ext is disabled. On resume it loads the allowlisted
+  scheduler that was running, including the name `scxctl get` prints.
+  The router does not load while that is in progress. The sleep unit
+  keeps `/run/asa-router` when it stops, and the router does not remove it.
+  It has a state directory, so resume can record the power class.
+- Scheduler changes go through `scx_loader`. `scxctl` is the client. The
+  system bus is used when that client is missing and `org.scx.Loader` is
+  on the bus. That loader is queried with `current`. A missing service
+  leaves the fair class in place when sched_ext is already disabled. A
+  failed switch does too. `scx_bpfland` and `scx_p2dq` are the schedulers
+  the router is built to switch; `scx_lavd` and `scx_rusty` stay allowed.
+  On exit the router returns to the fair class and waits until sched_ext
+  says disabled.
+
 ### Tools
 
 - `ci/text-folios` compares the kernel with and without `0037`, which reads
@@ -79,27 +101,9 @@ reason for each patch.
 
 ### Package
 
-- `80-linux-rg-asa.rules` starts the power unit with
-  `systemctl --no-block` when mains, USB (including USB-C and USB-PD) or
-  a wireless supply changes `online`, or when a dock changes. A battery
-  percentage does not match. The same power class twice does not reload a
-  scheduler, and a class is recorded only after that load succeeds.
-- `asa-router-sleep.service` returns to the fair class before suspend and
-  waits until sched_ext is disabled. On resume it loads the allowlisted
-  scheduler that was running, including the name `scxctl get` prints.
-  The router does not load while that is in progress. The sleep unit
-  keeps `/run/asa-router` when it stops, and the router does not remove it.
-  It has a state directory, so resume can record the power class.
-- Scheduler changes go through `scx_loader`. `scxctl` is the client. The
-  system bus is used when that client is missing and `org.scx.Loader` is
-  on the bus. That loader is queried with `current`. A missing service
-  leaves the fair class in place when sched_ext is already disabled. A
-  failed switch does too. `scx_bpfland` and `scx_p2dq` are the schedulers
-  the router is built to switch; `scx_lavd` and `scx_rusty` stay allowed.
 - `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
   `scx_rusty`. A path, a flag, or any other name is refused. On exit it
-  returns to the fair class and waits until sched_ext says disabled, and
-  the unit is sandboxed.
+  returns to the fair class, and the unit is sandboxed.
 
 ### Tools
 
