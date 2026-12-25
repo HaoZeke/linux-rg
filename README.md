@@ -102,6 +102,7 @@ block does not match.
 | 0053 | firmware: dmi: restrict unprivileged identifying reads | linux-rg <linux-rg@local>: Hide product_uuid, product_serial, board_serial, chassis_serial and chassis_asset_tag, and /proc/net/wireless, from a task that lacks CAP_SYS_ADMIN in the initial user namespace. kernel.dmi_restrict defaults to 1. dmi_match() and the firmware strings in-kernel quirks read are unchanged. |
 | 0054 | security: warp: add a reversible session plane | linux-rg <linux-rg@local>: session_seal on /sys/kernel/security/warp/seal puts the caller and the children it forks or execs into a Warp plane without setting warp_global_sealed. |
 | 0055 | HID: i2c-hid: keep the bus of ELAN devices active on the Latitude 5340 | linux-rg <linux-rg@local>: The touchscreen ELAN900C and the touchpad 04F3:328E of the Dell Latitude 5340 freeze when the LPSS I2C controller above them is runtime suspended. |
+| 0058 | privacy: restrict hardware serial numbers and power readings to root | linux-rg <linux-rg@local>: A program without privilege can recognize a machine from the serial numbers of its parts, and can follow what the CPU does from its power draw. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -320,6 +321,7 @@ parameter is absent. `generic` and `rgam5terra` do not install the rule.
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
 - `.github/workflows/boot.yml` -- the series in a virtual machine
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
+- `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
