@@ -73,6 +73,8 @@ ln -s ../drivers/usb "$usb/1-4/driver"
 ln -s ../drivers/btusb "$usb/1-4:1.0/driver"
 printf 'KIOXIA BG5\n' >"$sys/class/nvme/nvme0/model"
 printf '[s2idle]\n' >"$sys/power/mem_sleep"
+mkdir -p "$sys/kernel/debug/pmc_core"
+printf '123456\n' >"$sys/kernel/debug/pmc_core/slp_s0_residency_usec"
 printf 'auto\n' >"$pci/0000:00:15.0/power/control"
 printf 'active\n' >"$pci/0000:00:15.0/power/runtime_status"
 printf 'active\n' >"$pci/0000:00:15.1/power/runtime_status"
@@ -100,6 +102,7 @@ rg -q -F 'ok pci-8086:51f1 found=iwlwifi expected=iwlwifi' "$tmpdir/last.out"
 rg -q -F 'ok usb-8087:0033 found=btusb expected=btusb' "$tmpdir/last.out"
 rg -q -F 'ok nvme-model found=KIOXIA BG5 expected=KIOXIA' "$tmpdir/last.out"
 rg -q -F 'ok mem-sleep found=[s2idle] expected=s2idle-only' "$tmpdir/last.out"
+rg -q -F 'ok slp_s0 found=readable expected=slp_s0_residency_usec' "$tmpdir/last.out"
 for addr in 0000:00:15.0 0000:00:15.1; do
   rg -q -F "ok elan-$addr-control found=auto expected=auto" "$tmpdir/last.out"
   rg -q -F "ok elan-$addr-runtime_status found=active expected=active" "$tmpdir/last.out"
@@ -114,6 +117,13 @@ ln -sf ../drivers/i915 "$pci/0000:00:02.0/driver"
 printf 's2idle [deep]\n' >"$sys/power/mem_sleep"
 expect_rc 1 'FAIL mem-sleep found=s2idle [deep] expected=s2idle-only' live
 printf '[s2idle]\n' >"$sys/power/mem_sleep"
+
+rm -rf "$sys/kernel/debug"
+expect_rc 1 'FAIL slp_s0 found=no-debugfs expected=slp_s0_residency_usec' live
+mkdir -p "$sys/kernel/debug/pmc_core"
+printf '123456\n' >"$sys/kernel/debug/pmc_core/slp_s0_residency_usec"
+expect_rc 1 'FAIL slp_s0 found=offline expected=slp_s0_residency_usec' \
+  "$checker" --config "$repo/rglat5340.config" --sys-root "$tmpdir/offline" --proc-root "$proc" --live
 
 printf 'on\n' >"$pci/0000:00:15.1/power/control"
 expect_rc 1 'FAIL elan-0000:00:15.1-control found=on expected=auto' live

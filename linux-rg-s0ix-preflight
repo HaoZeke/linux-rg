@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Read the S0ix prerequisites shared by the Intel laptops (rglat5340,
+# rgx1gen11, rgSURFLat): mem in power/state, s2idle in mem_sleep, and the
+# PMC slp_s0_residency_usec counter.
+#
+#   linux-rg-s0ix-preflight [--sys-root PATH] [--pmc] [--tools]
+#
+# --pmc checks only the residency counter. --tools also looks for the
+# optional S0ixSelftestTool and its helper commands. rgx1gen11-s0ix-preflight
+# is that form.
+#
+# LINUX_RG_SYS_ROOT or RGX1GEN11_SYS_ROOT replaces /sys.
+# LINUX_RG_STRICT_PMC=1 or RGX1GEN11_STRICT_PMC=1 fails when the counter
+# exists but this user cannot read it. Without that, a non-root user
+# passes: debugfs is root-only on these machines.
+# A missing sysfs root is offline. A missing debugfs directory is not a
+# missing counter.
+set -euo pipefail
+
+sys_root=${LINUX_RG_SYS_ROOT:-${RGX1GEN11_SYS_ROOT:-/sys}}
+tool=${S0IX_TOOL:-}
+strict_pmc=${LINUX_RG_STRICT_PMC:-${RGX1GEN11_STRICT_PMC:-0}}
+tools=0
+pmc_only=0
+failures=0
+missing=0
+
+usage() {
+  cat <<'USAGE'
+usage: linux-rg-s0ix-preflight [--sys-root PATH] [--pmc] [--tools]
+
+Check power/state, mem_sleep, and slp_s0_residency_usec.
+--pmc checks only the residency counter.
+--tools also looks for the optional S0ixSelftestTool.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --tools) tools=1; shift ;;
+    --pmc) pmc_only=1; shift ;;
+    --sys-root)
+      if [[ $# -lt 2 || -z ${2:-} ]]; then
+        printf 'missing value for --sys-root\n' >&2
+        exit 2
+      fi
+      sys_root=$2
+      shift 2
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+pass() {
+  printf 'ok: %s\n' "$1"
+}
+
+# A program that is not installed says nothing about the machine.
+skip() {
+  printf 'skip: %s\n' "$1" >&2
+  missing=$((missing + 1))
+}
+
+fail() {
+  printf 'fail: %s\n' "$1" >&2
+  failures=$((failures + 1))
+}
+
+read_file() {
+  local path=$1
+  if [[ -r $path ]]; then
+    cat "$path"
+  fi
+}
+
+want_command() {
+  local command_name=$1 package_hint=$2
+  if command -v "$command_name" >/dev/null 2>&1; then
+    pass "command $command_name"
+  else
+    skip "command unavailable: $command_name (install $package_hint)"
+  fi
+}
+
+want_tool() {
+  local candidate resolved
+  local cache_home=${XDG_CACHE_HOME:-${HOME:-}/.cache}
+  local -a candidates=()
+
+  if [[ -n $tool ]]; then
+    candidates+=("$tool")
+  else
+    candidates+=("s0ix-selftest-tool.sh")
+    if [[ -n ${HOME:-} ]]; then
+      candidates+=("$HOME/Git/Github/Tools/S0ixSelftestTool/s0ix-selftest-tool.sh")
+    fi
+    if [[ -n $cache_home ]]; then
+      candidates+=("$cache_home/rg-kernel/S0ixSelftestTool/s0ix-selftest-tool.sh")
+    fi
+  fi
+
+  for candidate in "${candidates[@]}"; do
+    if [[ -x $candidate ]]; then
+      tool=$candidate
+      pass "S0ixSelftestTool executable $tool"
+      return
+    fi
+    if [[ $candidate != */* ]] && resolved=$(command -v "$candidate" 2>/dev/null); then
+      tool=$resolved
+      pass "S0ixSelftestTool executable $tool"
+      return
+    fi
+  done
+
+  skip "S0ixSelftestTool missing; run rgx1gen11-s0ix-tool-sync or set S0IX_TOOL=/path/to/s0ix-selftest-tool.sh"
+}
+
+want_power_state() {
+  local value
+  value=$(read_file "$sys_root/power/state")
+  if [[ " $value " == *" mem "* ]]; then
+    pass "power/state exposes mem"
+  else
+    fail "power/state lacks mem: $value"
+  fi
+}
+
+want_mem_sleep() {
+  local value
+  value=$(read_file "$sys_root/power/mem_sleep")
+  if [[ " $value " == *"s2idle"* ]]; then
+    pass "mem_sleep exposes s2idle"
+  else
+    fail "mem_sleep lacks s2idle: $value"
+  fi
+}
+
+want_pmc_counter() {
+  local counter=$sys_root/kernel/debug/pmc_core/slp_s0_residency_usec
+  local debug_dir=$sys_root/kernel/debug
+  local pmc_dir=$debug_dir/pmc_core
+  if [[ -r $counter ]]; then
+    pass "pmc_core SLP_S0 residency counter readable: slp_s0_residency_usec"
+  elif [[ -e $counter ]]; then
+    if (( strict_pmc || EUID == 0 )); then
+      fail "pmc_core SLP_S0 residency counter present but not readable: $counter"
+    else
+      pass "pmc_core SLP_S0 residency counter present; root required to read"
+    fi
+  elif [[ -d $debug_dir && ! -x $debug_dir ]]; then
+    if (( strict_pmc || EUID == 0 )); then
+      fail "pmc_core debugfs present but not searchable as this user: $debug_dir"
+    else
+      pass "pmc_core debugfs present; root required to inspect"
+    fi
+  elif [[ -d $pmc_dir && ! -x $pmc_dir ]]; then
+    if (( strict_pmc || EUID == 0 )); then
+      fail "pmc_core debugfs present but not searchable as this user: $pmc_dir"
+    else
+      pass "pmc_core debugfs present; root required to inspect"
+    fi
+  elif [[ ! -d $debug_dir ]]; then
+    fail "debugfs is not mounted: $debug_dir"
+  elif [[ ! -d $pmc_dir ]]; then
+    fail "pmc_core debugfs is absent: $pmc_dir"
+  else
+    fail "slp_s0_residency_usec is absent: $counter"
+  fi
+}
+
+offline=0
+if [[ ! -d $sys_root ]]; then
+  fail "sysfs unavailable (offline): $sys_root"
+  offline=1
+fi
+
+if (( offline == 0 && pmc_only == 0 )); then
+  want_power_state
+  want_mem_sleep
+fi
+if (( offline == 0 )); then
+  want_pmc_counter
+fi
+if (( tools )); then
+  want_tool
+  want_command gawk gawk
+  want_command xxd vim-common
+  want_command turbostat linux-tools
+  want_command powertop powertop
+  want_command acpidump acpica
+fi
+
+((failures == 0)) || exit 1
+if (( tools )); then
+  ((missing == 0)) || exit 2
+  printf '\nS0ix commands:\n'
+  printf '  sudo bash %q -s\n' "$tool"
+  printf '  sudo bash %q -r on\n' "$tool"
+  printf '  sudo bash %q -r off\n' "$tool"
+fi

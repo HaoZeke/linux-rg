@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Prove the rglat5340 machine: the Latitude 5340 pins and the probed devices.
 # Without --live this reads the overlay, the modprobe file, the ELAN udev
-# rule, and the network sysctl. --live also reads proc and sysfs. A CPU that
-# is not this machine is a skip. A matching CPU with the wrong device fails.
+# rule, and the network sysctl. --live also reads proc and sysfs, including
+# s2idle and the PMC slp_s0 counter. A CPU that is not this machine is a
+# skip. A matching CPU with the wrong device fails.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -50,8 +51,9 @@ usage: rglat5340-machine-check [options]
 
 Validate the Latitude 5340 kernel pins and, with --live, the probed
 hardware: i5-1345U, Iris Xe 8086:a7a1 on i915, AX211 8086:51f1 on
-iwlwifi, Bluetooth 8087:0033 on btusb, a KIOXIA NVMe, s2idle only, and
-the ELAN controllers active without a pin on power/control.
+iwlwifi, Bluetooth 8087:0033 on btusb, a KIOXIA NVMe, s2idle only, the
+PMC slp_s0 counter, and the ELAN controllers active without a pin on
+power/control.
 
 Options:
   --config PATH        Kconfig file (default: rglat5340.config)
@@ -364,6 +366,45 @@ want_mem_sleep() {
   fi
 }
 
+# linux-rg-s0ix-preflight reads the PMC counter. A missing sysfs root is
+# offline, and a missing debugfs mount is not reported as a missing file.
+want_slp_s0() {
+  local preflight out
+  [[ $live -eq 1 ]] || return 0
+  preflight=$(beside_or_installed linux-rg-s0ix-preflight /usr/bin/linux-rg-s0ix-preflight)
+  if [[ ! -x $preflight ]]; then
+    result FAIL slp_s0 "missing" "linux-rg-s0ix-preflight"
+    return 0
+  fi
+  out=$(LINUX_RG_SYS_ROOT="$sys_root" "$preflight" --pmc 2>&1) || true
+  case $out in
+    'ok: pmc_core SLP_S0 residency counter readable'*)
+      result ok slp_s0 "readable" "slp_s0_residency_usec"
+      ;;
+    'ok: pmc_core SLP_S0 residency counter present; root required to read'*)
+      result ok slp_s0 "root-required" "slp_s0_residency_usec"
+      ;;
+    'ok: pmc_core debugfs present; root required to inspect'*)
+      result ok slp_s0 "root-required" "slp_s0_residency_usec"
+      ;;
+    'fail: sysfs unavailable (offline):'*)
+      result FAIL slp_s0 "offline" "slp_s0_residency_usec"
+      ;;
+    'fail: debugfs is not mounted:'*)
+      result FAIL slp_s0 "no-debugfs" "slp_s0_residency_usec"
+      ;;
+    'fail: pmc_core SLP_S0 residency counter present but not readable:'*)
+      result FAIL slp_s0 "unreadable" "slp_s0_residency_usec"
+      ;;
+    'fail: pmc_core debugfs present but not searchable'*)
+      result FAIL slp_s0 "unreadable" "slp_s0_residency_usec"
+      ;;
+    *)
+      result FAIL slp_s0 "absent" "slp_s0_residency_usec"
+      ;;
+  esac
+}
+
 # i2c-hid holds a runtime PM reference, so the controllers are active although
 # power/control lets them suspend.
 want_elan_power() {
@@ -398,6 +439,7 @@ want_pci 8086:51f1 iwlwifi
 want_usb 8087:0033 btusb
 want_nvme_model
 want_mem_sleep
+want_slp_s0
 want_elan_power
 want_proc_sysctl net.ipv4.tcp_notsent_lowat 131072
 want_proc_sysctl net.ipv4.tcp_slow_start_after_idle 0
