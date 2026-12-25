@@ -126,6 +126,7 @@ block does not match.
 | 0078 | hardening: sub-page brk/argv ASLR, stack entropy, and __ro_after_init metadata | linux-rg <linux-rg@local>: Harden userspace ASLR and move init-only kernel metadata and sysctl bounds into read-only kernel memory. |
 | 0079 | Input, block: free evdev clients after RCU, and add block.no_part_scan | linux-rg <linux-rg@local>: Two small changes, after "Input: evdev - use call_rcu when detaching client" by Kenny Levinsen in the zen tree and "block: add no_part_scan module parameter" by Rusty Bird in the Qubes OS kernel. |
 | 0080 | mm/slub: check a random canary behind every slab object | linux-rg <linux-rg@local>: Put a word behind every slab object with CONFIG_SLAB_CANARY, which is off by default, and stop with a BUG when it changed. |
+| 0081 | mm: mdwe: require F_SEAL_WRITE on memfd RX and add privileged W^X sysctl | linux-rg <linux-rg@local>: Close the writable-memfd bypass of PR_SET_MDWE (kernel bug 219227) via shmem and hugetlbfs sealing, and add an opt-in sysctl kernel.yama.mdwe_privileged (default 0) that enables MMF_HAS_MDWE automatically on execve(2) of privileged binaries. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
 <!-- linux-rg-patch-table:end -->
 
@@ -386,3 +387,4 @@ drop-ins.
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `ps` and `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
+- `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` enforcement and `kernel.yama.mdwe_privileged` in a virtual machine

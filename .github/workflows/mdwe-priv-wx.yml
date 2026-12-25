@@ -1,0 +1,75 @@
+name: mdwe-priv-wx
+
+# PR_SET_MDWE writable backing-file closure and kernel.yama.mdwe_privileged in
+# a KVM guest with the patched kernel.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.patch'
+      - PKGBUILD
+      - 'ci/mdwe-priv-wx/**'
+      - .github/workflows/mdwe-priv-wx.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: mdwe-priv-wx-${{ hashFiles('*.patch', 'ci/mdwe-priv-wx/guest.config') }}
+          restore-keys: mdwe-priv-wx-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run the guest
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/mdwe-priv-wx/run.sh \
+            ~/replay/linux-* ~/mdwe-priv-wx-work
+      - name: Touched objects have no warnings with W=1
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          touch "$tree/mm/memfd.c" "$tree/mm/shmem.c" \
+            "$tree/fs/hugetlbfs/inode.c" "$tree/kernel/sys.c" "$tree/fs/exec.c"
+          make -C "$tree" O="$HOME/mdwe-priv-wx-work/build" ARCH=x86 W=1 \
+            mm/memfd.o mm/shmem.o fs/hugetlbfs/inode.o kernel/sys.o fs/exec.o \
+            2>&1 | tee ~/w1.log
+          for obj in mm/memfd.o mm/shmem.o fs/hugetlbfs/inode.o kernel/sys.o fs/exec.o; do
+            grep -q "CC .*$obj" ~/w1.log
+          done
+          ! grep -i 'warning:' ~/w1.log
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mdwe-priv-wx
+          path: |
+            ~/mdwe-priv-wx-work/serial.log
+            ~/w1.log

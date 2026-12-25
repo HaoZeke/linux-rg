@@ -121,6 +121,17 @@ reason for each patch.
   `kfree_rcu()`, NUMA, KASAN and bulk allocation. The objects of power-of-two
   kmalloc caches take twice the memory with it.
 
+- `0081` closes the writable-memfd bypass of `PR_SET_MDWE` (kernel bug 219227)
+  via shmem and hugetlbfs sealing and adds the opt-in
+  `kernel.yama.mdwe_privileged` sysctl (default 0). Under MDWE,
+  `mmap(PROT_READ|PROT_EXEC)` on an anonymous `memfd_create(2)` file without
+  `F_SEAL_WRITE` returns `EACCES` (including through `/proc/self/fd` `O_RDONLY`
+  reopens), while an `F_SEAL_WRITE`-sealed memfd stays allowed and preserves
+  `EPERM` on writes; regular files on mounted filesystems are untouched. When
+  `kernel.yama.mdwe_privileged=1`, `execve(2)` sets `MMF_HAS_MDWE`
+  automatically for root, initial-userns capabilities, setuid, setgid, and
+  file-capability binaries while keeping unprivileged seat JITs clear.
+
 ### Tools
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
