@@ -103,6 +103,12 @@ reason for each patch.
   `type_id` points at its `FUNC_PROTO`, and the return type is the
   `INT` named `long` or `long int`, through a typedef or a const.
 
+### Installation and checks
+
+- A newer push cancels the workflow run that the previous push of that
+  ref started, except on `main`. A run on `main` is left to finish.
+  The package workflow is unchanged and still cancels a superseded run.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel
