@@ -89,7 +89,7 @@ check_results() {
 	done
 	# VmRSS moves by a few pages with no reclaim. The on arm moves by
 	# hundreds of MiB.
-	value=$(metric off rss_reclaimed_bytes)
+	value=$(metric off rss_reclaimed_bytes "$file")
 	[[ $value =~ ^-?[0-9]+$ && $value -le 16384 && $value -ge -16384 ]] ||
 		die "off arm rss_reclaimed_bytes is $value"
 	for key in nr_reclaim_tried_regions bytes_reclaim_tried_regions \
