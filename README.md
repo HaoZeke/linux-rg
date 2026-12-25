@@ -170,7 +170,8 @@ allows. The names are `iceland`, `frankfurt`, `tokyo`, and `utc-lab`.
 `linux-rg-gnss-sim` prints that position as NMEA 0183, on the standard output
 or on a pseudo-terminal. `--setup-hwsim` moves a mac80211_hwsim radio into a
 network namespace. The country is set only when every radio is simulated,
-because a country hint applies to the whole machine.
+because a country hint applies to the whole machine. The boot test checks the
+feed and that namespace.
 
 ## Where the rest is
 
