@@ -44,6 +44,11 @@ reason for each patch.
   `siphash_2u64` over the TGID pidfs inode number and timer ID. Controlled at
   boot via `rg_keyed_kernel_hash=` (default `1`; `0` restores upstream
   `jhash2`) and exposed as the read-only sysctl `kernel.rg_keyed_kernel_hash`.
+- `0070` adds `fs.inotify.restrict_unreadable`. With 1, an inotify watch on a
+  directory reports the use of a regular file in it only if whoever added the
+  watch can read that file. The kernel default is 0. Profiles with
+  `config.seat` set it to 1 in `50-linux-rg-grokos.conf`. dnotify and fanotify
+  are not changed.
 - `0071` removes what identifies a monitor from `/sys/class/drm/card*-*/edid`
   when the reader has no `CAP_SYS_ADMIN`. A scrubber in safe Rust
   (`CONFIG_DRM_RG_EDID_SCRUB`) blanks the serial numbers, the free text and the
