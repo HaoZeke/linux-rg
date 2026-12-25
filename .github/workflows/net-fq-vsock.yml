@@ -1,0 +1,73 @@
+name: net fq vsock
+
+# One KVM guest of the checked-out commit. The Ethernet rule sets fq on the
+# virtio NIC and leaves the simulated radio alone. modprobe vhost_vsock
+# creates /dev/vhost-vsock from rgam5terra.config.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 80-linux-rg-ethernet-fq.rules
+      - rgam5terra.config
+      - ci/net-fq-vsock/**
+      - scripts/linux-rg-ethernet-fq
+      - scripts/linux-rg-net-fq-vsock-test
+      - scripts/linux-rg-net-fq-vsock-selftest
+      - .github/workflows/net-fq-vsock.yml
+      - PKGBUILD
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            flex bison bc libelf-dev libssl-dev zstd cpio xz-utils \
+            busybox-static qemu-system-x86 kmod iproute2
+          if [ ! -c /dev/kvm ]; then
+            echo "this runner has no /dev/kvm" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          if [ ! -w /dev/kvm ]; then
+            echo "this runner has no writable /dev/kvm" >&2
+            exit 1
+          fi
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Boot under KVM
+        run: |
+          set -euo pipefail
+          tree=$(echo "$HOME"/replay/linux-*)
+          scripts/linux-rg-net-fq-vsock-test "$tree" "$HOME/guest-work"
+      - name: Keep the guest log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: net-fq-vsock
+          path: |
+            ~/guest-work/serial.log
+            ~/guest-work/serial.raw
+            ~/guest-work/qemu.err

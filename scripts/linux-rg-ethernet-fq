@@ -1,0 +1,115 @@
+#!/bin/sh
+# Apply 80-linux-rg-ethernet-fq.rules to one interface, or to all of them.
+# udev runs the same tc command. A guest with no udev, and the selftest,
+# use this program. It refuses to run if the rule loses a predicate.
+#
+#   linux-rg-ethernet-fq IFACE
+#   linux-rg-ethernet-fq --all
+#
+# LINUX_RG_FQ_RULE names the rule. LINUX_RG_SYS_CLASS_NET replaces
+# /sys/class/net. LINUX_RG_TC replaces /usr/bin/tc.
+set -eu
+
+rule=${LINUX_RG_FQ_RULE:-}
+class=${LINUX_RG_SYS_CLASS_NET:-/sys/class/net}
+tc=${LINUX_RG_TC:-/usr/bin/tc}
+
+if [ -z "$rule" ]; then
+	here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+	for rule in \
+		/usr/lib/udev/rules.d/80-linux-rg-ethernet-fq.rules \
+		"$here/../80-linux-rg-ethernet-fq.rules"
+	do
+		if [ -f "$rule" ]; then
+			break
+		fi
+	done
+fi
+
+if [ ! -f "$rule" ]; then
+	echo "ethernet-fq: rule file is missing" >&2
+	exit 1
+fi
+
+rule_has() {
+	grep -qF -- "$1" "$rule"
+}
+
+missing=0
+for text in \
+	'ACTION=="add"' \
+	'SUBSYSTEM=="net"' \
+	'KERNEL!="lo"' \
+	'ENV{DEVTYPE}!="wlan"' \
+	'DEVPATH!="/devices/virtual/net/*"' \
+	'ATTR{type}=="1"' \
+	'RUN+="/usr/bin/tc qdisc replace dev %k root fq"'
+do
+	if ! rule_has "$text"; then
+		echo "ethernet-fq: rule is missing $text" >&2
+		missing=1
+	fi
+done
+[ "$missing" -eq 0 ] || exit 1
+
+if [ ! -x "$tc" ]; then
+	echo "ethernet-fq: $tc is not executable" >&2
+	exit 1
+fi
+
+decide() {
+	dev=$1
+	sys=$class/$dev
+	if [ ! -e "$sys" ]; then
+		echo "ethernet-fq: $dev is not a net device" >&2
+		return 1
+	fi
+	if [ "$dev" = lo ]; then
+		echo "ethernet-fq: $dev skip-name"
+		return 0
+	fi
+	type=$(cat "$sys/type")
+	if [ "$type" != 1 ]; then
+		echo "ethernet-fq: $dev skip-type"
+		return 0
+	fi
+	devtype=
+	if [ -f "$sys/uevent" ]; then
+		devtype=$(sed -n 's/^DEVTYPE=//p' "$sys/uevent" || true)
+	fi
+	if [ "$devtype" = wlan ]; then
+		echo "ethernet-fq: $dev skip-devtype"
+		return 0
+	fi
+	target=$(readlink -f -- "$sys")
+	case $target in
+	*/devices/virtual/net/*)
+		echo "ethernet-fq: $dev skip-virtual"
+		return 0
+		;;
+	esac
+	"$tc" qdisc replace dev "$dev" root fq
+	echo "ethernet-fq: $dev fq"
+}
+
+case ${1:-} in
+--all)
+	found=0
+	for sys in "$class"/*; do
+		[ -e "$sys" ] || continue
+		found=1
+		decide "${sys##*/}"
+	done
+	[ "$found" -eq 1 ] || {
+		echo "ethernet-fq: no net devices under $class" >&2
+		exit 1
+	}
+	;;
+'')
+	echo "usage: linux-rg-ethernet-fq IFACE | --all" >&2
+	exit 2
+	;;
+*)
+	decide "$1"
+	;;
+esac

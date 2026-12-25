@@ -5,6 +5,21 @@ reason for each patch.
 
 ## Unreleased
 
+### Machines
+
+- `80-linux-rg-ethernet-fq.rules` sets the root queue of an Ethernet
+  device, including a USB-C dock, to `fq`. A Wi-Fi interface stays
+  `noqueue`. Loopback and other virtual devices are left alone.
+  `rglat5340` stays on cubic.
+- `rgam5terra.config` builds `vhost_vsock` and `vsock` as modules, the
+  same host side of virtio-vsock as the laptops.
+
+### Tools
+
+- `linux-rg-net-fq-vsock-test` boots a KVM guest built with
+  `rgam5terra.config`. udev applies the Ethernet rule, and
+  `vhost_vsock` creates `/dev/vhost-vsock`.
+
 ## 7.4-6 - 2026-12-25
 
 ### Kernel
