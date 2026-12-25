@@ -13,7 +13,7 @@ fail() {
   exit 1
 }
 
-unset LINUX_RG_LLVM LINUX_RG_LTO LINUX_RG_AUTOFDO_PROFILE || true
+unset LINUX_RG_LLVM LINUX_RG_LTO LINUX_RG_AUTOFDO_PROFILE LINUX_RG_CFI || true
 
 refuses() {
   local said=$1
@@ -30,7 +30,7 @@ refuses() {
 [[ -z $("$configure" --config-fragment) ]] || fail "GCC fragment is not empty"
 
 env LINUX_RG_LLVM=1 LINUX_RG_LTO=thin "$configure" --config-fragment >"$work/frag"
-diff -u - "$work/frag" <<'EOF' || fail "ThinLTO fragment"
+diff -u - <(grep -E 'LTO_' "$work/frag" || true) <<'EOF' || fail "ThinLTO fragment"
 # CONFIG_LTO_NONE is not set
 # CONFIG_LTO_CLANG_FULL is not set
 CONFIG_LTO_CLANG_THIN=y
@@ -40,7 +40,10 @@ diff -u - <(env LINUX_RG_LLVM=1 "$configure" --make-args) <<'EOF' || fail "Clang
 LLVM=1
 LLVM_IAS=1
 EOF
-[[ -z $(env LINUX_RG_LLVM=1 "$configure" --config-fragment) ]] || fail "Clang without ThinLTO changed the config"
+env LINUX_RG_LLVM=1 "$configure" --config-fragment >"$work/frag"
+if grep -E 'LTO_|AUTOFDO_' "$work/frag"; then
+  fail "Clang without ThinLTO changed LTO"
+fi
 
 refuses 'LINUX_RG_LTO=thin requires LINUX_RG_LLVM=1' \
   env LINUX_RG_LTO=thin "$configure" --check
@@ -73,7 +76,7 @@ CLANG_AUTOFDO_PROFILE=${abs}
 EOF
 env LINUX_RG_LLVM=1 LINUX_RG_LTO=thin LINUX_RG_AUTOFDO_PROFILE="$work/kernel.afdo" \
   "$configure" --config-fragment >"$work/frag"
-diff -u - "$work/frag" <<'EOF' || fail "AutoFDO fragment"
+diff -u - <(grep -E 'LTO_|AUTOFDO_' "$work/frag" || true) <<'EOF' || fail "AutoFDO fragment"
 # CONFIG_LTO_NONE is not set
 # CONFIG_LTO_CLANG_FULL is not set
 CONFIG_LTO_CLANG_THIN=y

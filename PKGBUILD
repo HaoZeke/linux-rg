@@ -149,8 +149,10 @@ _linux_rg_apply_path_remap() {
 }
 
 # Kernel make. LINUX_RG_LLVM=1 adds LLVM=1 and LLVM_IAS=1, and a profile
-# adds CLANG_AUTOFDO_PROFILE. With those unset this is plain make, so the
-# GCC build does not change.
+# adds CLANG_AUTOFDO_PROFILE. The same switch asks linux-rg-configure for
+# CONFIG_CFI, and for FineIBT-BHI when this Clang can emit kCFI arity.
+# LINUX_RG_CFI=0 leaves that off. With the switches unset this is plain
+# make, so the GCC build does not change.
 _linux_rg_kmake() {
   local -a tool=() arg
   local list

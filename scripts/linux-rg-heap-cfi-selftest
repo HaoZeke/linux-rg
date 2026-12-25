@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# Heap partitions, register zeroing, and Clang control-flow integrity.
+# The merge half runs scripts/linux-rg-configure against Linux 7.4 after
+# the packaged patches, then checks the .config olddefconfig wrote.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+configure=$repo/scripts/linux-rg-configure
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+has() {
+  grep -qxF -- "$1" "$2"
+}
+
+refuses() {
+  local said=$1
+  shift
+  if "$@" >"$work/out" 2>&1; then
+    fail "accepted what should give: $said"
+  fi
+  grep -qxF -- "$said" "$work/out" || fail "did not say: $said"
+}
+
+# Same probe as linux-rg-configure: scripts/Kconfig.include cc-option.
+clang_accepts() {
+  local bin out
+  bin=$(command -v clang || true)
+  [[ -n $bin ]] || return 1
+  out=$(mktemp)
+  if "$bin" -Werror "$@" -c -x c /dev/null -o "$out" >/dev/null 2>&1; then
+    rm -f -- "$out"
+    return 0
+  fi
+  rm -f -- "$out"
+  return 1
+}
+
+unset LINUX_RG_LLVM LINUX_RG_LTO LINUX_RG_AUTOFDO_PROFILE LINUX_RG_CFI || true
+
+cfg=$repo/config.x86_64
+has '# CONFIG_SLAB_MERGE_DEFAULT is not set' "$cfg" || fail "slab merging stays on"
+has 'CONFIG_KMALLOC_PARTITION_CACHES=y' "$cfg" || fail "kmalloc partitions are off"
+has 'CONFIG_KMALLOC_PARTITION_RANDOM=y' "$cfg" || fail "random kmalloc partitions are off"
+has 'CONFIG_ZERO_CALL_USED_REGS=y' "$cfg" || fail "register zeroing is off"
+if has 'CONFIG_SLAB_MERGE_DEFAULT=y' "$cfg"; then
+  fail "config.x86_64 still sets slab merging"
+fi
+if grep -qxF 'CONFIG_RANDOM_KMALLOC_CACHES=y' "$cfg"; then
+  fail "config.x86_64 still uses the transitional random symbol"
+fi
+
+shopt -s nullglob
+for file in "$repo"/*.config "$repo"/config.seat; do
+  if grep -E '^(# )?CONFIG_(SLAB_MERGE_DEFAULT|KMALLOC_PARTITION_|ZERO_CALL_USED_REGS|RANDOM_KMALLOC_CACHES)(=[ym]| is not set)' "$file"; then
+    fail "$file overrides the heap defaults"
+  fi
+done
+shopt -u nullglob
+
+[[ -z $("$configure" --config-fragment) ]] || fail "GCC fragment is not empty"
+refuses 'LINUX_RG_CFI must be 0, 1, or unset, not yes' \
+  env LINUX_RG_CFI=yes "$configure" --check
+refuses 'LINUX_RG_CFI=1 requires LINUX_RG_LLVM=1' \
+  env LINUX_RG_CFI=1 "$configure" --check
+
+env LINUX_RG_LLVM=1 "$configure" --config-fragment >"$work/frag"
+if clang_accepts -fsanitize=kcfi; then
+  has 'CONFIG_CFI=y' "$work/frag" || fail "Clang fragment missed CONFIG_CFI"
+else
+  if grep -q 'CONFIG_CFI=' "$work/frag"; then
+    fail "CFI was requested from a compiler that rejects kcfi"
+  fi
+fi
+if clang_accepts -fsanitize=kcfi -fsanitize-kcfi-arity; then
+  has 'CONFIG_FINEIBT=y' "$work/frag" || fail "Clang fragment missed CONFIG_FINEIBT"
+  has 'CONFIG_FINEIBT_BHI=y' "$work/frag" || fail "Clang fragment missed CONFIG_FINEIBT_BHI"
+  has '# CONFIG_RUST is not set' "$work/frag" || fail "FineIBT-BHI left Rust on"
+else
+  if grep -q 'FINEIBT' "$work/frag"; then
+    fail "FineIBT was requested without kCFI arity"
+  fi
+fi
+if clang_accepts -falloc-token-max=123; then
+  has 'CONFIG_KMALLOC_PARTITION_TYPED=y' "$work/frag" || fail "typed partitions were not requested"
+  has '# CONFIG_KMALLOC_PARTITION_RANDOM is not set' "$work/frag" || fail "random mode was not cleared"
+else
+  if grep -q 'KMALLOC_PARTITION_TYPED' "$work/frag"; then
+    fail "typed partitions were requested without -falloc-token-max"
+  fi
+fi
+
+env LINUX_RG_LLVM=1 LINUX_RG_CFI=0 "$configure" --config-fragment >"$work/off"
+if grep -E 'CONFIG_CFI=|FINEIBT' "$work/off"; then
+  fail "LINUX_RG_CFI=0 still requested control-flow integrity"
+fi
+env LINUX_RG_LLVM=1 LINUX_RG_LTO=thin LINUX_RG_CFI=0 \
+  "$configure" --config-fragment >"$work/off-lto"
+has 'CONFIG_LTO_CLANG_THIN=y' "$work/off-lto" || fail "CFI opt-out dropped ThinLTO"
+if grep -E 'CONFIG_CFI=|FINEIBT' "$work/off-lto"; then
+  fail "ThinLTO with LINUX_RG_CFI=0 still requested CFI"
+fi
+
+# Real Linux 7.4 Kconfig. The tarball checksum is the one PKGBUILD pins.
+pkgver=$(sed -n 's/^pkgver=//p' "$repo/PKGBUILD" | head -n 1)
+kver=${pkgver%.arch*}
+sum=$(sed -n "s/^sha256sums=('\\([^']*\\).*/\\1/p" "$repo/PKGBUILD" | head -n 1)
+[[ -n $sum && $sum != SKIP ]] || fail "PKGBUILD has no tarball checksum"
+tarball=
+for candidate in "${LINUX_RG_KERNEL_TARBALL:-}" /tmp/ksrc/linux-"$kver".tar.xz \
+  /tmp/linux-rg-linux-"$kver".tar.xz; do
+  [[ -n $candidate && -f $candidate ]] || continue
+  if echo "$sum  $candidate" | sha256sum -c --quiet -; then
+    tarball=$candidate
+    break
+  fi
+done
+if [[ -z $tarball ]]; then
+  tarball=/tmp/linux-rg-linux-"$kver".tar.xz
+  curl -fsSL --retry 3 -o "$tarball.part" \
+    "https://cdn.kernel.org/pub/linux/kernel/v${kver%%.*}.x/linux-${kver}.tar.xz"
+  mv -- "$tarball.part" "$tarball"
+  echo "$sum  $tarball" | sha256sum -c --quiet - || fail "downloaded tarball checksum"
+fi
+
+tar -xf "$tarball" -C "$work"
+src=$work/linux-"$kver"
+[[ -f $src/Makefile ]] || fail "tarball has no Makefile"
+while read -r patch; do
+  [[ -n $patch ]] || continue
+  if ! patch -Np1 -F0 --batch --forward -d "$src" <"$repo/$patch" >/dev/null; then
+    fail "failed to apply $patch"
+  fi
+done < <(sed -n '/^_patches=(/,/^)/p' "$repo/PKGBUILD" | sed -n 's/^  \([^)]*\)$/\1/p')
+
+command -v clang >/dev/null || fail "LLVM configure needs clang on PATH"
+run_cfg() {
+  if ! "$@" >"$work/cfg.out" 2>&1; then
+    tail -n 40 "$work/cfg.out" >&2 || true
+    fail "configure failed"
+  fi
+}
+
+dot=$src/.config
+run_cfg env -u LINUX_RG_LLVM -u LINUX_RG_LTO -u LINUX_RG_AUTOFDO_PROFILE -u LINUX_RG_CFI \
+  "$configure" "$src" generic
+has '# CONFIG_SLAB_MERGE_DEFAULT is not set' "$dot" || fail "merge still enabled after olddefconfig"
+has 'CONFIG_KMALLOC_PARTITION_CACHES=y' "$dot" || fail "partitions did not land"
+has 'CONFIG_KMALLOC_PARTITION_RANDOM=y' "$dot" || fail "random partitions did not land"
+has 'CONFIG_ZERO_CALL_USED_REGS=y' "$dot" || fail "register zeroing did not land"
+if has 'CONFIG_CFI=y' "$dot" || has 'CONFIG_CFI_CLANG=y' "$dot" || has 'CONFIG_FINEIBT_BHI=y' "$dot"; then
+  fail "GCC configure enabled Clang CFI"
+fi
+
+run_cfg env -u LINUX_RG_LTO -u LINUX_RG_AUTOFDO_PROFILE -u LINUX_RG_CFI \
+  LINUX_RG_LLVM=1 "$configure" "$src" generic
+has '# CONFIG_SLAB_MERGE_DEFAULT is not set' "$dot" || fail "Clang configure merged slabs"
+has 'CONFIG_ZERO_CALL_USED_REGS=y' "$dot" || fail "Clang configure dropped register zeroing"
+if clang_accepts -fsanitize=kcfi; then
+  has 'CONFIG_CFI=y' "$dot" || fail "olddefconfig dropped CONFIG_CFI"
+else
+  if has 'CONFIG_CFI=y' "$dot"; then
+    fail "olddefconfig kept CFI without kcfi"
+  fi
+fi
+if clang_accepts -fsanitize=kcfi -fsanitize-kcfi-arity; then
+  has 'CONFIG_FINEIBT=y' "$dot" || fail "olddefconfig dropped CONFIG_FINEIBT"
+  has 'CONFIG_FINEIBT_BHI=y' "$dot" || fail "olddefconfig dropped CONFIG_FINEIBT_BHI"
+  if has 'CONFIG_RUST=y' "$dot"; then
+    fail "FineIBT-BHI left CONFIG_RUST=y"
+  fi
+else
+  if has 'CONFIG_FINEIBT_BHI=y' "$dot"; then
+    fail "FineIBT-BHI landed without arity support"
+  fi
+fi
+if clang_accepts -falloc-token-max=123; then
+  has 'CONFIG_KMALLOC_PARTITION_TYPED=y' "$dot" || fail "typed partitions did not land"
+  if has 'CONFIG_KMALLOC_PARTITION_RANDOM=y' "$dot"; then
+    fail "typed and random partitions are both on"
+  fi
+else
+  has 'CONFIG_KMALLOC_PARTITION_RANDOM=y' "$dot" || fail "random partitions dropped"
+  if has 'CONFIG_KMALLOC_PARTITION_TYPED=y' "$dot"; then
+    fail "typed partitions landed without compiler support"
+  fi
+fi
+
+run_cfg env -u LINUX_RG_LTO -u LINUX_RG_AUTOFDO_PROFILE \
+  LINUX_RG_LLVM=1 LINUX_RG_CFI=0 "$configure" "$src" generic
+if has 'CONFIG_CFI=y' "$dot" || has 'CONFIG_FINEIBT_BHI=y' "$dot" || has 'CONFIG_FINEIBT=y' "$dot"; then
+  fail "LINUX_RG_CFI=0 did not survive olddefconfig"
+fi
+has 'CONFIG_KMALLOC_PARTITION_CACHES=y' "$dot" || fail "CFI opt-out dropped kmalloc partitions"
+
+printf 'ok\n'
