@@ -79,6 +79,7 @@ block does not match.
 | 0046 | rust: remap build paths in proc-macro crates | linux-rg <linux-rg@local>: Proc-macro crates are compiled without KBUILD_RUSTFLAGS, so the headers package keeps the build directory in Rust metadata. |
 | 0047 | mm/mglru: skip lru_gen_age_node() during boosted reclaim | Xiang Liu <liuxiang.277@bytedance.com>: Before commit 30d77b7eef01 ("mm/mglru: fix ineffective protection calculation"), lru_gen_age_node() returned early when sc->priority == DEF_PRIORITY. commit 7a623259501a |
 | 0048 | mm/mglru: cap priority in lruvec_is_reclaimable() | Xiang Liu <liuxiang.277@bytedance.com>: lruvec_is_reclaimable() currently evaluates lruvec_is_sizable() using total >> sc->priority. commit 38bc3863359f |
+| 0049 | drm: fence drm-ras generic netlink to init_net | linux-rg <linux-rg@local>: Keep drm-ras queries, counters, and error reports in the initial network namespace. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

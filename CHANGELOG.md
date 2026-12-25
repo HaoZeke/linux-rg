@@ -3,6 +3,19 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## Unreleased
+
+### Kernel
+
+- `0049` keeps the drm-ras generic netlink family in the initial network
+  namespace. A list or counter request from another namespace returns
+  `EPERM`, error events are sent only in the initial namespace, and joining
+  `error-report` requires `CAP_NET_ADMIN`. `CONFIG_DRM_RAS` stays enabled.
+
+### Tools
+
+- The boot test checks that fence.
+
 ## 7.4-1
 
 ### Kernel

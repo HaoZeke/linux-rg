@@ -65,6 +65,7 @@ _patches=(
   0046-rust-remap-proc-macro-paths.patch
   0047-mglru-skip-boosted-aging.patch
   0048-mglru-cap-ttl-priority.patch
+  0049-drm-ras-fence-genetlink-to-init-net.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

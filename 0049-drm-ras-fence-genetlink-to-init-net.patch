@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] drm: fence drm-ras generic netlink to init_net
+
+Keep drm-ras queries, counters, and error reports in the initial network
+namespace.
+
+The node list is process-global, and the family is registered with
+netnsok set. A task that holds CAP_NET_ADMIN in the initial user
+namespace can list nodes, read and clear counters, and set thresholds
+from any network namespace. Error events go out through
+genlmsg_multicast_allns(), and the error-report group has no capability
+flag, so a task that is not an administrator can bind it and receive
+those events. Clearing netnsok would hide the family and return -ENOENT,
+so it stays set.
+
+Refuse every doit and dumpit when the socket is not in init_net, with
+-EPERM. Deliver error events with genlmsg_multicast_netns() to init_net
+only. Require CAP_NET_ADMIN to join error-report, including in init_net.
+A caller in init_net that has that capability still lists nodes and joins
+the group. An empty node list returns success. The dump left its result
+uninitialized when no node was registered.
+
+There is no upstream commit.
+
+---
+diff --git a/drivers/gpu/drm/drm_ras.c b/drivers/gpu/drm/drm_ras.c
+index b099eb6..a439160 100644
+--- a/drivers/gpu/drm/drm_ras.c
++++ b/drivers/gpu/drm/drm_ras.c
+@@ -8,6 +8,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/xarray.h>
+ #include <net/genetlink.h>
++#include <net/sock.h>
+ 
+ #include <drm/drm_ras.h>
+ 
+@@ -41,7 +42,8 @@
+  *    Userspace must provide Node ID, Error ID.
+  *    Clears specific error counter of a node if supported.
+  *
+- * 4. ERROR_REPORT: Subscribe to this multicast group to receive error events
++ * 4. ERROR_REPORT: Subscribe to this multicast group to receive error events.
++ *    Joining it requires CAP_NET_ADMIN. Events are delivered only in init_net.
+  *
+  * 5. ERROR_EVENT: Report an error event to userspace. The event contains device, node
+  *    and error information that triggered the event.
+@@ -107,6 +109,19 @@ struct drm_ras_ctx {
+ 	unsigned long restart;
+ };
+ 
++/*
++ * The node list is global. netnsok stays set so a namespace other than
++ * init_net still finds the family: clearing it would return -ENOENT.
++ * Refuse the operation instead.
++ */
++static int drm_ras_nl_permit(const struct net *net)
++{
++	if (!net_eq(net, &init_net))
++		return -EPERM;
++
++	return 0;
++}
++
+ /**
+  * drm_ras_nl_list_nodes_dumpit() - Dump all registered RAS nodes
+  * @skb: Netlink message buffer
+@@ -130,7 +145,12 @@ int drm_ras_nl_list_nodes_dumpit(struct sk_buff *skb,
+ 	struct drm_ras_node *node;
+ 	struct nlattr *hdr;
+ 	unsigned long id;
+-	int ret;
++	int err;
++	int ret = 0;
++
++	err = drm_ras_nl_permit(sock_net(cb->skb->sk));
++	if (err)
++		return err;
+ 
+ 	xa_for_each_start(&drm_ras_xa, id, node, ctx->restart) {
+ 		hdr = genlmsg_iput(skb, info);
+@@ -372,9 +392,9 @@ free_msg:
+  *
+  * Report an error-event to userspace using the error-report multicast group.
+  *
+- * Context: Process context only. Uses %GFP_KERNEL and multicasts to all
+- *          netns, which is unbounded work; callers in interrupt handlers
+- *          or other atomic context must defer event.
++ * Context: Process context only. Uses %GFP_KERNEL and delivers the event
++ *          to init_net. Callers in interrupt handlers or other atomic
++ *          context must defer the event.
+  *
+  * Return: 0 on success, or negative errno on failure.
+  */
+@@ -419,7 +439,8 @@ int drm_ras_nl_error_event(struct drm_ras_node *node, u32 error_id, const char *
+ 		goto cancel_msg;
+ 
+ 	genlmsg_end(msg, hdr);
+-	genlmsg_multicast_allns(&drm_ras_nl_family, msg, 0, DRM_RAS_NLGRP_ERROR_REPORT);
++	genlmsg_multicast_netns(&drm_ras_nl_family, &init_net, msg, 0,
++				DRM_RAS_NLGRP_ERROR_REPORT, GFP_KERNEL);
+ 
+ 	return 0;
+ 
+@@ -455,7 +476,12 @@ int drm_ras_nl_get_error_counter_dumpit(struct sk_buff *skb,
+ 	struct nlattr *hdr;
+ 	const char *error_name;
+ 	u32 node_id, error_id, value;
+-	int ret;
++	int ret = 0;
++	int err;
++
++	err = drm_ras_nl_permit(sock_net(cb->skb->sk));
++	if (err)
++		return err;
+ 
+ 	if (!info->attrs || GENL_REQ_ATTR_CHECK(info, DRM_RAS_A_ERROR_COUNTER_ATTRS_NODE_ID))
+ 		return -EINVAL;
+@@ -517,6 +543,11 @@ int drm_ras_nl_get_error_counter_doit(struct sk_buff *skb,
+ 				      struct genl_info *info)
+ {
+ 	u32 node_id, error_id;
++	int err;
++
++	err = drm_ras_nl_permit(genl_info_net(info));
++	if (err)
++		return err;
+ 
+ 	if (!info->attrs ||
+ 	    GENL_REQ_ATTR_CHECK(info, DRM_RAS_A_ERROR_COUNTER_ATTRS_NODE_ID) ||
+@@ -544,6 +575,11 @@ int drm_ras_nl_clear_error_counter_doit(struct sk_buff *skb,
+ {
+ 	struct drm_ras_node *node;
+ 	u32 node_id, error_id;
++	int err;
++
++	err = drm_ras_nl_permit(genl_info_net(info));
++	if (err)
++		return err;
+ 
+ 	if (!info->attrs ||
+ 	    GENL_REQ_ATTR_CHECK(info, DRM_RAS_A_ERROR_COUNTER_ATTRS_NODE_ID) ||
+@@ -578,6 +614,11 @@ int drm_ras_nl_clear_error_counter_doit(struct sk_buff *skb,
+ int drm_ras_nl_get_error_threshold_doit(struct sk_buff *skb, struct genl_info *info)
+ {
+ 	u32 node_id, error_id;
++	int err;
++
++	err = drm_ras_nl_permit(genl_info_net(info));
++	if (err)
++		return err;
+ 
+ 	if (!info->attrs ||
+ 	    GENL_REQ_ATTR_CHECK(info, DRM_RAS_A_ERROR_COUNTER_ATTRS_NODE_ID) ||
+@@ -603,6 +644,11 @@ int drm_ras_nl_get_error_threshold_doit(struct sk_buff *skb, struct genl_info *i
+ int drm_ras_nl_set_error_threshold_doit(struct sk_buff *skb, struct genl_info *info)
+ {
+ 	u32 node_id, error_id, threshold;
++	int err;
++
++	err = drm_ras_nl_permit(genl_info_net(info));
++	if (err)
++		return err;
+ 
+ 	if (!info->attrs ||
+ 	    GENL_REQ_ATTR_CHECK(info, DRM_RAS_A_ERROR_COUNTER_ATTRS_NODE_ID) ||
+diff --git a/drivers/gpu/drm/drm_ras_nl.c b/drivers/gpu/drm/drm_ras_nl.c
+index c9414c9..576eb37 100644
+--- a/drivers/gpu/drm/drm_ras_nl.c
++++ b/drivers/gpu/drm/drm_ras_nl.c
+@@ -74,12 +74,20 @@ static const struct genl_split_ops drm_ras_nl_ops[] = {
+ };
+ 
+ static const struct genl_multicast_group drm_ras_nl_mcgrps[] = {
+-	[DRM_RAS_NLGRP_ERROR_REPORT] = { "error-report", },
++	[DRM_RAS_NLGRP_ERROR_REPORT] = {
++		.name = "error-report",
++		.flags = GENL_MCAST_CAP_NET_ADMIN,
++	},
+ };
+ 
+ struct genl_family drm_ras_nl_family __ro_after_init = {
+ 	.name		= DRM_RAS_FAMILY_NAME,
+ 	.version	= DRM_RAS_FAMILY_VERSION,
++	/*
++	 * Stay set. Clearing netnsok hides the family and the calls
++	 * return -ENOENT. Handlers return -EPERM outside init_net, and
++	 * events are multicast only there.
++	 */
+ 	.netnsok	= true,
+ 	.parallel_ops	= true,
+ 	.module		= THIS_MODULE,
