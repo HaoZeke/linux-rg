@@ -1,0 +1,151 @@
+#+TITLE: Workload slices
+#+DATE: [2026-12-25 Fri]
+
+Three cgroup v2 slices keep an interactive seat, local inference, and a
+coding-agent swarm from sharing one CPU and memory budget. The units are
+installed for the system manager and the user manager, so =systemd-run
+--system= and =systemd-run --user= both load them. =generic= and
+=warp-guest= install the base units only. The four fleet profiles add a
+drop-in.
+
+BORE scores tasks inside a cgroup. =0002= keeps that score from crossing
+a cgroup boundary, so the weights below are what separates the three
+workloads. A sched_ext scheduler that ignores =cpu.weight= and =cpu.max=
+undoes the split. =docs/scheduler-userspace.org= is why =asa-router= stays
+off.
+
+* Base units
+
+| Slice | CPUWeight | IOWeight | Memory | Bound |
+| =linux-rg-seat.slice= | 200 | 200 | MemoryMin 256M, MemoryLow 1G | compositor floor |
+| =linux-rg-llm.slice= | 150 | 150 | MemoryLow 512M | no CPU quota |
+| =linux-rg-agent.slice= | 50 | 50 | MemoryHigh 3G, MemoryMax 4G | CPUQuota 400% / 100 ms, TasksMax 512 |
+
+The agent quota is =cpu.max=. It charges every thread in the slice,
+including =PF_USER_WORKER= threads that =0050= does not score under BORE.
+An =io_uring= worker that =linux-rg-sandbox --allow-io-uring= lets out of
+the seccomp filter still cannot take the whole machine.
+
+=CPUQuota= does not set =cpu.max.burst=. systemd has no key for it.
+=linux-rg-agent-run --tune= writes 200000 (200 ms) so a short =git= or
+=rg= can finish after the quota was already spent, and writes
+=memory.oom.group=1=. That file is what =OOMPolicy=kill= sets on a
+service. A slice unit has no =OOMPolicy== key; =systemd-analyze verify=
+rejects it. The agent slice sets =ManagedOOMSwap=kill= and
+=ManagedOOMMemoryPressure=kill= instead, which tells systemd-oomd to kill
+descendant cgroups. The helper also passes =OOMPolicy=kill= on the
+transient service.
+
+The seat and the inference slice set =ManagedOOMPreference=omit= so that
+watch does not pick the compositor or the model.
+
+* Ancestor floors
+
+A dash in a slice name is a parent. =linux-rg-seat.slice= is placed at
+=linux.slice/linux-rg.slice/linux-rg-seat.slice=. =memory.min= and
+=memory.low= on a child are effective only up to what every ancestor
+allows, and an ancestor left at 0 clamps the child to 0. =linux-rg.slice=
+is a packaged unit. =linux.slice= stays the implicit slice created by
+that dash; the package adds =linux.slice.d/10-linux-rg.conf= rather than
+replacing a unit named =linux.slice=. Both ancestors set the same floor:
+=MemoryMin=256M= (the seat minimum; inference sets none) and =MemoryLow=
+equal to the seat low plus the inference low.
+
+| Tier | MemoryMin | MemoryLow | Sum |
+| base, 16 GiB | 256M | 1536M | 256M + 0, and 1G + 512M |
+| 32 GiB | 256M | 2G | 256M + 0, and 1G + 1G |
+| 48 GiB | 256M | 3G | 256M + 0, and 1G + 2G |
+
+=linux-rg-agent.slice= sets =MemoryMin=0= and =MemoryLow=0=, so it does
+not take from that reservation. The 32 GiB and 48 GiB packages raise
+both ancestors with =20-memory.conf=. The 16 GiB package restates 1536M.
+=generic= and =warp-guest= install the base unit and the base drop-in,
+which are already the 16 GiB sum.
+
+A user-manager slice has further ancestors the package does not own:
+=user.slice=, =user-<uid>.slice=, and =user@<uid>.service=. Those are
+system units. If their =MemoryMin= or =MemoryLow= is 0, a =--user= seat
+or inference floor is still clamped to 0. Raising them is a system-unit
+change, not something =systemd-run --user= can do.
+
+* Per-machine drop-ins
+
+The installed drop-ins live in =linux-rg-agent.slice.d/= and
+=linux-rg-llm.slice.d/=, for both the system manager and the user
+manager. The source files are under =ai-slices/drop-in/= and are not
+named with a =.d= suffix, because this tree ignores names that end in
+=.d=.
+A laptop drop-in is the whole budget. On the Terra, =10-budget.conf= is
+the budget and =20-ccd.conf= is only =AllowedCPUs=, so the pin can be
+masked on its own:
+
+: ln -s /dev/null /etc/systemd/system/linux-rg-llm.slice.d/20-ccd.conf
+: ln -s /dev/null /etc/systemd/system/linux-rg-agent.slice.d/20-ccd.conf
+
+| Profile | RAM | Agent weight | Agent quota | Agent MemoryHigh | Inference MemoryHigh | CPUs |
+| =rglat5340=, =rgSURFLat= | 16 GiB | 40 | 400% | 3G | 4G | not pinned |
+| =rgx1gen11= | 32 GiB | 40 | 400% | 8G | 10G | not pinned |
+| =rgam5terra= | 48 GiB | 50 | 600% | 12G | 20G | inference 0-7,16-23; agents 8-15,24-31 |
+
+16 GiB is a small model plus a few tool processes, leaving the seat floor
+and the page cache. 32 GiB leaves room for a browser beside a longer KV
+cache on unified memory. 48 GiB leaves the rest of the machine to Slurm
+and the page cache, because those jobs are not in these slices. Inference
+has no CPU quota on any profile: a prefill burst must not be throttled
+like a swarm.
+
+The Terra CPU lists assume SMT on, in the usual 9950X order: the first
+CCD is CPUs 0-7 and their siblings 16-23, and the second CCD is 8-15 and
+24-31. One slice on each CCD keeps the two 32 MiB L3 caches apart. With
+SMT off, mask =20-ccd.conf= or the slice will name CPUs the machine does
+not have.
+
+The Intel laptops are 2 P-cores and 8 E-cores. Weight 40 and a 400% quota
+keep a swarm off the two P-cores. =/usr/lib/linux-rg/ai-slices/attrs= also
+asks for =cpu.uclamp.max=40.00= on the agent slice and =cpu.uclamp.min= of
+20.00 and 50.00 on the seat and the inference slice. The Terra file has
+the same minimums and no agent maximum: that host has no efficiency
+cores. A kernel that does not export the uclamp files skips those writes.
+=cpu.max.burst= and =memory.oom.group= are not skipped.
+
+=cpu.idle= is not set. A background sweep can write 1 to that file. The
+package does not, because a tool call would then wait until the seat and
+inference were idle.
+
+* linux-rg-agent-run
+
+: linux-rg-agent-run -- cargo test
+: linux-rg-agent-run --slice=linux-rg-llm.slice -- llama-server -m model.gguf
+: linux-rg-agent-run --system --status
+: linux-rg-agent-run --tune
+
+The default slice is =linux-rg-agent.slice=. The seat slice is not a run
+target. =--user= and =--system= select the manager; uid 0 defaults to
+=--system= and any other uid to =--user=. =--dry-run= prints the =tune=
+lines and the =systemd-run= command and does not run them. =systemd-run=
+is invoked with =--slice==, =--same-dir=, =--collect=, =--wait=, and
+=--property=OOMPolicy=kill=.
+
+=--status= prints =cpu.weight=, =cpu.max=, =memory.high=, =cpu.max.burst=,
+and =cpu.pressure=, =memory.pressure=, and =io.pressure=. A slice that
+has not been started prints =absent= and the command exits 1.
+=cpu.max.burst= may be absent before =--tune=.
+
+The cgroup directory is not the flat slice name. =systemctl show -p
+ControlGroup --value= is asked for the selected manager (=--system= or
+=--user=). When that property is empty, or names a directory that is
+not there, the path is the expanded slice name:
+=linux.slice/linux-rg.slice/linux-rg-agent.slice= under the cgroup
+root. A user unit's =ControlGroup= includes =user.slice/user-<uid>.slice/user@<uid>.service/=
+in front of that. The flat name is never used.
+
+=LINUX_RG_CGROUP_ROOT= replaces =/sys/fs/cgroup= for =--status= and
+=--tune=. =LINUX_RG_AI_SLICE_ATTRS= is the attribute table. Unset, the
+installed file =/usr/lib/linux-rg/ai-slices/attrs= is used when it
+exists. An empty value keeps only the built-in burst and =memory.oom.group=
+lines, which is what =generic= and =warp-guest= do because they install
+no table.
+
+A scope that this helper does not start still needs =Slice=linux-rg-agent.slice=
+(or the inference slice) on its own unit. The sessiond drop-in does not
+set that.

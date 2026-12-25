@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+# Run a command in a linux-rg workload slice, or print that slice.
+#
+#   linux-rg-agent-run [--user|--system] [--slice NAME] [--dry-run] -- CMD...
+#   linux-rg-agent-run [--user|--system] [--slice NAME] --status
+#   linux-rg-agent-run [--user|--system] [--slice NAME] --tune [--dry-run]
+#
+# The default slice for a command is linux-rg-agent.slice.
+# --slice=linux-rg-llm.slice runs local inference. The seat slice is
+# not a run target. --status prints cpu.weight, cpu.max, memory.high,
+# cpu.max.burst, and the three PSI files. --tune writes the attributes
+# a slice unit cannot set: cpu.max.burst, memory.oom.group, and the
+# uclamp values in the attribute table. --dry-run prints the actions
+# and does not take them.
+#
+# LINUX_RG_CGROUP_ROOT replaces /sys/fs/cgroup for --status and --tune.
+# LINUX_RG_AI_SLICE_ATTRS is the attribute table. Unset, the script
+# reads /usr/lib/linux-rg/ai-slices/attrs when that file exists. An
+# empty value selects the built-in burst and oom.group lines only.
+#
+# A dash in a slice name is a parent. linux-rg-agent.slice lives at
+# linux.slice/linux-rg.slice/linux-rg-agent.slice, not at the flat
+# name. systemctl show -p ControlGroup is asked first. The expanded
+# path is the fallback. The flat name is never used.
+set -euo pipefail
+export LC_ALL=C
+
+name=${0##*/}
+mode=
+slice=
+dry_run=0
+action=run
+seen_mode=0
+
+die() {
+  printf '%s: %s\n' "$name" "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+usage: linux-rg-agent-run [--user|--system] [--slice NAME] [--dry-run]
+                          [--] COMMAND...
+       linux-rg-agent-run [--user|--system] [--slice NAME] --status
+       linux-rg-agent-run [--user|--system] [--slice NAME] --tune
+                          [--dry-run]
+
+--slice is linux-rg-agent.slice (the default for a command) or
+linux-rg-llm.slice. --status also accepts linux-rg-seat.slice, and
+with no --slice reads all three. --user and --system select the
+systemd manager. The default is --system for uid 0 and --user
+otherwise.
+
+--status prints cpu.weight, cpu.max, memory.high, cpu.max.burst, and
+cpu.pressure, memory.pressure, and io.pressure. A missing slice prints
+its name and "absent" and exits 1. cpu.max.burst may be absent.
+
+--tune writes cpu.max.burst and memory.oom.group, and any uclamp line
+in the attribute table. A kernel without that uclamp file is skipped.
+--dry-run prints the writes and the systemd-run line and does not
+run them.
+
+systemd-run is invoked with --slice=, --same-dir, and
+--property=OOMPolicy=kill. A slice unit cannot set OOMPolicy.
+
+LINUX_RG_CGROUP_ROOT is the cgroup mount for --status and --tune.
+The slice directory is the ControlGroup from systemctl, or
+linux.slice/linux-rg.slice/<name> when that property is empty.
+LINUX_RG_AI_SLICE_ATTRS is the attribute table.
+EOF
+  exit "${1:-0}"
+}
+
+while (($#)); do
+  case $1 in
+    --user)
+      ((seen_mode)) && die "pass only one of --user and --system"
+      mode=user
+      seen_mode=1
+      ;;
+    --system)
+      ((seen_mode)) && die "pass only one of --user and --system"
+      mode=system
+      seen_mode=1
+      ;;
+    --slice)
+      shift
+      (($#)) || die "--slice needs a name"
+      slice=$1
+      ;;
+    --slice=*)
+      slice=${1#--slice=}
+      [[ -n $slice ]] || die "--slice needs a name"
+      ;;
+    --dry-run) dry_run=1 ;;
+    --status) action=status ;;
+    --tune) action=tune ;;
+    --help|-h) usage 0 ;;
+    --) shift; break ;;
+    -*) die "unknown option: $1" ;;
+    *) break ;;
+  esac
+  shift
+done
+
+if ((seen_mode == 0)); then
+  if ((EUID == 0)); then
+    mode=system
+  else
+    mode=user
+  fi
+fi
+
+case $action in
+  run)
+    [[ -n $slice ]] || slice=linux-rg-agent.slice
+    case $slice in
+      linux-rg-agent.slice|linux-rg-llm.slice) ;;
+      *) die "a command runs in linux-rg-agent.slice or linux-rg-llm.slice" ;;
+    esac
+    (($#)) || die "missing command"
+    ;;
+  status|tune)
+    (($# == 0)) || die "$action does not take a command"
+    if [[ -n $slice ]]; then
+      case $slice in
+        linux-rg-seat.slice|linux-rg-llm.slice|linux-rg-agent.slice) ;;
+        *) die "unknown slice: $slice" ;;
+      esac
+    fi
+    ;;
+  *) die "unknown action" ;;
+esac
+
+if [[ $action == status && $dry_run -eq 1 ]]; then
+  die "--status only reads"
+fi
+
+cgroup_root() {
+  if [[ -n ${LINUX_RG_CGROUP_ROOT:-} ]]; then
+    printf '%s\n' "$LINUX_RG_CGROUP_ROOT"
+  else
+    printf '%s\n' /sys/fs/cgroup
+  fi
+}
+
+# systemd.slice(5): linux-rg-agent.slice is
+# linux.slice/linux-rg.slice/linux-rg-agent.slice.
+slice_hierarchy() {
+  local unit=$1 stem prefix path part
+  local -a parts=()
+  [[ $unit == *.slice ]] || die "not a slice: $unit"
+  stem=${unit%.slice}
+  prefix=
+  path=
+  local IFS=-
+  read -r -a parts <<<"$stem"
+  if ((${#parts[@]} == 0)); then
+    die "not a slice: $unit"
+  fi
+  for part in "${parts[@]}"; do
+    [[ -n $part ]] || die "empty slice component: $unit"
+    if [[ -n $prefix ]]; then
+      prefix=${prefix}-${part}
+    else
+      prefix=$part
+    fi
+    if [[ -n $path ]]; then
+      path=${path}/${prefix}.slice
+    else
+      path=${prefix}.slice
+    fi
+  done
+  printf '%s\n' "$path"
+}
+
+slice_dir() {
+  local root cg expanded
+  root=$(cgroup_root)
+  expanded=$(slice_hierarchy "$1")
+  if command -v systemctl >/dev/null 2>&1; then
+    cg=$(systemctl "--$mode" show -p ControlGroup --value "$1" 2>/dev/null || true)
+    cg=${cg%$'\r'}
+    if [[ $cg == /* ]]; then
+      cg=${cg#/}
+    fi
+    # An empty ControlGroup is the manager root, not this slice.
+    if [[ -n $cg && -d $root/$cg ]]; then
+      printf '%s/%s\n' "$root" "$cg"
+      return
+    fi
+  fi
+  printf '%s/%s\n' "$root" "$expanded"
+}
+
+attrs_file=
+if [[ -n ${LINUX_RG_AI_SLICE_ATTRS+x} ]]; then
+  if [[ -n $LINUX_RG_AI_SLICE_ATTRS ]]; then
+    [[ -f $LINUX_RG_AI_SLICE_ATTRS ]] || die "attrs file is absent: $LINUX_RG_AI_SLICE_ATTRS"
+    attrs_file=$LINUX_RG_AI_SLICE_ATTRS
+  fi
+elif [[ -f /usr/lib/linux-rg/ai-slices/attrs ]]; then
+  attrs_file=/usr/lib/linux-rg/ai-slices/attrs
+fi
+
+attr_lines=()
+attr_seen='|'
+
+add_attr() {
+  local line=$1 id
+  id=${line% *}
+  if [[ $attr_seen == *"|$id|"* ]]; then
+    die "duplicate attribute: $id"
+  fi
+  attr_seen+="|$id|"
+  attr_lines+=("$line")
+}
+
+if [[ -n $attrs_file ]]; then
+  line=
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*# ]] && continue
+    [[ $line =~ ^[[:space:]]*$ ]] && continue
+    [[ $line =~ ^linux-rg-(seat|llm|agent)\.slice[[:space:]]+[A-Za-z0-9._-]+[[:space:]]+[0-9.]+$ ]] \
+      || die "bad attrs line: $line"
+    read -r owner key value <<<"$line"
+    add_attr "$owner $key $value"
+  done <"$attrs_file"
+fi
+
+for line in \
+  "linux-rg-agent.slice cpu.max.burst 200000" \
+  "linux-rg-agent.slice memory.oom.group 1" \
+  "linux-rg-llm.slice memory.oom.group 1"
+do
+  id=${line% *}
+  if [[ $attr_seen != *"|$id|"* ]]; then
+    add_attr "$line"
+  fi
+done
+
+attr_required() {
+  case $1 in
+    cpu.max.burst|memory.oom.group) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+apply_attr() {
+  local owner=$1 key=$2 value=$3 dir file
+  if ((dry_run)); then
+    printf 'tune %s %s %s\n' "$owner" "$key" "$value"
+    return
+  fi
+  dir=$(slice_dir "$owner")
+  if [[ ! -d $dir && -z ${LINUX_RG_CGROUP_ROOT:-} ]]; then
+    command -v systemctl >/dev/null 2>&1 || die "systemctl is missing"
+    systemctl "--$mode" start "$owner" || die "cannot start $owner"
+    dir=$(slice_dir "$owner")
+  fi
+  [[ -d $dir ]] || die "cgroup directory is absent: $dir"
+  file=$dir/$key
+  if [[ ! -e $file && -z ${LINUX_RG_CGROUP_ROOT:-} ]]; then
+    if attr_required "$key"; then
+      die "cgroup attribute is absent: $file"
+    fi
+    printf 'skip %s %s absent\n' "$owner" "$key"
+    return
+  fi
+  if ! printf '%s\n' "$value" >"$file"; then
+    die "cannot write $file"
+  fi
+  printf 'tune %s %s %s\n' "$owner" "$key" "$value"
+}
+
+apply_selected() {
+  local line owner key value
+  for line in "${attr_lines[@]}"; do
+    owner=${line%% *}
+    value=${line##* }
+    key=${line#* }
+    key=${key% *}
+    if [[ -n $slice && $owner != "$slice" ]]; then
+      continue
+    fi
+    apply_attr "$owner" "$key" "$value"
+  done
+}
+
+read_key() {
+  local owner=$1 key=$2 dir=$3 path line n=0
+  path=$dir/$key
+  if [[ ! -f $path ]]; then
+    printf '%s %s absent\n' "$owner" "$key"
+    return 1
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    printf '%s %s %s\n' "$owner" "$key" "$line"
+    n=1
+  done <"$path"
+  if ((n == 0)); then
+    printf '%s %s\n' "$owner" "$key"
+  fi
+  return 0
+}
+
+do_status() {
+  local owner dir rc=0 key
+  local -a owners keys
+  if [[ -n $slice ]]; then
+    owners=("$slice")
+  else
+    owners=(linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice)
+  fi
+  keys=(cpu.weight cpu.max memory.high cpu.max.burst cpu.pressure memory.pressure io.pressure)
+  for owner in "${owners[@]}"; do
+    dir=$(slice_dir "$owner")
+    if [[ ! -d $dir ]]; then
+      printf '%s absent\n' "$owner"
+      rc=1
+      continue
+    fi
+    for key in "${keys[@]}"; do
+      if ! read_key "$owner" "$key" "$dir"; then
+        # cpu.max.burst is optional. The others are the report.
+        if [[ $key != cpu.max.burst ]]; then
+          rc=1
+        fi
+      fi
+    done
+  done
+  return "$rc"
+}
+
+quote_cmd() {
+  local arg first=1
+  for arg in "$@"; do
+    if ((first)); then
+      printf '%q' "$arg"
+      first=0
+    else
+      printf ' %q' "$arg"
+    fi
+  done
+  printf '\n'
+}
+
+case $action in
+  status)
+    do_status
+    ;;
+  tune)
+    apply_selected
+    ;;
+  run)
+    apply_selected
+    run_cmd=(systemd-run "--$mode" "--slice=$slice" --same-dir --collect --wait \
+      --property=OOMPolicy=kill -- "$@")
+    if ((dry_run)); then
+      quote_cmd "${run_cmd[@]}"
+    else
+      "${run_cmd[@]}"
+    fi
+    ;;
+esac
