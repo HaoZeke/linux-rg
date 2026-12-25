@@ -79,6 +79,7 @@ _patches=(
   0064-sched-bore-cgroup-burst-scale.patch
   0066-rust-hid-report-guard.patch
   0082-yama-relational-ptrace-mode-read.patch
+  0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

@@ -5,6 +5,27 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0091` carries the amd-pstate series from Mario Limonciello's tag
+  `amd-pstate-v7.5-2026-12-04` (tip `320d3b0a3b950c87c555333965895bb368b0bc06`).
+  Linux 7.4 does not have it.
+  - A minimum performance request above the policy maximum is cut down to
+    that maximum. It used to raise the maximum to the request, so a
+    realtime task could leave the cap written by `rg-terra-power`.
+  - On resume, the desired performance restored from the current frequency
+    is clamped to the cached limits. Rounding the frequency back to a
+    performance value used to write one step above the maximum.
+  - `amd_prefcore` with no value on the command line returns `-EINVAL`.
+    It used to pass NULL to `strcmp()` and panic during early boot.
+  - A frequency quirk is converted to kHz before `freq_to_perf()`. The
+    shared-memory EPP read returns the low byte. A mode name has to match
+    in full. The unit test writes the original EPP string back. Policy min
+    and max are read once, so the programmed performance and the cached
+    frequencies stay paired. Named EPP values that share a number, which
+    Zen 6 does, keep the name that was written. That alias change is in
+    the same three files.
+
 ## 7.4-7 - 2026-12-25
 
 ### Kernel

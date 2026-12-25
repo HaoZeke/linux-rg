@@ -115,6 +115,7 @@ block does not match.
 | 0064 | sched/bore: scale the burst penalty per cgroup | linux-rg <linux-rg@local>: BORE gives a penalty to each thread that computes without a pause. |
 | 0066 | HID: check report descriptors in Rust, lock out new keyboards | linux-rg <linux-rg@local>: A device that is plugged in sends the HID core a program of up to 4 KiB, the report descriptor, and a C parser in the kernel runs it. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
+| 0091 | cpufreq: amd-pstate: clamp resume perf and enforce policy limits | Mario Limonciello <mario.limonciello@amd.com>: Backport of tag amd-pstate-v7.5-2026-12-04, tip 320d3b0a3b950c87c555333965895bb368b0bc06, which Linux 7.4 does not contain. commit 320d3b0a3b95 |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

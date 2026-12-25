@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# The amd-pstate patch is listed, and the guest harness names the checks.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+grep -q '0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch' PKGBUILD ||
+  fail 'PKGBUILD does not list 0091'
+patch=0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
+grep -q 'if (!str)' "$patch" || fail 'missing NULL check'
+grep -q 'min_perf = min(min_perf, max_perf);' "$patch" || fail 'missing minimum clamp'
+grep -q 'cur_perf = clamp(cur_perf, perf.min_limit_perf, perf.max_limit_perf);' "$patch" ||
+  fail 'missing resume clamp'
+grep -q 'quirks->lowest_freq \* 1000' "$patch" || fail 'missing frequency unit fix'
+grep -q 'policy_max = READ_ONCE(policy->max);' "$patch" || fail 'missing policy snapshot'
+grep -q 'epp_index' "$patch" || fail 'missing EPP alias index'
+
+wf=.github/workflows/amd-pstate.yml
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail 'workflow branches'
+grep -q 'ubuntu-24.04' "$wf" || fail 'workflow runner'
+grep -q 'cancel-in-progress: ${{ github.ref != '"'"'refs/heads/main'"'"' }}' "$wf" ||
+  fail 'workflow concurrency'
+bash -n ci/amd-pstate/run.sh
+bash -n ci/amd-pstate/w1.sh
+bash -n ci/amd-pstate/init
+echo 'amd-pstate harness selftest: passed'
