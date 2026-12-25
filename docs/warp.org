@@ -2,7 +2,9 @@
 #+DATE: [2026-12-25 Thu]
 
 =warpctl= builds the interactive plane. =warp-portal= answers it from the
-underlay plane. The kernel side is =0043-warp-lsm-underlay-allowlist.patch=.
+underlay plane. The kernel side is =0043-warp-lsm-underlay-allowlist.patch=. The built-in
+LSM list must name =warp=, or the kernel command line must include =warp=
+in its =lsm= list. Without that the seal and underlay nodes are not created.
 
 * Planes
 
@@ -34,16 +36,23 @@ netlink. =warpctl wg-public= prints the device public key.
 
 The underlay node is =/sys/kernel/security/warp/underlay=. =warpctl= writes
 =enable= for the physical device, =add_udp= for the peer address and port,
-and =reg_sock= for a UDP socket it holds open in the initial network
-namespace. The kernel UDP socket of WireGuard is already a kernel socket, so
-the allowlist admits it once the peer is listed.
+=reg_kern_udp= for the local WireGuard listen port, and =reg_sock= for a UDP
+socket it holds open in the initial network namespace. =reg_kern_udp= is
+written before the global seal. After that seal the allowlist admits a
+kernel UDP socket only when its source port was registered.
 
 The seal node is =/sys/kernel/security/warp/seal=. =underlay= marks the
-calling task as the underlay role, and that task must stay in the initial
-network namespace and must not exec after the global seal. =global_seal= is
-the irreversible freeze of the underlay rules. =seal=, written from the
-session after it has its own network namespace, is the interactive plane.
-The exec'd program has empty capabilities and =SECBIT_NOROOT_LOCKED=.
+calling task as the underlay role. That task must stay in the initial
+network namespace, must be the only task using its file table, and must not
+exec after the global seal. =global_seal= is the irreversible freeze of the
+underlay rules. After it, the underlay role keeps =CAP_NET_ADMIN=,
+=CAP_NET_RAW= and =CAP_NET_BIND_SERVICE=, and loses =CAP_SYS_ADMIN=,
+=CAP_SYS_MODULE=, =CAP_SYS_PTRACE=, =CAP_BPF= and the other administrative
+capabilities. =seal=, written from the session after it has its own network
+namespace, is the interactive plane. The session must be single threaded,
+must not have an active =io_uring=, and must not hold a disallowed file or
+mapping, or the write fails with =EBUSY=. The exec'd program has empty
+capabilities and =SECBIT_NOROOT_LOCKED=.
 
 The session mount namespace is private. It has a fresh =proc=, the sysfs of
 =Net_W=, securityfs, devtmpfs, and tmpfs covers on =/sys/devices=,
@@ -57,15 +66,23 @@ The generic netlink family is =warp=, version 1.
 
 | Command | Value | Who | Body |
 | =WARP_PORTAL_GET= | 1 | underlay publishes, session reads | state, origin, field list =user token= |
-| =WARP_PORTAL_SUBMIT= | 2 | session | one =name=value= string |
+| =WARP_PORTAL_SUBMIT= | 2 | sealed session only | one =name=value= string |
 | =WARP_PORTAL_STATUS= | 3 | underlay publishes, session reads | associated and tunnel, each 0 or 1 |
+
+=WARP_PORTAL_SUBMIT= requires the sealed interactive plane. Publishing on
+=WARP_PORTAL_GET= or =WARP_PORTAL_STATUS=, and reading
+=WARP_ATTR_PORTAL_VALUES=, require the underlay role in the initial network
+namespace once the global seal is set. An unsealed task in that namespace
+may publish only while it still holds =CAP_NET_ADMIN= and the global seal is
+not set.
 
 Attributes are =WARP_ATTR_PORTAL_STATE= 1, =WARP_ATTR_PORTAL_ORIGIN= 2,
 =WARP_ATTR_PORTAL_FIELDS= 3, =WARP_ATTR_PORTAL_VALUES= 4,
-=WARP_ATTR_ASSOCIATED= 5, =WARP_ATTR_TUNNEL_UP= 6 and
-=WARP_ATTR_SUBMIT_SEQ= 7. States are =NONE= 0, =REQUIRED= 1, =SUBMITTED= 2
-and =READY= 3. Replies carry no scan list, no BSSID and no peer address. A
-sealed session may resolve only the =warp= family.
+=WARP_ATTR_ASSOCIATED= 5, =WARP_ATTR_TUNNEL_UP= 6,
+=WARP_ATTR_SUBMIT_SEQ= 7 and =WARP_ATTR_PAD= 8. The pad aligns the 64-bit
+sequence and is not a value. States are =NONE= 0, =REQUIRED= 1,
+=SUBMITTED= 2 and =READY= 3. Replies carry no scan list, no BSSID and no
+peer address. A sealed session may resolve only the =warp= family.
 
 =warp-portal= resolves the family before the seal and stores the id in
 =/run/warp.family=. It publishes only after the seal. =warpctl portal get=,

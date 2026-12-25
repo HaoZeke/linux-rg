@@ -428,6 +428,21 @@ static void configure_warp_net(const struct boot_cfg *cfg)
 		die("default route failed");
 }
 
+static void close_except(int keep0, int keep1, int keep2, int keep3, int keep4)
+{
+	long max = sysconf(_SC_OPEN_MAX);
+	int fd;
+
+	if (max < 0 || max > 4096)
+		max = 1024;
+	for (fd = (int)max - 1; fd >= 0; fd--) {
+		if (fd == keep0 || fd == keep1 || fd == keep2 ||
+		    fd == keep3 || fd == keep4)
+			continue;
+		close(fd);
+	}
+}
+
 static void exec_session(const struct boot_cfg *cfg, int local_seal)
 {
 	char *argv[18];
@@ -472,12 +487,12 @@ static void session_pid1(const struct boot_cfg *cfg, int rx, int tx)
 		die("session pipe");
 	if (read_line_fd(rx, line, sizeof(line), 30000) < 0)
 		die("seal handshake timed out");
-	if (line[0] == 'L')
-		exec_session(cfg, 1);
-	else if (line[0] == 'S')
-		exec_session(cfg, 0);
-	else
+	if (line[0] != 'L' && line[0] != 'S')
 		die("seal handshake rejected");
+	close(rx);
+	close(tx);
+	close_except(0, 1, 2, 3, 200);
+	exec_session(cfg, line[0] == 'L');
 	_exit(127);
 }
 
@@ -651,7 +666,16 @@ static int cmd_boot(struct boot_cfg *cfg)
 	udp = hold_underlay_socket(cfg->phys, cfg->endpoint_ip, cfg->endpoint_port);
 	if (udp < 0)
 		die("underlay socket: %s", strerror(-udp));
-	rc = underlay_setup(cfg->phys, cfg->endpoint_ip, cfg->endpoint_port, udp);
+	if (udp != 250) {
+		if (dup2(udp, 250) < 0)
+			die("dup underlay socket: %s", strerror(errno));
+		close(udp);
+		udp = 250;
+	}
+	if (fcntl(udp, F_SETFD, FD_CLOEXEC) < 0)
+		die("underlay socket cloexec: %s", strerror(errno));
+	rc = underlay_setup(cfg->phys, cfg->endpoint_ip, cfg->endpoint_port,
+			    cfg->listen_port, udp);
 	if (rc < 0)
 		die("underlay: %s", strerror(-rc));
 	start_portal(cfg->origin, &portal, &go_fd, &st_fd);

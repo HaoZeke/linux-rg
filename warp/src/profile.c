@@ -40,7 +40,7 @@ static int write_line(const char *path, const char *line)
 }
 
 int underlay_setup(const char *phys, const char *endpoint_ip, unsigned port,
-		  int sock_fd)
+		  unsigned kern_port, int sock_fd)
 {
 	char line[160];
 	int rc;
@@ -58,6 +58,15 @@ int underlay_setup(const char *phys, const char *endpoint_ip, unsigned port,
 	rc = write_line(WARP_SECFS_UNDERLAY, line);
 	if (rc < 0)
 		return rc;
+
+	if (kern_port != 0) {
+		rc = snprintf(line, sizeof(line), "reg_kern_udp %u", kern_port);
+		if (rc < 0 || (size_t)rc >= sizeof(line))
+			return -E2BIG;
+		rc = write_line(WARP_SECFS_UNDERLAY, line);
+		if (rc < 0)
+			return rc;
+	}
 
 	rc = snprintf(line, sizeof(line), "reg_sock %d", sock_fd);
 	if (rc < 0 || (size_t)rc >= sizeof(line))

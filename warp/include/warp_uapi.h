@@ -43,6 +43,7 @@ enum warp_portal_attr {
 	WARP_ATTR_ASSOCIATED,		/* u8: underlay link associated (0/1) */
 	WARP_ATTR_TUNNEL_UP,		/* u8: outer tunnel up (0/1) */
 	WARP_ATTR_SUBMIT_SEQ,		/* u64: monotonic submission sequence */
+	WARP_ATTR_PAD,			/* internal 64-bit alignment pad */
 	__WARP_ATTR_MAX,
 };
 #define WARP_ATTR_MAX		(__WARP_ATTR_MAX - 1)
