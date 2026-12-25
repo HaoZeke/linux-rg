@@ -126,11 +126,16 @@ fair class. A sched_ext scheduler ignores the cgroup weights of the build.
 
 =asa-router= loads the recommendation through =scx_loader=. =scxctl= from
 =scx-tools= is the client: =start= when no scheduler runs, =switch=
-otherwise. With no =scxctl=, the same request is =StartScheduler= or
-=SwitchScheduler= on the system bus, in the loader's auto mode, which is
-the configured default for =scx_bpfland= and =scx_p2dq=. If the service
-is missing, or the switch fails, the router stays on the fair class and
-does not treat that as an unknown scheduler name. The daemon then sleeps
+otherwise, and it does not switch when that scheduler is already running.
+=scxctl get= prints a name such as =running Bpfland in Auto mode=; the
+router stores =scx_bpfland=. With no =scxctl=, and only when
+=org.scx.Loader= is on the system bus, the same request is
+=StartScheduler= or =SwitchScheduler= (the interface and the method are
+separate arguments) in the loader's auto mode, which is the configured
+default for =scx_bpfland= and =scx_p2dq=. Each bus call waits at most a
+few seconds. If the service is missing and sched_ext is already
+disabled, =--fair= and =--sleep= stay on the fair class. A failed switch
+does not claim the scheduler was loaded. The daemon then sleeps
 in =poll()= until the kernel changes the recommendation, or looks once per
 sample where there is no python. A load that was refused is tried again after at most
 =ASA_WAIT_MS= (60000). The names it may load are =scx_bpfland=, =scx_lavd=,
@@ -146,22 +151,28 @@ unit sets =NoNewPrivileges=yes=, =ProtectSystem=strict=, =ProtectHome=yes=,
 =CAP_SYS_ADMIN=. =ProtectKernelTunables= stays off so the ASA sysfs files
 can be written.
 
-=80-linux-rg-asa.rules= starts =asa-router-power.service= only when a
-mains or USB supply changes =online=, or when a platform dock changes
-=docked=. A battery capacity tick does not match. =--power-source= records
-the class (dock, then AC, then battery) and loads the recommendation only
-when that class is new and sampling is on. The same class again does not
-call the loader. While the sleep flag is set the event is recorded and
-the loader is not called.
+=80-linux-rg-asa.rules= starts =asa-router-power.service= with
+=systemctl --no-block= when a mains, USB (including USB-C and USB-PD) or
+wireless supply changes =online=, or when a platform dock changes
+=docked=. A battery capacity tick does not match. =--power-source= loads
+the recommendation only when the class (dock, then AC, then battery) is
+new and sampling is on, and records that class only after the load
+succeeds. The same class again does not call the loader. An already
+running scheduler is not switched to itself. While the sleep flag is set
+the event does not record the class and does not call the loader. Resume
+reads the supplies again.
 
 =asa-router-sleep.service= is ordered before =sleep.target= and stays
 active until the target stops. =--sleep= writes a flag, returns to the
 fair class and waits until sched_ext reports =disabled=, so suspend does
-not freeze a scheduler that is still exiting. The daemon sees the flag
-and does not load. =--resume=, run as the unit stops, clears the flag,
-turns sampling back on and loads the allowlisted scheduler that was
-running. =80-linux-rg.preset= enables this unit with the router. A power
-event during sleep does not load.
+not freeze a scheduler that is still exiting. If that wait is killed,
+sampling is turned back on and the flag is removed. The daemon sees the
+flag and does not load. =--resume=, run as the unit stops, clears the
+flag, turns sampling back on and loads the allowlisted scheduler that
+was running. The sleep unit keeps =/run/asa-router= after it stops. The
+router does not own that directory, so stopping the router does not
+delete the flag. =80-linux-rg.preset= enables this unit with the router.
+A power event during sleep does not load.
 
 =scripts/linux-rg-asa-router-check= checks the unit, the preset, and
 that the binary is executable. On a live ASA sysfs it also runs
