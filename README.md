@@ -190,7 +190,9 @@ After the radio moves, its interface is down.
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
+- `docs/sandbox.org` -- BPF fence for local sensors, and the io_uring sandbox
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
 - `.github/workflows/boot.yml` -- the series in a virtual machine
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
+- `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine

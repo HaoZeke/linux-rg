@@ -3,6 +3,17 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## Unreleased
+
+### Tools
+
+- `linux-rg-sandbox` loads a BPF program that refuses unprivileged opens of
+  IIO motion and pressure channels, thermal zone temperature and
+  `scaling_cur_freq`, and `enter` denies `IORING_OP_MSG_RING`,
+  `IORING_OP_FUTEX_WAIT` and `IORING_OP_FUTEX_WAITV` on later rings. Nothing
+  is on until the program is run. `docs/sandbox.org` describes both. The
+  packages do not hold it yet.
+
 ## 7.3.11.arch1-6
 
 ### Tools
