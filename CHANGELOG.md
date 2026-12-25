@@ -86,6 +86,13 @@ reason for each patch.
   from each machine config, and with `--live` the `tailscale0` device, policy
   rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS and the tun MTU
   and UDP offload. `--selftest` checks those paths without a tunnel.
+- `ci/tailscale` boots a guest with those rules, table 52 and the egress fence.
+  Personal prefixes, MagicDNS and marked UDP keep working. After the exit route
+  is removed, unmarked traffic still follows main, and the fence drops it.
+  Rule 5250 then fails closed for a marked socket, including one that names a
+  device, which is what `0038` changes. The guest also reports whether
+  `IP_PKTINFO` may name a device other than the one the socket is bound to.
+  That check is not a patch in this tree.
 
 ## 7.3.11.arch1-3
 
