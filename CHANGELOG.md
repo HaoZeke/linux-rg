@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-5 - 2026-12-25
+
 ### Kernel
 
 - `0056` closes three ways in which a program without privilege can find out
