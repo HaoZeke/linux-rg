@@ -146,6 +146,8 @@ own OPEN nobody
 still_works
 
 title "radio: load"
+run linux-rg-fence status
+expect 1 $? "exit status without a fence"
 # These opened their sockets before the fence.
 probe nobody iw event -f >/tmp/early-nl80211 2>&1 &
 early=$!
@@ -192,8 +194,27 @@ try SHUT nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
 events SHUT nobody "nl80211, multicast events" $bssid iw event -f
 try OPEN root "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
 
+title "radio: it loads while cfg80211 does"
+killall hostapd
+for turn in 1 2 3 4 5; do
+	linux-rg-fence unload radio || failed=$((failed + 1))
+	modprobe -r mac80211_hwsim mac80211 cfg80211
+	modprobe mac80211_hwsim radios=3 &
+	module=$!
+	linux-rg-fence radio || failed=$((failed + 1))
+	wait $module
+	try SHUT nobody "nl80211, radios, turn $turn" "phy#" iw dev
+	try OPEN root "nl80211, radios, turn $turn" "phy#" iw dev
+done
+modprobe -r mac80211_hwsim mac80211 cfg80211
+start_radio
+
 title "radio: no gap while it loads again"
 : >/tmp/watch
+while [ ! -e /tmp/stop ]; do
+	linux-rg-fence status >/tmp/status 2>&1 || cat /tmp/status
+done >/tmp/half 2>&1 &
+reader=$!
 while [ ! -e /tmp/stop ]; do
 	probe nobody iwgetid wlan1 --ap
 	echo turn
@@ -202,6 +223,9 @@ watch=$!
 for _ in 1 2 3 4 5; do linux-rg-fence radio || failed=$((failed + 1)); done
 touch /tmp/stop
 wait $watch
+wait $reader
+cat /tmp/half
+expect 0 "$(wc -l </tmp/half)" "lines of a status that met half a load"
 echo "$(grep -c turn /tmp/watch) reads during 5 loads, $(grep -ci $bssid /tmp/watch) told the access point"
 expect 0 "$(grep -ci $bssid /tmp/watch)" "reads that got through"
 expect 1 "$(ls /sys/fs/bpf/linux-rg-fence/radio | wc -l)" "generations left"
@@ -210,6 +234,15 @@ title "radio: who can remove it"
 probe nobody rm -rf /sys/fs/bpf/linux-rg-fence 2>&1 | tail -n 1
 probe nobody linux-rg-fence unload radio
 try SHUT nobody "wireless extensions, iwconfig" $bssid iwconfig wlan1
+
+title "radio: a program names itself"
+escape=$(printf '\033')
+ln -s /bin/probe "/tmp/${escape}[31mred"
+probe nobody "/tmp/${escape}[31mred" socket hci
+linux-rg-fence status >/tmp/status
+grep 'red 1$' /tmp/status
+expect 1 "$(grep -c 'hci-socket uid 65534 ?\[31mred 1$' /tmp/status)" "names with the escape replaced"
+expect 0 "$(grep -c "$escape" /tmp/status)" "escapes that reach the terminal"
 
 title "radio: audit only counts"
 run linux-rg-fence radio --audit || failed=$((failed + 1))
@@ -226,6 +259,14 @@ radio OPEN nobody
 own OPEN nobody
 run linux-rg-fence radio --exempt-uid 1000 || failed=$((failed + 1))
 try SHUT nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+for users in "1000 65534 SHUT" "65534 1000 OPEN"; do
+	# shellcheck disable=SC2086
+	set -- $users
+	expect "$3" "$(leaks "$bssid" probe as "$1" "$2" iw dev wlan1 scan dump)" \
+		"real user $1, effective user $2: nl80211, access points nearby"
+	expect "$3" "$(leaks "$bssid" probe as "$1" "$2" iwgetid wlan1 --ap)" \
+		"real user $1, effective user $2: wireless extensions, iwgetid"
+done
 
 title "radio: unload opens it again"
 run linux-rg-fence unload radio || failed=$((failed + 1))
@@ -332,6 +373,27 @@ by_tunnel() {
 	expect 0 "$(frames wire "$2-")" "frames of these on the wire"
 }
 
+# answer WANTED TEXT: whether a server in the pinned cgroup answers a caller on
+# the clear wire
+answer() {
+	listen
+	# Not by pinned(): the process to kill has to be the server itself.
+	(echo 0 >$group/pinned/cgroup.procs && exec probe nobody probe serve 7777) &
+	server=$!
+	sleep 1
+	for address in 192.0.2.1 2001:db8:1::1; do
+		ip netns exec wire timeout 2 nc "$address" 7777 </dev/null >/dev/null 2>&1
+	done
+	kill $server || expect served gone "the server"
+	wait $server 2>/dev/null
+	listen_end
+	for address in 192.0.2.1 2001:db8:1::1; do
+		count=$(grep -a "$address.7777 > " /tmp/wire | grep -a -c 'Flags \[S\.')
+		expect "$1" "$([ "$count" -gt 0 ] && echo OPEN || echo SHUT)" \
+			"nobody: SYN-ACK of $address, $2, $count frames on the wire"
+	done
+}
+
 side_doors() {
 	for kind in packet xdp hci; do
 		got=$(pinned probe socket $kind | grep -q opened && echo OPEN || echo SHUT)
@@ -341,6 +403,7 @@ side_doors() {
 
 title "egress: before, no pin"
 egress OPEN before
+answer OPEN "no pin"
 side_doors OPEN
 
 title "egress: load"
@@ -349,6 +412,11 @@ run linux-rg-fence egress --name app --cgroup $group/pinned --allow tun0 || fail
 title "egress: after, pinned to tun0"
 egress SHUT after
 expect 0 "$(frames wire after-)" "frames of the pinned cgroup on the wire"
+answer SHUT "pinned"
+# A SYN cookie belongs to no socket. This is a limit that the docs name.
+echo 2 >/proc/sys/net/ipv4/tcp_syncookies
+answer OPEN "pinned, by SYN cookie"
+echo 1 >/proc/sys/net/ipv4/tcp_syncookies
 side_doors SHUT
 
 title "egress: the tunnel still works"
@@ -376,6 +444,20 @@ run linux-rg-fence egress --name app --cgroup $group/pinned --allow tun0 --bind 
 	failed=$((failed + 1))
 by_tunnel OPEN reloaded
 egress SHUT bound
+echo 2 >/proc/sys/net/ipv4/tcp_syncookies
+answer SHUT "bound, by SYN cookie"
+echo 1 >/proc/sys/net/ipv4/tcp_syncookies
+
+title "egress: --bind needs an interface that is there and allowed"
+for options in "--allow tun0 --bind phys0" "--allow tun0 --bind tun7" \
+	"--allow tun0 --allow tun7 --bind tun7" "--bind tun0"; do
+	# shellcheck disable=SC2086
+	run linux-rg-fence egress --name app --cgroup $group/pinned $options >/tmp/status 2>&1
+	expect 1 $? "exit status"
+	cat /tmp/status
+	expect 1 "$(grep -c '^linux-rg-fence:' /tmp/status)" "messages"
+done
+by_tunnel OPEN kept
 
 title "egress: a load without the interface allows nothing"
 run linux-rg-fence egress --name app --cgroup $group/pinned --allow tun7 || failed=$((failed + 1))

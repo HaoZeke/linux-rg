@@ -46,12 +46,12 @@ static void __attribute__((noreturn)) die(const char *what)
 	exit(1);
 }
 
-/* nobody COMMAND...: run it as a user that has nothing */
-static int nobody(char **argv)
+/* as REAL EFFECTIVE COMMAND...: run it as these users, without a capability */
+static int run_as(uid_t real, uid_t effective, char **argv)
 {
 	if (setgroups(0, NULL) || setresgid(NOBODY, NOBODY, NOBODY) ||
-	    setresuid(NOBODY, NOBODY, NOBODY))
-		die("nobody");
+	    setresuid(real, effective, effective))
+		die("users");
 	execvp(argv[0], argv);
 	die(argv[0]);
 }
@@ -183,6 +183,19 @@ static int join(const char *address, const char *device)
 		result = 0;
 	say("  join by the common option", result);
 	sleep(2);
+	return 0;
+}
+
+/* serve PORT: accept nothing, on every address of IPv4 and IPv6 */
+static int serve(int port)
+{
+	struct target t = target("::", port);
+	int fd = socket(AF_INET6, SOCK_STREAM, 0), off = 0;
+
+	if (setsockopt(fd, SOL_IPV6, IPV6_V6ONLY, &off, sizeof(off)) || bind(fd, &t.sa, t.size) ||
+	    listen(fd, 8))
+		die("serve");
+	pause();
 	return 0;
 }
 
@@ -363,11 +376,15 @@ int main(int argc, char **argv)
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (!strcmp(command, "nobody") && argc > 2)
-		return nobody(argv + 2);
+		return run_as(NOBODY, NOBODY, argv + 2);
+	if (!strcmp(command, "as") && argc > 4)
+		return run_as(atoi(argv[2]), atoi(argv[3]), argv + 4);
 	if (!strcmp(command, "send") && argc == 5)
 		return send_ways(argv[2], argv[3], argv[4]);
 	if (!strcmp(command, "join") && argc == 4)
 		return join(argv[2], argv[3]);
+	if (!strcmp(command, "serve") && argc == 3)
+		return serve(atoi(argv[2]));
 	if (!strcmp(command, "socket") && argc == 3)
 		return make_socket(argv[2]);
 	if (!strcmp(command, "batch") && argc == 3)
