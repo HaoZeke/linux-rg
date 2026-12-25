@@ -811,6 +811,46 @@ static int extract_cmsg_ts(struct msghdr *msg, struct timeval *tv_out,
 	return got;
 }
 
+/*
+ * The kernel turns time stamps of received packets on in a work item, some time
+ * after the first socket asks for them, and off again after the last one. TCP
+ * reports nothing for a packet that came before. Returns a socket that asks,
+ * once a packet has a stamp. While it is open, they stay on for every socket.
+ */
+static int keep_rx_timestamps(void)
+{
+	int flags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE;
+	struct sockaddr_in a = { .sin_family = AF_INET };
+	socklen_t alen = sizeof(a);
+	char data, cbuf[256];
+	struct iovec iov = { .iov_base = &data, .iov_len = 1 };
+	struct timespec stamp;
+	int tries, fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    getsockname(fd, (struct sockaddr *)&a, &alen) < 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof(flags)) < 0)
+		goto fail;
+	for (tries = 0; tries < 1000; tries++) {
+		struct msghdr msg = {
+			.msg_iov = &iov, .msg_iovlen = 1,
+			.msg_control = cbuf, .msg_controllen = sizeof(cbuf),
+		};
+
+		if (sendto(fd, "k", 1, 0, (struct sockaddr *)&a, sizeof(a)) != 1 ||
+		    recvmsg(fd, &msg, 0) != 1)
+			goto fail;
+		if (extract_cmsg_ts(&msg, NULL, NULL, &stamp) & 4)
+			return fd;
+		usleep(10000);
+	}
+fail:
+	if (fd >= 0)
+		close(fd);
+	return -1;
+}
+
 static int probe_sock_timestamps(struct sock_ts_sample *out)
 {
 	struct sockaddr_in a = { 0 }, dst = { 0 };
@@ -1145,7 +1185,7 @@ static int timens_shield_test(long long offset_sec)
 	struct rtc_wkalrm h_wkalm;
 	long long host_rtc_sec = 0, host_rtc_after_sec = 0;
 	long long host_alm_sec = 0, host_sysfs_rtc = 0, host_proc_rtc = 0;
-	int host_alm_ok = 0, rfd = -1;
+	int host_alm_ok = 0, rfd = -1, keeper = -1;
 	int pipefd[2];
 	pid_t pid;
 	struct shield_sample s;
@@ -1206,6 +1246,11 @@ static int timens_shield_test(long long offset_sec)
 		goto out;
 	}
 
+	keeper = keep_rx_timestamps();
+	if (keeper < 0) {
+		fprintf(stderr, "reason: received packets get no time stamps\n");
+		goto out;
+	}
 	if (probe_sock_timestamps(&host_sock) != 0) {
 		fprintf(stderr, "reason: init_time_ns socket timestamp probe failed\n");
 		goto out;
@@ -1550,6 +1595,8 @@ static int timens_shield_test(long long offset_sec)
 	ret = 0;
 
 out:
+	if (keeper >= 0)
+		close(keeper);
 	if (seeded)
 		restore_host_timex(&saved_tx);
 	return ret;
