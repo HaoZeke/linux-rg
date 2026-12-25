@@ -76,6 +76,7 @@ _patches=(
   0056-privacy-location-surfaces.patch
   0057-net-l3scope-vrf-parity.patch
   0063-mm-process-madvise-same-uid.patch
+  0071-drm-rust-edid-privacy-scrubber.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
