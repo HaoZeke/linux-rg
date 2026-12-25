@@ -42,6 +42,9 @@ usage: linux-rg-gnss-sim [options] <iceland|frankfurt|tokyo|utc-lab>
 Prints NMEA 0183 sentences for the profile ($GPGGA, $GPRMC, $GPGSA, $GPGSV).
 --pty writes them to a pseudo-terminal and prints the slave path.
 --check-nmea reads sentences and checks each checksum.
+
+The sentences are a local test feed. They do not hide the machine from
+network geolocation, and they do not answer a scan of the air.
 EOF
   else
     cat >&2 <<'EOF'
@@ -59,6 +62,11 @@ A profile is one position, the regulatory country, the time zone, and a
 virtual access point. --check validates that set. --setup-hwsim moves one
 mac80211_hwsim radio into --netns. The regulatory country is applied only
 when every radio is simulated, because a country hint is global.
+
+These programs are a local test fixture. They do not hide the machine from
+network geolocation, and they do not answer a scan of the air. --setup-hwsim
+does not start an access point and does not send beacons. After the radio
+moves, its interface is down.
 EOF
   fi
   exit 2
@@ -130,18 +138,30 @@ location_load_preset() {
 }
 
 location_is_number() {
-  awk -v v="$1" 'BEGIN { exit !(v ~ /^-?[0-9]+(\.[0-9]+)?$/) }'
+  rest=$1
+  case $rest in
+    -*) rest=${rest#-} ;;
+  esac
+  case $rest in
+    ''|*[!0-9.]*|*.*.*|.*|*. ) return 1 ;;
+    *[0-9]*) return 0 ;;
+  esac
+  return 1
 }
 
 location_is_uint() {
   case $1 in
-    ''|*[!0-9]*) return 1 ;;
+    ''|*[!0-9]*|0[0-9]*) return 1 ;;
   esac
+  return 0
 }
 
 location_in_range() {
-  awk -v v="$1" -v lo="$2" -v hi="$3" 'BEGIN {
-    exit !((v + 0) >= (lo + 0) && (v + 0) <= (hi + 0))
+  LOCATION_VALUE=$1 LOCATION_LO=$2 LOCATION_HI=$3 awk 'BEGIN {
+    v = ENVIRON["LOCATION_VALUE"] + 0
+    lo = ENVIRON["LOCATION_LO"] + 0
+    hi = ENVIRON["LOCATION_HI"] + 0
+    exit !(v >= lo && v <= hi)
   }'
 }
 
@@ -149,7 +169,7 @@ location_in_range() {
 # 14 is only for JP. This is not a copy of the regulatory database.
 location_channel_max() {
   case $1 in
-    00|US|CA) printf '11\n' ;;
+    00|US|CA|MX|PR|TW) printf '11\n' ;;
     JP) printf '14\n' ;;
     *) printf '13\n' ;;
   esac
@@ -165,14 +185,15 @@ location_default_bssid() {
 
 location_ssid_ok() {
   case $1 in
-    *[!A-Za-z0-9._-]*) return 1 ;;
+    ''|*[!A-Za-z0-9._-]*) return 1 ;;
   esac
-  awk -v s="$1" 'BEGIN { n = length(s); exit !(n >= 1 && n <= 32) }'
+  n=${#1}
+  [ "$n" -ge 1 ] && [ "$n" -le 32 ]
 }
 
 location_bssid_ok() {
   # mawk rejects some interval expressions, so the six fields are checked by hand.
-  awk -v s="$1" '
+  LOCATION_BSSID=$1 awk '
     function hex2(h,    i, c, d, v) {
       if (length(h) != 2) return -1
       v = 0
@@ -185,6 +206,7 @@ location_bssid_ok() {
       return v
     }
     BEGIN {
+      s = ENVIRON["LOCATION_BSSID"]
       if (length(s) != 17) exit 1
       n = split(s, o, ":")
       if (n != 6) exit 1
@@ -214,19 +236,31 @@ location_tz_ok() {
   return 0
 }
 
+# Zones the offset table already knows. A guest image has no zoneinfo.
+location_tz_builtin() {
+  case $1 in
+    UTC|Etc/UTC|Etc/GMT|Atlantic/Reykjavik|Europe/Berlin|Asia/Tokyo) return 0 ;;
+  esac
+  return 1
+}
+
+location_tz_file_ok() {
+  location_tz_builtin "$1" && return 0
+  f=/usr/share/zoneinfo/$1
+  [ -f "$f" ] || return 1
+  magic=$(od -An -N4 -tx1 "$f" 2>/dev/null | tr -d ' \n' || true)
+  [ "$magic" = 545a6966 ]
+}
+
 location_offset() {
   zone=$1
   epoch=$2
-  off=$(awk -f "$location_awk" -v mode=offset -v zone="$zone" -v epoch="$epoch" || true)
+  off=$(LOCATION_MODE=offset LOCATION_ZONE=$zone LOCATION_EPOCH=$epoch \
+    awk -f "$location_awk" || true)
   zone_ok=0
-  case $zone in
-    UTC|Etc/UTC|Etc/GMT) zone_ok=1 ;;
-    *)
-      if [ -f "/usr/share/zoneinfo/$zone" ]; then
-        zone_ok=1
-      fi
-      ;;
-  esac
+  if location_tz_file_ok "$zone"; then
+    zone_ok=1
+  fi
   if [ "$zone_ok" -eq 1 ]; then
     host=$(TZ=$zone date -d "@$epoch" +%z 2>/dev/null || true)
     if [ -n "$off" ] && [ -n "$host" ] && [ "$off" != "$host" ]; then
@@ -249,6 +283,8 @@ location_in_country() {
     IS) location_in_range "$2" 63.0 67.2 && location_in_range "$3" -25.5 -13.0 ;;
     DE) location_in_range "$2" 47.2 55.1 && location_in_range "$3" 5.8 15.1 ;;
     JP) location_in_range "$2" 24.0 45.6 && location_in_range "$3" 122.0 154.0 ;;
+    US) location_in_range "$2" 15 72 && location_in_range "$3" -180 -66 ;;
+    CA) location_in_range "$2" 41 84 && location_in_range "$3" -141 -52 ;;
     *) return 0 ;;
   esac
 }
@@ -273,6 +309,8 @@ location_parse() {
   have_ssid=0
   have_bssid=0
   have_channel=0
+  have_count=0
+  have_interval=0
   time_epoch=
   export_env=0
   export_geoclue=0
@@ -357,12 +395,14 @@ location_parse() {
         [ "$kind" = gnss ] || location_usage
         location_need "$@"
         count=$2
+        have_count=1
         shift 2
         ;;
       --interval)
         [ "$kind" = gnss ] || location_usage
         location_need "$@"
         interval=$2
+        have_interval=1
         shift 2
         ;;
       --jitter)
@@ -458,9 +498,13 @@ location_parse() {
         ;;
     esac
   done
-  if [ $# -gt 0 ]; then
-    location_usage
-  fi
+  while [ $# -gt 0 ]; do
+    if [ -n "$profile_arg" ]; then
+      location_usage
+    fi
+    profile_arg=$1
+    shift
+  done
 }
 
 location_resolve() {
@@ -509,13 +553,28 @@ location_resolve() {
   location_in_range "$lat" -90 90 || location_fail "latitude is out of range"
   location_in_range "$lon" -180 180 || location_fail "longitude is out of range"
   location_in_range "$alt" -500 9000 || location_fail "altitude is out of range"
-  awk -v v="$acc" 'BEGIN { exit !((v + 0) > 0 && (v + 0) <= 50000) }' ||
-    location_fail "accuracy is out of range"
+  LOCATION_VALUE=$acc awk 'BEGIN {
+    v = ENVIRON["LOCATION_VALUE"] + 0
+    exit !(v > 0 && v <= 50000)
+  }' || location_fail "accuracy is out of range"
   location_tz_ok "$tz" || location_fail "time zone is not a zone name"
+  location_tz_file_ok "$tz" || location_fail "time zone is not a zone file"
   case $cc in
     IS) [ "$tz" = Atlantic/Reykjavik ] || location_fail "IS uses Atlantic/Reykjavik" ;;
     DE) [ "$tz" = Europe/Berlin ] || location_fail "DE uses Europe/Berlin" ;;
     JP) [ "$tz" = Asia/Tokyo ] || location_fail "JP uses Asia/Tokyo" ;;
+    US)
+      case $tz in
+        America/*|Pacific/Honolulu) ;;
+        *) location_fail "US uses an American time zone" ;;
+      esac
+      ;;
+    CA)
+      case $tz in
+        America/*) ;;
+        *) location_fail "CA uses an American time zone" ;;
+      esac
+      ;;
     00)
       case $tz in
         UTC|Etc/UTC|Etc/GMT) ;;
@@ -690,14 +749,16 @@ location_phy_dev() {
 location_regdom_action() {
   root=$1
   real=0
+  n=0
   for phy in $(location_list_phys "$root"); do
+    n=$((n + 1))
     driver=$(location_phy_driver "$phy" "$root")
     case $driver in
       mac80211_hwsim) ;;
       *) real=1 ;;
     esac
   done
-  if [ "$real" -eq 0 ]; then
+  if [ "$n" -gt 0 ] && [ "$real" -eq 0 ]; then
     printf '%s\n' apply
   else
     printf '%s\n' skip
@@ -714,9 +775,53 @@ location_hwsim_dry() {
   printf 'ok hwsim regdom-action %s\n' "$action"
 }
 
+# A real iproute2 binary. A shell function named ip is not inherited by a
+# child script, and a BusyBox ip applet has no netns command.
+location_bin_ok() {
+  candidate=$1
+  [ -f "$candidate" ] && [ -x "$candidate" ] || return 1
+  if [ -L "$candidate" ]; then
+    target=$(readlink "$candidate" || true)
+    case $target in
+      busybox|*/busybox) return 1 ;;
+    esac
+  fi
+  return 0
+}
+
+location_real_bin_scan() {
+  name=$1
+  shift
+  for dir in "$@"; do
+    [ -n "$dir" ] || continue
+    candidate=$dir/$name
+    if location_bin_ok "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+location_real_bin() {
+  name=$1
+  if location_real_bin_scan "$name" /bin /usr/bin /usr/sbin /sbin; then
+    return 0
+  fi
+  old_ifs=$IFS
+  IFS=:
+  # shellcheck disable=SC2086
+  set -- $PATH
+  IFS=$old_ifs
+  location_real_bin_scan "$name" "$@"
+}
+
 location_hwsim_abort() {
   status=$?
-  trap - EXIT
+  trap - EXIT INT TERM
+  if [ "${hwsim_signal:-0}" -eq 1 ]; then
+    status=1
+  fi
   if [ "$status" -eq 0 ]; then
     return 0
   fi
@@ -724,189 +829,230 @@ location_hwsim_abort() {
     kill "$hold" 2>/dev/null || true
     wait "$hold" 2>/dev/null || true
   fi
-  if [ -n "${hwsim_mnt:-}" ] && grep -q " ${hwsim_mnt} " /proc/mounts 2>/dev/null; then
-    umount "$hwsim_mnt" 2>/dev/null || true
+  if [ -n "${hwsim_addr_dev:-}" ] && [ -n "${hwsim_old_addr:-}" ]; then
+    "$location_ip_bin" link set "$hwsim_addr_dev" address "$hwsim_old_addr" 2>/dev/null || true
+  fi
+  if [ "${hwsim_changed_regdom:-0}" -eq 1 ] && [ -n "${hwsim_old_regdom:-}" ]; then
+    "$location_iw_bin" reg set "$hwsim_old_regdom" 2>/dev/null || true
   fi
   if [ "${hwsim_created:-0}" -eq 1 ] && [ -n "${netns:-}" ]; then
-    ip netns del "$netns" 2>/dev/null || true
+    "$location_ip_bin" netns del "$netns" 2>/dev/null || true
   fi
   exit "$status"
+}
+
+location_wait_ns() {
+  hold_pid=$1
+  mine=$(readlink /proc/self/ns/net 2>/dev/null || true)
+  i=0
+  while [ "$i" -lt 100 ]; do
+    if [ -r "/proc/$hold_pid/ns/net" ]; then
+      theirs=$(readlink "/proc/$hold_pid/ns/net" 2>/dev/null || true)
+      if [ -n "$theirs" ] && [ -n "$mine" ] && [ "$theirs" != "$mine" ]; then
+        return 0
+      fi
+    fi
+    i=$((i + 1))
+    sleep 0.05
+  done
+  return 1
+}
+
+location_reg_country() {
+  "$location_iw_bin" reg get 2>/dev/null |
+    sed -n 's/^country \([0-9A-Z][0-9A-Z]\):.*/\1/p' | head -n 1
+}
+
+location_hwsim_inspect() {
+  LOCATION_IW=$location_iw_bin "$location_ip_bin" netns exec "$netns" /bin/sh -c '
+mnt=$(mktemp -d) || exit 1
+if ! mount -t sysfs sysfs "$mnt"; then
+  rmdir "$mnt"
+  exit 1
+fi
+n=0
+for phy in "$mnt"/class/ieee80211/phy*; do
+  [ -d "$phy" ] || continue
+  n=$((n + 1))
+  name=${phy##*/}
+  driver=unknown
+  uevent=$phy/device/uevent
+  if [ -r "$uevent" ]; then
+    found=$(sed -n "s/^DRIVER=//p" "$uevent" | head -n 1)
+    if [ -n "$found" ]; then
+      driver=$found
+    fi
+  fi
+  dev=-
+  addr=-
+  for devpath in "$phy"/device/net/*; do
+    if [ -d "$devpath" ]; then
+      dev=${devpath##*/}
+      if [ -r "$mnt/class/net/$dev/address" ]; then
+        addr=$(cat "$mnt/class/net/$dev/address")
+      fi
+      break
+    fi
+  done
+  printf "radio %s %s %s %s\n" "$name" "$driver" "$dev" "$addr"
+done
+printf "count %s\n" "$n"
+if [ -n "${LOCATION_IW:-}" ]; then
+  "$LOCATION_IW" dev 2>/dev/null | sed "s/^/iwdev /" || true
+  country=$("$LOCATION_IW" reg get 2>/dev/null | sed -n "s/^country \\([0-9A-Z][0-9A-Z]\\):.*/\\1/p" | head -n 1)
+  printf "regdom %s\n" "${country:-missing}"
+fi
+umount "$mnt" || true
+rmdir "$mnt" || true
+'
 }
 
 location_hwsim_apply() {
   if [ "$(id -u)" -ne 0 ]; then
     location_fail "hwsim setup needs to run as root"
   fi
-  if [ "$have_sys_root" -eq 1 ]; then
-    location_fail "sys-root is only for a dry run"
-  fi
-  command -v ip >/dev/null 2>&1 || location_fail "ip is not available"
-  command -v iw >/dev/null 2>&1 || location_fail "iw is not available"
+  location_ip_bin=$(location_real_bin ip) || location_fail "ip is not available"
+  location_iw_bin=$(location_real_bin iw) || location_fail "iw is not available"
+  [ -x /bin/sh ] || location_fail "sh is not available"
   case $netns in
-    [A-Za-z]*) ;;
-    *) location_fail "netns name must start with a letter" ;;
+    ''|*[!A-Za-z0-9_-]*) location_fail "netns name is not a single word" ;;
   esac
-  case $netns in
-    *[!A-Za-z0-9_-]*) location_fail "netns name has an unsupported character" ;;
-  esac
-  if [ "${#netns}" -gt 15 ]; then
-    location_fail "netns name is longer than 15 characters"
+  if "$location_ip_bin" netns list 2>/dev/null | awk '{ print $1 }' | grep -qx "$netns"; then
+    location_fail "netns $netns already exists"
   fi
-  if ip netns list 2>/dev/null | awk '{ print $1 }' | grep -qx "$netns"; then
-    location_fail "network namespace $netns already exists"
-  fi
+  started_empty=0
   phys=$(location_list_phys /sys)
-  move=
-  for phy in $phys; do
-    driver=$(location_phy_driver "$phy" /sys)
-    if [ "$driver" = mac80211_hwsim ]; then
-      move=$phy
+  if [ -z "$phys" ]; then
+    if [ -e /sys/module/mac80211_hwsim ]; then
+      location_fail "mac80211_hwsim is loaded but no radio is visible"
     fi
-  done
-  if [ -z "$move" ]; then
-    if ! command -v modprobe >/dev/null 2>&1; then
-      location_fail "no simulated radio and modprobe is not available"
-    fi
-    modprobe mac80211_hwsim radios=1 || location_fail "mac80211_hwsim did not load"
+    modprobe mac80211_hwsim radios=2 || location_fail "could not load mac80211_hwsim"
+    started_empty=1
     phys=$(location_list_phys /sys)
-    for phy in $phys; do
-      driver=$(location_phy_driver "$phy" /sys)
-      if [ "$driver" = mac80211_hwsim ]; then
-        move=$phy
-      fi
-    done
   fi
-  if [ -z "$move" ]; then
-    location_fail "no mac80211_hwsim radio is present"
+  [ -n "$phys" ] || location_fail "no simulated radio is visible"
+  if [ "$started_empty" -eq 1 ]; then
+    action=skip
+  else
+    action=$(location_regdom_action /sys)
   fi
-  witness=02:00:00:11:00:a1
-  if [ "$bssid" = "$witness" ]; then
-    witness=02:00:00:11:00:a2
-  fi
-  witness_set=0
+  move=
+  move_dev=
+  forbid=
   for phy in $phys; do
-    if [ "$phy" = "$move" ] || [ "$witness_set" -eq 1 ]; then
-      continue
+    dev=$(location_phy_dev "$phy" /sys || true)
+    if [ -n "$dev" ]; then
+      addr=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+      if [ -n "$addr" ]; then
+        forbid="$forbid $addr"
+      fi
     fi
     driver=$(location_phy_driver "$phy" /sys)
-    if [ "$driver" != mac80211_hwsim ]; then
-      continue
+    if [ "$driver" = mac80211_hwsim ] && [ -z "$move" ] && [ -n "$dev" ]; then
+      move=$phy
+      move_dev=$dev
     fi
-    dev=$(location_phy_dev "$phy" /sys) || continue
-    ip link set "$dev" down || true
-    ip link set "$dev" address "$witness" || true
-    ip link set "$dev" up || true
-    witness_set=1
   done
-  forbid_list=
-  for phy in $phys; do
-    if [ "$phy" = "$move" ]; then
-      continue
-    fi
-    dev=$(location_phy_dev "$phy" /sys) || continue
-    addr=$(cat "/sys/class/net/$dev/address")
-    forbid_list="$forbid_list $addr"
-  done
-  action=$(location_regdom_action /sys)
-  regdom_got=
+  [ -n "$move" ] && [ -n "$move_dev" ] || location_fail "no simulated radio is visible"
+  moved_old=$(cat "/sys/class/net/$move_dev/address")
+  hold=
+  hwsim_created=0
+  hwsim_changed_regdom=0
+  hwsim_old_regdom=
+  hwsim_old_addr=$moved_old
+  hwsim_addr_dev=$move_dev
+  hwsim_signal=0
+  trap 'hwsim_signal=1; location_hwsim_abort' INT TERM
+  trap 'location_hwsim_abort' EXIT
   if [ "$action" = apply ]; then
-    iw reg set "$cc" || location_fail "regulatory country $cc was not applied"
-    regdom_got=$(iw reg get | sed -n 's/^country \([0-9A-Z][0-9A-Z]\):.*/\1/p' | head -n 1)
-    if [ "$regdom_got" != "$cc" ]; then
-      location_fail "regulatory country is ${regdom_got:-missing}"
-    fi
-  fi
-  move_dev=$(location_phy_dev "$move" /sys) || location_fail "$move has no interface"
-  ip link set "$move_dev" down || location_fail "could not stop $move_dev"
-  ip link set "$move_dev" address "$bssid" || location_fail "could not set $bssid on $move_dev"
-  iw dev "$move_dev" set type __ap || location_fail "could not set $move_dev to an access point"
-  ip link set "$move_dev" up || location_fail "could not start $move_dev"
-  if [ "$action" = apply ]; then
-    iw dev "$move_dev" set channel "$channel" ||
-      location_fail "could not set channel $channel"
-  fi
-  ip netns add "$netns" || location_fail "could not create $netns"
-  hwsim_created=1
-  trap location_hwsim_abort EXIT
-  ip netns exec "$netns" sleep 30 &
-  hold=$!
-  i=0
-  while [ "$i" -lt 50 ]; do
-    if [ -r "/proc/$hold/ns/net" ]; then
-      break
-    fi
-    i=$((i + 1))
-    sleep 0.05
-  done
-  if [ ! -r "/proc/$hold/ns/net" ]; then
-    location_fail "the namespace process did not start"
-  fi
-  iw phy "$move" set netns "$hold" || location_fail "could not move $move into $netns"
-  mnt=/tmp/linux-rg-hwsim-sys
-  hwsim_mnt=$mnt
-  mkdir -p "$mnt"
-  if grep -q " $mnt " /proc/mounts; then
-    umount "$mnt" || location_fail "could not unmount $mnt"
-  fi
-  if ! ip netns exec "$netns" mount -t sysfs sysfs "$mnt"; then
-    location_fail "could not mount sysfs in $netns"
-  fi
-  n=0
-  seen=
-  for phy in "$mnt"/class/ieee80211/phy*; do
-    [ -d "$phy" ] || continue
-    n=$((n + 1))
-    seen=${phy##*/}
-    driver=$(location_phy_driver "$seen" "$mnt")
-    if [ "$driver" != mac80211_hwsim ]; then
-      location_fail "namespace radio is $driver"
-    fi
-  done
-  if [ "$n" -ne 1 ]; then
-    location_fail "namespace sees $n radios"
-  fi
-  if [ -d "/sys/class/ieee80211/$seen" ]; then
-    location_fail "$seen is still visible in the initial namespace"
-  fi
-  dev_in_ns=$(location_phy_dev "$seen" "$mnt") ||
-    location_fail "namespace radio has no interface"
-  addr=$(cat "$mnt/class/net/$dev_in_ns/address")
-  if [ "$addr" != "$bssid" ]; then
-    location_fail "address is $addr"
-  fi
-  iw_out=$(ip netns exec "$netns" iw dev)
-  for bad in $forbid_list; do
-    case $iw_out in
-      *"$bad"*) location_fail "namespace lists $bad" ;;
-    esac
-    if [ "$bad" = "$addr" ]; then
-      location_fail "namespace has the other radio $bad"
-    fi
-  done
-  if [ -n "$forbid_list" ]; then
-    left=0
-    for phy in /sys/class/ieee80211/phy*; do
-      [ -d "$phy" ] || continue
-      left=$((left + 1))
+    hwsim_old_regdom=$(location_reg_country || true)
+    "$location_iw_bin" reg set "$cc" || location_fail "regulatory country $cc was not applied"
+    hwsim_changed_regdom=1
+    i=0
+    regdom_got=
+    while [ "$i" -lt 60 ]; do
+      regdom_got=$(location_reg_country || true)
+      if [ "$regdom_got" = "$cc" ]; then
+        break
+      fi
+      i=$((i + 1))
+      sleep 0.25
     done
-    if [ "$left" -lt 1 ]; then
-      location_fail "the initial namespace lost every radio"
-    fi
+    [ "$regdom_got" = "$cc" ] || location_fail "regulatory country $cc was not applied"
   fi
+  "$location_ip_bin" link set "$move_dev" down || location_fail "could not stop $move_dev"
+  "$location_ip_bin" link set "$move_dev" address "$bssid" ||
+    location_fail "could not set $bssid on $move_dev"
+  "$location_iw_bin" dev "$move_dev" set type __ap ||
+    location_fail "could not set $move_dev to an access point"
+  "$location_ip_bin" link set "$move_dev" up || location_fail "could not start $move_dev"
   if [ "$action" = apply ]; then
-    regdom_got=$(ip netns exec "$netns" iw reg get |
-      sed -n 's/^country \([0-9A-Z][0-9A-Z]\):.*/\1/p' | head -n 1)
-    if [ "$regdom_got" != "$cc" ]; then
-      location_fail "namespace regulatory country is ${regdom_got:-missing}"
-    fi
+    i=0
+    channel_ok=0
+    while [ "$i" -lt 40 ]; do
+      if "$location_iw_bin" dev "$move_dev" set channel "$channel"; then
+        channel_ok=1
+        break
+      fi
+      i=$((i + 1))
+      sleep 0.25
+    done
+    [ "$channel_ok" -eq 1 ] || location_fail "could not set channel $channel"
   fi
-  umount "$mnt" || location_fail "could not unmount the namespace sysfs"
-  rmdir "$mnt" 2>/dev/null || true
-  hwsim_mnt=
+  "$location_ip_bin" netns add "$netns" || location_fail "could not create $netns"
+  hwsim_created=1
+  "$location_ip_bin" netns exec "$netns" sleep 30 &
+  hold=$!
+  if ! location_wait_ns "$hold"; then
+    location_fail "namespace $netns did not become ready"
+  fi
+  if ! "$location_iw_bin" phy "$move" set netns name "$netns"; then
+    "$location_iw_bin" phy "$move" set netns "$hold" ||
+      location_fail "could not move $move into $netns"
+  fi
   kill "$hold" 2>/dev/null || true
   wait "$hold" 2>/dev/null || true
   hold=
-  trap - EXIT
+  report=$(location_hwsim_inspect) || location_fail "could not inspect the namespace"
+  n=$(printf '%s\n' "$report" | sed -n 's/^count //p' | head -n 1)
+  [ "$n" = 1 ] || location_fail "the namespace shows ${n:-0} radios"
+  radio=$(printf '%s\n' "$report" | sed -n 's/^radio //p' | head -n 1)
+  # shellcheck disable=SC2086
+  set -- $radio
+  seen=${1:-}
+  driver=${2:-}
+  dev_in_ns=${3:-}
+  addr=${4:-}
+  [ "$driver" = mac80211_hwsim ] || location_fail "namespace radio is $driver"
+  [ "$addr" = "$bssid" ] || location_fail "namespace address is $addr"
+  [ ! -d "/sys/class/ieee80211/$move" ] ||
+    location_fail "$move is still in the initial namespace"
+  for phy in $phys; do
+    if [ "$phy" != "$move" ] && [ ! -d "/sys/class/ieee80211/$phy" ]; then
+      location_fail "$phy left the initial namespace"
+    fi
+  done
+  iwtext=$(printf '%s\n' "$report" | sed -n 's/^iwdev //p')
+  for addr_seen in $forbid; do
+    if [ "$addr_seen" = "$moved_old" ]; then
+      continue
+    fi
+    case $iwtext in
+      *"$addr_seen"*) location_fail "a host address is visible in the namespace" ;;
+    esac
+    if [ "$addr" = "$addr_seen" ]; then
+      location_fail "a host address is visible in the namespace"
+    fi
+  done
+  if [ "$action" = apply ]; then
+    regdom_got=$(printf '%s\n' "$report" | sed -n 's/^regdom //p' | head -n 1)
+    [ "$regdom_got" = "$cc" ] ||
+      location_fail "namespace regulatory country is ${regdom_got:-missing}"
+  fi
+  hwsim_changed_regdom=0
+  hwsim_addr_dev=
+  hwsim_created=0
+  trap - EXIT INT TERM
   printf 'ok hwsim netns %s\n' "$netns"
   printf 'ok hwsim phy %s\n' "$seen"
   printf 'ok hwsim dev %s\n' "$dev_in_ns"
@@ -928,10 +1074,15 @@ location_nmea_emit() {
       break
     fi
     ep=$((time_epoch + i * interval))
-    awk -f "$location_awk" -v mode=nmea \
-      -v lat="$lat" -v lon="$lon" -v alt="$alt" \
-      -v epoch="$ep" -v fixn="$i" \
-      -v jitter="$jitter" -v seed="$seed" || return 1
+    LOCATION_MODE=nmea \
+      LOCATION_LAT=$lat \
+      LOCATION_LON=$lon \
+      LOCATION_ALT=$alt \
+      LOCATION_EPOCH=$ep \
+      LOCATION_FIXN=$i \
+      LOCATION_JITTER=$jitter \
+      LOCATION_SEED=$seed \
+      awk -f "$location_awk" || return 1
     i=$((i + 1))
     if [ "$count" -eq 0 ] || [ "$i" -lt "$count" ]; then
       if [ "$interval" -gt 0 ]; then
@@ -943,27 +1094,41 @@ location_nmea_emit() {
 
 location_nmea_pty() {
   command -v python3 >/dev/null 2>&1 || location_fail "pty output needs python3"
-  # The slave side stays closed here. Holding it makes a later reader see
-  # an I/O error as soon as the buffer is empty. The master keeps the device
-  # and the bytes until a reader has opened it.
+  work=$(mktemp -d)
+  mkfifo "$work/nmea"
   py=$(cat <<'PY'
-import os, sys, time, tty, atexit
+import os, sys, time, signal, atexit, tty
 link = sys.argv[1] if len(sys.argv) > 1 else ""
 master, slave = os.openpty()
 tty.setraw(master)
 name = os.ttyname(slave)
 os.close(slave)
+cleaned = {"done": 0}
+
+def cleanup():
+    if cleaned["done"]:
+        return
+    cleaned["done"] = 1
+    if link and os.path.islink(link) and os.readlink(link) == name:
+        try:
+            os.unlink(link)
+        except OSError:
+            pass
+
+def stop(signum, frame):
+    cleanup()
+    raise SystemExit(128 + signum)
+
 if link:
     if os.path.lexists(link) and not os.path.islink(link):
         sys.stderr.write("FAIL: pty link is not a symlink\n")
         sys.exit(1)
-    if os.path.islink(link):
-        os.unlink(link)
-    os.symlink(name, link)
-    def cleanup():
-        if os.path.islink(link) and os.readlink(link) == name:
-            os.unlink(link)
     atexit.register(cleanup)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    tmp = link + "." + str(os.getpid())
+    os.symlink(name, tmp)
+    os.replace(tmp, link)
 sys.stdout.write(name + "\n")
 sys.stdout.flush()
 
@@ -973,8 +1138,12 @@ def write_all(fd, data):
         data = data[n:]
 
 total = 0
+src = sys.stdin.fileno()
 while True:
-    data = sys.stdin.buffer.read(4096)
+    try:
+        data = os.read(src, 4096)
+    except OSError:
+        break
     if not data:
         break
     total = total + len(data)
@@ -982,48 +1151,37 @@ while True:
 if total == 0:
     sys.stderr.write("FAIL: no NMEA\n")
     sys.exit(1)
-
-def reader_present():
-    me = str(os.getpid())
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return False
-    for entry in entries:
-        if not entry.isdigit() or entry == me:
-            continue
-        fd_dir = "/proc/" + entry + "/fd"
-        try:
-            fds = os.listdir(fd_dir)
-        except OSError:
-            continue
-        for fd in fds:
-            try:
-                target = os.readlink(fd_dir + "/" + fd)
-            except OSError:
-                continue
-            if target == name:
-                return True
-    return False
-
-deadline = time.time() + 30
-while time.time() < deadline:
-    if reader_present():
-        time.sleep(0.5)
-        break
-    time.sleep(0.05)
+time.sleep(1)
 os.close(master)
 PY
 )
-  { location_nmea_emit || exit 1; } | python3 -c "$py" "${pty_link:-}"
+  location_nmea_emit >"$work/nmea" &
+  emit_pid=$!
+  python3 -c "$py" "${pty_link:-}" <"$work/nmea" &
+  py_pid=$!
+  trap 'kill -TERM "$py_pid" 2>/dev/null || true; kill -TERM "$emit_pid" 2>/dev/null || true; wait "$py_pid" 2>/dev/null || true; wait "$emit_pid" 2>/dev/null || true; rm -rf "$work"; exit 1' INT TERM
+  set +e
+  wait "$emit_pid"
+  emit_rc=$?
+  wait "$py_pid"
+  py_rc=$?
+  set -e
+  trap - INT TERM
+  rm -rf "$work"
+  if [ "$emit_rc" -ne 0 ]; then
+    return "$emit_rc"
+  fi
+  return "$py_rc"
 }
 
 location_prepare_gnss() {
   location_is_uint "$count" || location_fail "count is not a number"
   location_is_uint "$interval" || location_fail "interval is not a number"
   location_is_number "$jitter" || location_fail "jitter is not a number"
-  awk -v v="$jitter" 'BEGIN { exit !((v + 0) >= 0 && (v + 0) <= 100) }' ||
-    location_fail "jitter is out of range"
+  LOCATION_VALUE=$jitter awk 'BEGIN {
+    v = ENVIRON["LOCATION_VALUE"] + 0
+    exit !(v >= 0 && v <= 100)
+  }' || location_fail "jitter is out of range"
   if [ "$have_seed" -eq 1 ]; then
     location_is_uint "$seed" || location_fail "seed is not a number"
   else
@@ -1046,11 +1204,14 @@ location_main() {
   location_parse "$@"
   if [ "$kind" = gnss ] && [ "$check_nmea" -eq 1 ]; then
     if [ -n "$profile_arg" ] || [ "$have_lat" -eq 1 ] || [ "$have_lon" -eq 1 ] ||
-      [ "$have_cc" -eq 1 ] || [ "$have_tz" -eq 1 ] || [ "$pty" -eq 1 ] ||
-      [ -n "$time_epoch" ] || [ "$have_seed" -eq 1 ] || [ "$have_jitter" -eq 1 ]; then
+      [ "$have_alt" -eq 1 ] || [ "$have_acc" -eq 1 ] || [ "$have_cc" -eq 1 ] ||
+      [ "$have_tz" -eq 1 ] || [ "$have_ssid" -eq 1 ] || [ "$have_bssid" -eq 1 ] ||
+      [ "$have_channel" -eq 1 ] || [ "$have_count" -eq 1 ] || [ "$have_interval" -eq 1 ] ||
+      [ "$pty" -eq 1 ] || [ -n "$time_epoch" ] || [ "$have_seed" -eq 1 ] ||
+      [ "$have_jitter" -eq 1 ]; then
       location_usage
     fi
-    awk -f "$location_awk" -v mode=check
+    LOCATION_MODE=check awk -f "$location_awk"
     exit 0
   fi
   if [ "$kind" = profile ]; then

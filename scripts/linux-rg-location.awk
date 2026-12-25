@@ -57,6 +57,18 @@ function lcg(s,    n) {
   return n
 }
 
+# Reduce a decimal string modulo 2^32 without leaving the exact integers.
+function mod32(text,    i, c, n) {
+  n = 0
+  for (i = 1; i <= length(text); i++) {
+    c = substr(text, i, 1)
+    if (c < "0" || c > "9") continue
+    n = n * 10 + (c - "0")
+    n = n - int(n / 4294967296) * 4294967296
+  }
+  return n
+}
+
 # Uniform on [-1, 1]. Two of them averaged sit nearer zero, which is the
 # shape of a stationary receiver. No libm: some awk builds have no sqrt or cos.
 function unit() {
@@ -64,10 +76,14 @@ function unit() {
   return (seed / 4294967296) * 2 - 1
 }
 
-function cos_deg(deg,    x, x2) {
+function cos_deg(deg,    x, x2, x4, c) {
   x = deg * 0.017453292519943295
   x2 = x * x
-  return 1 - x2 / 2 + (x2 * x2) / 24 - (x2 * x2 * x2) / 720
+  x4 = x2 * x2
+  c = 1 - x2 / 2 + x4 / 24 - x4 * x2 / 720 + x4 * x4 / 40320
+  if (c < 0) c = -c
+  if (c < 0.01) c = 0.01
+  return c
 }
 
 function days_from_civil(y, m, d,    era, yoe, doy, doe) {
@@ -195,6 +211,7 @@ function nmea_deg(dm, hemi,    v, deg, minutes, dec) {
 
 function emit(body) {
   printf "$%s*%02X\r\n", body, nmea_crc(body)
+  fflush()
 }
 
 function snr_of(base,    d, s) {
@@ -218,20 +235,27 @@ function emit_gsv(    m, s, i, body) {
   }
 }
 
-function emit_fix(    i, lat2, lon2, alt2, coslat, t, d, body, dm_lat, dm_lon) {
-  seed = seed + 0
-  if (seed < 0) seed = -seed
-  for (i = 0; i < (fixn + 0); i++) seed = lcg(seed)
+function emit_fix(    i, nprev, lat2, lon2, alt2, t, d, body, dm_lat, dm_lon) {
+  seed = mod32(seed "")
+  # One fix draws 14 values when it jitters: six for the position and one
+  # for each of eight satellites. Earlier fixes consume their own draws, so
+  # two fixes do not share a window shifted by one step.
+  nprev = fixn + 0
+  if ((jitter + 0) > 0) {
+    for (i = 0; i < nprev * 14; i++) seed = lcg(seed)
+  }
   lat2 = lat + 0
   lon2 = lon + 0
   alt2 = alt + 0
   if ((jitter + 0) > 0) {
     lat2 += (unit() + unit()) * 0.5 * jitter / 111320
-    coslat = cos_deg(lat2)
-    if (coslat < 0.01 && coslat > -0.01) coslat = coslat < 0 ? -0.01 : 0.01
-    lon2 += (unit() + unit()) * 0.5 * jitter / (111320 * coslat)
+    lon2 += (unit() + unit()) * 0.5 * jitter / (111320 * cos_deg(lat2))
     alt2 += (unit() + unit()) * 0.5 * jitter * 1.5
   }
+  if (lat2 > 90) lat2 = 90
+  if (lat2 < -90) lat2 = -90
+  while (lon2 > 180) lon2 -= 360
+  while (lon2 < -180) lon2 += 360
   t = fmt_hms(epoch + 0)
   d = fmt_date(epoch + 0)
   dm_lat = fmt_dm(lat2, 0)
@@ -260,7 +284,48 @@ function kind_of(t) {
   return substr(t, length(t) - 2, 3)
 }
 
+function printable(text,    i, ch) {
+  for (i = 1; i <= length(text); i++) {
+    ch = substr(text, i, 1)
+    if (!(ch in ordv)) return 0
+  }
+  return 1
+}
+
+function dm_ok(dm, limit,    v, deg, minutes) {
+  if (dm !~ /^[0-9]+(\.[0-9]+)?$/) return 0
+  v = dm + 0
+  deg = int(v / 100)
+  minutes = v - deg * 100
+  if (minutes < 0 || minutes >= 60) return 0
+  if (deg > limit) return 0
+  if (deg == limit && minutes > 0) return 0
+  return 1
+}
+
+function clock_ok(t,    h, m, s) {
+  if (t !~ /^[0-9][0-9][0-9][0-9][0-9][0-9](\.[0-9]+)?$/) return 0
+  h = substr(t, 1, 2) + 0
+  m = substr(t, 3, 2) + 0
+  s = substr(t, 5, 2) + 0
+  if (h > 23 || m > 59 || s > 60) return 0
+  return 1
+}
+
+function hemi_ns_ok(h) { return h == "N" || h == "S" }
+function hemi_ew_ok(h) { return h == "E" || h == "W" }
+
 BEGIN {
+  if (ENVIRON["LOCATION_MODE"] != "") mode = ENVIRON["LOCATION_MODE"]
+  if (ENVIRON["LOCATION_LAT"] != "") lat = ENVIRON["LOCATION_LAT"]
+  if (ENVIRON["LOCATION_LON"] != "") lon = ENVIRON["LOCATION_LON"]
+  if (ENVIRON["LOCATION_ALT"] != "") alt = ENVIRON["LOCATION_ALT"]
+  if (ENVIRON["LOCATION_EPOCH"] != "") epoch = ENVIRON["LOCATION_EPOCH"]
+  if (ENVIRON["LOCATION_FIXN"] != "") fixn = ENVIRON["LOCATION_FIXN"]
+  if (ENVIRON["LOCATION_JITTER"] != "") jitter = ENVIRON["LOCATION_JITTER"]
+  if (ENVIRON["LOCATION_SEED"] != "") seed = ENVIRON["LOCATION_SEED"]
+  if (ENVIRON["LOCATION_ZONE"] != "") zone = ENVIRON["LOCATION_ZONE"]
+  if (ENVIRON["LOCATION_BODY"] != "") body = ENVIRON["LOCATION_BODY"]
   for (i = 32; i <= 126; i++) ordv[sprintf("%c", i)] = i
   sat_el[1] = 45; sat_az[1] = 90; sat_snr[1] = 40
   sat_el[2] = 30; sat_az[2] = 180; sat_snr[2] = 38
@@ -298,6 +363,7 @@ mode == "check" {
   if (star < 4) fail("checksum is missing")
   body = substr($0, 2, star - 2)
   got = substr($0, star + 1)
+  if (!printable(body)) fail("sentence has a non-printable byte")
   if (length(got) != 2 || upper_hex(got) !~ /^[0-9A-F][0-9A-F]$/) fail("checksum field")
   expect = sprintf("%02X", nmea_crc(body))
   if (upper_hex(got) != expect) fail("checksum")
@@ -306,6 +372,9 @@ mode == "check" {
   k = kind_of(f[1])
   if (k == "GGA") {
     if (n < 10) fail("GGA is short")
+    if (!clock_ok(f[2])) fail("utc")
+    if (!hemi_ns_ok(f[4]) || !hemi_ew_ok(f[6])) fail("hemisphere")
+    if (!dm_ok(f[3], 90) || !dm_ok(f[5], 180)) fail("coordinates")
     glat = nmea_deg(f[3], f[4])
     glon = nmea_deg(f[5], f[6])
     galt = f[10] + 0
@@ -315,6 +384,9 @@ mode == "check" {
   } else if (k == "RMC") {
     if (!have_gga) fail("RMC before GGA")
     if (n < 10) fail("RMC is short")
+    if (!clock_ok(f[2])) fail("utc")
+    if (!hemi_ns_ok(f[5]) || !hemi_ew_ok(f[7])) fail("hemisphere")
+    if (!dm_ok(f[4], 90) || !dm_ok(f[6], 180)) fail("coordinates")
     rlat = nmea_deg(f[4], f[5])
     rlon = nmea_deg(f[6], f[7])
     if (!near(glat, rlat) || !near(glon, rlon)) fail("positions differ")
