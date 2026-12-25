@@ -52,6 +52,29 @@ bbrrg with queue_permille 0:
 On one line the test costs the flow more than 2% of its rate: at 5 ms and
 3% loss bbrrg reaches 46 Mbit/s with it and 90 without.
 
+A radio can also drop a whole send bundle. On a small flight two of them
+are more than loss_thresh. loss_bundles, 0 to 16, says how many bundles
+of a loss round do not count: in the test whether a probe for bandwidth
+sent too much, in the inflight that this test falls back to, and in the
+gate. It is 0, and every lost packet counts.
+
+A full queue drops bundles too, and a queue shorter than 30% of the RTT
+or 5 ms never stands for queue_permille. So the allowance has a test of
+its own: a loss round has none when one of its losses came at half of the
+longest queue of this connection or more. The queue of a loss is the RTT
+of the packet that revealed it, less the minimum RTT. The longest queue
+is the maximum over the loss rounds of the least queue in each. It gets
+shorter when the minimum RTT rises, because a neighbour that keeps the
+queue filled hides that part of it.
+
+Medians with loss_bundles 0, 1 and 2, Mbit/s. 28 runs of each on the first
+two lines and 210 on the last, which is what a cubic flow keeps:
+
+  line                                           0      1      2
+  100 Mbit/s,  20 ms, 3% loss in bundles      72.8   81.4   83.1
+  100 Mbit/s,   5 ms, 3% loss, ACK bundles    52.4   80.8   80.9
+  500 Mbit/s,  30 ms, queue of 0.1 BDP        23.3   23.3   23.1
+
 It is a module and not a default. All of these are emulated lines, and
 on a queue of a tenth of the BDP it leaves others less than bbr3 does.
 docs/literature.org has the other lines and what each value does alone.
@@ -107,10 +130,10 @@ index 21598216d..99b64fde6 100644
  obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o
 diff --git a/net/ipv4/tcp_bbrrg.c b/net/ipv4/tcp_bbrrg.c
 new file mode 100644
-index 000000000..79b840cb9
+index 000000000..7c322afa5
 --- /dev/null
 +++ b/net/ipv4/tcp_bbrrg.c
-@@ -0,0 +1,2647 @@
+@@ -0,0 +1,2722 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* tcp_bbrrg is the BBRv3 module with a loss-rate gate on its lower-bound
 + * response, a higher loss limit for its inflight_hi check and a larger pacing
@@ -300,14 +323,15 @@ index 000000000..79b840cb9
 +		rg_rtt_seen:1,	     /* RTT sample in this loss round? */
 +		rg_rtt_low:1,	     /* one of them below the queue mark? */
 +		rg_queue:1,	     /* queue stood for the last loss round? */
-+		unused_1:7;
++		rg_round_queue:7;    /* shortest queue of this loss round */
 +	u32	pacing_gain:10,	/* current gain for setting pacing rate */
 +		cwnd_gain:10,	/* current gain for setting cwnd */
 +		full_bw_reached:1,   /* reached full bw in Startup? */
 +		full_bw_cnt:2,	/* number of rounds without large bw gains */
 +		cycle_idx:2,	/* current index in pacing_gain cycle array */
 +		has_seen_rtt:1, /* have we seen an RTT sample yet? */
-+		unused_2:6;
++		rg_lost_queued:1, /* loss of this round from a long queue? */
++		unused_2:5;
 +	u32	prior_cwnd;	/* prior cwnd upon entering loss recovery */
 +	u32	full_bw;	/* recent bw, to estimate if pipe is full */
 +
@@ -354,6 +378,7 @@ index 000000000..79b840cb9
 +
 +	u16	rg_round_lost;		/* packets lost in this loss round */
 +	struct tcp_plb_state plb;
++	u8	rg_max_queue;		/* longest rg_round_queue so far */
 +};
 +
 +struct bbr_context {
@@ -534,6 +559,21 @@ index 000000000..79b840cb9
 +static unsigned int bbr_lossgate_permille __read_mostly = 100;
 +BBRRG_PARAM(lossgate_permille, bbr_lossgate_permille, 0, 1000,
 +	    "loss fraction that opens the lower-bound cut, per-mille (0-1000)");
++
++/* Wi-Fi drops a whole aggregate, and a send bundle travels in one. On a small
++ * flight one or two of them exceed loss_thresh although the line is free.
++ * This many bundles of the current send size may get lost in a round without
++ * counting. 0 counts every lost packet.
++ *
++ * A full queue also drops bundles, and there the others on the line pay for
++ * an allowance. It drops them while the queue is as long as it gets, so the
++ * allowance is zero for a loss round with a loss at half of the longest queue
++ * that this connection has seen, or more. This also holds on a queue that is
++ * too short for the mark of queue_permille.
++ */
++static unsigned int bbr_loss_bundles __read_mostly;
++BBRRG_PARAM(loss_bundles, bbr_loss_bundles, 0, 16,
++	    "lost send bundles per round that do not count without a queue (0-16)");
 +
 +/* A queue stands when every RTT sample of a loss round lies this per-mille
 + * and 5 ms or more above min_rtt_us. Losses then come from the full queue and
@@ -759,7 +799,7 @@ index 000000000..79b840cb9
 + * particular max gso size as a constraint. TODO: make this simpler and more
 + * consistent by switching bbr to just call tcp_tso_autosize().
 + */
-+static u32 bbr_tso_segs_generic(struct sock *sk, unsigned int mss_now,
++static u32 bbr_tso_segs_generic(const struct sock *sk, unsigned int mss_now,
 +				u32 gso_max_size)
 +{
 +	struct bbr *bbr = inet_csk_ca(sk);
@@ -792,9 +832,9 @@ index 000000000..79b840cb9
 +}
 +
 +/* Like bbrrg_tso_segs(), using mss_cache, ignoring driver's sk_gso_max_size. */
-+static u32 bbr_tso_segs_goal(struct sock *sk)
++static u32 bbr_tso_segs_goal(const struct sock *sk)
 +{
-+	struct tcp_sock *tp = tcp_sk(sk);
++	const struct tcp_sock *tp = tcp_sk(sk);
 +
 +	return bbr_tso_segs_generic(sk, tp->mss_cache, GSO_LEGACY_MAX_SIZE);
 +}
@@ -1191,6 +1231,15 @@ index 000000000..79b840cb9
 +	min_rtt_expired = after(tcp_jiffies32, expire);
 +	if (bbr->probe_rtt_min_us <= bbr->min_rtt_us ||
 +	    min_rtt_expired) {
++		/* A neighbour that keeps the queue filled raises the minimum.
++		 * The longest queue then lies that much less above it.
++		 */
++		if (bbr->probe_rtt_min_us > bbr->min_rtt_us) {
++			u32 rise = bbr->probe_rtt_min_us - bbr->min_rtt_us;
++
++			bbr->rg_max_queue -= min_t(u32, bbr->rg_max_queue,
++						   DIV_ROUND_UP(rise, 256));
++		}
 +		bbr->min_rtt_us = bbr->probe_rtt_min_us;
 +		bbr->min_rtt_stamp = bbr->probe_rtt_min_stamp;
 +	}
@@ -1452,9 +1501,20 @@ index 000000000..79b840cb9
 +		bbr_raise_inflight_hi_slope(sk);
 +}
 +
++/* The queue that an RTT sample saw, in units of 256 us and at most 32 ms. */
++static u32 bbr_queue_delay(const struct bbr *bbr, u32 rtt_us)
++{
++	if (rtt_us <= bbr->min_rtt_us)
++		return 0;
++	return min_t(u32, (rtt_us - bbr->min_rtt_us) >> 8, 127);
++}
++
 +/* Compare each RTT sample with the queue mark. The end of a loss round decides
 + * whether a queue stands; a round without a sample keeps the last decision.
 + * Before the first sample min_rtt_us is ~0U, which is no queue.
++ *
++ * The longest queue is the maximum over the rounds of the shortest queue in
++ * each, so one late ACK does not count as a long queue.
 + */
 +static void bbr_update_queue_signal(struct sock *sk,
 +				    const struct rate_sample *rs)
@@ -1465,7 +1525,10 @@ index 000000000..79b840cb9
 +	if (rs->rtt_us >= 0) {
 +		u64 rtt_us = rs->rtt_us;
 +		u64 min_us = bbr->min_rtt_us;
++		u32 queue = bbr_queue_delay(bbr, rs->rtt_us);
 +
++		if (!bbr->rg_rtt_seen || queue < bbr->rg_round_queue)
++			bbr->rg_round_queue = queue;
 +		bbr->rg_rtt_seen = 1;
 +		if (!permille || rtt_us < min_us + bbr_queue_min_us ||
 +		    rtt_us * 1000 < min_us * (1000 + permille))
@@ -1473,8 +1536,11 @@ index 000000000..79b840cb9
 +	}
 +	if (!bbr->loss_round_start)
 +		return;
-+	if (bbr->rg_rtt_seen)
++	if (bbr->rg_rtt_seen) {
 +		bbr->rg_queue = !bbr->rg_rtt_low;
++		bbr->rg_max_queue = max_t(u8, bbr->rg_max_queue,
++					  bbr->rg_round_queue);
++	}
 +	bbr->rg_rtt_seen = 0;
 +	bbr->rg_rtt_low = 0;
 +}
@@ -1490,6 +1556,19 @@ index 000000000..79b840cb9
 +	return limit;
 +}
 +
++/* Lost packets of a round that do not count: loss_bundles send bundles, and
++ * none while a queue stands or when one of the losses came from a long queue.
++ */
++static u32 bbr_loss_allowance(const struct sock *sk)
++{
++	const struct bbr *bbr = inet_csk_ca(sk);
++	u32 bundles = bbr_param(sk, loss_bundles);
++
++	if (!bundles || bbr->rg_queue || bbr->rg_lost_queued)
++		return 0;
++	return bundles * bbr_tso_segs_goal(sk);
++}
++
 +/* Does loss/ECN rate for this sample say inflight is "too high"?
 + * This is used by both the bbr_check_loss_too_high_in_startup() function,
 + * and in PROBE_UP.
@@ -1503,6 +1582,12 @@ index 000000000..79b840cb9
 +	if (rs->lost > 0 && rs->tx_in_flight) {
 +		loss_thresh = (u64)rs->tx_in_flight *
 +				bbr_loss_limit(sk, rs->lost) >> BBR_SCALE;
++		/* Outside of a probe this test says whether inflight_hi may
++		 * rise and whether STARTUP goes on. A loss that does not
++		 * count is no proof that a higher level is safe.
++		 */
++		if (bbr->bw_probe_samples)
++			loss_thresh += bbr_loss_allowance(sk);
 +		if (rs->lost > loss_thresh &&
 +		    (unsigned int)rs->lost >= bbr_param(sk, min_loss_pkts)) {
 +			return true;
@@ -1570,6 +1655,7 @@ index 000000000..79b840cb9
 +	/* At what prefix of this lost skb did losss rate exceed loss_thresh? */
 +	loss_budget = (u64)inflight_prev * loss_thresh + BBR_UNIT - 1;
 +	loss_budget >>= BBR_SCALE;
++	loss_budget += bbr_loss_allowance(sk);
 +	if (lost_prev >= loss_budget) {
 +		lost_prefix = 0;   /* previous losses crossed loss_thresh */
 +	} else {
@@ -1714,12 +1800,15 @@ index 000000000..79b840cb9
 +		bbr_ecn_lower_bounds(sk, &ecn_inflight_lo);
 +	}
 +
-+	/* Loss response, when the losses of this round exceed the gate. */
++	/* Loss response, when the losses of this round exceed the allowance
++	 * and the gate.
++	 */
 +	if (bbr->loss_in_round) {
 +		u64 gate = bbr_param(sk, lossgate_permille);
 +		u32 lost = bbr->rg_round_lost;
 +
-+		if (lost * 1000ULL > gate * (lost + ctx->round_packets)) {
++		if (lost > bbr_loss_allowance(sk) &&
++		    lost * 1000ULL > gate * (lost + ctx->round_packets)) {
 +			bbr_init_lower_bounds(sk, true);
 +			bbr_loss_lower_bounds(sk, &bbr->bw_lo, &bbr->inflight_lo);
 +		}
@@ -2491,6 +2580,9 @@ index 000000000..79b840cb9
 +	bbr->rg_rtt_seen = 0;
 +	bbr->rg_rtt_low = 0;
 +	bbr->rg_queue = 0;
++	bbr->rg_round_queue = 0;
++	bbr->rg_max_queue = 0;
++	bbr->rg_lost_queued = 0;
 +
 +	tp->fast_ack_mode = bbr_fast_ack_mode ? 1 : 0;
 +
@@ -2510,7 +2602,13 @@ index 000000000..79b840cb9
 +	if (!bbr->loss_in_round) {  /* first loss in this round trip? */
 +		bbr->loss_round_delivered = tp->delivered;  /* set round trip */
 +		bbr->rg_round_lost = 0;
++		bbr->rg_lost_queued = 0;
 +	}
++	/* The packet that reveals a loss was sent just after the lost one and
++	 * saw about the same queue.
++	 */
++	if (2 * bbr_queue_delay(bbr, tp->rack.rtt_us) >= bbr->rg_max_queue)
++		bbr->rg_lost_queued = 1;
 +	bbr->rg_round_lost = min_t(u32, bbr->rg_round_lost + packets, U16_MAX);
 +	bbr->loss_in_round = 1;
 +	bbr->loss_in_cycle = 1;
