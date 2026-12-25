@@ -14,6 +14,13 @@ fi
 # shellcheck source=linux-rg-check-lib
 source "$lib"
 
+need_value() {
+  if [[ $# -lt 2 || -z ${2:-} ]]; then
+    printf 'missing value for %s\n' "$1" >&2
+    exit 2
+  fi
+}
+
 config_explicit=0
 config_path=${RGSURFLAT_CONFIG:-rgSURFLat.config}
 if [[ -n ${RGSURFLAT_CONFIG:-} ]]; then
@@ -42,8 +49,9 @@ usage: rgSURFLat-machine-check [options]
 
 Validate the Latitude 7430 kernel pins and, with --live, the probed
 hardware: i7-1255U, Iris Xe 8086:46a8 on i915, AX211 8086:51f0 on
-iwlwifi, HD Audio 8086:51c8, sensor hub 8086:51fc, KIOXIA XG7
-1e0f:000d, and DTT 8086:461d.
+iwlwifi, HD Audio 8086:51c8 on snd_hda_intel or sof-audio-pci-intel-tgl,
+sensor hub 8086:51fc on intel_ish_ipc, KIOXIA XG7 1e0f:000d, and DTT
+8086:461d.
 
 Options:
   --config PATH        Kconfig file (default: rgSURFLat.config)
@@ -58,11 +66,11 @@ USAGE
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --config) config_path=$2; config_explicit=1; shift 2 ;;
-    --modprobe-file) modprobe_file=$2; shift 2 ;;
-    --net-file) net_file=$2; shift 2 ;;
-    --sys-root) sys_root=$2; shift 2 ;;
-    --proc-root) proc_root=$2; shift 2 ;;
+    --config) need_value "$@"; config_path=$2; config_explicit=1; shift 2 ;;
+    --modprobe-file) need_value "$@"; modprobe_file=$2; shift 2 ;;
+    --net-file) need_value "$@"; net_file=$2; shift 2 ;;
+    --sys-root) need_value "$@"; sys_root=$2; shift 2 ;;
+    --proc-root) need_value "$@"; proc_root=$2; shift 2 ;;
     --live) live=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -108,20 +116,22 @@ check_symbols() {
   want_config_file "$path" CONFIG_LENOVO_WMI_HOTKEY_UTILITIES '# CONFIG_LENOVO_WMI_HOTKEY_UTILITIES is not set'
 }
 
-if [[ $live -eq 1 && $config_explicit -eq 0 ]]; then
-  running_tmp=$(mktemp)
-  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
-    result ok config-source "$source_path" "running-kernel"
-    check_symbols "$running_tmp"
+load_config() {
+  if [[ $live -eq 1 && $config_explicit -eq 0 ]]; then
+    running_tmp=$(mktemp)
+    if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+      result ok config-source "$source_path" "running-kernel"
+      check_symbols "$running_tmp"
+    else
+      result SKIP config-source "missing" "running-kernel"
+    fi
+  elif [[ ! -r $config_path ]]; then
+    result SKIP config-source "missing" "$config_path"
   else
-    result SKIP config-source "missing" "running-kernel"
+    result ok config-source "$config_path" "given-file"
+    check_symbols "$config_path"
   fi
-elif [[ ! -r $config_path ]]; then
-  result SKIP config-source "missing" "$config_path"
-else
-  result ok config-source "$config_path" "given-file"
-  check_symbols "$config_path"
-fi
+}
 
 want_modprobe() {
   local line found=0
@@ -163,12 +173,14 @@ want_exact_line() {
 }
 
 want_key_unset() {
-  local name=$1 file=$2 key=$3
+  local name=$1 file=$2 key=$3 escaped
   if [[ ! -r $file ]]; then
     result FAIL "$name" "missing" "unset"
     return
   fi
-  if grep -qF -- "${key} =" "$file"; then
+  escaped=${key//./\\.}
+  # A comment may name the key. Only an assignment counts, with or without spaces.
+  if grep -Eq -- "^[[:space:]]*${escaped}[[:space:]]*=" "$file"; then
     result FAIL "$name" "set" "unset"
   else
     result ok "$name" "unset" "unset"
@@ -201,10 +213,13 @@ want_proc_sysctl() {
 }
 
 cpu_is_this() {
-  local blob family model
+  local blob family model name
   blob=$(<"$proc_root/cpuinfo")
-  if [[ $blob == *i7-1255U* ]]; then
-    return 0
+  name=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
+  # Family 6 model 154 is every Alder Lake-U. A printed model name wins.
+  if [[ -n $name ]]; then
+    [[ $name == *i7-1255U* ]]
+    return
   fi
   family=$(sed -n 's/^cpu family[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
   model=$(sed -n 's/^model[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
@@ -291,13 +306,14 @@ want_pci_bound() {
   fi
 }
 
+want_machine
+load_config
 want_modprobe
 want_net_file
-want_machine
 want_pci 8086:46a8 i915
 want_pci 8086:51f0 iwlwifi
-want_pci 8086:51c8 snd_hda_intel snd_sof_pci_intel_tgl
-want_pci 8086:51fc intel_ishtp_hid
+want_pci 8086:51c8 snd_hda_intel sof-audio-pci-intel-tgl
+want_pci 8086:51fc intel_ish_ipc
 want_pci 1e0f:000d nvme
 want_pci_bound 8086:461d
 want_proc_sysctl net.ipv4.tcp_notsent_lowat 131072
