@@ -5,6 +5,17 @@ reason for each patch.
 
 ## Unreleased
 
+### Tools
+
+- `net-fence/agent-taint.bpf.c` and `linux-rg-agent-taint` attach non-sleepable
+  `BPF_LSM_CGROUP` hooks (`file_open`, `socket_connect`, `socket_sendmsg`, and
+  `file_receive`) to a target cgroup v2 to enforce in-kernel anti-exfiltration
+  taint tracking. Opening a marked sensitive file or a file under a marked
+  sensitive directory latches `AGENT_TAINT_SECRET_READ` in
+  `BPF_MAP_TYPE_CGRP_STORAGE` and denies non-loopback `AF_INET`/`AF_INET6`
+  `connect()`, `sendmsg()`, and `SCM_RIGHTS` socket FD transfer with `EPERM`
+  while keeping `AF_UNIX` and loopback (`127.0.0.0/8`, `::1`) open.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel

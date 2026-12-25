@@ -1,0 +1,66 @@
+#+TITLE: Agent anti-exfiltration taint fence
+#+DATE: [2026-12-25 Fri]
+
+=net-fence/agent-taint.bpf.c= and =linux-rg-agent-taint= enforce an in-kernel
+monotonic taint latch on an agent cgroup v2 using Linux 7.4 non-sleepable
+=BPF_LSM_CGROUP= hooks. Once any process inside the attached cgroup opens a
+marked sensitive file or a file beneath a marked sensitive directory, the
+kernel taints the cgroup in =BPF_MAP_TYPE_CGRP_STORAGE= and denies all
+non-loopback =AF_INET= and =AF_INET6= egress with =EPERM=, while keeping
+=AF_UNIX= and loopback (=127.0.0.0/8=, =::1=, =::ffff:127.0.0.0/104=) open.
+
+* Build
+
+=net-fence/build-agent-taint OUT TREE VMLINUX= builds =bpftool= and =libbpf=
+from =TREE=, generates =vmlinux.h= from =VMLINUX=, compiles
+=net-fence/agent-taint.bpf.c= with =clang -O2 -g -target bpf=, and links
+=OUT/linux-rg-agent-taint= with =-Wall -Wextra -Werror=.
+
+The kernel must have =CONFIG_BPF_LSM=y=, =CONFIG_CGROUP_BPF=y=, BTF, and =bpf=
+in =/sys/kernel/security/lsm=. =PKGBUILD= runs =net-fence/build-agent-taint=
+in =build()= and installs =/usr/bin/linux-rg-agent-taint=.
+
+* Hooks and maps
+
+All four hooks attach as non-sleepable =lsm_cgroup= programs (Linux 7.4
+disallows =BPF_F_SLEEPABLE= on =BPF_LSM_CGROUP= and uses return value =1= for
+allow and =0= for deny with =EPERM=):
+
+| Hook | Behavior |
+|------+----------|
+| =lsm_cgroup/file_open= | Matches =inode->i_sb->s_dev= and =i_ino= (plus up to 8 parent directory dentries) against =sensitive_inodes=. Sets =AGENT_TAINT_SECRET_READ= in =cgroup_taint=, records =first_taint_ns= and =taint_ino=, emits a ringbuf event, and returns =1=. |
+| =lsm_cgroup/socket_connect= | When tainted, allows =AF_UNIX= and loopback, and denies non-loopback =AF_INET=/=AF_INET6= with =EPERM=. |
+| =lsm_cgroup/socket_sendmsg= | When tainted, checks =msg->msg_name= on unconnected datagram sockets and =skc_daddr=/=skc_v6_daddr= on pre-connected sockets; denies non-loopback =AF_INET=/=AF_INET6= with =EPERM=. |
+| =lsm_cgroup/file_receive= | Taints when receiving a sensitive file FD and denies receiving non-loopback =AF_INET=/=AF_INET6= socket FDs over =SCM_RIGHTS= into a tainted cgroup. |
+
+=sensitive_inodes= is keyed by ={dev, ino}= where =dev= is
+=new_encode_dev(inode->i_sb->s_dev)= resolved from =/proc/self/mountinfo= via
+=statx.stx_mnt_id= (so Btrfs subvolumes match the kernel superblock device) and
+frozen with =BPF_MAP_FREEZE= before attach.
+
+* Usage
+
+#+begin_src sh
+linux-rg-agent-taint attach --name agent --cgroup /sys/fs/cgroup/agent-test \
+  --sensitive /path/to/secret.key --sensitive /path/to/secrets-dir
+linux-rg-agent-taint status --name agent
+linux-rg-agent-taint watch --name agent --timeout 5
+linux-rg-agent-taint detach --name agent
+#+end_src
+
+Links and maps are pinned under =/sys/fs/bpf/linux-rg-agent-taint/NAME/GEN/=,
+so enforcement stays fail-closed even if the userspace controller exits.
+Pass =--audit= to count and stream events to the =events= ringbuf without
+returning =EPERM=.
+
+* Verification
+
+- =net-fence/agent-taint-selftest= checks ABI struct layouts, =new_encode_dev=
+  encoding, mountinfo superblock parsing, BPF hook invariants, and KVM probe
+  compilation.
+- =ci/agent-taint/run.sh= and =.github/workflows/agent-taint.yml= boot the
+  patched Linux 7.4 kernel under KVM, confirm non-loopback veth peer traffic
+  succeeds before reading =/tmp/secret.key=, and verify that after opening the
+  secret file non-loopback =connect()=, =sendmsg()= (both unconnected and
+  pre-connected), sub-cgroup egress, and =SCM_RIGHTS= external socket transfer
+  fail with =EPERM= while loopback and =AF_UNIX= remain open.
