@@ -1,0 +1,352 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] net: hold sockets to the device or the VRF they are bound to
+
+A program without privilege can leave the device or the VRF that its
+socket is bound to in four ways. Replacing or removing a binding from
+SO_BINDTODEVICE takes CAP_NET_RAW, and IP_PKTINFO and IPV6_PKTINFO compare
+the device that they name with the binding. These do not:
+
+- sendmsg() of UDPv6 and raw IPv6 sockets takes sin6_scope_id of a
+  link-local destination as the output device. connect() and ping sockets
+  check it.
+- bind() to a link-local address replaces the binding with sin6_scope_id,
+  for TCP as well. A ping socket does so even when bind() then fails,
+  because it is bound to an address already.
+- connect() with AF_UNSPEC sets sk_bound_dev_if to 0 on UDP, raw and ping
+  sockets, to undo what connect() to a link-local address did. It removes
+  every other binding too.
+- IPv4 multicast from a socket in a VRF takes the device of IP_MULTICAST_IF
+  in place of the VRF, also when there is none. The datagram then leaves by
+  the default route of the main table.
+
+Close them:
+
+- Check sin6_scope_id with sk_dev_equal_l3scope() in sendmsg() and bind(),
+  and return EINVAL. A socket in a VRF can still name the devices of the
+  VRF.
+- Let connect() note which binding it replaced. AF_UNSPEC restores that one
+  and leaves any other alone. The IPv6 raw and ping sockets take the socket
+  lock for it, as UDP does. ping_bind() takes it before it looks at the
+  binding.
+- Use IP_MULTICAST_IF within a VRF only for a device of that VRF.
+
+An unbound socket is as free as before, until it binds or connects to a
+link-local address. From then on it can name that device only, as with
+IPV6_PKTINFO. If it was bind() that set the device, it stays after
+AF_UNSPEC, because the address stays too. Multicast from a VRF needs a route
+in the table of the VRF or IP_MULTICAST_IF.
+
+This is written for mainline and not sent yet. It leaves this package when
+mainline has it.
+---
+ include/net/inet_sock.h |   18 ++++++++++++++++++
+ include/net/ipv6.h      |    1 +
+ net/core/sock.c         |    3 +++
+ net/ipv4/datagram.c     |    3 +--
+ net/ipv4/ping.c         |   18 +++++++++---------
+ net/ipv4/raw.c          |    3 +--
+ net/ipv4/udp.c          |   11 ++++++++---
+ net/ipv6/af_inet6.c     |    8 ++++++--
+ net/ipv6/datagram.c     |   17 +++++++++++++++++
+ net/ipv6/ping.c         |    2 +-
+ net/ipv6/raw.c          |   15 +++++++++++----
+ net/ipv6/udp.c          |    7 ++++++-
+ 12 files changed, 82 insertions(+), 24 deletions(-)
+
+--- a/include/net/inet_sock.h
++++ b/include/net/inet_sock.h
+@@ -212,6 +212,7 @@ struct rtable;
+  * @mc_ttl - Multicasting TTL
+  * @uc_index - Unicast outgoing device index
+  * @mc_index - Multicast device index
++ * @unconnected_dev_if - sk_bound_dev_if to return to when connect() set it
+  * @mc_list - Group array
+  * @cork - info to build ip hdr on each ip frag while socket is corked
+  */
+@@ -245,6 +246,7 @@ struct inet_sock {
+ 	int			mc_index;
+ 	__be32			mc_addr;
+ 	u32			local_port_range;	/* high << 16 | low */
++	int			unconnected_dev_if;
+ 
+ 	struct ip_mc_socklist __rcu	*mc_list;
+ 	struct inet_cork_full	cork;
+@@ -286,6 +288,7 @@ enum {
+ 	INET_FLAGS_RTALERT_ISOLATE = 28,
+ 	INET_FLAGS_SNDFLOW	= 29,
+ 	INET_FLAGS_RTALERT	= 30,
++	INET_FLAGS_CONNECT_DEV	= 31,
+ };
+ 
+ /* cmsg flags for inet */
+@@ -361,6 +364,21 @@ static inline struct sock *skb_to_full_s
+ 
+ #define inet_sk(ptr) container_of_const(ptr, struct inet_sock, sk)
+ 
++/* The output device of a multicast datagram. IP_MULTICAST_IF can pick a device
++ * within the VRF @oif. It does not lead out of @oif.
++ */
++static inline int inet_mc_oif(const struct sock *sk, int oif)
++{
++	int mc_index = READ_ONCE(inet_sk(sk)->mc_index);
++
++	if (!oif || (mc_index &&
++		     oif == l3mdev_master_ifindex_by_index(sock_net(sk),
++							   mc_index)))
++		return mc_index;
++
++	return oif;
++}
++
+ int inet_sk_rebuild_header(struct sock *sk);
+ 
+ /**
+--- a/include/net/ipv6.h
++++ b/include/net/ipv6.h
+@@ -1152,6 +1152,7 @@ int __ip6_datagram_connect(struct sock *
+ int ip6_datagram_connect(struct sock *sk, struct sockaddr_unsized *addr, int addr_len);
+ int ip6_datagram_connect_v6_only(struct sock *sk, struct sockaddr_unsized *addr,
+ 				 int addr_len);
++int ip6_datagram_disconnect(struct sock *sk, int flags);
+ int ip6_datagram_dst_update(struct sock *sk, bool fix_sk_saddr);
+ void ip6_datagram_release_cb(struct sock *sk);
+ 
+--- a/net/core/sock.c
++++ b/net/core/sock.c
+@@ -651,6 +651,9 @@ static int sock_bindtoindex_locked(struc
+ 
+ 	/* Paired with all READ_ONCE() done locklessly. */
+ 	WRITE_ONCE(sk->sk_bound_dev_if, ifindex);
++	/* This binding outlives the association with a peer. */
++	if (sk_is_inet(sk))
++		inet_clear_bit(CONNECT_DEV, sk);
+ 
+ 	if (sk->sk_prot->rehash)
+ 		sk->sk_prot->rehash(sk);
+--- a/net/ipv4/datagram.c
++++ b/net/ipv4/datagram.c
+@@ -38,8 +38,7 @@ int __ip4_datagram_connect(struct sock *
+ 	oif = sk->sk_bound_dev_if;
+ 	saddr = inet->inet_saddr;
+ 	if (ipv4_is_multicast(usin->sin_addr.s_addr)) {
+-		if (!oif || netif_index_is_l3_master(sock_net(sk), oif))
+-			oif = READ_ONCE(inet->mc_index);
++		oif = inet_mc_oif(sk, oif);
+ 		if (!saddr)
+ 			saddr = READ_ONCE(inet->mc_addr);
+ 	} else if (!oif) {
+--- a/net/ipv4/ping.c
++++ b/net/ipv4/ping.c
+@@ -350,7 +350,8 @@ static int ping_check_bind_addr(struct s
+ 		scoped = __ipv6_addr_needs_scope_id(addr_type);
+ 		if ((addr_type != IPV6_ADDR_ANY &&
+ 		     !(addr_type & IPV6_ADDR_UNICAST)) ||
+-		    (scoped && !addr->sin6_scope_id))
++		    (scoped && (!addr->sin6_scope_id ||
++				!sk_dev_equal_l3scope(sk, addr->sin6_scope_id))))
+ 			return -EINVAL;
+ 
+ 		rcu_read_lock();
+@@ -412,12 +413,7 @@ int ping_bind(struct sock *sk, struct so
+ {
+ 	struct inet_sock *isk = inet_sk(sk);
+ 	unsigned short snum;
+-	int err;
+-	int dif = sk->sk_bound_dev_if;
+-
+-	err = ping_check_bind_addr(sk, isk, uaddr, addr_len);
+-	if (err)
+-		return err;
++	int err, dif;
+ 
+ 	lock_sock(sk);
+ 
+@@ -425,6 +421,11 @@ int ping_bind(struct sock *sk, struct so
+ 	if (isk->inet_num != 0)
+ 		goto out;
+ 
++	dif = sk->sk_bound_dev_if;
++	err = ping_check_bind_addr(sk, isk, uaddr, addr_len);
++	if (err)
++		goto out;
++
+ 	err = -EADDRINUSE;
+ 	snum = ntohs(((struct sockaddr_in *)uaddr)->sin_port);
+ 	if (ping_get_port(sk, snum) != 0) {
+@@ -764,8 +765,7 @@ static int ping_v4_sendmsg(struct sock *
+ 	scope = ip_sendmsg_scope(inet, &ipc, msg);
+ 
+ 	if (ipv4_is_multicast(daddr)) {
+-		if (!ipc.oif || netif_index_is_l3_master(sock_net(sk), ipc.oif))
+-			ipc.oif = READ_ONCE(inet->mc_index);
++		ipc.oif = inet_mc_oif(sk, ipc.oif);
+ 		if (!saddr)
+ 			saddr = READ_ONCE(inet->mc_addr);
+ 	} else if (!ipc.oif)
+--- a/net/ipv4/raw.c
++++ b/net/ipv4/raw.c
+@@ -594,8 +594,7 @@ static int raw_sendmsg(struct sock *sk,
+ 
+ 	uc_index = READ_ONCE(inet->uc_index);
+ 	if (ipv4_is_multicast(daddr)) {
+-		if (!ipc.oif || netif_index_is_l3_master(sock_net(sk), ipc.oif))
+-			ipc.oif = READ_ONCE(inet->mc_index);
++		ipc.oif = inet_mc_oif(sk, ipc.oif);
+ 		if (!saddr)
+ 			saddr = READ_ONCE(inet->mc_addr);
+ 	} else if (!ipc.oif) {
+--- a/net/ipv4/udp.c
++++ b/net/ipv4/udp.c
+@@ -1420,8 +1420,7 @@ int udp_sendmsg(struct sock *sk, struct
+ 
+ 	uc_index = READ_ONCE(inet->uc_index);
+ 	if (ipv4_is_multicast(daddr)) {
+-		if (!ipc.oif || netif_index_is_l3_master(sock_net(sk), ipc.oif))
+-			ipc.oif = READ_ONCE(inet->mc_index);
++		ipc.oif = inet_mc_oif(sk, ipc.oif);
+ 		if (!saddr)
+ 			saddr = READ_ONCE(inet->mc_addr);
+ 		connected = 0;
+@@ -2218,7 +2217,13 @@ int __udp_disconnect(struct sock *sk, in
+ 	WRITE_ONCE(inet->inet_daddr, 0);
+ 	inet->inet_dport = 0;
+ 	sock_rps_reset_rxhash(sk);
+-	WRITE_ONCE(sk->sk_bound_dev_if, 0);
++	/* Undo only what connect() did. A binding from SO_BINDTODEVICE or
++	 * bind() stays, because removing it takes CAP_NET_RAW.
++	 */
++	if (inet_test_bit(CONNECT_DEV, sk)) {
++		inet_clear_bit(CONNECT_DEV, sk);
++		WRITE_ONCE(sk->sk_bound_dev_if, inet->unconnected_dev_if);
++	}
+ 	if (!(sk->sk_userlocks & SOCK_BINDADDR_LOCK)) {
+ 		inet_reset_saddr(sk);
+ 		if (sk->sk_prot->rehash &&
+--- a/net/ipv6/af_inet6.c
++++ b/net/ipv6/af_inet6.c
+@@ -337,9 +337,13 @@ int __inet6_bind(struct sock *sk, struct
+ 			if (__ipv6_addr_needs_scope_id(addr_type)) {
+ 				if (addr_len >= sizeof(struct sockaddr_in6) &&
+ 				    addr->sin6_scope_id) {
+-					/* Override any existing binding, if another one
+-					 * is supplied by user.
++					/* The user can narrow a VRF to a device in it,
++					 * but not replace an existing binding.
+ 					 */
++					if (!sk_dev_equal_l3scope(sk, addr->sin6_scope_id)) {
++						err = -EINVAL;
++						goto out_unlock;
++					}
+ 					sk->sk_bound_dev_if = addr->sin6_scope_id;
+ 				}
+ 
+--- a/net/ipv6/datagram.c
++++ b/net/ipv6/datagram.c
+@@ -29,6 +29,7 @@
+ #include <net/tcp_states.h>
+ #include <net/dsfield.h>
+ #include <net/sock_reuseport.h>
++#include <net/udp.h>
+ 
+ #include <linux/errqueue.h>
+ #include <linux/uaccess.h>
+@@ -268,6 +269,12 @@ ipv4_connected:
+ 		goto out;
+ 	}
+ 
++	if (sk->sk_bound_dev_if != old_bound_dev_if &&
++	    !inet_test_bit(CONNECT_DEV, sk)) {
++		inet->unconnected_dev_if = old_bound_dev_if;
++		inet_set_bit(CONNECT_DEV, sk);
++	}
++
+ 	reuseport_has_conns_set(sk);
+ 	sk->sk_state = TCP_ESTABLISHED;
+ 	sk_set_txhash(sk);
+@@ -287,6 +294,16 @@ int ip6_datagram_connect(struct sock *sk
+ }
+ EXPORT_SYMBOL_GPL(ip6_datagram_connect);
+ 
++int ip6_datagram_disconnect(struct sock *sk, int flags)
++{
++	int res;
++
++	lock_sock(sk);
++	res = __udp_disconnect(sk, flags);
++	release_sock(sk);
++	return res;
++}
++
+ int ip6_datagram_connect_v6_only(struct sock *sk, struct sockaddr_unsized *uaddr,
+ 				 int addr_len)
+ {
+--- a/net/ipv6/ping.c
++++ b/net/ipv6/ping.c
+@@ -200,7 +200,7 @@ struct proto pingv6_prot = {
+ 	.close =	ping_close,
+ 	.pre_connect =	ping_v6_pre_connect,
+ 	.connect =	ip6_datagram_connect_v6_only,
+-	.disconnect =	__udp_disconnect,
++	.disconnect =	ip6_datagram_disconnect,
+ 	.setsockopt =	ipv6_setsockopt,
+ 	.getsockopt =	ipv6_getsockopt,
+ 	.sendmsg =	ping_v6_sendmsg,
+--- a/net/ipv6/raw.c
++++ b/net/ipv6/raw.c
+@@ -251,9 +251,11 @@ static int rawv6_bind(struct sock *sk, s
+ 		if (__ipv6_addr_needs_scope_id(addr_type)) {
+ 			if (addr_len >= sizeof(struct sockaddr_in6) &&
+ 			    addr->sin6_scope_id) {
+-				/* Override any existing binding, if another
+-				 * one is supplied by user.
++				/* The user can narrow a VRF to a device in it,
++				 * but not replace an existing binding.
+ 				 */
++				if (!sk_dev_equal_l3scope(sk, addr->sin6_scope_id))
++					goto out_unlock;
+ 				sk->sk_bound_dev_if = addr->sin6_scope_id;
+ 			}
+ 
+@@ -824,8 +826,13 @@ static int rawv6_sendmsg(struct sock *sk
+ 
+ 		if (addr_len >= sizeof(struct sockaddr_in6) &&
+ 		    sin6->sin6_scope_id &&
+-		    __ipv6_addr_needs_scope_id(__ipv6_addr_type(daddr)))
++		    __ipv6_addr_needs_scope_id(__ipv6_addr_type(daddr))) {
++			if (!sk_dev_equal_l3scope(sk, sin6->sin6_scope_id)) {
++				fl6_sock_release(flowlabel);
++				return -EINVAL;
++			}
+ 			fl6.flowi6_oif = sin6->sin6_scope_id;
++		}
+ 	} else {
+ 		if (sk->sk_state != TCP_ESTABLISHED)
+ 			return -EDESTADDRREQ;
+@@ -1219,7 +1226,7 @@ struct proto rawv6_prot = {
+ 	.close		   = rawv6_close,
+ 	.destroy	   = raw6_destroy,
+ 	.connect	   = ip6_datagram_connect_v6_only,
+-	.disconnect	   = __udp_disconnect,
++	.disconnect	   = ip6_datagram_disconnect,
+ 	.ioctl		   = rawv6_ioctl,
+ 	.init		   = rawv6_init_sk,
+ 	.setsockopt	   = rawv6_setsockopt,
+--- a/net/ipv6/udp.c
++++ b/net/ipv6/udp.c
+@@ -1596,8 +1596,13 @@ do_udp_sendmsg:
+ 
+ 		if (addr_len >= sizeof(struct sockaddr_in6) &&
+ 		    sin6->sin6_scope_id &&
+-		    __ipv6_addr_needs_scope_id(__ipv6_addr_type(daddr)))
++		    __ipv6_addr_needs_scope_id(__ipv6_addr_type(daddr))) {
++			if (!sk_dev_equal_l3scope(sk, sin6->sin6_scope_id)) {
++				fl6_sock_release(flowlabel);
++				return -EINVAL;
++			}
+ 			fl6->flowi6_oif = sin6->sin6_scope_id;
++		}
+ 	} else {
+ 		if (sk->sk_state != TCP_ESTABLISHED)
+ 			return -EDESTADDRREQ;

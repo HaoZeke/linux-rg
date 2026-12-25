@@ -5,6 +5,16 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0057` closes four more ways for a program without privilege to leave the
+  device or the VRF that its socket is bound to. The scope of a link-local
+  address in `sendmsg()` and `bind()` has to be in the binding, or the call
+  gives `EINVAL`. `connect()` with `AF_UNSPEC` keeps a binding from
+  `SO_BINDTODEVICE`. IPv4 multicast from a socket in a VRF stays in the VRF
+  when `IP_MULTICAST_IF` names no device of it. A program that uses
+  `AF_UNSPEC` to undo `SO_BINDTODEVICE` has to open a new socket.
+
 ### Tools
 
 - `net-fence/bluetooth.bpf.c` adds an opt-in BPF LSM Bluetooth privacy fence

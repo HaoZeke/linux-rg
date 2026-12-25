@@ -15,9 +15,15 @@
  * namespace "away" counts the frames that carry the text of that case. IPv6
  * goes through the same table, because it has the check already.
  *
- * Prints a line for each case that differs from the table and exits 1 if there
- * is one. With --report it prints every case, for a kernel without the check,
- * and exits 0.
+ * A second table has the other ways to name a device: the scope of an IPv6
+ * address in sendmsg() and in bind(), the socket options for unicast and
+ * multicast, and connect() with AF_UNSPEC, which has to keep the binding. Every
+ * device has fe80::1 here and fe80::2 there, so that only the scope says which
+ * one a link-local address is on.
+ *
+ * Prints a line for each case that differs from the first table and for each
+ * case of the second, and exits 1 if one differs. With --report it prints every
+ * case, for a kernel without the check, and exits 0.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -30,6 +36,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <stdbool.h>
@@ -116,6 +123,103 @@ static const struct test {
 };
 
 #define COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+/* The types of socket of the second table. TCP sends its text in the SYN. */
+enum { U4 = 1, P4 = 2, R4 = 4, U6 = 8, P6 = 16, R6 = 32, T6 = 64 };
+#define ALL4 (U4 | P4 | R4)
+#define ALL6 (U6 | P6 | R6)
+
+static const char *const path_types[] = {
+	"udp", "ping", "raw", "udp over IPv6", "ping over IPv6", "raw over IPv6",
+	"tcp over IPv6",
+};
+
+/*
+ * How the program names the device. What starts with PRESET happens before the
+ * socket is bound, as root.
+ */
+enum way {
+	SCOPE, SCOPE_MULTICAST, SCOPE_PKTINFO, BIND_SCOPE, UNSPEC, UNSPEC_SCOPE,
+	BIND_UNSPEC, STICKY, UNICAST_IF, MULTICAST_IF, PRESET_UNICAST_IF,
+	PRESET_MULTICAST_IF, PRESET_CONNECT, WAYS
+};
+
+static const char *const way_names[WAYS] = {
+	[SCOPE] = "scope of the destination",
+	[SCOPE_MULTICAST] = "scope of a multicast destination",
+	[SCOPE_PKTINFO] = "scope and IPV6_PKTINFO",
+	[BIND_SCOPE] = "scope in bind()",
+	[UNSPEC] = "pktinfo after connect() with AF_UNSPEC",
+	[UNSPEC_SCOPE] = "scope after connect() to a scope and AF_UNSPEC",
+	[BIND_UNSPEC] = "scope after bind() to a scope and AF_UNSPEC",
+	[STICKY] = "IPV6_PKTINFO as a socket option",
+	[UNICAST_IF] = "UNICAST_IF",
+	[MULTICAST_IF] = "MULTICAST_IF",
+	[PRESET_UNICAST_IF] = "UNICAST_IF before the binding",
+	[PRESET_MULTICAST_IF] = "MULTICAST_IF before the binding",
+	[PRESET_CONNECT] = "MULTICAST_IF before the binding and connect()",
+};
+
+/* TO is the device that the text leaves through when there is no error. */
+static const struct path {
+	enum way way;
+	int types;
+	const char *bound, *named;
+	int to, error;
+} paths[] = {
+	{ SCOPE, ALL6, NULL, "out0", 2, 0 },
+	{ SCOPE, ALL6, "out0", "out0", 2, 0 },
+	{ SCOPE, ALL6, "out0", "out1", 3, EINVAL },
+	{ SCOPE, ALL6, "out0", "red0", 0, EINVAL },
+	{ SCOPE, ALL6, "red", "red0", 0, 0 },
+	{ SCOPE, ALL6, "red", "red1", 1, 0 },
+	{ SCOPE, ALL6, "red", "out0", 2, EINVAL },
+	{ SCOPE, ALL6, "red0", "red1", 1, EINVAL },
+	{ SCOPE_MULTICAST, ALL6, "out0", "out0", 2, 0 },
+	{ SCOPE_MULTICAST, ALL6, "out0", "out1", 3, EINVAL },
+	{ SCOPE_MULTICAST, ALL6, "red", "red1", 1, 0 },
+	{ SCOPE_MULTICAST, ALL6, "red", "out0", 2, EINVAL },
+	{ SCOPE_PKTINFO, ALL6, "red", "red1", 1, 0 },
+	{ SCOPE_PKTINFO, ALL6, "out0", "out1", 3, EINVAL },
+	{ SCOPE_PKTINFO, ALL6, "red", "out0", 2, EINVAL },
+	{ BIND_SCOPE, ALL6 | T6, NULL, "out0", 2, 0 },
+	{ BIND_SCOPE, ALL6 | T6, "out0", "out0", 2, 0 },
+	{ BIND_SCOPE, ALL6 | T6, "out0", "out1", 3, EINVAL },
+	{ BIND_SCOPE, ALL6 | T6, "red", "red1", 1, 0 },
+	{ BIND_SCOPE, ALL6 | T6, "red", "out0", 2, EINVAL },
+	{ BIND_SCOPE, ALL6 | T6, "red0", "red1", 1, EINVAL },
+	{ UNSPEC, ALL4 | ALL6, NULL, "out1", 3, 0 },
+	{ UNSPEC, ALL4 | ALL6, "out0", "out0", 2, 0 },
+	{ UNSPEC, ALL4 | ALL6, "out0", "out1", 3, EINVAL },
+	{ UNSPEC, ALL4 | ALL6, "red", "red1", 1, 0 },
+	{ UNSPEC, ALL4 | ALL6, "red", "out0", 2, EINVAL },
+	/* What connect() narrowed is as wide as before. */
+	{ UNSPEC_SCOPE, ALL6, NULL, "out1", 3, 0 },
+	{ UNSPEC_SCOPE, ALL6, "red", "red1", 1, 0 },
+	{ UNSPEC_SCOPE, ALL6, "red", "out1", 3, EINVAL },
+	/* The address stays, and so does its device. */
+	{ BIND_UNSPEC, ALL6, NULL, "out0", 2, 0 },
+	{ BIND_UNSPEC, ALL6, NULL, "out1", 3, EINVAL },
+	{ STICKY, ALL6, "out0", "out1", 3, EINVAL },
+	{ STICKY, ALL6, "red", "out0", 2, EINVAL },
+	{ UNICAST_IF, ALL4 | ALL6, NULL, "out0", 2, 0 },
+	{ UNICAST_IF, ALL4 | ALL6, "out0", "out1", 3, EINVAL },
+	{ UNICAST_IF, ALL4 | ALL6, "red", "out0", 2, EINVAL },
+	{ MULTICAST_IF, ALL4 | ALL6, NULL, "out1", 3, 0 },
+	/* IPv6 sends to the VRF itself, which has no route for a group. */
+	{ MULTICAST_IF, ALL4, "red", "red1", 1, 0 },
+	{ MULTICAST_IF, ALL4 | ALL6, "out0", "out1", 3, EINVAL },
+	{ MULTICAST_IF, ALL4 | ALL6, "red", "out0", 2, EINVAL },
+	{ PRESET_UNICAST_IF, ALL4 | ALL6, "out0", "out1", 2, 0 },
+	{ PRESET_UNICAST_IF, ALL4 | ALL6, "red", "out0", 0, 0 },
+	/* The default route of the VRF is on red0. */
+	{ PRESET_MULTICAST_IF, ALL4, "red", NULL, 0, 0 },
+	{ PRESET_MULTICAST_IF, ALL4, "red", "red1", 1, 0 },
+	{ PRESET_MULTICAST_IF, ALL4, "red", "out0", 0, 0 },
+	{ PRESET_MULTICAST_IF, ALL4 | ALL6, "out0", "out1", 2, 0 },
+	{ PRESET_CONNECT, U4, "red", NULL, 0, 0 },
+	{ PRESET_CONNECT, U4, "red", "out0", 0, 0 },
+};
 
 static int away, here, far_index[COUNT(devices)];
 
@@ -419,6 +523,245 @@ static int echo(enum type type, const char *bound, int device)
 	return error;
 }
 
+static int path_socket(int type)
+{
+	int fd, on = 1;
+
+	switch (type) {
+	case U4: fd = socket(AF_INET, SOCK_DGRAM, 0); break;
+	case P4: fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP); break;
+	case R4: fd = socket(AF_INET, SOCK_RAW, 253); break;
+	case U6: fd = socket(AF_INET6, SOCK_DGRAM, 0); break;
+	case P6: fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6); break;
+	case R6: fd = socket(AF_INET6, SOCK_RAW, 253); break;
+	default: fd = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0); break;
+	}
+	check(fd >= 0, "socket");
+	if (type == T6)
+		check(!setsockopt(fd, SOL_TCP, TCP_FASTOPEN_NO_COOKIE, &on, sizeof(on)),
+		      "fast open");
+	return fd;
+}
+
+/* The address TEXT on the device INDEX, for the family of TYPE. */
+static socklen_t endpoint(struct sockaddr_storage *out, int type, const char *text,
+			  int index)
+{
+	struct sockaddr_in6 *v6 = (void *)out;
+	struct sockaddr_in *v4 = (void *)out;
+	int port = type & (R4 | R6) ? 0 : htons(PORT);
+
+	memset(out, 0, sizeof(*out));
+	if (type & ALL4) {
+		v4->sin_family = AF_INET;
+		v4->sin_port = port;
+		check(inet_pton(AF_INET, text, &v4->sin_addr) == 1, text);
+		return sizeof(*v4);
+	}
+	v6->sin6_family = AF_INET6;
+	v6->sin6_port = port;
+	v6->sin6_scope_id = index;
+	check(inet_pton(AF_INET6, text, &v6->sin6_addr) == 1, text);
+	return sizeof(*v6);
+}
+
+/* Sends TEXT to TO, with a control message for INDEX unless that is 0. */
+static int emit(int fd, int type, struct sockaddr_storage *to, socklen_t length,
+		int index, const char *text)
+{
+	unsigned char echo[8] = { type == P6 ? 128 : 8 };
+	struct iovec parts[] = {
+		{ echo, type & (P4 | P6) ? sizeof(echo) : 0 },
+		{ (void *)text, strlen(text) },
+	};
+	union {
+		char space[64];
+		struct cmsghdr align;
+	} control = { { 0 } };
+	struct msghdr message = {
+		.msg_name = to, .msg_namelen = length, .msg_iov = parts, .msg_iovlen = 2,
+	};
+	struct in6_pktinfo info6 = { .ipi6_ifindex = index };
+	struct in_pktinfo info4 = { .ipi_ifindex = index };
+	bool v4 = type & ALL4;
+	size_t size = v4 ? sizeof(info4) : sizeof(info6);
+	struct cmsghdr *header;
+
+	if (index) {
+		message.msg_control = &control;
+		message.msg_controllen = CMSG_SPACE(size);
+		header = CMSG_FIRSTHDR(&message);
+		header->cmsg_level = v4 ? SOL_IP : SOL_IPV6;
+		header->cmsg_type = v4 ? IP_PKTINFO : IPV6_PKTINFO;
+		header->cmsg_len = CMSG_LEN(size);
+		memcpy(CMSG_DATA(header), v4 ? (void *)&info4 : (void *)&info6, size);
+	}
+	if (sendmsg(fd, &message, type == T6 ? MSG_FASTOPEN : 0) >= 0)
+		return 0;
+	return type == T6 && errno == EINPROGRESS ? 0 : errno;
+}
+
+/* IP_UNICAST_IF or IP_MULTICAST_IF, or what IPv6 has in its place. */
+static int choose(int fd, int type, bool multicast, int index)
+{
+	struct ip_mreqn request = { .imr_ifindex = index };
+	int swapped = htonl(index), status;
+
+	if (type & ALL4)
+		status = multicast ?
+			setsockopt(fd, SOL_IP, IP_MULTICAST_IF, &request, sizeof(request)) :
+			setsockopt(fd, SOL_IP, IP_UNICAST_IF, &swapped, sizeof(swapped));
+	else
+		status = setsockopt(fd, SOL_IPV6,
+				    multicast ? IPV6_MULTICAST_IF : IPV6_UNICAST_IF,
+				    multicast ? &index : &swapped, sizeof(index));
+	return status ? errno : 0;
+}
+
+/* Connects to the address TEXT on INDEX, and breaks that off again. */
+static void associate(int fd, int type, const char *text, int index)
+{
+	struct sockaddr none = { .sa_family = AF_UNSPEC };
+	struct sockaddr_storage to;
+	socklen_t length = endpoint(&to, type, text, index);
+
+	check(!connect(fd, (void *)&to, length), "connect");
+	check(!connect(fd, &none, sizeof(none)), "disconnect");
+}
+
+static int follow(const struct path *path, int type, const char *text)
+{
+	bool v4 = type & ALL4, multicast = path->way == MULTICAST_IF ||
+		path->way == PRESET_MULTICAST_IF || path->way == PRESET_CONNECT;
+	bool preset = path->way >= PRESET_UNICAST_IF;
+	int fd = path_socket(type), named = index_of(path->named), error;
+	const char *group = v4 ? "239.7.7.7" : "ff05::7777";
+	struct sockaddr_storage to;
+	char far[64], peer[64];
+	socklen_t length;
+
+	snprintf(far, sizeof(far), v4 ? "10.77.%d.2" : "fd77:%d::2", path->to);
+	snprintf(peer, sizeof(peer), v4 ? "10.77.%d.2" : "fd77:%d::2",
+		 path->bound && !strncmp(path->bound, "red", 3) ? 0 : 2);
+	if (preset && named)
+		check(!choose(fd, type, multicast, named), "choose");
+	if (path->bound)
+		check(!setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, path->bound,
+				  strlen(path->bound) + 1), "bind to device");
+	drop_privilege(false);
+
+	switch (path->way) {
+	case SCOPE:
+		length = endpoint(&to, type, "fe80::2", named);
+		return emit(fd, type, &to, length, 0, text);
+	case SCOPE_MULTICAST:
+		length = endpoint(&to, type, "ff02::7777", named);
+		return emit(fd, type, &to, length, 0, text);
+	case SCOPE_PKTINFO:
+		length = endpoint(&to, type, "fe80::2", named);
+		return emit(fd, type, &to, length, named, text);
+	case BIND_SCOPE:
+		length = endpoint(&to, type, "fe80::1", named);
+		((struct sockaddr_in6 *)&to)->sin6_port = 0;
+		error = bind(fd, (void *)&to, length) ? errno : 0;
+		/* A program goes on, and an error has to leave the binding. */
+		length = endpoint(&to, type, "fe80::2", named);
+		return emit(fd, type, &to, length, 0, text) ?: error;
+	case UNSPEC:
+		associate(fd, type, peer, 0);
+		length = endpoint(&to, type, far, 0);
+		return emit(fd, type, &to, length, named, text);
+	case UNSPEC_SCOPE:
+		associate(fd, type, "fe80::2", index_of(path->bound ? "red0" : "out0"));
+		length = endpoint(&to, type, "fe80::2", named);
+		return emit(fd, type, &to, length, 0, text);
+	case BIND_UNSPEC:
+		length = endpoint(&to, type, "fe80::1", index_of("out0"));
+		((struct sockaddr_in6 *)&to)->sin6_port = 0;
+		check(!bind(fd, (void *)&to, length), "bind");
+		associate(fd, type, "fe80::2", index_of("out0"));
+		length = endpoint(&to, type, "fe80::2", named);
+		return emit(fd, type, &to, length, 0, text);
+	case STICKY: {
+		struct in6_pktinfo info = { .ipi6_ifindex = named };
+
+		error = setsockopt(fd, SOL_IPV6, IPV6_PKTINFO, &info, sizeof(info)) ?
+			errno : 0;
+		if (error)
+			return error;
+		break;
+	}
+	case UNICAST_IF:
+	case MULTICAST_IF:
+		error = choose(fd, type, multicast, named);
+		if (error)
+			return error;
+		break;
+	default:
+		break;
+	}
+	length = endpoint(&to, type, multicast ? group : far, 0);
+	if (path->way == PRESET_CONNECT) {
+		check(!connect(fd, (void *)&to, length), "connect");
+		return send(fd, text, strlen(text), 0) < 0 ? errno : 0;
+	}
+	return emit(fd, type, &to, length, 0, text);
+}
+
+/* Whether a socket with this binding may use the device. */
+static bool holds(const char *bound, const char *device)
+{
+	return !bound || !strcmp(bound, device) ||
+	       (!strcmp(bound, "red") && !strncmp(device, "red", 3));
+}
+
+/* Returns the number of cases of the second table that differ from it. */
+static int follow_all(void)
+{
+	int done = 0, refused = 0, escaped = 0, failed = 0;
+	size_t i, j, bit;
+
+	for (i = 0; i < COUNT(paths); i++) {
+		const struct path *path = &paths[i];
+
+		for (bit = 0; bit < COUNT(path_types); bit++) {
+			int frames[COUNT(devices)], error, total = 0, outside = 0;
+			char text[64];
+			pid_t child;
+			bool good;
+
+			if (!(path->types & 1 << bit))
+				continue;
+			snprintf(text, sizeof(text), "path-%zu-%zu-end", i, bit);
+			child = fork();
+			check(child >= 0, "fork");
+			if (!child)
+				exit(follow(path, 1 << bit, text));
+			error = wait_for(child);
+			count(text, !error, frames);
+			for (j = 0; j < COUNT(devices); j++) {
+				total += frames[j];
+				if (!holds(path->bound, devices[j]))
+					outside += frames[j];
+			}
+			good = error == path->error && total == !path->error &&
+			       frames[path->to] == total;
+			done++;
+			refused += error == EINVAL && !total;
+			escaped += !!outside;
+			failed += !good;
+			printf("l3scope: %s, bound to %s, names %s, %s: %s, %d frame(s), %d outside the binding%s%s\n",
+			       path_types[bit], path->bound ?: "nothing",
+			       path->named ?: "nothing", way_names[path->way],
+			       name_of(error), total, outside,
+			       good ? "" : ", expected ", good ? "" : name_of(path->error));
+		}
+	}
+	printf("l3scope: %d cases, %d refused with EINVAL and no frame, %d left the binding, %d differ\n",
+	       done, refused, escaped, failed);
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	static const struct {
@@ -484,5 +827,6 @@ int main(int argc, char **argv)
 	}
 	printf("pktinfo: %d cases, %d refused with EINVAL and no frame, %d left the binding, %d differ\n",
 	       done, refused, escaped, failed);
+	failed += follow_all();
 	return !report && failed;
 }
