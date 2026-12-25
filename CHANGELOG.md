@@ -63,6 +63,9 @@ reason for each patch.
   the router is built to switch; `scx_lavd` and `scx_rusty` stay allowed.
   On exit the router returns to the fair class and waits until sched_ext
   says disabled.
+- `rgam5terra` and `rgSURFLat` set `net.core.default_qdisc` to `fq`, so
+  systemd's `fq_codel` does not replace that queue on a wired device or a
+  WireGuard tunnel. `rglat5340` stays on cubic and does not pin the queue.
 
 ### Tools
 

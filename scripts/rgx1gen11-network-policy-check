@@ -374,7 +374,7 @@ file_has_word() {
 
 check_one_sysctl() {
   local path=$1
-  local base
+  local base qdisc
   base=$(basename "$path")
   if [[ ! -e $path ]]; then
     result FAIL "sysctl-${base}" "missing" "present"
@@ -408,10 +408,13 @@ check_one_sysctl() {
       else
         result FAIL sysctl-rgSURFLat-lowat "missing" "131072"
       fi
-      if grep -q '^net.core.default_qdisc' "$path"; then
-        result FAIL sysctl-rgSURFLat-qdisc "set" "unset"
+      # BBRv3 and a WireGuard tunnel pace with fq. systemd would set
+      # fq_codel, so the file has to pin the queue.
+      qdisc=$(grep '^net.core.default_qdisc' "$path" || true)
+      if [[ $qdisc == 'net.core.default_qdisc = fq' ]]; then
+        result ok sysctl-rgSURFLat-qdisc "fq" "fq"
       else
-        result ok sysctl-rgSURFLat-qdisc "unset" "unset"
+        result FAIL sysctl-rgSURFLat-qdisc "${qdisc:-missing}" "fq"
       fi
       ;;
     51-linux-rg-net-rgam5terra.conf)
@@ -424,6 +427,12 @@ check_one_sysctl() {
         result FAIL sysctl-rgam5terra-lowat "set" "unset"
       else
         result ok sysctl-rgam5terra-lowat "unset" "unset"
+      fi
+      qdisc=$(grep '^net.core.default_qdisc' "$path" || true)
+      if [[ $qdisc == 'net.core.default_qdisc = fq' ]]; then
+        result ok sysctl-rgam5terra-qdisc "fq" "fq"
+      else
+        result FAIL sysctl-rgam5terra-qdisc "${qdisc:-missing}" "fq"
       fi
       ;;
     51-linux-rg-net-rgx1gen11.conf)
