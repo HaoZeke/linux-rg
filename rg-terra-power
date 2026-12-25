@@ -4,9 +4,12 @@ set -euo pipefail
 sys_root=${RGAM5TERRA_SYS_ROOT:-/sys}
 profile=daily
 dry_run=1
+require_ppt=0
 cpu_epp=
 gpu_power_limit=
 ppt_watts=
+ppt_path=
+ppt_block=
 
 usage() {
   cat <<'USAGE'
@@ -15,21 +18,29 @@ usage: rg-terra-power [options] [profile]
 Apply or print rgam5terra power profiles for the Fractal Terra build.
 
 Profiles:
-  daily     EPP balance_performance, GPU 200 W hint, PPT 95 W note
-  build     EPP performance, GPU 180 W hint, PPT 120 W note
-  gaming    EPP balance_performance, GPU 220 W hint, PPT 105 W note
-  quiet     EPP power, GPU 175 W hint, PPT 80 W note
-  stress    EPP performance, no GPU power cap change, PPT note only
+  daily     EPP balance_performance, GPU 200 W, PPT 95 W
+  build     EPP performance, GPU 180 W, PPT 120 W
+  gaming    EPP balance_performance, GPU 220 W, PPT 105 W
+  quiet     EPP power, GPU 175 W, PPT 80 W
+  stress    EPP performance, no GPU power cap change, PPT 120 W
 
 Options:
   --apply             Write sysfs values and run nvidia-smi when available
   --dry-run           Print actions without applying them (default)
+  --require-ppt       Exit if the package power limit cannot be written
   --epp VALUE         Override CPU energy_performance_preference
   --gpu-watts VALUE   Override NVIDIA power limit; use "none" to skip
   --ppt-watts VALUE   Package power limit in watts (65-120). --apply writes it
   --sys-root PATH     sysfs root (default: /sys)
   -h, --help          Show this help
 USAGE
+}
+
+need_value() {
+  if [[ $# -lt 2 || -z ${2:-} ]]; then
+    printf 'missing value for %s\n' "$1" >&2
+    exit 2
+  fi
 }
 
 set_profile_defaults() {
@@ -78,19 +89,27 @@ while [[ $# -gt 0 ]]; do
       dry_run=1
       shift
       ;;
+    --require-ppt)
+      require_ppt=1
+      shift
+      ;;
     --epp)
+      need_value "$@"
       cpu_epp=$2
       shift 2
       ;;
     --gpu-watts)
+      need_value "$@"
       gpu_power_limit=$2
       shift 2
       ;;
     --ppt-watts)
+      need_value "$@"
       ppt_watts=$2
       shift 2
       ;;
     --sys-root)
+      need_value "$@"
       sys_root=$2
       shift 2
       ;;
@@ -170,10 +189,20 @@ ppt_min=65
 ppt_max=120
 
 validate_ppt() {
+  local digits=$ppt_watts
   if [[ ! $ppt_watts =~ ^[0-9]+$ ]]; then
     printf 'PPT watts must be an integer, got %s\n' "$ppt_watts" >&2
     exit 2
   fi
+  # Bash arithmetic is 64-bit and wraps. Reject a value before that happens.
+  while [[ $digits == 0* && ${#digits} -gt 1 ]]; do
+    digits=${digits#0}
+  done
+  if (( ${#digits} > 3 )); then
+    printf 'PPT watts must be at most 3 digits, got %s\n' "$ppt_watts" >&2
+    exit 2
+  fi
+  ppt_watts=$digits
   if ((10#$ppt_watts < ppt_min || 10#$ppt_watts > ppt_max)); then
     printf 'PPT %sW is outside %s-%sW for this cooler\n' "$ppt_watts" "$ppt_min" "$ppt_max" >&2
     exit 2
@@ -195,6 +224,7 @@ find_ppt_limit() {
       [[ -f $zone/constraint_${index}_name ]] || continue
       cname=$(tr -d '[:space:]' <"$zone/constraint_${index}_name")
       if [[ $cname == long_term || $cname == ppt ]]; then
+        [[ -f $zone/constraint_${index}_power_limit_uw ]] || continue
         printf '%s\n' "$zone/constraint_${index}_power_limit_uw"
         return 0
       fi
@@ -203,36 +233,71 @@ find_ppt_limit() {
   return 1
 }
 
-apply_ppt() {
-  local path uw max_path max_uw wrote
-  validate_ppt
+# Decide the package limit before any EPP or GPU change. A missing or
+# read-only node is a warning unless --require-ppt is set. A max of 0 means
+# the zone advertises no ceiling.
+preflight_ppt() {
+  local path uw max_path max_uw zone enabled
   uw=$((10#$ppt_watts * 1000000))
   say "PPT target: ${ppt_watts}W"
   if ! path=$(find_ppt_limit); then
-    if [[ $dry_run -eq 1 ]]; then
-      say "warn: no package long_term powercap node under $sys_root/class/powercap"
-      return 0
+    if [[ $require_ppt -eq 1 && $dry_run -eq 0 ]]; then
+      printf 'no package long_term powercap node under %s\n' "$sys_root/class/powercap" >&2
+      exit 1
     fi
-    printf 'no package long_term powercap node under %s\n' "$sys_root/class/powercap" >&2
-    exit 1
+    say "warn: no package long_term powercap node under $sys_root/class/powercap"
+    ppt_block=skip
+    return 0
   fi
   max_path=${path%_power_limit_uw}_max_power_uw
   if [[ -r $max_path ]]; then
     max_uw=$(tr -d '[:space:]' <"$max_path")
-    if [[ $max_uw =~ ^[0-9]+$ ]] && ((10#$uw > 10#$max_uw)); then
+    if [[ $max_uw =~ ^[0-9]+$ ]] && ((10#$max_uw > 0 && 10#$uw > 10#$max_uw)); then
       printf 'PPT %sW is above the package max of %s uW\n' "$ppt_watts" "$max_uw" >&2
       exit 1
     fi
   fi
-  if [[ $dry_run -eq 0 && ! -w $path ]]; then
-    printf 'PPT node is not writable: %s\n' "$path" >&2
-    exit 1
+  zone=${path%/*}
+  if [[ -r $zone/enabled ]]; then
+    enabled=$(tr -d '[:space:]' <"$zone/enabled")
+    if [[ $enabled == 0 && $dry_run -eq 0 && ! -w $zone/enabled ]]; then
+      if [[ $require_ppt -eq 1 ]]; then
+        printf 'package powercap zone is disabled: %s\n' "$zone/enabled" >&2
+        exit 1
+      fi
+      say "warn: package powercap zone is disabled and not writable: $zone/enabled"
+      ppt_block=skip
+      return 0
+    fi
   fi
-  write_file "$path" "$uw"
+  if [[ $dry_run -eq 0 && ! -w $path ]]; then
+    if [[ $require_ppt -eq 1 ]]; then
+      printf 'PPT node is not writable: %s\n' "$path" >&2
+      exit 1
+    fi
+    say "warn: PPT node is not writable: $path"
+    ppt_block=skip
+    return 0
+  fi
+  ppt_path=$path
+}
+
+apply_ppt() {
+  local uw zone enabled wrote
+  [[ -n $ppt_path && -z $ppt_block ]] || return 0
+  uw=$((10#$ppt_watts * 1000000))
+  zone=${ppt_path%/*}
+  if [[ -r $zone/enabled ]]; then
+    enabled=$(tr -d '[:space:]' <"$zone/enabled")
+    if [[ $enabled == 0 ]]; then
+      write_file "$zone/enabled" 1
+    fi
+  fi
+  write_file "$ppt_path" "$uw"
   if [[ $dry_run -eq 1 ]]; then
     return 0
   fi
-  wrote=$(tr -d '[:space:]' <"$path")
+  wrote=$(tr -d '[:space:]' <"$ppt_path")
   if [[ $wrote != "$uw" ]]; then
     printf 'PPT read back %s, wanted %s\n' "${wrote:-empty}" "$uw" >&2
     exit 1
@@ -241,6 +306,7 @@ apply_ppt() {
 }
 
 validate_ppt
+preflight_ppt
 say "profile: $profile"
 say "CPU EPP: $cpu_epp"
 say "GPU power limit: $gpu_power_limit"
