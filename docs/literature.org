@@ -317,7 +317,7 @@ To repeat the comparison, start =.github/workflows/tcp.yml= by hand (driven by
 (=CONFIG_TCP_CONG_CUBIC=y=) and mainline =bbr=, =bbr3=, and =bbrrg= as modules,
 boots a four-CPU KVM guest with three network namespaces for each of the 13
 lines in =ci/tcp/lines.json=, runs =iperf3= for 7 rounds of 20 s (after 3 s
-omitted), checks the =netem= loss counters on the single-packet loss lines
+omitted; =bbrrg= has more beside a cubic flow), checks the =netem= loss counters on the single-packet loss lines
 (skipping that check on the two bundle lines), and prints the tables with
 =ci/tcp/report.py=. Single-packet loss sits one hop after the sender on an
 =ifb= device (behind where =veth= cuts 64 KB TCP bundles into packets); two 3%
@@ -333,11 +333,45 @@ and 42.2 beside =bbr3=). With 3% bundle loss, mainline =bbr= leads at 92.4 to
 92.5 Mbit/s (100 Mbit/s) and 907 (1 Gbit/s), ahead of =bbrrg= at 75.5 to 76.3
 and 884 to 886, and =bbr3= at 25.9 to 34.9 and 345 to 463.
 
+=loss_bundles= lets that many lost send bundles of a round pass, and none in
+a round with a loss at half of the longest queue of the connection or more.
+Medians of four campaigns on 2026-12-24 and 2026-12-25, in Mbit/s. The first
+three rows have 28 runs of each value, the next two 84, and the last 210. In
+brackets is p of the rank sum test against 0:
+
+| Line                                           | Queue |    0 | 1               | 2               |
+|------------------------------------------------+-------+------+-----------------+-----------------|
+| 100 Mbit/s, 20 ms, 3% loss, a bundle at a time | 1     | 72.8 | 81.4 (1.5e-12)  | 83.1 (2.6e-16)  |
+| 100 Mbit/s, 5 ms, 3% loss, ACKs in bundles     | 4     | 52.4 | 80.8 (1.5e-5)   | 80.9 (4.1e-5)   |
+| 1 Gbit/s, 60 ms, 3% loss, a bundle at a time   | 0.25  |  881 | 883 (0.11)      | 885 (0.0022)    |
+| a cubic flow beside it, 500 Mbit/s, 30 ms      | 1     |  146 | 148 (0.96)      | 147 (0.54)      |
+| the same                                       | 0.5   |  151 | 145 (0.33)      | 149 (0.92)      |
+| the same                                       | 0.1   | 23.3 | 23.3 (0.51)     | 23.1 (0.22)     |
+
+On the first line it sends 11% and 12% more packets again. The aim was 85
+Mbit/s there, and no value reaches it.
+
+The campaign fails when a cubic flow on the queue of 0.1 keeps less than 95%
+of its median beside =loss_bundles= 0. The first form had no test of the
+queue at a loss: the cubic flow kept 21.5 and 17.5 instead of 23.5 Mbit/s,
+and the campaign failed. The present form failed one of two campaigns with
+21 runs of each value (23.8 and 23.6 instead of 25.1 Mbit/s, p = 0.75 and
+0.10). The line then got 84 runs of each value: when all three values are
+random draws from the recorded runs with =loss_bundles= 0, 18% of the
+campaigns with 21 runs fail and 2% of those with 84. Both campaigns with 84
+runs passed.
+
+On the two lines with 1 Gbit/s and 3% loss a few runs stay below 450 Mbit/s,
+with a median above 830. Over all nine campaigns these are 1, 8, and 2 of 126
+runs with =loss_bundles= 0, 1, and 2. The cause is not known.
+
 For this package: =CONFIG_TCP_CONG_BBRRG=m=, and it is not the default
 congestion control on any overlay. All of these are emulated lines, and
 on a very short queue it leaves others less than BBRv3 does. It is for a
 line that loses packets at random:
 =sysctl net.ipv4.tcp_congestion_control=bbrrg= loads and selects it.
+=loss_bundles= is 0. It is for a radio that drops whole bundles, and a value
+goes into =/sys/module/tcp_bbrrg/parameters/loss_bundles=.
 
 * Stock probe, ThinkPad X1, 2026-06-18
 
