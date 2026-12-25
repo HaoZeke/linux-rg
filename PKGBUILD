@@ -68,6 +68,7 @@ _patches=(
   0048-mglru-cap-ttl-priority.patch
   0049-drm-ras-fence-genetlink-to-init-net.patch
   0050-bore-user-worker-and-vcpu-awareness.patch
+  0051-kvm-x86-hide-host-wallclock.patch
   0053-privacy-dmi-and-wireless-read-boundary.patch
   0054-warp-reversible-session-plane.patch
   0055-hid-i2c-hid-elan-runtime-pm-s2idle.patch

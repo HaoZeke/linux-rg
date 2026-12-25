@@ -16,6 +16,10 @@ reason for each patch.
   drivers, 9p, e1000, device-mapper snapshots and thin pools, vhost-scsi,
   vhost-vdpa, and legacy iptables NAT. `warp-guest.config` still turns
   off passthrough, 9p, and virtio-vsock.
+- `0051` adds `kvm.hide_host_wallclock`, off by default. A VM that is created
+  while it is on cannot read the host's clocks through KVM: the clock pairing
+  hypercall fails, the wall clock and system time MSRs raise `#GP`, and
+  kvmclock is no longer offered.
 - `0053` adds `kernel.dmi_restrict`, default 1. A task without
   `CAP_SYS_ADMIN` in the initial user namespace gets `EACCES` from
   `product_uuid`, `product_serial`, `board_serial`, `chassis_serial`,
