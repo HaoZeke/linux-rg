@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] rust: remap build paths in proc-macro crates
+
+Proc-macro crates are compiled without KBUILD_RUSTFLAGS, so the headers
+package keeps the build directory in Rust metadata. The rust_common_flags
+set is what those commands use. Copy --remap-path-prefix from
+KBUILD_RUSTFLAGS, which is where KRUSTFLAGS lands.
+
+Do not copy --remap-path-scope. An out-of-tree build sets
+scope=macro, and that scope leaves the path in crate metadata. rustc
+accepts the scope flag only once, so a later scope=all is an error.
+
+diff --git a/rust/Makefile b/rust/Makefile
+--- a/rust/Makefile
++++ b/rust/Makefile
+@@ -594,11 +594,19 @@
+ $(obj)/exports_kernel_generated.h: $(obj)/kernel.o FORCE
+ 	$(call if_changed,exports)
+ 
++# These commands compile with rust_common_flags and never see
++# KBUILD_RUSTFLAGS. The .rlib and .so then keep the build directory in
++# their metadata. Copy --remap-path-prefix only. An out-of-tree build
++# sets --remap-path-scope=macro, which does not rewrite metadata, and
++# rustc accepts that flag only once.
++rustc_path_remap := $(filter --remap-path-prefix=%,$(KBUILD_RUSTFLAGS))
++
+ quiet_cmd_rustc_procmacrolibrary = $(if $(skip_clippy),RUSTC,$(RUSTC_OR_CLIPPY_QUIET)) PL $@
+       cmd_rustc_procmacrolibrary = \
+ 	$(rustc_target_envs) \
+ 	$(if $(skip_clippy),$(RUSTC),$(RUSTC_OR_CLIPPY)) \
+ 		$(filter-out $(skip_flags),$(rust_common_flags) $(rustc_target_flags)) \
++		$(rustc_path_remap) \
+ 		--emit=dep-info=$(depfile) --emit=link=$@ --crate-type rlib -O \
+ 		--out-dir $(objtree)/$(obj)/host -L$(objtree)/$(obj)/host \
+ 		--crate-name $(patsubst lib%.rlib,%,$(notdir $@)) $<
+@@ -623,6 +631,7 @@
+       cmd_rustc_procmacro = \
+ 	$(rustc_target_envs) \
+ 	$(if $(skip_clippy),$(RUSTC),$(RUSTC_OR_CLIPPY)) $(rust_common_flags) $(rustc_target_flags) \
++		$(rustc_path_remap) \
+ 		-Clinker-flavor=gcc -Clinker=$(HOSTCC) \
+ 		-Clink-args='$(call escsq,$(KBUILD_PROCMACROLDFLAGS))' \
+ 		--emit=dep-info=$(depfile) --emit=link=$@ --extern proc_macro \
