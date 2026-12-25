@@ -58,6 +58,14 @@ reason for each patch.
     `DRM_IOCTL_MODE_GETPROPBLOB`.
   - A `LINUX_RG_LLVM=1` build that turns Rust off does not scrub, and has no
     such parameter.
+- `0072` adds `/dev/rg_lease`, a Rust driver for capability leases. A lease
+  lets one cgroup hold one capability bit until a deadline, and it ends at
+  once when the process that minted it closes the device, exits or is killed.
+  `rg_lease.max_ttl_ms` caps the lifetime at 5 minutes. Kernel code asks
+  `rg_lease_active()`. No patch calls it yet, so a lease changes nothing by
+  itself. `config.x86_64` sets `CONFIG_RG_AGENT_LEASE=y`. A build with
+  `LINUX_RG_LLVM=1` that turns Rust off has no driver, and the function
+  returns false there.
 
 - `0074` takes four commits from after Linux 7.4 for
   `landlock_restrict_self()` with `LANDLOCK_RESTRICT_SELF_TSYNC`. A program

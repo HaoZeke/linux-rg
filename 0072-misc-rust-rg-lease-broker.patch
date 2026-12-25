@@ -1,0 +1,776 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] misc: rg_lease: capability leases with a deadline and a deadman switch
+
+A supervisor that lifts a restriction for a cgroup for a short time has to
+put it back itself, and it never does when it crashes, is killed or is
+stopped. Let the kernel end the grant.
+
+/dev/rg_lease is a Rust misc device with mode 0600. Its open file mints
+leases, and each one lets one cgroup hold one of 64 capability bits for a
+bounded time. Kernel code asks rg_lease_active(cgroup_id, cap_bit) before a
+privileged action. Two things end a lease:
+
+- The deadline. Every query compares it with the clock, so a lease that has
+  run out is not honored even if the work that removes and logs it has not
+  run. That work runs at the next deadline or after a second, whichever is
+  first, and only while there are leases.
+- release(). When the last reference to the open file goes, because the
+  supervisor closes it, exits or is killed, all of its leases go with it.
+
+A stopped supervisor keeps its file open, so there the deadline is what
+ends the lease. The same holds while a child has inherited the descriptor.
+The clock is CLOCK_BOOTTIME: it is monotonic, and it runs during suspend, so
+a lease does not outlive a night in standby.
+
+The boot parameter rg_lease.max_ttl_ms caps every lifetime. The default is 5
+minutes, a longer request fails with EINVAL, and 0 refuses all of them. The
+table holds 1024 leases. rg_lease/active in debugfs shows the live ones and
+counts how the others ended, and the log has a line for each.
+
+A lease grants nothing by itself. No code in the tree calls
+rg_lease_active() yet. Without CONFIG_RG_AGENT_LEASE, which needs
+CONFIG_RUST, the function is an inline that returns false.
+
+The driver cannot be a module, because the Rust workqueue API has no way to
+cancel delayed work. The symbol is exported from a C file, because only the
+crates under rust/ get their exports generated.
+---
+ Documentation/userspace-api/ioctl/ioctl-number.rst |    1
+ drivers/misc/Kconfig                               |   18
+ drivers/misc/Makefile                              |    1
+ drivers/misc/rg_lease.rs                           |  539 +++++++++++++++++++++
+ drivers/misc/rg_lease_export.c                     |    9
+ include/linux/rg_lease.h                           |   26 +
+ include/uapi/linux/rg_lease.h                      |   62 ++
+ rust/bindings/bindings_helper.h                    |    5
+ rust/uapi/uapi_helper.h                            |    1
+ 9 files changed, 662 insertions(+)
+
+diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/userspace-api/ioctl/ioctl-number.rst
+--- a/Documentation/userspace-api/ioctl/ioctl-number.rst
++++ b/Documentation/userspace-api/ioctl/ioctl-number.rst
+@@ -387,6 +387,7 @@ Code  Seq#    Include File
+                                                                        <mailto:linux-hyperv@vger.kernel.org>
+ 0xBA  00-0F  uapi/linux/liveupdate.h                                   Pasha Tatashin
+                                                                        <mailto:pasha.tatashin@soleen.com>
++0xBB  00-0F  uapi/linux/rg_lease.h                                     Capability leases
+ 0xC0  00-0F  linux/usb/iowarrior.h
+ 0xCA  00-0F  uapi/misc/cxl.h                                           Dead since 6.15
+ 0xCA  10-2F  uapi/misc/ocxl.h
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -583,6 +583,24 @@ config TC9564_PCI
+ 	  quirk causes the ranges property in the endpoint's devicetree
+ 	  node to be updated dynamically.
+ 
++config RG_AGENT_LEASE
++	bool "Capability leases with a deadline and a deadman switch"
++	depends on RUST
++	help
++	  This adds /dev/rg_lease. A supervisor opens it and mints leases,
++	  each of which lets one cgroup hold one capability bit for a
++	  bounded time. A lease ends at its deadline, or at once when the
++	  supervisor closes the file, exits, or is killed.
++
++	  Kernel code asks rg_lease_active() before a privileged action. A
++	  lease by itself grants nothing.
++
++	  The boot parameter rg_lease.max_ttl_ms caps the lifetime of a
++	  lease. The default is 300000, which is 5 minutes. The file
++	  rg_lease/active in debugfs shows the live leases.
++
++	  If unsure, say N.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -72,3 +72,4 @@ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
++obj-$(CONFIG_RG_AGENT_LEASE)	+= rg_lease.o rg_lease_export.o
+diff --git a/drivers/misc/rg_lease.rs b/drivers/misc/rg_lease.rs
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/rg_lease.rs
+@@ -0,0 +1,539 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Capability leases that end by themselves.
++//!
++//! A supervisor opens `/dev/rg_lease` and mints leases. Each one lets a cgroup hold a capability
++//! bit until a deadline. In-kernel callers ask [`rg_lease_active()`] before a privileged action.
++//!
++//! Two things end a lease, and neither needs the supervisor to run:
++//!
++//! - The deadline. Every query compares it with the clock, so a lease that has run out is not
++//!   honored even when the sweep, which removes and logs it, has not run yet.
++//! - The end of the open file that minted it. [`MiscDevice::release()`] removes its leases when
++//!   the supervisor closes the file, exits, or is killed.
++//!
++//! The driver is built in only. The Rust workqueue API cannot cancel delayed work, so the sweep
++//! could outlive a module.
++//!
++//! C headers: [`include/linux/rg_lease.h`](srctree/include/linux/rg_lease.h),
++//! [`include/uapi/linux/rg_lease.h`](srctree/include/uapi/linux/rg_lease.h)
++
++use kernel::{
++    debugfs, fmt,
++    fs::File,
++    impl_has_delayed_work,
++    ioctl::{
++        _IOW,
++        _IOWR, //
++    },
++    miscdevice::{
++        MiscDevice,
++        MiscDeviceOptions,
++        MiscDeviceRegistration, //
++    },
++    new_spinlock_irq,
++    prelude::*,
++    rbtree::{
++        RBTree,
++        RBTreeNode, //
++    },
++    sync::{
++        atomic::{
++            Atomic,
++            Relaxed, //
++        },
++        Arc,
++        SetOnce,
++        SpinLockIrq, //
++    },
++    task::Pid,
++    time::{
++        msecs_to_jiffies,
++        BootTime,
++        Delta,
++        Instant, //
++    },
++    transmute::{
++        AsBytes,
++        FromBytes, //
++    },
++    uaccess::UserSlice,
++    uapi,
++    workqueue::{
++        self,
++        new_delayed_work,
++        DelayedWork,
++        WorkItem, //
++    },
++};
++
++/// Bounds the memory that leases pin and the time that a scan of the table holds the lock.
++const MAX_LEASES: usize = 1024;
++
++/// Longest wait between two sweeps while any lease exists. Queued work cannot be moved forward,
++/// so this also bounds how late a lease shorter than the pending wait is removed and logged.
++const SWEEP_MAX_MS: i64 = 1000;
++
++const IOCTL_MINT: u32 = _IOW::<MintArg>(uapi::RG_LEASE_IOC_MAGIC, 0x00);
++const IOCTL_QUERY: u32 = _IOWR::<QueryArg>(uapi::RG_LEASE_IOC_MAGIC, 0x01);
++
++/// Empty until the driver starts. A caller that comes earlier finds no lease.
++static BROKER: SetOnce<Arc<Broker>> = SetOnce::new();
++
++module! {
++    type: RgLeaseModule,
++    name: "rg_lease",
++    authors: ["linux-rg"],
++    description: "Capability leases with a deadline and a deadman switch",
++    license: "GPL",
++    params: {
++        max_ttl_ms: u32 {
++            default: 300_000,
++            description: "Longest lifetime of a lease in ms, 0 refuses every lease",
++        },
++    },
++}
++
++#[repr(transparent)]
++struct MintArg(uapi::rg_lease_mint);
++
++// SAFETY: `struct rg_lease_mint` holds integers only, so every bit pattern is valid.
++unsafe impl FromBytes for MintArg {}
++
++#[repr(transparent)]
++struct QueryArg(uapi::rg_lease_query);
++
++// SAFETY: `struct rg_lease_query` holds integers only, so every bit pattern is valid.
++unsafe impl FromBytes for QueryArg {}
++
++// SAFETY: `struct rg_lease_query` is a `u64` and two `u32`, which leaves no padding.
++unsafe impl AsBytes for QueryArg {}
++
++/// Order of the lease table: all holders of one bit in one cgroup are neighbors.
++#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++struct Key {
++    cgroup_id: u64,
++    cap_bit: u32,
++    /// Number of the open file that minted the lease.
++    holder: u64,
++}
++
++#[derive(Clone, Copy)]
++struct Lease {
++    /// `BootTime` counts suspend, so a lease does not survive a night with the lid closed.
++    /// No clock change moves it.
++    deadline: Instant<BootTime>,
++    /// Thread group that minted the lease, for the log.
++    pid: Pid,
++}
++
++impl Lease {
++    /// Time left, or [`None`] once the deadline is reached.
++    fn remaining(&self, now: Instant<BootTime>) -> Option<Delta> {
++        let left = self.deadline - now;
++
++        (left > Delta::ZERO).then_some(left)
++    }
++}
++
++struct Table {
++    leases: RBTree<Key, Lease>,
++    len: usize,
++    minted: u64,
++    /// Leases whose open file minted them again. `minted` is the sum of `len` and the counters
++    /// below it.
++    replaced: u64,
++    expired: u64,
++    closed: u64,
++}
++
++impl Table {
++    /// Moves every lease that `ended` selects to a tree of its own.
++    ///
++    /// This does not allocate, and the caller can log and free the result without the lock.
++    fn take(&mut self, mut ended: impl FnMut(&Key, &Lease) -> bool) -> RBTree<Key, Lease> {
++        let mut taken = RBTree::new();
++        let mut next = self.leases.cursor_front_mut();
++
++        while let Some(cursor) = next {
++            let (key, lease) = cursor.current();
++
++            next = if ended(key, lease) {
++                // The cursor steps back when it removes the last node. `ended` then sees a lease
++                // a second time and gives the same answer.
++                let (neighbor, node) = cursor.remove_current();
++                taken.insert(node);
++                self.len -= 1;
++                neighbor
++            } else {
++                cursor.move_next()
++            };
++        }
++
++        taken
++    }
++}
++
++#[pin_data]
++struct Broker {
++    #[pin]
++    table: SpinLockIrq<Table>,
++    #[pin]
++    sweep: DelayedWork<Broker>,
++    next_holder: Atomic<u64>,
++    max_ttl_ms: u32,
++}
++
++impl_has_delayed_work! {
++    impl HasDelayedWork<Self> for Broker { self.sweep }
++}
++
++impl WorkItem for Broker {
++    type Pointer = Arc<Broker>;
++
++    fn run(this: Arc<Broker>) {
++        if let Some(wait) = this.sweep_expired() {
++            Self::schedule_sweep(this, wait);
++        }
++    }
++}
++
++impl Broker {
++    fn new(max_ttl_ms: u32) -> Result<Arc<Self>> {
++        Arc::pin_init(
++            pin_init!(Self {
++                table <- new_spinlock_irq!(Table {
++                    leases: RBTree::new(),
++                    len: 0,
++                    minted: 0,
++                    replaced: 0,
++                    expired: 0,
++                    closed: 0,
++                }),
++                sweep <- new_delayed_work!("rg_lease::sweep"),
++                next_holder: Atomic::new(1),
++                max_ttl_ms,
++            }),
++            GFP_KERNEL,
++        )
++    }
++
++    /// Queues the sweep after `wait`, or after [`SWEEP_MAX_MS`] when that is shorter.
++    fn schedule_sweep(this: Arc<Self>, wait: Delta) {
++        let ms = wait.as_millis_ceil().clamp(1, SWEEP_MAX_MS);
++
++        // This fails when the work is queued already. That run comes within `SWEEP_MAX_MS`, looks
++        // at the whole table, and queues the next one.
++        let _ = workqueue::system_dfl().enqueue_delayed(this, msecs_to_jiffies(ms as u32));
++    }
++
++    /// Removes and logs what has run out. Returns the time until the next deadline, if any.
++    fn sweep_expired(&self) -> Option<Delta> {
++        let mut nearest: Option<Delta> = None;
++
++        let now;
++        let expired = {
++            let mut table = self.table.lock();
++            now = Instant::now();
++            let before = table.len;
++            let expired = table.take(|_, lease| match lease.remaining(now) {
++                Some(left) => {
++                    nearest = Some(nearest.map_or(left, |n| n.min(left)));
++                    false
++                }
++                None => true,
++            });
++            table.expired += (before - table.len) as u64;
++            expired
++        };
++
++        log_revoked(&expired, now);
++        nearest
++    }
++
++    fn mint(this: &Arc<Self>, holder: u64, arg: &uapi::rg_lease_mint) -> Result {
++        if arg.cgroup_id == 0
++            || arg.cap_bit > uapi::RG_LEASE_CAP_LAST
++            || arg.ttl_ms == 0
++            || arg.ttl_ms > this.max_ttl_ms
++        {
++            return Err(EINVAL);
++        }
++
++        let key = Key {
++            cgroup_id: arg.cgroup_id,
++            cap_bit: arg.cap_bit,
++            holder,
++        };
++        let ttl = Delta::from_millis(i64::from(arg.ttl_ms));
++        let pid = current!().group_leader().pid();
++        let now = Instant::now();
++        let lease = Lease {
++            deadline: now + ttl,
++            pid,
++        };
++        let node = RBTreeNode::new(key, lease, GFP_KERNEL)?;
++
++        // A lease that this one replaces is freed after the lock is dropped.
++        let replaced = {
++            let mut table = this.table.lock();
++
++            if table.len >= MAX_LEASES && table.leases.get(&key).is_none() {
++                return Err(ENOSPC);
++            }
++
++            let replaced = table.leases.insert(node);
++            if replaced.is_some() {
++                table.replaced += 1;
++            } else {
++                table.len += 1;
++            }
++            table.minted += 1;
++            replaced
++        };
++        drop(replaced);
++
++        pr_info!(
++            "minted cgroup={} cap={} holder={} pid={} ttl_ms={}\n",
++            key.cgroup_id,
++            key.cap_bit,
++            key.holder,
++            pid,
++            arg.ttl_ms
++        );
++        Self::schedule_sweep(this.clone(), ttl);
++        Ok(())
++    }
++
++    /// Longest time left on any lease of `cap_bit` for `cgroup_id`.
++    fn remaining(&self, cgroup_id: u64, cap_bit: u32) -> Option<Delta> {
++        let first = Key {
++            cgroup_id,
++            cap_bit,
++            holder: 0,
++        };
++        let mut table = self.table.lock();
++        // The clock is read under the lock. A time from before the wait for the lock could honor
++        // a lease that ran out during that wait.
++        let now = Instant::now();
++        let mut longest: Option<Delta> = None;
++        // Only the mutable cursor can move.
++        let mut next = table.leases.cursor_lower_bound_mut(&first);
++
++        while let Some(cursor) = next {
++            let (key, lease) = cursor.current();
++
++            if key.cgroup_id != cgroup_id || key.cap_bit != cap_bit {
++                break;
++            }
++            // `None` orders below every `Some`.
++            longest = longest.max(lease.remaining(now));
++            next = cursor.move_next();
++        }
++
++        longest
++    }
++
++    /// Ends every lease that `holder` minted. One that ran out before the sweep came counts as
++    /// expired.
++    fn close(&self, holder: u64) {
++        let now;
++        let ended = {
++            let mut table = self.table.lock();
++            now = Instant::now();
++            let before = table.len;
++            let ended = table.take(|key, _| key.holder == holder);
++            let expired = ended
++                .values()
++                .filter(|l| l.remaining(now).is_none())
++                .count();
++            table.closed += (before - table.len - expired) as u64;
++            table.expired += expired as u64;
++            ended
++        };
++
++        log_revoked(&ended, now);
++    }
++
++    /// Writes the counters, then one line for each live lease.
++    fn show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let (len, minted, replaced, expired, closed) = {
++            let table = self.table.lock();
++            (
++                table.len,
++                table.minted,
++                table.replaced,
++                table.expired,
++                table.closed,
++            )
++        };
++
++        writeln!(f, "max_ttl_ms {}", self.max_ttl_ms)?;
++        writeln!(f, "leases {len}")?;
++        writeln!(f, "minted {minted}")?;
++        writeln!(f, "replaced {replaced}")?;
++        writeln!(f, "revoked_expired {expired}")?;
++        writeln!(f, "revoked_closed {closed}")?;
++        writeln!(f, "cgroup_id cap_bit holder pid remaining_ms")?;
++
++        // The lock is taken once for each line, so that a long table does not keep interrupts off
++        // while it is formatted.
++        let mut from = Key {
++            cgroup_id: 0,
++            cap_bit: 0,
++            holder: 0,
++        };
++        loop {
++            let found = {
++                let table = self.table.lock();
++                let now = Instant::now();
++                table.leases.cursor_lower_bound(&from).map(|cursor| {
++                    let (key, lease) = cursor.current();
++                    (*key, lease.pid, lease.remaining(now))
++                })
++            };
++            let Some((key, pid, left)) = found else {
++                return Ok(());
++            };
++
++            if let Some(left) = left {
++                writeln!(
++                    f,
++                    "{} {} {} {} {}",
++                    key.cgroup_id,
++                    key.cap_bit,
++                    key.holder,
++                    pid,
++                    left.as_millis_ceil()
++                )?;
++            }
++            from = Key {
++                holder: key.holder + 1,
++                ..key
++            };
++        }
++    }
++}
++
++/// Logs leases that were removed at `now`.
++fn log_revoked(leases: &RBTree<Key, Lease>, now: Instant<BootTime>) {
++    for (key, lease) in leases {
++        let reason = match lease.remaining(now) {
++            Some(_) => "closed",
++            None => "expired",
++        };
++        pr_notice!(
++            "revoked cgroup={} cap={} holder={} pid={} reason={}\n",
++            key.cgroup_id,
++            key.cap_bit,
++            key.holder,
++            lease.pid,
++            reason
++        );
++    }
++}
++
++/// One open file of the device. Its leases end with it.
++struct Holder {
++    id: u64,
++    broker: Arc<Broker>,
++}
++
++struct RgLeaseDevice;
++
++#[vtable]
++impl MiscDevice for RgLeaseDevice {
++    type File = KBox<Holder>;
++
++    fn open(_file: &File, _misc: &MiscDeviceRegistration<Self>) -> Result<Self::File> {
++        let broker = BROKER.as_ref().ok_or(ENODEV)?.clone();
++        let id = broker.next_holder.fetch_add(1, Relaxed);
++
++        Ok(KBox::new(Holder { id, broker }, GFP_KERNEL)?)
++    }
++
++    fn release(holder: Self::File, _file: &File) {
++        holder.broker.close(holder.id);
++    }
++
++    fn ioctl(holder: &Holder, _file: &File, cmd: u32, arg: usize) -> Result<isize> {
++        let arg = UserPtr::from_addr(arg);
++
++        match cmd {
++            IOCTL_MINT => {
++                let mint: MintArg = UserSlice::new(arg, size_of::<MintArg>()).reader().read()?;
++
++                Broker::mint(&holder.broker, holder.id, &mint.0)?;
++                Ok(0)
++            }
++            IOCTL_QUERY => {
++                let (mut reader, mut writer) =
++                    UserSlice::new(arg, size_of::<QueryArg>()).reader_writer();
++                let mut query: QueryArg = reader.read()?;
++
++                if query.0.cap_bit > uapi::RG_LEASE_CAP_LAST {
++                    return Err(EINVAL);
++                }
++
++                let left = holder
++                    .broker
++                    .remaining(query.0.cgroup_id, query.0.cap_bit)
++                    .map_or(0, Delta::as_millis_ceil);
++                // CAST: A lifetime is a `u32` of ms, and `left` is not larger.
++                query.0.remaining_ms = left as u32;
++                writer.write(&query)?;
++                Ok(isize::from(left > 0))
++            }
++            _ => Err(ENOTTY),
++        }
++    }
++}
++
++/// Does `cgroup_id` hold a live lease on `cap_bit`?
++///
++/// See `include/linux/rg_lease.h` for the contract with C callers.
++///
++/// # Safety
++///
++/// The caller must be in a context that may take a `spinlock_t`.
++#[export]
++pub unsafe extern "C" fn rg_lease_active(cgroup_id: u64, cap_bit: u32) -> bool {
++    BROKER
++        .as_ref()
++        .is_some_and(|broker| broker.remaining(cgroup_id, cap_bit).is_some())
++}
++
++#[pin_data]
++struct RgLeaseModule {
++    #[pin]
++    _miscdev: MiscDeviceRegistration<RgLeaseDevice>,
++    #[pin]
++    _active: debugfs::File<Arc<Broker>>,
++    _debugfs: debugfs::Dir,
++}
++
++impl kernel::InPlaceModule for RgLeaseModule {
++    fn init(_module: &'static ThisModule) -> impl PinInit<Self, Error> {
++        try_pin_init!(Self {
++            _debugfs: debugfs::Dir::new(c"rg_lease"),
++            _active <- {
++                let broker = Broker::new(module_parameters::max_ttl_ms.value())?;
++
++                BROKER.populate(broker.clone());
++                _debugfs.read_callback_file(c"active", broker, &|broker: &Arc<Broker>, f| {
++                    broker.show(f)
++                })
++            },
++            // A misc device without a mode gets 0600 from devtmpfs.
++            //
++            // SAFETY: `_miscdev` is stored in `RgLeaseModule`, which is built in and never dropped
++            // while the device is registered.
++            _miscdev <- unsafe {
++                MiscDeviceRegistration::register(
++                    MiscDeviceOptions { name: c"rg_lease" },
++                    Ok::<_, Error>(RgLeaseDevice),
++                )
++            },
++        })
++    }
++}
+diff --git a/drivers/misc/rg_lease_export.c b/drivers/misc/rg_lease_export.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/misc/rg_lease_export.c
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Export of the Rust symbol in rg_lease.rs. EXPORT_SYMBOL_GPL() has no Rust
++ * counterpart outside the crates under rust/.
++ */
++#include <linux/export.h>
++#include <linux/rg_lease.h>
++
++EXPORT_SYMBOL_GPL(rg_lease_active);
+diff --git a/include/linux/rg_lease.h b/include/linux/rg_lease.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/rg_lease.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_RG_LEASE_H
++#define _LINUX_RG_LEASE_H
++
++#include <linux/types.h>
++
++#ifdef CONFIG_RG_AGENT_LEASE
++/**
++ * rg_lease_active - does a cgroup hold a live lease on a capability bit
++ * @cgroup_id: cgroup v2 id, as cgroup_id() returns it
++ * @cap_bit: capability bit, see include/uapi/linux/rg_lease.h
++ *
++ * The deadline is compared with the clock on every call, so a lease that
++ * has run out is never honored. This takes a spinlock_t. A hard interrupt
++ * may call it, except on PREEMPT_RT, but not an NMI and not a holder of a
++ * raw_spinlock_t. It returns false until the broker has started.
++ */
++bool rg_lease_active(u64 cgroup_id, u32 cap_bit);
++#else
++static inline bool rg_lease_active(u64 cgroup_id, u32 cap_bit)
++{
++	return false;
++}
++#endif
++
++#endif /* _LINUX_RG_LEASE_H */
+diff --git a/include/uapi/linux/rg_lease.h b/include/uapi/linux/rg_lease.h
+new file mode 100644
+--- /dev/null
++++ b/include/uapi/linux/rg_lease.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Capability leases that end by themselves: /dev/rg_lease.
++ *
++ * A lease lets one cgroup hold one capability bit for a bounded time. It
++ * belongs to the open file that minted it and ends at its deadline or when
++ * the last reference to that open file goes away, whichever comes first.
++ * The kernel closes the files of a process that exits or is killed.
++ *
++ * A descriptor that is duplicated or inherited keeps the open file, and so
++ * the leases, alive. Open the device with O_CLOEXEC.
++ */
++#ifndef _UAPI_LINUX_RG_LEASE_H
++#define _UAPI_LINUX_RG_LEASE_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define RG_LEASE_IOC_MAGIC	0xBB
++
++/* The largest capability bit. What each bit allows is up to the callers. */
++#define RG_LEASE_CAP_LAST	63
++
++/**
++ * struct rg_lease_mint - argument of RG_LEASE_IOCTL_MINT
++ * @cgroup_id: cgroup v2 id, the inode number of the cgroup directory
++ * @cap_bit: capability bit, 0 to RG_LEASE_CAP_LAST
++ * @ttl_ms: lifetime in ms, 1 to rg_lease.max_ttl_ms
++ *
++ * The lease covers this cgroup only, not its descendants. Minting the same
++ * bit for the same cgroup again through the same open file replaces the
++ * deadline of the lease.
++ *
++ * Fails with EINVAL for a value out of range, and with ENOSPC when the
++ * lease table is full.
++ */
++struct rg_lease_mint {
++	__u64 cgroup_id;
++	__u32 cap_bit;
++	__u32 ttl_ms;
++};
++
++/**
++ * struct rg_lease_query - argument of RG_LEASE_IOCTL_QUERY
++ * @cgroup_id: cgroup v2 id
++ * @cap_bit: capability bit, 0 to RG_LEASE_CAP_LAST
++ * @remaining_ms: written by the kernel, ms until the last matching lease
++ *                ends, rounded up, or 0 when there is none
++ *
++ * The ioctl returns 1 when any open file holds a live lease, and 0 when
++ * none does.
++ */
++struct rg_lease_query {
++	__u64 cgroup_id;
++	__u32 cap_bit;
++	__u32 remaining_ms;
++};
++
++#define RG_LEASE_IOCTL_MINT	_IOW(RG_LEASE_IOC_MAGIC, 0x00, struct rg_lease_mint)
++#define RG_LEASE_IOCTL_QUERY	_IOWR(RG_LEASE_IOC_MAGIC, 0x01, struct rg_lease_query)
++
++#endif /* _UAPI_LINUX_RG_LEASE_H */
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -121,6 +121,11 @@
+ #include <linux/rg_hid_guard.h>
+ #endif
+ 
++#if defined(CONFIG_RG_AGENT_LEASE)
++// Used by `#[export]` in `drivers/misc/rg_lease.rs`.
++#include <linux/rg_lease.h>
++#endif
++
+ /* `bindgen` gets confused at certain things. */
+ const size_t RUST_CONST_HELPER_ARCH_SLAB_MINALIGN = ARCH_SLAB_MINALIGN;
+ const size_t RUST_CONST_HELPER_ARCH_KMALLOC_MINALIGN = ARCH_KMALLOC_MINALIGN;
+diff --git a/rust/uapi/uapi_helper.h b/rust/uapi/uapi_helper.h
+--- a/rust/uapi/uapi_helper.h
++++ b/rust/uapi/uapi_helper.h
+@@ -15,3 +15,4 @@
+ #include <uapi/linux/mdio.h>
+ #include <uapi/linux/mii.h>
+ #include <uapi/linux/ethtool.h>
++#include <uapi/linux/rg_lease.h>
