@@ -366,6 +366,7 @@ drop-ins.
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
+- `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
