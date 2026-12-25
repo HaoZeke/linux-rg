@@ -6,10 +6,12 @@
 # of the running kernel, and /usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf,
 # unless those paths were given explicitly. It does not read the package overlay.
 # When firmware files or a loaded fw_ver are in scope, it records the AX211
-# ucode API. API 81 and newer is api-81-plus. An older API is
+# ucode API from iwlwifi-so-a0-gf-a0 (PCI 8086:51f1) and from
+# iwlwifi-ma-b0-gf-a0. API 81 and newer is api-81-plus. An older API is
 # ftm-capable-older, the firmware that still answers fine timing measurement.
 # A loaded fw_ver decides the class. Without one, the class is the highest
 # installed API, and an older file on disk is recorded beside it.
+# RGX1GEN11_KERNEL_LOG, when set, is read instead of journalctl.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -58,34 +60,48 @@ Options:
 USAGE
 }
 
+need_value() {
+  if [[ $# -lt 2 ]]; then
+    printf 'missing argument for %s\n' "$1" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)
+      need_value "$@"
       config_path=$2
       config_explicit=1
       shift 2
       ;;
     --modules-dir)
+      need_value "$@"
       modules_dir=$2
       modules_explicit=1
       shift 2
       ;;
     --modprobe-file)
+      need_value "$@"
       modprobe_file=$2
       modprobe_explicit=1
       shift 2
       ;;
     --firmware-root)
+      need_value "$@"
       firmware_root=$2
       firmware_root_set=1
       shift 2
       ;;
     --sys-root)
+      need_value "$@"
       sys_root=$2
       sys_root_set=1
       shift 2
       ;;
     --proc-root)
+      need_value "$@"
       proc_root=$2
       shift 2
       ;;
@@ -255,18 +271,18 @@ want_module iwlmvm
 want_module iwlmld
 want_module btusb
 want_module btintel
-want_firmware 'iwlwifi-ma-b0-gf-a0-*.ucode*'
+want_firmware 'iwlwifi-so-a0-gf-a0-*.ucode*'
 want_firmware 'iwlwifi-ma-b0-gf-a0.pnvm*'
 want_firmware 'intel/ibt-0040-0041.sfi*'
 want_firmware 'intel/ibt-0040-0041.ddc*'
 
-# The number in iwlwifi-ma-b0-gf-a0-<api>.ucode, after an optional .zst or .xz.
+# The number in iwlwifi-{so,ma}-a0-gf-a0-<api>.ucode, after .gz, .zst or .xz.
+# The result is base 10, so a leading zero is not an octal number.
 api_in_ucode_name() {
   local base=$1 stem api
   stem=$base
   case $stem in
-    *.zst) stem=${stem%.zst} ;;
-    *.xz) stem=${stem%.xz} ;;
+    *.zst|*.xz|*.gz) stem=${stem%.*} ;;
   esac
   case $stem in
     *.ucode) stem=${stem%.ucode} ;;
@@ -274,25 +290,41 @@ api_in_ucode_name() {
   esac
   api=${stem##*-}
   [[ $api =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$((10#$api))"
+}
+
+# The last version in the text. "FW prefix:" is a name, not a version.
+# A version is digits, a dot, then a hex digit, as in 89.a3e773c0.0.
+api_in_fw_text() {
+  local blob=$1 line rest api=""
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=$(trim "$line")
+    [[ -n $line ]] || continue
+    case $line in
+      "FW prefix:"*) continue ;;
+    esac
+    rest=$line
+    case $line in
+      "FW id:"*) rest=$(trim "${line#"FW id:"}") ;;
+      "FW:"*) rest=$(trim "${line#"FW:"}") ;;
+      *"loaded firmware version"*)
+        rest=$(trim "${line#*loaded firmware version}")
+        ;;
+    esac
+    if [[ $rest =~ ^([0-9]+)\.[0-9A-Fa-f] ]]; then
+      api=$((10#${BASH_REMATCH[1]}))
+      continue
+    fi
+    if [[ $line =~ ([0-9]+)\.[0-9A-Fa-f] ]]; then
+      api=$((10#${BASH_REMATCH[1]}))
+    fi
+  done <<<"$blob"
+  [[ -n $api ]] || return 1
   printf '%s\n' "$api"
 }
 
-# The API is the integer before the first dot, else the first integer.
-api_in_fw_text() {
-  local text=$1
-  if [[ $text =~ ([0-9]+)\. ]]; then
-    printf '%s\n' "${BASH_REMATCH[1]}"
-    return 0
-  fi
-  if [[ $text =~ ([0-9]+) ]]; then
-    printf '%s\n' "${BASH_REMATCH[1]}"
-    return 0
-  fi
-  return 1
-}
-
 ftm_class_of() {
-  local api=$1
+  local api=$((10#$1))
   if ((api >= 81)); then
     printf 'api-81-plus'
   else
@@ -300,8 +332,37 @@ ftm_class_of() {
   fi
 }
 
+# The whole small debugfs file, including a last line with no newline.
+read_text_file() {
+  local path=$1 line blob=
+  while IFS= read -r line || [[ -n $line ]]; do
+    blob+="$line"$'\n'
+    if ((${#blob} > 4096)); then
+      break
+    fi
+  done <"$path" || true
+  printf '%s' "$blob"
+}
+
+# journalctl -k, or RGX1GEN11_KERNEL_LOG when a test names a file.
+read_kernel_log() {
+  local blob=""
+  if [[ -n ${RGX1GEN11_KERNEL_LOG:-} ]]; then
+    [[ -r $RGX1GEN11_KERNEL_LOG ]] || return 1
+    blob=$(read_text_file "$RGX1GEN11_KERNEL_LOG")
+  elif command -v journalctl >/dev/null 2>&1; then
+    blob=$(journalctl -k -o cat --no-pager -n 400 2>/dev/null || true)
+  elif command -v dmesg >/dev/null 2>&1; then
+    blob=$(dmesg 2>/dev/null || true)
+  else
+    return 1
+  fi
+  [[ -n $blob ]] || return 1
+  printf '%s\n' "$blob"
+}
+
 record_iwlwifi_firmware() {
-  local base api line path
+  local base api path id show blob
   local loaded_min="" file_max="" older=""
   local -a files=() loaded=() roots=()
   local scan_files=0
@@ -317,7 +378,11 @@ record_iwlwifi_firmware() {
       [[ -n $path ]] || continue
       files+=("$path")
     done < <(find "$firmware_root" -maxdepth 1 \( -type f -o -type l \) \
-      -name 'iwlwifi-ma-b0-gf-a0-*.ucode*' | sort)
+      \( -name 'iwlwifi-so-a0-gf-a0-*.ucode' -o -name 'iwlwifi-so-a0-gf-a0-*.ucode.gz' \
+         -o -name 'iwlwifi-so-a0-gf-a0-*.ucode.zst' -o -name 'iwlwifi-so-a0-gf-a0-*.ucode.xz' \
+         -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode' -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode.gz' \
+         -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode.zst' -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode.xz' \
+      \) | sort)
   fi
   if [[ -n $sys_root ]]; then
     [[ -d $sys_root/kernel/debug/iwlwifi ]] && roots+=("$sys_root/kernel/debug/iwlwifi")
@@ -329,39 +394,55 @@ record_iwlwifi_firmware() {
       loaded+=("$path")
     done < <(find "${roots[@]}" -name fw_ver \( -type f -o -type l \) | sort)
   fi
-  if ((${#files[@]} == 0 && ${#loaded[@]} == 0)); then
-    return 0
+  if ((${#files[@]} > 0)); then
+    for path in "${files[@]}"; do
+      base=${path##*/}
+      if api=$(api_in_ucode_name "$base"); then
+        result ok iwlwifi-fw-file "$base api=$api" recorded
+        if [[ -z $file_max || $api -gt $file_max ]]; then
+          file_max=$api
+        fi
+        if ((api < 81)) && [[ -z $older || $api -lt $older ]]; then
+          older=$api
+        fi
+      else
+        result FAIL iwlwifi-fw-file "$base" "api-number"
+      fi
+    done
   fi
-  for path in "${files[@]}"; do
-    base=${path##*/}
-    if api=$(api_in_ucode_name "$base"); then
-      result ok iwlwifi-fw-file "$base api=$api" recorded
-      if [[ -z $file_max || $api -gt $file_max ]]; then
-        file_max=$api
+  if ((${#loaded[@]} > 0)); then
+    declare -A seen_fw=()
+    for path in "${loaded[@]}"; do
+      id=$(stat -L -c '%d:%i' -- "$path" 2>/dev/null || printf '%s' "$path")
+      if [[ -n ${seen_fw[$id]:-} ]]; then
+        continue
       fi
-      if ((api < 81)) && [[ -z $older || $api -lt $older ]]; then
-        older=$api
+      seen_fw[$id]=1
+      if [[ ! -r $path ]]; then
+        result SKIP iwlwifi-fw-loaded needs-root "${path#"$sys_root"/}"
+        continue
       fi
-    else
-      result FAIL iwlwifi-fw-file "$base" "api-number"
-    fi
-  done
-  for path in "${loaded[@]}"; do
-    if ! IFS= read -r line <"$path"; then
-      result FAIL iwlwifi-fw-loaded unreadable "${path#"$sys_root"/}"
-      continue
-    fi
-    line=$(trim "$line")
-    line=${line:0:80}
-    if api=$(api_in_fw_text "$line"); then
-      result ok iwlwifi-fw-loaded "$line api=$api" recorded
-      if [[ -z $loaded_min || $api -lt $loaded_min ]]; then
-        loaded_min=$api
+      blob=$(read_text_file "$path")
+      show=${blob%%$'\n'*}
+      show=$(trim "$show")
+      show=${show:0:80}
+      if api=$(api_in_fw_text "$blob"); then
+        result ok iwlwifi-fw-loaded "$show api=$api" recorded
+        if [[ -z $loaded_min || $api -lt $loaded_min ]]; then
+          loaded_min=$api
+        fi
+      else
+        result ok iwlwifi-fw-loaded "${show:-empty}" unparsed
       fi
-    else
-      result ok iwlwifi-fw-loaded "${line:-empty}" unparsed
+    done
+  fi
+  if [[ -z $loaded_min ]] && { [[ -n ${RGX1GEN11_KERNEL_LOG:-} ]] ||
+      { ((live)) && [[ ${sys_root:-} == /sys ]]; }; }; then
+    if blob=$(read_kernel_log) && api=$(api_in_fw_text "$blob"); then
+      result ok iwlwifi-fw-loaded "kernel-log api=$api" recorded
+      loaded_min=$api
     fi
-  done
+  fi
   if [[ -n $loaded_min ]]; then
     result ok iwlwifi-ftm-firmware "$(ftm_class_of "$loaded_min") api=$loaded_min" recorded
   elif [[ -n $file_max ]]; then
