@@ -83,7 +83,8 @@ modules. zswap defaults on, with the zstd compressor and the shrinker.
 (=CONFIG_LRU_GEN_ENABLED=y=). =0018-cachy-mm-ratios.patch= adds
 =vm.anon_min_ratio=, =vm.clean_low_ratio=, =vm.clean_min_ratio=, and
 =vm.workingset_protection=; the overlay sets the first three to 1, 15, and 4.
-DAMON is built and =CONFIG_DAMON_STAT_ENABLED_DEFAULT= is off. KSM is on.
+DAMON is built and =CONFIG_DAMON_STAT_ENABLED_DEFAULT= is off. DAMON
+reclaim is built and stays off at boot. KSM is on.
 Transparent hugepages are =madvise=.
 
 =CONFIG_SOFTLOCKUP_DETECTOR=y=, =CONFIG_HARDLOCKUP_DETECTOR=y=, and
@@ -121,7 +122,8 @@ Checks that ship for this machine: =rgx1gen11-ax211-check=,
 =rgx1gen11-hibernate-check=, =rgx1gen11-hibernate-image-size=,
 =rgx1gen11-boot-check=, =rgx1gen11-net-check=, =rgx1gen11-live-check=,
 =rgx1gen11-s0ix-preflight=,
-=rgx1gen11-s0ix-tool-sync=, and =scripts/rgx1gen11-network-policy-check=.
+=rgx1gen11-s0ix-tool-sync=, =rgx1gen11-damon-reclaim=, and
+=scripts/rgx1gen11-network-policy-check=.
 That check covers every seat profile. It requires BPF LSM, cgroup BPF,
 Landlock, egress netfilter, VRF, and the type information of the main
 kernel image. With =--live= it also reads the active LSM list and
@@ -134,6 +136,38 @@ With =--require-boot-log= the graphics and the sound check look for kernel
 messages of this boot, first in the system journal and then in the journal
 namespace =kernel=. Only root reads that namespace. A check that can read
 neither reports =SKIP=.
+
+* DAMON reclaim
+
+=rgx1gen11-damon-reclaim.profile= is the opt-in policy for this 32 GiB
+machine. =enabled=N= in that file is the boot state. The unit
+=rgx1gen11-damon-reclaim.service= is installed and is not in
+=80-linux-rg.preset=, so boot does not start it. =systemctl enable= is
+the opt-in.
+
+Free-memory watermarks are per thousand of the visible RAM, about 30 GiB.
+Reclaim stays inactive while more than 6.0 GiB is free (200), starts at or
+below 3.6 GiB free (120), and backs off below 1.5 GiB free (50) so LRU
+reclaim owns the tight case. =quota_ms= is 5 and =quota_sz= is 64 MiB per
+second. =min_age= is 120000000 microseconds (two minutes).
+=monitor_region_start= and =monitor_region_end= are 0, which selects every
+System RAM range. =addr_unit= is 1, so the byte counters are bytes.
+
+=rgx1gen11-damon-reclaim enable= writes that profile and then =enabled=Y=.
+It reads the values back from =/sys/module/damon_reclaim/parameters/=.
+When =/sys/kernel/mm/damon/admin= exists, it also checks that
+=kdamonds/nr_kdamonds= is readable. =disable= sets =enabled=N= and leaves
+the other parameters. =rollback= restores the parameters from before the
+first enable, or the kernel defaults when no snapshot was saved.
+=status= prints the parameters, the counters, and the admin directory.
+
+The command refuses to enable reclaim when =damon_lru_sort= or
+=damon_stat= is already enabled, and when the DMI identity is not this
+ThinkPad (21HM002GUS). =ci/damon-reclaim/run.sh= is a separate KVM
+measurement: one guest arm leaves reclaim off and one arm turns it on
+under a cold anonymous buffer and a small active set. That guest records
+reclaim counters and active-set latency. The laptop pass line stays the
+PSI full drop of 15% and the frame p99 bound of 10%.
 
 * Targets
 

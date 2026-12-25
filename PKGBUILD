@@ -328,6 +328,7 @@ _package() {
     case $name in
       *-selftest) ;;
       *.conf) install -Dt "$pkgdir/usr/lib/modprobe.d" -m644 "$file" ;;
+      *.profile) install -Dt "$pkgdir/usr/lib/linux-rg" -m644 "$file" ;;
       *.rules) install -Dm644 "$file" "$pkgdir/usr/lib/udev/rules.d/$name" ;;
       *.service) install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$file" ;;
       *) install -Dt "$pkgdir/usr/bin" -m755 "$file" ;;

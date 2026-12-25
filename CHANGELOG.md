@@ -15,6 +15,9 @@ reason for each patch.
   than buffers, files, provided-buffer rings, probe and enable-rings. Nothing
   is on until the program is run. `docs/sandbox.org` describes both. The
   packages do not hold it yet.
+- `rgx1gen11-damon-reclaim` is the opt-in switch for DAMON reclaim on the
+  32 GiB X1. It stays off at boot. `ci/damon-reclaim` records reclaim
+  counters and active-set latency in a KVM guest with the switch off and on.
 
 ## 7.3.11.arch1-6
 

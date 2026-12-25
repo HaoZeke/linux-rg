@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+# Opt-in DAMON reclaim for the ThinkPad X1 Carbon Gen 11 (32 GiB).
+# The profile keeps enabled=N. enable is what turns reclaim on.
+# disable turns it off and leaves the other parameters.
+# rollback restores the parameters from before the first enable in this
+# boot, or the kernel defaults when that snapshot is absent.
+set -euo pipefail
+
+sys_root=${RGX1GEN11_SYS_ROOT:-/sys}
+rundir=${RGX1GEN11_DAMON_RUNDIR:-/run/rgx1gen11-damon-reclaim}
+profile_path=${RGX1GEN11_DAMON_PROFILE:-}
+
+tunables=(
+  min_age
+  quota_ms
+  quota_sz
+  quota_reset_interval_ms
+  quota_mem_pressure_us
+  quota_autotune_feedback
+  autotune_monitoring_intervals
+  wmarks_interval
+  wmarks_high
+  wmarks_mid
+  wmarks_low
+  sample_interval
+  aggr_interval
+  min_nr_regions
+  max_nr_regions
+  monitor_region_start
+  monitor_region_end
+  addr_unit
+  skip_anon
+)
+stats=(
+  nr_reclaim_tried_regions
+  bytes_reclaim_tried_regions
+  nr_reclaimed_regions
+  bytes_reclaimed_regions
+  nr_quota_exceeds
+)
+declare -A prof=()
+
+usage() {
+  cat <<'USAGE'
+usage: rgx1gen11-damon-reclaim COMMAND [options]
+
+Commands:
+  enable     Apply the profile and set enabled=Y
+  disable    Set enabled=N and leave the other parameters
+  status     Print parameters, counters, and the sysfs admin directory
+  rollback   Restore the pre-enable parameters, or the kernel defaults
+  validate   Check the profile and the parameter files without writing
+
+Options:
+  --profile PATH   Profile file (default: the X1 Gen 11 profile)
+  -h, --help       Show this help
+USAGE
+}
+
+die() {
+  printf '%s\n' "$1" >&2
+  exit 1
+}
+
+parameters() {
+  printf '%s/module/damon_reclaim/parameters' "$sys_root"
+}
+
+read_param() {
+  local key=$1 file value
+  file="$(parameters)/$key"
+  if [[ ! -r $file ]]; then
+    printf 'not readable: %s\n' "$file" >&2
+    return 1
+  fi
+  if ! IFS= read -r value <"$file"; then
+    printf 'cannot read %s\n' "$file" >&2
+    return 1
+  fi
+  printf '%s' "$value"
+}
+
+write_param() {
+  local key=$1 value=$2 file
+  file="$(parameters)/$key"
+  if [[ ! -e $file ]]; then
+    printf 'missing parameter: %s\n' "$key" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$value" >"$file"; then
+    printf 'cannot write %s\n' "$key" >&2
+    return 1
+  fi
+}
+
+resolve_profile() {
+  local here
+  if [[ -n $profile_path ]]; then
+    printf '%s\n' "$profile_path"
+    return 0
+  fi
+  here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  if [[ -r $here/rgx1gen11-damon-reclaim.profile ]]; then
+    printf '%s\n' "$here/rgx1gen11-damon-reclaim.profile"
+    return 0
+  fi
+  if [[ -r /usr/lib/linux-rg/rgx1gen11-damon-reclaim.profile ]]; then
+    printf '%s\n' /usr/lib/linux-rg/rgx1gen11-damon-reclaim.profile
+    return 0
+  fi
+  printf 'missing profile\n' >&2
+  return 1
+}
+
+known_key() {
+  local key=$1 need
+  [[ $key == enabled ]] && return 0
+  for need in "${tunables[@]}"; do
+    [[ $key == "$need" ]] && return 0
+  done
+  return 1
+}
+
+load_profile() {
+  local path line key value need
+  path=$(resolve_profile) || return 1
+  [[ -r $path ]] || die "missing profile: $path"
+  prof=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*$ || $line =~ ^[[:space:]]*# ]] && continue
+    [[ $line =~ ^[A-Za-z0-9_]+=[A-Za-z0-9]+$ ]] || die "bad profile line: $line"
+    key=${line%%=*}
+    value=${line#*=}
+    [[ -z ${prof[$key]+x} ]] || die "duplicate profile key: $key"
+    known_key "$key" || die "unknown profile key: $key"
+    prof[$key]=$value
+  done <"$path"
+  for need in enabled "${tunables[@]}"; do
+    [[ -n ${prof[$need]+x} ]] || die "profile lacks $need"
+  done
+}
+
+validate_values() {
+  local key
+  [[ ${prof[enabled]} == N ]] || die "profile enabled must be N"
+  for key in "${tunables[@]}"; do
+    case $key in
+    autotune_monitoring_intervals | skip_anon)
+      [[ ${prof[$key]} == Y || ${prof[$key]} == N ]] || die "bad bool: $key"
+      ;;
+    *)
+      [[ ${prof[$key]} =~ ^[0-9]+$ ]] || die "bad number: $key"
+      ;;
+    esac
+  done
+  [[ ${prof[wmarks_low]} -lt ${prof[wmarks_mid]} &&
+    ${prof[wmarks_mid]} -lt ${prof[wmarks_high]} &&
+    ${prof[wmarks_high]} -le 1000 ]] ||
+    die "watermarks must rise and stay within 1000"
+  [[ ${prof[min_nr_regions]} -ge 3 &&
+    ${prof[min_nr_regions]} -le ${prof[max_nr_regions]} ]] ||
+    die "min_nr_regions must be at least 3 and not above max_nr_regions"
+  [[ ${prof[sample_interval]} -ge 1 &&
+    ${prof[aggr_interval]} -ge ${prof[sample_interval]} ]] ||
+    die "aggr_interval must cover sample_interval"
+  [[ ${prof[min_age]} -ge ${prof[aggr_interval]} ]] ||
+    die "min_age is shorter than one aggregation interval"
+  [[ ${prof[wmarks_interval]} -ge 1 && ${prof[quota_reset_interval_ms]} -ge 1 ]] ||
+    die "watermark and quota intervals must be at least 1"
+  [[ ${prof[addr_unit]} -ge 1 ]] || die "addr_unit must be at least 1"
+  [[ ${prof[monitor_region_end]} -ge ${prof[monitor_region_start]} ]] ||
+    die "monitor_region_end is below monitor_region_start"
+}
+
+machine_is_x1() {
+  local root=${RGX1GEN11_DMI_ROOT:-} blob="" file line word
+  local -a words=()
+  if [[ ${RGX1GEN11_DAMON_SKIP_DMI:-} == 1 ]]; then
+    return 0
+  fi
+  if [[ -z $root ]]; then
+    [[ $sys_root == /sys ]] || return 0
+    root=/sys/class/dmi/id
+  fi
+  if [[ -d $root ]]; then
+    for file in product_sku product_name product_version product_family board_name; do
+      if [[ -r $root/$file ]]; then
+        IFS= read -r line <"$root/$file" || true
+        blob+="$line "
+      fi
+    done
+  fi
+  read -r -a words <<<"$blob" || true
+  for word in "${words[@]}"; do
+    [[ $word == 21HM002GUS ]] && return 0
+  done
+  if [[ $blob =~ (^|[^[:alnum:]])X1\ Carbon\ Gen\ 11([^[:digit:]]|$) ]]; then
+    return 0
+  fi
+  printf 'this profile is for the ThinkPad X1 Carbon Gen 11 (21HM002GUS)\n' >&2
+  return 1
+}
+
+check_exclusive() {
+  local mod file value
+  for mod in damon_lru_sort damon_stat; do
+    file=$sys_root/module/$mod/parameters/enabled
+    [[ -r $file ]] || continue
+    IFS= read -r value <"$file" || return 1
+    if [[ $value == Y ]]; then
+      printf '%s is enabled\n' "$mod" >&2
+      return 1
+    fi
+  done
+}
+
+check_admin() {
+  local admin=$sys_root/kernel/mm/damon/admin nr value
+  [[ -d $admin ]] || return 0
+  nr=$admin/kdamonds/nr_kdamonds
+  if [[ ! -e $nr ]]; then
+    printf 'admin kdamonds count is missing\n' >&2
+    return 1
+  fi
+  if [[ ! -r $nr ]]; then
+    printf 'admin kdamonds count is unreadable\n' >&2
+    return 1
+  fi
+  IFS= read -r value <"$nr" || return 1
+  [[ $value =~ ^[0-9]+$ ]] || {
+    printf 'admin kdamonds count is %s\n' "$value" >&2
+    return 1
+  }
+}
+
+require_param_files() {
+  local key
+  if [[ ! -d $(parameters) ]]; then
+    printf 'missing %s\n' "$(parameters)" >&2
+    return 1
+  fi
+  for key in enabled commit_inputs kdamond_pid "${tunables[@]}" "${stats[@]}"; do
+    if [[ ! -e $(parameters)/$key ]]; then
+      printf 'missing parameter: %s\n' "$key" >&2
+      return 1
+    fi
+  done
+}
+
+snapshot_path() {
+  printf '%s/rollback' "$rundir"
+}
+
+save_snapshot() {
+  local dest tmp key value enabled_now
+  dest=$(snapshot_path)
+  mkdir -p -- "$rundir"
+  [[ -e $dest ]] && return 0
+  tmp=$(mktemp "$rundir/rollback.XXXXXX")
+  enabled_now=$(read_param enabled) || {
+    rm -f -- "$tmp"
+    return 1
+  }
+  printf 'enabled=%s\n' "$enabled_now" >"$tmp"
+  for key in "${tunables[@]}"; do
+    value=$(read_param "$key") || {
+      rm -f -- "$tmp"
+      return 1
+    }
+    printf '%s=%s\n' "$key" "$value" >>"$tmp"
+  done
+  mv -f -- "$tmp" "$dest"
+}
+
+builtin_defaults() {
+  cat <<'EOF'
+enabled=N
+min_age=120000000
+quota_ms=10
+quota_sz=134217728
+quota_reset_interval_ms=1000
+quota_mem_pressure_us=0
+quota_autotune_feedback=0
+autotune_monitoring_intervals=N
+wmarks_interval=5000000
+wmarks_high=500
+wmarks_mid=400
+wmarks_low=200
+sample_interval=5000
+aggr_interval=100000
+min_nr_regions=10
+max_nr_regions=1000
+monitor_region_start=0
+monitor_region_end=0
+addr_unit=1
+skip_anon=N
+EOF
+}
+
+restore_file() {
+  local path=$1 line key value
+  declare -A snap=()
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*$ ]] && continue
+    [[ $line =~ ^[A-Za-z0-9_]+=[A-Za-z0-9]+$ ]] || die "bad rollback line: $line"
+    key=${line%%=*}
+    value=${line#*=}
+    snap[$key]=$value
+  done <"$path"
+  write_param enabled N || return 1
+  for key in "${tunables[@]}"; do
+    [[ -n ${snap[$key]+x} ]] || continue
+    write_param "$key" "${snap[$key]}" || return 1
+  done
+  if [[ ${snap[enabled]:-N} == Y ]]; then
+    write_param enabled Y || return 1
+  fi
+}
+
+cmd_rollback() {
+  local src tmp=""
+  src=$(snapshot_path)
+  if [[ ! -r $src ]]; then
+    tmp=$(mktemp)
+    builtin_defaults >"$tmp"
+    src=$tmp
+  fi
+  if ! restore_file "$src"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  rm -f -- "$tmp" "$(snapshot_path)"
+}
+
+apply_profile() {
+  local key was
+  was=$(read_param enabled) || return 1
+  for key in "${tunables[@]}"; do
+    write_param "$key" "${prof[$key]}" || return 1
+  done
+  if [[ $was == Y ]]; then
+    write_param commit_inputs Y || return 1
+  else
+    write_param enabled Y || return 1
+  fi
+}
+
+verify_applied() {
+  local key got start end pid
+  got=$(read_param enabled) || return 1
+  [[ $got == Y ]] || {
+    printf 'enabled is %s\n' "$got" >&2
+    return 1
+  }
+  for key in "${tunables[@]}"; do
+    case $key in
+    monitor_region_start | monitor_region_end) continue ;;
+    esac
+    got=$(read_param "$key") || return 1
+    if [[ $got != "${prof[$key]}" ]]; then
+      printf '%s is %s, profile says %s\n' "$key" "$got" "${prof[$key]}" >&2
+      return 1
+    fi
+  done
+  start=$(read_param monitor_region_start) || return 1
+  end=$(read_param monitor_region_end) || return 1
+  if [[ ${prof[monitor_region_start]} == 0 && ${prof[monitor_region_end]} == 0 ]]; then
+    if [[ $sys_root == /sys ]]; then
+      [[ $end -gt $start ]] || {
+        printf 'monitor region was not resolved\n' >&2
+        return 1
+      }
+    elif ! { [[ $start == 0 && $end == 0 ]] || [[ $end -gt $start ]]; }; then
+      printf 'monitor region %s,%s is empty\n' "$start" "$end" >&2
+      return 1
+    fi
+  elif [[ $start != "${prof[monitor_region_start]}" ||
+    $end != "${prof[monitor_region_end]}" ]]; then
+    printf 'monitor region %s,%s is not %s,%s\n' "$start" "$end" \
+      "${prof[monitor_region_start]}" "${prof[monitor_region_end]}" >&2
+    return 1
+  fi
+  if [[ $sys_root == /sys ]]; then
+    pid=$(read_param kdamond_pid) || return 1
+    [[ $pid -gt 0 ]] || {
+      printf 'kdamond pid %s\n' "$pid" >&2
+      return 1
+    }
+  fi
+  check_admin
+}
+
+cmd_enable() {
+  load_profile
+  validate_values
+  machine_is_x1
+  check_exclusive
+  check_admin
+  require_param_files
+  save_snapshot
+  if ! apply_profile || ! verify_applied; then
+    cmd_rollback || printf 'rollback after a failed enable also failed\n' >&2
+    die "enable failed"
+  fi
+}
+
+cmd_disable() {
+  write_param enabled N || die "cannot disable"
+  local got
+  got=$(read_param enabled) || die "cannot read enabled"
+  [[ $got == N ]] || die "enabled stayed $got"
+}
+
+cmd_validate() {
+  load_profile
+  validate_values
+  require_param_files
+  check_exclusive
+  check_admin
+}
+
+cmd_status() {
+  local key admin value
+  require_param_files || die "damon_reclaim parameters are incomplete"
+  printf 'enabled: %s\n' "$(read_param enabled)"
+  printf 'kdamond_pid: %s\n' "$(read_param kdamond_pid)"
+  for key in "${tunables[@]}"; do
+    printf '%s: %s\n' "$key" "$(read_param "$key")"
+  done
+  for key in "${stats[@]}"; do
+    printf '%s: %s\n' "$key" "$(read_param "$key")"
+  done
+  admin=$sys_root/kernel/mm/damon/admin
+  if [[ ! -d $admin ]]; then
+    printf 'admin: absent\n'
+  elif [[ ! -r $admin/kdamonds/nr_kdamonds ]]; then
+    printf 'admin: unreadable\n'
+  else
+    IFS= read -r value <"$admin/kdamonds/nr_kdamonds"
+    printf 'admin: present\n'
+    printf 'admin_kdamonds: %s\n' "$value"
+  fi
+  if [[ -r $(snapshot_path) ]]; then
+    printf 'rollback: saved\n'
+  else
+    printf 'rollback: absent\n'
+  fi
+}
+
+if [[ ! -d $sys_root ]]; then
+  die "missing sysfs root: $sys_root"
+fi
+sys_root=$(cd -- "$sys_root" && pwd -P)
+
+command=${1:-}
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  --profile)
+    [[ $# -ge 2 ]] || die "missing profile path"
+    profile_path=$2
+    shift 2
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    die "unknown option: $1"
+    ;;
+  esac
+done
+
+case $command in
+enable) cmd_enable ;;
+disable) cmd_disable ;;
+status) cmd_status ;;
+rollback) cmd_rollback ;;
+validate) cmd_validate ;;
+-h | --help | "") usage ;;
+*)
+  usage >&2
+  die "unknown command: $command"
+  ;;
+esac
