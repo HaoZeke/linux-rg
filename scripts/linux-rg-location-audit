@@ -1,0 +1,1054 @@
+#!/bin/sh
+# Location-leak and coherence audit.
+#
+# Reads five surfaces and prints one PASS, WARN, or FAIL line per check:
+#   network   IPv6 EUI-64, SLAAC/RA, mDNS/LLMNR, policy routing, DNS
+#   radio     Wi-Fi scan/BSSID, cfg80211 country, Bluetooth, WWAN, GNSS
+#   clock     zone, realtime/TAI/boottime, NTP, RTC node, tcp_timestamps
+#   hardware  DMI tokens, IIO location sensors, PCI/USB radios
+#   broker    GeoClue2, gpsd, avahi, ModemManager
+#
+#   linux-rg-location-audit [--json] [--strict]
+#       [--expect-country CC] [--expect-tz TZ] [--fixture-root DIR]
+#
+# --fixture-root reads that directory instead of the live host, so a
+# selftest can inject leaks without hardware. --strict turns WARN into
+# a failing exit. The status printed for a check does not change.
+# Exit 0 when nothing failed, 1 when a check failed, 2 on usage.
+#
+# DNS is compared with a local stub: only loopback nameservers pass.
+# A Wi-Fi scan is never triggered; a dump of a cached scan is read.
+# NTP stratum and refid are not fields of adjtimex. The offset and
+# status come from adjtimex. A configured remote server is the refid.
+set -eu
+
+json=0
+strict=0
+expect_country=
+expect_tz=
+root=
+pass=0
+warn=0
+fail=0
+
+usage() {
+	echo "usage: linux-rg-location-audit [--json] [--strict] [--expect-country CC] [--expect-tz TZ] [--fixture-root DIR]" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--json)
+		json=1
+		shift
+		;;
+	--strict)
+		strict=1
+		shift
+		;;
+	--expect-country)
+		[ $# -ge 2 ] || usage
+		expect_country=$2
+		shift 2
+		;;
+	--expect-tz)
+		[ $# -ge 2 ] || usage
+		expect_tz=$2
+		shift 2
+		;;
+	--fixture-root)
+		[ $# -ge 2 ] || usage
+		root=$2
+		shift 2
+		;;
+	-h|--help)
+		echo "usage: linux-rg-location-audit [--json] [--strict] [--expect-country CC] [--expect-tz TZ] [--fixture-root DIR]"
+		exit 0
+		;;
+	*)
+		usage
+		;;
+	esac
+done
+
+if [ -n "$expect_country" ]; then
+	expect_country=$(printf '%s' "$expect_country" | tr '[:lower:]' '[:upper:]')
+	case $expect_country in
+	[A-Z][A-Z]) ;;
+	*) usage ;;
+	esac
+fi
+
+if [ -n "$expect_tz" ]; then
+	case $expect_tz in
+	*[!A-Za-z0-9_+/-]*) usage ;;
+	*..*) usage ;;
+	esac
+fi
+
+if [ -n "$root" ]; then
+	if ! root=$(cd -- "$root" && pwd); then
+		echo "fixture root is not a directory" >&2
+		exit 2
+	fi
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+checks=$work/checks
+: >"$checks"
+
+p() {
+	if [ -n "$root" ]; then
+		printf '%s/%s' "$root" "$1"
+	else
+		printf '/%s' "$1"
+	fi
+}
+
+add() {
+	status=$1
+	id=$2
+	category=$3
+	detail=$(printf '%s' "$4" | tr '\t\r\n' ' ')
+	printf '%s\t%s\t%s\t%s\n' "$status" "$id" "$category" "$detail" >>"$checks"
+	case $status in
+	PASS) pass=$((pass + 1)) ;;
+	WARN) warn=$((warn + 1)) ;;
+	FAIL) fail=$((fail + 1)) ;;
+	esac
+}
+
+last_digit() {
+	printf '%s' "$1" | awk '{ print substr($0, length($0), 1) }'
+}
+
+mode_of() {
+	if [ -e "$1" ]; then
+		stat -c %a "$1" 2>/dev/null || printf '000'
+	else
+		printf ''
+	fi
+}
+
+other_read() {
+	case $(last_digit "$1") in
+	4|5|6|7) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+other_write() {
+	case $(last_digit "$1") in
+	2|3|6|7) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+is_tunnel() {
+	case $1 in
+	lo|lo[0-9]*|wg[0-9]*|tun[0-9]*|tailscale[0-9]*|wireguard[0-9]*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+canon_tz() {
+	case $1 in
+	""|UTC|Utc|utc|Etc/UTC|Etc/GMT|Etc/GMT0|UTC0|Z) printf 'UTC' ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+blank_token() {
+	v=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[ \t]*//;s/[ \t]*$//')
+	case $v in
+	""|none|not\ specified|not\ available|default\ string|to\ be\ filled\ by\ o.e.m.|to\ be\ filled\ by\ o.e.m|system\ serial\ number|chassis\ serial\ number|0|00000000-0000-0000-0000-000000000000|invalid|unassigned|empty)
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+is_hyper() {
+	v=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+	case $v in
+	*qemu*|*bochs*|*seabios*|*vmware*|*innotek*|*virtualbox*|*xen*|*amazon\ ec2*|*google\ compute*|*nutanix*|*parallels*|*bhyve*|*kvm*)
+		return 0
+		;;
+	*)
+		return 1
+		;;
+	esac
+}
+
+check_eui64() {
+	inet=$(p proc/net/if_inet6)
+	if [ ! -f "$inet" ]; then
+		add PASS net.ipv6-eui64 network "no IPv6 address list"
+		return
+	fi
+	hit=$(awk '
+		NF >= 6 && length($1) == 32 && $6 != "lo" {
+			iid = substr($1, 17, 16)
+			if (substr(iid, 7, 4) == "fffe") {
+				kind = ($4 == "00") ? "global" : "other"
+				print kind, $6
+			}
+		}
+	' "$inet")
+	global=$(printf '%s\n' "$hit" | awk '$1 == "global" { print }')
+	if [ -n "$global" ]; then
+		add FAIL net.ipv6-eui64 network "global address embeds an EUI-64 identifier: $global"
+	elif [ -n "$hit" ]; then
+		add WARN net.ipv6-eui64 network "link address embeds an EUI-64 identifier: $hit"
+	else
+		add PASS net.ipv6-eui64 network "no EUI-64 interface identifier"
+	fi
+}
+
+check_slaac() {
+	netdir=$(p sys/class/net)
+	conf=$(p proc/sys/net/ipv6/conf)
+	if [ ! -d "$conf" ]; then
+		add PASS net.slaac-ra network "no IPv6 sysctls"
+		return
+	fi
+	bad=
+	soft=
+	if [ -d "$netdir" ]; then
+		for ifpath in "$netdir"/*; do
+			[ -e "$ifpath" ] || continue
+			ifname=$(basename "$ifpath")
+			case $ifname in
+			lo|lo[0-9]*) continue ;;
+			esac
+			ra=$conf/$ifname/accept_ra
+			[ -f "$ra" ] || continue
+			rav=$(tr -d ' \t\r\n' <"$ra")
+			modev=0
+			if [ -f "$conf/$ifname/addr_gen_mode" ]; then
+				modev=$(tr -d ' \t\r\n' <"$conf/$ifname/addr_gen_mode")
+			fi
+			case $rav in
+			""|0) continue ;;
+			esac
+			if [ "$modev" = 0 ]; then
+				bad="$bad $ifname"
+			else
+				soft="$soft $ifname"
+			fi
+		done
+	fi
+	if [ -n "$bad" ]; then
+		add FAIL net.slaac-ra network "accept_ra with EUI-64 generation:$bad"
+	elif [ -n "$soft" ]; then
+		add WARN net.slaac-ra network "accept_ra is on:$soft"
+	else
+		add PASS net.slaac-ra network "no interface accepts router advertisements with EUI-64"
+	fi
+}
+
+check_mdns() {
+	hit=
+	for rel in proc/net/udp proc/net/udp6; do
+		file=$(p "$rel")
+		[ -f "$file" ] || continue
+		one=$(awk '
+			NR > 1 {
+				n = split($2, a, ":")
+				if (n < 2)
+					next
+				p = toupper(a[2])
+				if (p == "14E9" || p == "14EB")
+					print $2
+			}
+		' "$file")
+		if [ -n "$one" ]; then
+			hit="$hit $one"
+		fi
+	done
+	if [ -n "$hit" ]; then
+		add FAIL net.mdns-llmnr network "listener on UDP 5353 or 5355:$hit"
+	else
+		add PASS net.mdns-llmnr network "no mDNS or LLMNR listener"
+	fi
+}
+
+capture_family() {
+	fam=$1
+	flag=$2
+	rules=$work/$fam.rules
+	routes=$work/$fam.routes
+	if [ -n "$root" ]; then
+		src=$(p "net/$fam.rules")
+		if [ -f "$src" ]; then
+			cp "$src" "$rules"
+		else
+			: >"$rules"
+		fi
+		src=$(p "net/$fam.routes")
+		if [ -f "$src" ]; then
+			cp "$src" "$routes"
+		else
+			: >"$routes"
+		fi
+		return 0
+	fi
+	if ! command -v ip >/dev/null 2>&1; then
+		return 1
+	fi
+	ip "$flag" rule show >"$rules" 2>/dev/null || : >"$rules"
+	ip "$flag" route show table all >"$routes" 2>/dev/null || : >"$routes"
+	return 0
+}
+
+family_policy() {
+	fam=$1
+	rules=$work/$fam.rules
+	routes=$work/$fam.routes
+	awk '
+		function tunnel(dev) {
+			return dev ~ /^(lo[0-9]*|wg[0-9]+|tun[0-9]+|tailscale[0-9]+|wireguard[0-9]+)$/
+		}
+		BEGIN { block = -1 }
+		FILENAME ~ /rules$/ {
+			line = $0
+			sub(/^[ \t]+/, "", line)
+			colon = index(line, ":")
+			if (colon < 2)
+				next
+			prio = substr(line, 1, colon - 1) + 0
+			rest = substr(line, colon + 1)
+			if (rest ~ /lookup/) {
+				n = split(rest, f, /[ \t]+/)
+				for (i = 1; i <= n; i++) {
+					if (f[i] == "lookup" && i < n) {
+						print "LOOKUP", prio, f[i + 1]
+						break
+					}
+				}
+			} else if (rest ~ /unreachable/ || rest ~ /prohibit/ || rest ~ /blackhole/) {
+				if (block < 0 || prio < block)
+					block = prio
+			}
+			next
+		}
+		FILENAME ~ /routes$/ {
+			if ($0 !~ /^default([ \t]|$)/)
+				next
+			if ($0 ~ /[ \t]unreachable([ \t]|$)/ || $0 ~ /[ \t]prohibit([ \t]|$)/ || $0 ~ /[ \t]blackhole([ \t]|$)/)
+				next
+			dev = ""
+			table = "main"
+			n = split($0, f, /[ \t]+/)
+			for (i = 1; i <= n; i++) {
+				if (f[i] == "dev" && i < n)
+					dev = f[i + 1]
+				if (f[i] == "table" && i < n)
+					table = f[i + 1]
+			}
+			if (dev != "" && !tunnel(dev))
+				print "DEFAULT", table, dev
+			next
+		}
+		END {
+			if (block >= 0)
+				print "BLOCK", block
+		}
+	' "$rules" "$routes"
+}
+
+check_policy() {
+	if ! capture_family ipv4 -4; then
+		add WARN net.policy-routing network "ip is not installed"
+		return
+	fi
+	capture_family ipv6 -6 || true
+	parsed=$work/policy.parse
+	defaults=$work/defaults
+	lookups=$work/lookups
+	{
+		family_policy ipv4
+		family_policy ipv6
+	} >"$parsed"
+	block=-1
+	bad=
+	: >"$defaults"
+	: >"$lookups"
+	while read -r kind a b; do
+		case $kind in
+		BLOCK)
+			if [ "$block" -lt 0 ] || [ "$a" -lt "$block" ]; then
+				block=$a
+			fi
+			;;
+		LOOKUP) printf '%s %s\n' "$a" "$b" >>"$lookups" ;;
+		DEFAULT) printf '%s %s\n' "$a" "$b" >>"$defaults" ;;
+		esac
+	done <"$parsed"
+	if [ "$block" -lt 0 ]; then
+		if [ -s "$defaults" ]; then
+			add WARN net.policy-routing network "no unreachable rule and a default route is installed"
+		else
+			add PASS net.policy-routing network "no underlay default route"
+		fi
+		return
+	fi
+	while read -r prio table; do
+		[ -n "${prio:-}" ] || continue
+		if [ "$prio" -lt "$block" ]; then
+			dev=$(awk -v t="$table" '$1 == t { print $2 }' "$defaults")
+			if [ -n "$dev" ]; then
+				bad="$bad $table:$dev"
+			fi
+		fi
+	done <"$lookups"
+	if [ -n "$bad" ]; then
+		add FAIL net.policy-routing network "default route is reached before unreachable:$bad"
+	else
+		add PASS net.policy-routing network "unreachable rule precedes every physical default"
+	fi
+}
+
+check_dns() {
+	resolv=$(p etc/resolv.conf)
+	if [ ! -f "$resolv" ]; then
+		add PASS net.dns-resolver network "no resolver file; expected resolver is the local stub"
+		return
+	fi
+	bad=
+	while read -r key value _; do
+		case $key in
+		nameserver)
+			case $value in
+			127.*|::1|0::1) ;;
+			*) bad="$bad $value" ;;
+			esac
+			;;
+		esac
+	done <"$resolv"
+	if [ -n "$bad" ]; then
+		add FAIL net.dns-resolver network "nameserver is not the local stub:$bad"
+	else
+		add PASS net.dns-resolver network "nameservers are loopback"
+	fi
+}
+
+check_wifi() {
+	phys=$(p sys/class/ieee80211)
+	found=
+	radio=0
+	if [ -d "$phys" ]; then
+		for phy in "$phys"/*; do
+			[ -e "$phy" ] || continue
+			radio=1
+			if [ -f "$phy/bssids" ]; then
+				one=$(awk '
+					match($0, /([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)[0-9A-Fa-f][0-9A-Fa-f]/) {
+						mac = substr($0, RSTART, RLENGTH)
+						if (tolower(mac) != "00:00:00:00:00:00")
+							print mac
+					}
+				' "$phy/bssids")
+				if [ -n "$one" ]; then
+					found="$found $one"
+				fi
+			fi
+		done
+	fi
+	if [ -z "$root" ] && command -v iw >/dev/null 2>&1; then
+		# Dump a cached scan. Do not start a new one.
+		for devpath in "$(p sys/class/net)"/*; do
+			[ -e "$devpath" ] || continue
+			dev=$(basename "$devpath")
+			dump=$(iw dev "$dev" scan dump 2>/dev/null || true)
+			[ -n "$dump" ] || continue
+			radio=1
+			one=$(printf '%s\n' "$dump" | awk '
+				match($0, /([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)[0-9A-Fa-f][0-9A-Fa-f]/) {
+					mac = substr($0, RSTART, RLENGTH)
+					if (tolower(mac) != "00:00:00:00:00:00")
+						print mac
+				}
+			')
+			if [ -n "$one" ]; then
+				found="$found $one"
+			fi
+		done
+	fi
+	wireless=$(p proc/net/wireless)
+	assoc=0
+	if [ -f "$wireless" ]; then
+		lines=$(wc -l <"$wireless" | tr -d ' ')
+		if [ "$lines" -gt 2 ]; then
+			assoc=1
+			radio=1
+		fi
+	fi
+	if [ -n "$found" ]; then
+		add FAIL radio.wifi-scan radio "BSSID is readable:$found"
+	elif [ "$radio" -eq 1 ] || [ "$assoc" -eq 1 ]; then
+		add WARN radio.wifi-scan radio "a wireless phy is visible and no BSSID was readable"
+	else
+		add PASS radio.wifi-scan radio "no wireless phy and no scan result"
+	fi
+}
+
+read_alpha2() {
+	file=$(p sys/module/cfg80211/parameters/alpha2)
+	if [ -f "$file" ]; then
+		tr -d ' \t\r\n"' <"$file"
+		return 0
+	fi
+	if [ -z "$root" ] && command -v iw >/dev/null 2>&1; then
+		iw reg get 2>/dev/null | awk '/^country / { print substr($2, 1, 2); exit }'
+	fi
+}
+
+check_regdom() {
+	alpha=$(read_alpha2 | tr '[:lower:]' '[:upper:]' || true)
+	stack=0
+	if [ -n "$alpha" ] || [ -d "$(p sys/module/cfg80211)" ] || [ -d "$(p sys/class/ieee80211)" ]; then
+		stack=1
+	fi
+	if [ "$stack" -eq 0 ]; then
+		add PASS radio.regdom radio "no cfg80211 regulatory domain"
+		return
+	fi
+	case $alpha in
+	00|99|"") world=1 ;;
+	*) world=0 ;;
+	esac
+	if [ -n "$expect_country" ]; then
+		if [ "$alpha" = "$expect_country" ]; then
+			add PASS radio.regdom radio "regulatory domain $alpha matches the expected country"
+		elif [ "$world" -eq 1 ]; then
+			add WARN radio.regdom radio "regulatory domain is world, expected $expect_country"
+		else
+			add FAIL radio.regdom radio "regulatory domain $alpha does not match expected $expect_country"
+		fi
+	elif [ "$world" -eq 1 ]; then
+		add PASS radio.regdom radio "regulatory domain is world"
+	else
+		add WARN radio.regdom radio "regulatory domain $alpha is visible"
+	fi
+}
+
+check_bluetooth() {
+	base=$(p sys/class/bluetooth)
+	found=
+	present=0
+	if [ -d "$base" ]; then
+		for hci in "$base"/hci*; do
+			[ -e "$hci" ] || continue
+			present=1
+			if [ -f "$hci/address" ]; then
+				addr=$(tr -d ' \t\r\n' <"$hci/address" | tr '[:upper:]' '[:lower:]')
+				case $addr in
+				""|00:00:00:00:00:00) ;;
+				*) found="$found $addr" ;;
+				esac
+			fi
+		done
+	fi
+	if [ -n "$found" ]; then
+		add FAIL radio.bluetooth radio "Bluetooth address is visible:$found"
+	elif [ "$present" -eq 1 ]; then
+		add WARN radio.bluetooth radio "an hci adapter is present"
+	else
+		add PASS radio.bluetooth radio "no hci adapter"
+	fi
+}
+
+check_wwan() {
+	found=0
+	base=$(p sys/class/wwan)
+	if [ -d "$base" ]; then
+		for node in "$base"/*; do
+			[ -e "$node" ] || continue
+			found=1
+		done
+	fi
+	for node in "$(p dev)"/wwan* "$(p dev)"/cdc-wdm*; do
+		[ -e "$node" ] || continue
+		found=1
+	done
+	if [ "$found" -eq 1 ]; then
+		add FAIL radio.wwan radio "WWAN class or device node is present"
+	else
+		add PASS radio.wwan radio "no WWAN device"
+	fi
+}
+
+check_gnss() {
+	found=0
+	base=$(p sys/class/gnss)
+	if [ -d "$base" ]; then
+		for node in "$base"/*; do
+			[ -e "$node" ] || continue
+			found=1
+		done
+	fi
+	for node in "$(p dev)"/gnss*; do
+		[ -e "$node" ] || continue
+		found=1
+	done
+	if [ "$found" -eq 1 ]; then
+		add FAIL radio.gnss radio "GNSS class or device node is present"
+	else
+		add PASS radio.gnss radio "no GNSS device"
+	fi
+}
+
+zone_file() {
+	line=
+	file=$(p etc/TZ)
+	if [ -f "$file" ]; then
+		line=$(head -n 1 "$file" | tr -d '\r')
+		line=${line#TZ=}
+		printf '%s' "$line"
+		return 0
+	fi
+	file=$(p etc/timezone)
+	if [ -f "$file" ]; then
+		head -n 1 "$file" | tr -d '\r'
+		return 0
+	fi
+}
+
+zone_localtime() {
+	file=$(p etc/localtime)
+	if [ -L "$file" ]; then
+		readlink "$file" | sed 's/.*zoneinfo\///'
+		return 0
+	fi
+	if [ -f "$file" ]; then
+		sed -n 's/^Zone:[ \t]*//p' "$file" | head -n 1
+	fi
+}
+
+check_tz() {
+	z_env=
+	if [ -z "$root" ]; then
+		z_env=${TZ-}
+	else
+		z_env=$(zone_file || true)
+	fi
+	z_link=$(zone_localtime || true)
+	z_text=
+	if [ -z "$root" ]; then
+		file=$(p etc/timezone)
+		if [ -f "$file" ]; then
+			z_text=$(head -n 1 "$file" | tr -d '\r')
+		fi
+		file=$(p etc/TZ)
+		if [ -z "$z_text" ] && [ -f "$file" ]; then
+			z_text=$(head -n 1 "$file" | tr -d '\r')
+			z_text=${z_text#TZ=}
+		fi
+	fi
+	a=$(canon_tz "$z_env")
+	b=$(canon_tz "$z_link")
+	c=$(canon_tz "$z_text")
+	if [ -n "$z_env" ] && [ -n "$z_link" ] && [ "$a" != "$b" ]; then
+		add FAIL clock.tz clock "TZ $a and localtime $b disagree"
+		return
+	fi
+	if [ -n "$z_link" ] && [ -n "$z_text" ] && [ "$b" != "$c" ]; then
+		add FAIL clock.tz clock "localtime $b and timezone $c disagree"
+		return
+	fi
+	if [ -n "$z_env" ] && [ -n "$z_text" ] && [ "$a" != "$c" ]; then
+		add FAIL clock.tz clock "TZ $a and timezone $c disagree"
+		return
+	fi
+	eff=UTC
+	if [ -n "$z_env" ]; then
+		eff=$a
+	elif [ -n "$z_link" ]; then
+		eff=$b
+	elif [ -n "$z_text" ]; then
+		eff=$c
+	fi
+	if [ -n "$expect_tz" ]; then
+		want=$(canon_tz "$expect_tz")
+		if [ "$eff" = "$want" ]; then
+			add PASS clock.tz clock "zone $eff matches the expected zone"
+		else
+			add FAIL clock.tz clock "zone $eff does not match expected $want"
+		fi
+	elif [ "$eff" = UTC ]; then
+		add PASS clock.tz clock "zone is UTC"
+	else
+		add WARN clock.tz clock "zone $eff is visible"
+	fi
+}
+
+take_clock() {
+	name=$1
+	file=$work/clock-sample
+	awk -v n="$name" '$1 == n { print $2; exit }' "$file"
+}
+
+load_clocks() {
+	sample=$work/clock-sample
+	: >"$sample"
+	if [ -n "$root" ]; then
+		for name in realtime tai boottime ntp_status ntp_offset_usec ntp_stratum ntp_refid; do
+			file=$(p "clock/$name")
+			if [ -f "$file" ]; then
+				value=$(head -n 1 "$file" | tr -d ' \t\r')
+				printf '%s %s\n' "$name" "$value" >>"$sample"
+			fi
+		done
+		return 0
+	fi
+	if command -v linux-rg-location-clock >/dev/null 2>&1; then
+		linux-rg-location-clock >"$sample" 2>/dev/null || true
+	fi
+	ref=
+	for rel in etc/ntp.conf etc/chrony.conf etc/chrony/chrony.conf etc/systemd/timesyncd.conf; do
+		file=$(p "$rel")
+		[ -f "$file" ] || continue
+		while read -r key value _; do
+			token=
+			case $key in
+			server|pool|peer) token=$value ;;
+			NTP=*|FallbackNTP=*) token=${key#*=} ;;
+			esac
+			token=${token%% *}
+			case $token in
+			""|127.*|localhost|::1|0.0.0.0) ;;
+			*)
+				ref=$token
+				break
+				;;
+			esac
+		done <"$file"
+		[ -n "$ref" ] && break
+	done
+	if [ -n "$ref" ]; then
+		printf 'ntp_refid %s\n' "$ref" >>"$sample"
+		printf 'ntp_stratum configured\n' >>"$sample"
+	fi
+}
+
+is_num() {
+	case $1 in
+	""|*[!0-9-]*|-) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+check_delta() {
+	load_clocks
+	rt=$(take_clock realtime)
+	tai=$(take_clock tai)
+	bt=$(take_clock boottime)
+	if ! is_num "$rt" || ! is_num "$tai" || ! is_num "$bt"; then
+		add WARN clock.delta clock "realtime, TAI, or boottime sample is missing"
+		return
+	fi
+	leap=$((tai - rt))
+	if [ "$leap" -lt 0 ] || [ "$leap" -gt 100 ]; then
+		add FAIL clock.delta clock "TAI minus realtime is $leap seconds"
+	elif [ "$bt" -lt 0 ] || [ "$bt" -gt "$rt" ]; then
+		add FAIL clock.delta clock "boottime $bt is outside 0..realtime"
+	else
+		add PASS clock.delta clock "TAI offset $leap seconds and boottime is within realtime"
+	fi
+}
+
+check_ntp() {
+	status=$(take_clock ntp_status)
+	offset=$(take_clock ntp_offset_usec)
+	ref=$(take_clock ntp_refid)
+	case $ref in
+	""|INIT|LOCL|STEP|NONE|none|0.0.0.0|127.*) remote=0 ;;
+	*) remote=1 ;;
+	esac
+	if [ "$remote" -eq 1 ]; then
+		add FAIL clock.ntp clock "NTP refid or server is exposed: $ref"
+		return
+	fi
+	if is_num "$status" && is_num "$offset"; then
+		abs=$offset
+		case $abs in
+		-*) abs=${abs#-} ;;
+		esac
+		if [ $((status & 64)) -eq 0 ] && [ "$abs" -gt 10000000 ]; then
+			add FAIL clock.ntp clock "synchronized clock offset is $offset usec"
+			return
+		fi
+	fi
+	if [ -z "$status" ] && [ -z "$root" ]; then
+		add WARN clock.ntp clock "adjtimex sample is missing and no remote server was configured"
+		return
+	fi
+	add PASS clock.ntp clock "no remote NTP server in adjtimex or the time configuration"
+}
+
+check_rtc() {
+	node=$(p dev/rtc0)
+	if [ ! -e "$node" ]; then
+		node=$(p dev/rtc)
+	fi
+	if [ ! -e "$node" ]; then
+		add PASS clock.rtc clock "no RTC device node"
+		return
+	fi
+	mode=$(mode_of "$node")
+	if other_write "$mode"; then
+		add FAIL clock.rtc clock "RTC node mode $mode is world-writable"
+	elif other_read "$mode"; then
+		if [ -n "$expect_tz" ]; then
+			add FAIL clock.rtc clock "RTC node mode $mode is world-readable"
+		else
+			add WARN clock.rtc clock "RTC node mode $mode is world-readable"
+		fi
+	else
+		add PASS clock.rtc clock "RTC node mode $mode is not world-readable"
+	fi
+}
+
+check_timestamps() {
+	file=$(p proc/sys/net/ipv4/tcp_timestamps)
+	if [ ! -f "$file" ]; then
+		add WARN clock.tcp-timestamps clock "tcp_timestamps sysctl is missing"
+		return
+	fi
+	value=$(tr -d ' \t\r\n' <"$file")
+	case $value in
+	1) add PASS clock.tcp-timestamps clock "tcp_timestamps is 1" ;;
+	2) add FAIL clock.tcp-timestamps clock "tcp_timestamps is 2, so the offset is zero" ;;
+	0) add WARN clock.tcp-timestamps clock "tcp_timestamps is 0" ;;
+	*) add WARN clock.tcp-timestamps clock "tcp_timestamps is $value" ;;
+	esac
+}
+
+read_id() {
+	file=$(p "sys/class/dmi/id/$1")
+	if [ -f "$file" ]; then
+		head -n 1 "$file" | tr -d '\r'
+	fi
+}
+
+check_dmi() {
+	vendor=$(read_id sys_vendor || true)
+	product=$(read_id product_name || true)
+	bios=$(read_id bios_vendor || true)
+	board=$(read_id board_vendor || true)
+	chassis=$(read_id chassis_vendor || true)
+	hyper=0
+	for token in "$vendor" "$product" "$bios" "$board" "$chassis"; do
+		if is_hyper "$token"; then
+			hyper=1
+		fi
+	done
+	real=0
+	shown=
+	for key in product_serial board_serial chassis_serial product_uuid; do
+		token=$(read_id "$key" || true)
+		if [ -n "$token" ] && ! blank_token "$token"; then
+			real=1
+			shown="$shown $key"
+		fi
+	done
+	table=$(p sys/firmware/dmi/tables/DMI)
+	world=0
+	if [ -e "$table" ]; then
+		mode=$(mode_of "$table")
+		if other_read "$mode" || other_write "$mode"; then
+			world=1
+		fi
+	fi
+	if [ "$real" -eq 1 ] && [ "$hyper" -eq 0 ]; then
+		add FAIL hw.dmi hardware "DMI identity token is visible:$shown"
+	elif [ "$world" -eq 1 ] && [ "$hyper" -eq 0 ]; then
+		add FAIL hw.dmi hardware "DMI table is world-readable"
+	elif [ "$real" -eq 1 ] || [ "$world" -eq 1 ]; then
+		add WARN hw.dmi hardware "hypervisor DMI identity is visible"
+	else
+		add PASS hw.dmi hardware "no physical DMI serial or world-readable table"
+	fi
+}
+
+check_iio() {
+	base=$(p sys/bus/iio/devices)
+	bad=
+	soft=
+	if [ -d "$base" ]; then
+		for dev in "$base"/*; do
+			[ -d "$dev" ] || continue
+			name=unknown
+			if [ -f "$dev/name" ]; then
+				name=$(head -n 1 "$dev/name" | tr -d '\r')
+			fi
+			low=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
+			case $low in
+			*magn*|*accel*|*gyro*|*pressure*|*baro*|*als*|*light*|*incli*|*humid*) ;;
+			*) continue ;;
+			esac
+			open=0
+			for raw in "$dev"/in_*; do
+				[ -f "$raw" ] || continue
+				mode=$(mode_of "$raw")
+				if other_read "$mode"; then
+					open=1
+				fi
+			done
+			if [ "$open" -eq 1 ]; then
+				bad="$bad $name"
+			else
+				soft="$soft $name"
+			fi
+		done
+	fi
+	if [ -n "$bad" ]; then
+		add FAIL hw.iio hardware "world-readable location sensor:$bad"
+	elif [ -n "$soft" ]; then
+		add WARN hw.iio hardware "location sensor is present:$soft"
+	else
+		add PASS hw.iio hardware "no magnetometer, motion, pressure, or light sensor"
+	fi
+}
+
+check_bus_radio() {
+	found=
+	base=$(p sys/bus/pci/devices)
+	if [ -d "$base" ]; then
+		for dev in "$base"/*; do
+			[ -f "$dev/class" ] || continue
+			class=$(tr -d ' \t\r\n' <"$dev/class" | tr '[:lower:]' '[:upper:]')
+			case $class in
+			0X0280*|0X0D*)
+				found="$found pci:$(basename "$dev"):$class"
+				;;
+			esac
+		done
+	fi
+	base=$(p sys/bus/usb/devices)
+	if [ -d "$base" ]; then
+		for cls in "$base"/*/bInterfaceClass; do
+			[ -f "$cls" ] || continue
+			c=$(tr -d ' \t\r\n' <"$cls" | tr '[:upper:]' '[:lower:]')
+			[ "$c" = e0 ] || continue
+			sub=${cls%/*}/bInterfaceSubClass
+			[ -f "$sub" ] || continue
+			s=$(tr -d ' \t\r\n' <"$sub" | tr '[:upper:]' '[:lower:]')
+			case $s in
+			01|02) found="$found usb:$(basename "${cls%/*}")" ;;
+			esac
+		done
+	fi
+	for link in "$(p sys/class/net)"/*/device/driver "$(p sys/class/bluetooth)"/*/device/driver; do
+		[ -L "$link" ] || continue
+		base=$(basename "$(readlink "$link")")
+		case $base in
+		iwlwifi|iwlmvm|ath9k|ath10k*|ath11k*|ath12k*|mt76*|mt792*|brcmfmac|rtw88*|rtw89*|btusb|btintel|btrtl|hci_uart|qmi_wwan|cdc_mbim)
+			found="$found driver:$base"
+			;;
+		esac
+	done
+	if [ -n "$found" ]; then
+		add FAIL hw.pci-usb-radio hardware "radio on PCI or USB:$found"
+	else
+		add PASS hw.pci-usb-radio hardware "no PCI or USB radio"
+	fi
+}
+
+broker_hit() {
+	rel=$1
+	shift
+	hit=
+	for path in "$@"; do
+		if [ -e "$(p "$path")" ]; then
+			hit="$hit $path"
+		fi
+	done
+	if [ -n "$hit" ]; then
+		add FAIL "$rel" broker "service or socket is present:$hit"
+	else
+		add PASS "$rel" broker "service and socket are absent"
+	fi
+}
+
+check_brokers() {
+	broker_hit broker.geoclue \
+		usr/lib/systemd/system/geoclue.service \
+		lib/systemd/system/geoclue.service \
+		etc/systemd/system/geoclue.service \
+		usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service \
+		run/geoclue/geoclue.sock
+	broker_hit broker.gpsd \
+		usr/lib/systemd/system/gpsd.service \
+		usr/lib/systemd/system/gpsd.socket \
+		lib/systemd/system/gpsd.service \
+		run/gpsd.sock \
+		var/run/gpsd.sock
+	broker_hit broker.avahi \
+		usr/lib/systemd/system/avahi-daemon.service \
+		usr/lib/systemd/system/avahi-daemon.socket \
+		lib/systemd/system/avahi-daemon.service \
+		run/avahi-daemon/socket
+	broker_hit broker.modemmanager \
+		usr/lib/systemd/system/ModemManager.service \
+		lib/systemd/system/ModemManager.service \
+		usr/share/dbus-1/system-services/org.freedesktop.ModemManager1.service
+}
+
+check_eui64
+check_slaac
+check_mdns
+check_policy
+check_dns
+check_wifi
+check_regdom
+check_bluetooth
+check_wwan
+check_gnss
+check_tz
+check_delta
+check_ntp
+check_rtc
+check_timestamps
+check_dmi
+check_iio
+check_bus_radio
+check_brokers
+
+result=PASS
+if [ "$fail" -gt 0 ]; then
+	result=FAIL
+elif [ "$strict" -eq 1 ] && [ "$warn" -gt 0 ]; then
+	result=FAIL
+fi
+
+if [ "$json" -eq 1 ]; then
+	printf '{'
+	printf '"result":"%s","pass":%s,"warn":%s,"fail":%s,"checks":[' "$result" "$pass" "$warn" "$fail"
+	first=1
+	while read -r status id category detail; do
+		[ -n "$id" ] || continue
+		if [ "$first" -eq 0 ]; then
+			printf ','
+		fi
+		first=0
+		printf '{"id":"%s","category":"%s","status":"%s","detail":"%s"}' \
+			"$id" "$category" "$status" "$(printf '%s' "$detail" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+	done <"$checks"
+	printf ']}\n'
+else
+	while read -r status id category detail; do
+		[ -n "$id" ] || continue
+		printf '%s %s category=%s detail=%s\n' "$status" "$id" "$category" "$detail"
+	done <"$checks"
+	printf 'location-audit pass=%s warn=%s fail=%s\n' "$pass" "$warn" "$fail"
+fi
+
+if [ "$result" = FAIL ]; then
+	exit 1
+fi
+exit 0
