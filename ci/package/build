@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Build linux-rg here as an ordinary user: build SRC OUT
+# OUT gets both packages, SHA256SUMS and BUILD-INFO. BUILDDIR, SRCDEST
+# and CCACHE_DIR are the large disk. HOST_UID owns the cache. The keys
+# in keys/pgp/ are imported, and the signature check stays on.
+set -euo pipefail
+src=$1
+out=$2
+: "${BUILDDIR:?}" "${SRCDEST:?}" "${CCACHE_DIR:?}" "${HOST_UID:?}"
+
+df -h
+sync_arch() { pacman -Syu --noconfirm --needed base-devel sudo ccache gnupg; }
+if ! sync_arch; then
+	pacman-key --init
+	pacman-key --populate archlinux
+	sync_arch
+fi
+id builder >/dev/null 2>&1 || useradd -m -u "$HOST_UID" builder
+printf '%s\n' 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder
+chmod 440 /etc/sudoers.d/builder
+install -d -o builder -g builder "$CCACHE_DIR" "$BUILDDIR" "$SRCDEST" "$out"
+sudo -u builder gpg --batch --import "$src"/keys/pgp/*.asc
+
+start=$(date +%s)
+printf '%s\n' "$start" >"$out/BUILD-START"
+# makepkg drops PATH via /etc/profile, then puts ccache back only if asked.
+# 2G fits the repository cache. content: each run reinstalls the compiler.
+printf '%s\n' 'BUILDENV=(!distcc color ccache check !sign)' >/home/builder/.makepkg.conf
+sudo -u builder env \
+	HOME=/home/builder \
+	PATH="/usr/lib/ccache/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+	LINUX_RG_PROFILE=generic \
+	MAKEFLAGS="-j$(nproc)" \
+	CCACHE_DIR="$CCACHE_DIR" CCACHE_MAXSIZE=2G CCACHE_COMPRESS=1 CCACHE_UMASK=022 CCACHE_COMPILERCHECK=content \
+	BUILDDIR="$BUILDDIR" SRCDEST="$SRCDEST" PKGDEST="$out" LOGDEST="$out" \
+	bash -c 'cd "$1" && makepkg -s --noconfirm' _ "$src"
+secs=$(( $(date +%s) - start ))
+
+cd "$out"
+main=$(printf '%s\n' linux-rg-*.pkg.tar.zst | grep -v '^linux-rg-headers-')
+[[ -f $main ]]
+modules=$(bsdtar -tf "$main" | grep -cE '\.ko(\.zst)?$' || true)
+{
+	printf 'seconds %s\nmodules %s\nnproc %s\n' "$secs" "$modules" "$(nproc)"
+	stat -c '%n %s' linux-rg-*.pkg.tar.zst
+} >BUILD-INFO
+sha256sum linux-rg-*.pkg.tar.zst | tee SHA256SUMS
+echo "BUILD_SECONDS $secs modules $modules"
+sudo -u builder env CCACHE_DIR="$CCACHE_DIR" ccache -s || true
