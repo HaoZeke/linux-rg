@@ -35,7 +35,8 @@ finish() {
 trap finish EXIT
 
 rate='' rtt='' loss='' queue='' runs='' bundles='' acks='' beside='' repeat=1
-for word in $(cat /proc/cmdline); do
+read -r cmdline </proc/cmdline
+for word in $cmdline; do
 	case $word in tcp.*=*) eval "${word#tcp.}" ;; esac
 done
 
