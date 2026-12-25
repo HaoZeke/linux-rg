@@ -195,7 +195,8 @@ static void count(int s)
 		return;
 	}
 	if (from.sll_protocol != htons(ETH_P_IP) || n < (ssize_t)sizeof(f.ip) ||
-	    f.ip.protocol != IPPROTO_UDP || n < f.ip.ihl * 4 + (ssize_t)sizeof(*udp))
+	    f.ip.protocol != IPPROTO_UDP || f.ip.ihl < 5 ||
+	    n < f.ip.ihl * 4 + (ssize_t)sizeof(*udp))
 		return;
 	udp = (struct udphdr *)(f.buf + f.ip.ihl * 4);
 	way = ntohs(udp->dest) - PORT;
@@ -219,9 +220,13 @@ static void collect(int s)
 	struct pollfd p = { .fd = s, .events = POLLIN };
 	long now, end = now_ms() + 20000;
 	bool last = false;
+	int ready;
 
 	while ((now = now_ms()) < end) {
-		if (poll(&p, 1, end - now) > 0)
+		ready = poll(&p, 1, end - now);
+		if (ready < 0 && errno != EINTR)
+			die("poll");
+		if (ready > 0)
 			count(s);
 		if (!last && frames[WAYS]) {
 			last = true;
