@@ -45,11 +45,15 @@ and =NL80211_CMD_GET_FTM_RESPONDER_STATS= are refused unless the executable
 inode was registered and the process has =CAP_NET_ADMIN= in the initial user
 namespace. The loader registers =/usr/bin/wpa_supplicant= and
 =/usr/lib/iwd/iwd= when those files exist, and every =--allow-ftm-bin PATH=.
-The key is =stat= device and inode. The device is =new_encode_dev= of the
-superblock, which is what =stat.st_dev= already holds. The process name is
-not consulted, so =prctl= and a symlink to some other binary do not pass. A
-symlink to a registered binary is that binary. An exempt uid is not enough.
-=--audit= counts the command and still allows it.
+The key is the superblock device and the inode. The device is
+=new_encode_dev= of =inode->i_sb->s_dev=. On Btrfs a subvolume's =stat=
+device is anonymous and is not that value, so the loader reads the
+superblock =MAJOR:MINOR= from =/proc/self/mountinfo=, the row whose mount id
+is the file's =statx= mount id. The process name is not consulted, so
+=prctl= and a symlink to some other binary do not pass. A symlink to a
+registered binary is that binary. An exempt uid is not enough. =--audit=
+counts the command and still allows it. The allowlist is frozen after it
+is filled.
 
 =NL80211_CMD_PEER_MEASUREMENT_RESULT= and =COMPLETE= are replies the kernel
 sends to the socket that started the measurement. An unprivileged socket
@@ -62,8 +66,10 @@ nl80211 gets another family number each time cfg80211 loads. A program on
 =genl_register_family= follows that, so the fence holds after a reload.
 
 =net-fence/linux-rg-fence.service= loads it at boot. The radio daemons require
-the unit: they do not start when it fails. Use =systemctl reload= for new
-options, because a restart also restarts the daemons. Options go in a drop-in:
+the unit: they do not start when it fails. Use
+=systemctl reload linux-rg-fence= for new options, and again after a package
+upgrade of =wpa_supplicant= or =iwd=, because the new binary has a new inode.
+A restart also restarts the daemons. Options go in a drop-in:
 
 #+begin_src conf
 [Service]
