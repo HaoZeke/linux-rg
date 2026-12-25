@@ -64,8 +64,9 @@ reason for each patch.
   On exit the router returns to the fair class and waits until sched_ext
   says disabled.
 - `rgam5terra` and `rgSURFLat` set `net.core.default_qdisc` to `fq`, so
-  systemd's `fq_codel` does not replace that queue on a wired device or a
-  WireGuard tunnel. `rglat5340` stays on cubic and does not pin the queue.
+  systemd's `fq_codel` does not replace that queue on a wired NIC, a
+  dock, or a TUN device. Kernel WireGuard is `noqueue` until `tc`
+  attaches `fq`. `rglat5340` stays on cubic and does not pin the queue.
 
 ### Tools
 
