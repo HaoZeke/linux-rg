@@ -42,6 +42,7 @@ beside_or_installed() {
 }
 
 modprobe_file=$(beside_or_installed rglat5340-iwlwifi.conf /usr/lib/modprobe.d/rglat5340-iwlwifi.conf)
+pmc_file=$(beside_or_installed rglat5340-pmc.conf /usr/lib/modprobe.d/rglat5340-pmc.conf)
 net_file=$(beside_or_installed 51-linux-rg-net-rglat5340.conf /usr/lib/sysctl.d/51-linux-rg-net-rglat5340.conf)
 udev_file=$(beside_or_installed rglat5340-elan-autosuspend.rules /usr/lib/udev/rules.d/rglat5340-elan-autosuspend.rules)
 
@@ -58,6 +59,7 @@ power/control.
 Options:
   --config PATH        Kconfig file (default: rglat5340.config)
   --modprobe-file PATH iwlwifi drop-in
+  --pmc-file PATH      intel_pmc_core drop-in
   --net-file PATH      Network sysctl drop-in
   --udev-file PATH     Rule for the ELAN controllers
   --sys-root PATH      sysfs root (default: /sys)
@@ -71,6 +73,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) need_value "$@"; config_path=$2; config_explicit=1; shift 2 ;;
     --modprobe-file) need_value "$@"; modprobe_file=$2; shift 2 ;;
+    --pmc-file) need_value "$@"; pmc_file=$2; shift 2 ;;
     --net-file) need_value "$@"; net_file=$2; shift 2 ;;
     --udev-file) need_value "$@"; udev_file=$2; shift 2 ;;
     --sys-root) need_value "$@"; sys_root=$2; shift 2 ;;
@@ -107,6 +110,7 @@ check_symbols() {
   want_config_file "$path" CONFIG_DRM_I915 'CONFIG_DRM_I915=m'
   want_config_file "$path" CONFIG_IWLWIFI 'CONFIG_IWLWIFI=m'
   want_config_file "$path" CONFIG_IWLMVM 'CONFIG_IWLMVM=m'
+  want_config_file "$path" CONFIG_SND_SOC_SOF_ALDERLAKE 'CONFIG_SND_SOC_SOF_ALDERLAKE=m'
   want_config_file "$path" CONFIG_BTRFS_FS 'CONFIG_BTRFS_FS=y'
   want_config_file "$path" CONFIG_SND_SOC_INTEL_AVS '# CONFIG_SND_SOC_INTEL_AVS is not set'
   want_config_file "$path" CONFIG_VIDEO_INTEL_IPU6 '# CONFIG_VIDEO_INTEL_IPU6 is not set'
@@ -136,24 +140,50 @@ want_modprobe() {
   local -a words=()
   local word
   if [[ ! -r $modprobe_file ]]; then
-    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
+    result FAIL modprobe-bt_coex_active "missing" "absent"
+    return
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r -a words <<<"$line" || true
+    [[ ${#words[@]} -ge 1 ]] || continue
+    [[ ${words[0]} == options ]] || continue
+    for word in "${words[@]:1}"; do
+      if [[ $word == bt_coex_active || $word == bt_coex_active=* ]]; then
+        found=1
+      fi
+    done
+  done <"$modprobe_file"
+  if ((found)); then
+    result FAIL modprobe-bt_coex_active "set" "absent"
+  else
+    result ok modprobe-bt_coex_active "absent" "absent"
+  fi
+}
+
+want_pmc() {
+  local line found=0
+  local -a words=()
+  local word
+  if [[ ! -r $pmc_file ]]; then
+    result FAIL modprobe-warn_on_s0ix_failures "missing" "warn_on_s0ix_failures=1"
     return
   fi
   while IFS= read -r line || [[ -n $line ]]; do
     line=${line%%#*}
     read -r -a words <<<"$line" || true
     [[ ${#words[@]} -ge 2 ]] || continue
-    [[ ${words[0]} == options && ${words[1]} == iwlwifi ]] || continue
+    [[ ${words[0]} == options && ${words[1]} == intel_pmc_core ]] || continue
     for word in "${words[@]:2}"; do
-      if [[ $word == bt_coex_active=1 ]]; then
+      if [[ $word == warn_on_s0ix_failures=1 ]]; then
         found=1
       fi
     done
-  done <"$modprobe_file"
+  done <"$pmc_file"
   if ((found)); then
-    result ok modprobe-bt_coex_active "bt_coex_active=1" "bt_coex_active=1"
+    result ok modprobe-warn_on_s0ix_failures "warn_on_s0ix_failures=1" "warn_on_s0ix_failures=1"
   else
-    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
+    result FAIL modprobe-warn_on_s0ix_failures "missing" "warn_on_s0ix_failures=1"
   fi
 }
 
@@ -432,6 +462,7 @@ want_elan_power() {
 want_machine
 load_config
 want_modprobe
+want_pmc
 want_net_file
 want_udev
 want_pci 8086:a7a1 i915

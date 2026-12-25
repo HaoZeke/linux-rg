@@ -36,6 +36,9 @@ rg -q -F 'ok net-lowat found=net.ipv4.tcp_notsent_lowat = 131072 expected=net.ip
 rg -q -F 'ok net-cong found=unset expected=unset' "$tmpdir/last.out"
 rg -q -F 'ok net-qdisc found=net.core.default_qdisc = fq expected=net.core.default_qdisc = fq' "$tmpdir/last.out"
 rg -q -F 'ok config-CONFIG_INTEL_ISH_HID found=CONFIG_INTEL_ISH_HID=m expected=CONFIG_INTEL_ISH_HID=m' "$tmpdir/last.out"
+rg -q -F 'ok config-CONFIG_SND_SOC_SOF_ALDERLAKE found=CONFIG_SND_SOC_SOF_ALDERLAKE=m expected=CONFIG_SND_SOC_SOF_ALDERLAKE=m' "$tmpdir/last.out"
+rg -q -F 'ok modprobe-bt_coex_active found=absent expected=absent' "$tmpdir/last.out"
+rg -q -F 'ok modprobe-warn_on_s0ix_failures found=warn_on_s0ix_failures=1 expected=warn_on_s0ix_failures=1' "$tmpdir/last.out"
 rg -q -F 'ok config-CONFIG_BLK_DEV_NVME found=CONFIG_BLK_DEV_NVME=m expected=CONFIG_BLK_DEV_NVME=m' "$tmpdir/last.out"
 
 "$repo/scripts/linux-rg-configure" --print rgSURFLat | sed '/^CONFIG_USB4=/d' >"$tmpdir/bad.config"
@@ -148,5 +151,15 @@ model name	: 12th Gen Intel(R) Core(TM) i7-1255U
 EOF
 printf 'fq_codel\n' >"$proc/sys/net/core/default_qdisc"
 expect_rc 1 'FAIL proc-net.core.default_qdisc found=fq_codel expected=fq' live
+
+printf 'options iwlwifi bt_coex_active=1\n' >"$tmpdir/coex.conf"
+expect_rc 1 'FAIL modprobe-bt_coex_active found=set expected=absent' \
+  "$checker" --config "$repo/rgSURFLat.config" --modprobe-file "$tmpdir/coex.conf"
+printf '# options intel_pmc_core warn_on_s0ix_failures=1\n' >"$tmpdir/nopmc.conf"
+expect_rc 1 'FAIL modprobe-warn_on_s0ix_failures found=missing expected=warn_on_s0ix_failures=1' \
+  "$checker" --config "$repo/rgSURFLat.config" --pmc-file "$tmpdir/nopmc.conf"
+printf 'options intel_pmc_core warn_on_s0ix_failures=0\n' >"$tmpdir/badpmc.conf"
+expect_rc 1 'FAIL modprobe-warn_on_s0ix_failures found=missing expected=warn_on_s0ix_failures=1' \
+  "$checker" --config "$repo/rgSURFLat.config" --pmc-file "$tmpdir/badpmc.conf"
 
 printf 'ok\n'

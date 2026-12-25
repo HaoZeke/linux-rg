@@ -5,6 +5,28 @@ reason for each patch.
 
 ## Unreleased
 
+### Machines
+
+- The `rglat5340`, `rgSURFLat`, and `rgx1gen11` overlays pin `CONFIG_SND_SOC_SOF_ALDERLAKE=m`. Without it,
+  `localmodconfig` keeps the Tiger Lake SOF symbol and the DSP selector
+  leaves Alder Lake and Raptor Lake on the legacy HDA driver.
+  `rgx1gen11-sof-check`, `rglat5340-machine-check`, and
+  `rgSURFLat-machine-check` require the symbol.
+- Those three packages install
+  `options intel_pmc_core warn_on_s0ix_failures=1`. A missed S0ix
+  package C-state is logged. Suspend behavior is unchanged. `generic`
+  and `rgam5terra` do not install the option.
+- `rgx1gen11-gpu-check` no longer requires `i915.force_probe=!9a49` or
+  `xe.force_probe=9a49`. That id is Tiger Lake. This GPU is `a7a1`,
+  which i915 binds without a force probe.
+- The laptop iwlwifi drop-ins no longer set `bt_coex_active`. That
+  value is already the default, and iwlmvm will not turn it off. The
+  overlays no longer pin `CONFIG_IWLDVM`, `CONFIG_IWLMLD`,
+  `CONFIG_BT_HCIUART`, `CONFIG_INTEL_SKL_INT3472`, or
+  `CONFIG_IPU_BRIDGE`. They turn `CONFIG_SND_SOC_SOF_AMD_TOPLEVEL`
+  off. These Intel machines have no AMD audio DSP, and a snapshot
+  that never loaded the module still kept it.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel
