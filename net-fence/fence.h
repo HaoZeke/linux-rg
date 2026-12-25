@@ -18,8 +18,8 @@
 /* Executables allowed to start fine timing. The loader fills the map. */
 #define FENCE_FTM_BINS 16
 
-/* stat.st_dev is new_encode_dev(inode->i_sb->s_dev). The program encodes
- * s_dev the same way before it looks an inode up.
+/* dev is new_encode_dev(inode->i_sb->s_dev). The program encodes s_dev the
+ * same way before it looks an inode up. On Btrfs, stat.st_dev is not s_dev.
  */
 struct ftm_bin {
 	__u32 dev;

@@ -9,9 +9,12 @@
 # ucode API from iwlwifi-so-a0-gf-a0 (PCI 8086:51f1) and from
 # iwlwifi-ma-b0-gf-a0. API 81 and newer is api-81-plus. An older API is
 # ftm-capable-older, the firmware that still answers fine timing measurement.
-# A loaded fw_ver decides the class. Without one, the class is the highest
-# installed API, and an older file on disk is recorded beside it.
-# RGX1GEN11_KERNEL_LOG, when set, is read instead of journalctl.
+# A loaded fw_ver decides the class. The first "FW id:" line is that version.
+# Without one, "FW:" or a bare version is used. "FW prefix:" is not a version.
+# Without a loaded version, the class is the highest installed API, and an
+# older file on disk is recorded beside it.
+# RGX1GEN11_KERNEL_LOG, when set, is read instead of journalctl. Only the
+# token after "loaded firmware version" on an iwlwifi line is the API.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -272,6 +275,7 @@ want_module iwlmld
 want_module btusb
 want_module btintel
 want_firmware 'iwlwifi-so-a0-gf-a0-*.ucode*'
+want_firmware 'iwlwifi-so-a0-gf-a0.pnvm*'
 want_firmware 'iwlwifi-ma-b0-gf-a0.pnvm*'
 want_firmware 'intel/ibt-0040-0041.sfi*'
 want_firmware 'intel/ibt-0040-0041.ddc*'
@@ -293,29 +297,57 @@ api_in_ucode_name() {
   printf '%s\n' "$((10#$api))"
 }
 
-# The last version in the text. "FW prefix:" is a name, not a version.
-# A version is digits, a dot, then a hex digit, as in 89.a3e773c0.0.
+# fw_ver only. The first "FW id:" line that carries a version wins, and a
+# later "FW:" line cannot replace it. With no "FW id:" line, the first "FW:"
+# line or a bare version is used. "FW prefix:" is a name, not a version.
 api_in_fw_text() {
-  local blob=$1 line rest api=""
+  local blob=$1 line rest saw_id=0
   while IFS= read -r line || [[ -n $line ]]; do
     line=$(trim "$line")
     [[ -n $line ]] || continue
     case $line in
       "FW prefix:"*) continue ;;
-    esac
-    rest=$line
-    case $line in
-      "FW id:"*) rest=$(trim "${line#"FW id:"}") ;;
-      "FW:"*) rest=$(trim "${line#"FW:"}") ;;
-      *"loaded firmware version"*)
-        rest=$(trim "${line#*loaded firmware version}")
+      "FW id:"*)
+        saw_id=1
+        rest=$(trim "${line#"FW id:"}")
+        rest=${rest%%[[:space:]]*}
+        if [[ $rest =~ ^([0-9]+)\.[0-9A-Fa-f] ]]; then
+          printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
+          return 0
+        fi
         ;;
     esac
+  done <<<"$blob"
+  if ((saw_id)); then
+    return 1
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=$(trim "$line")
+    [[ -n $line ]] || continue
+    case $line in
+      "FW prefix:"*) continue ;;
+      "FW:"*) rest=$(trim "${line#"FW:"}") ;;
+      *":"*) rest=$(trim "${line#*:}") ;;
+      *) rest=$line ;;
+    esac
+    rest=${rest%%[[:space:]]*}
     if [[ $rest =~ ^([0-9]+)\.[0-9A-Fa-f] ]]; then
-      api=$((10#${BASH_REMATCH[1]}))
-      continue
+      printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
+      return 0
     fi
-    if [[ $line =~ ([0-9]+)\.[0-9A-Fa-f] ]]; then
+  done <<<"$blob"
+  return 1
+}
+
+# Kernel log only. The token immediately after "loaded firmware version" on
+# an iwlwifi line is the version. A dmesg timestamp and an IPv4 address are not.
+api_in_kernel_log() {
+  local blob=$1 line rest api=""
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ iwlwifi.*loaded[[:space:]]firmware[[:space:]]version[[:space:]] ]] || continue
+    rest=${line##*loaded firmware version }
+    rest=${rest%%[[:space:]]*}
+    if [[ $rest =~ ^([0-9]+)\.[0-9A-Fa-f] ]]; then
       api=$((10#${BASH_REMATCH[1]}))
     fi
   done <<<"$blob"
@@ -344,21 +376,35 @@ read_text_file() {
   printf '%s' "$blob"
 }
 
-# journalctl -k, or RGX1GEN11_KERNEL_LOG when a test names a file.
+# This boot's iwlwifi firmware line. RGX1GEN11_KERNEL_LOG is a fixture.
+# The default journal is tried first; an empty one is the kernel namespace.
+# dmesg is filtered to the same line.
 read_kernel_log() {
-  local blob=""
+  local blob="" line filtered=""
+  local -a cmd=()
   if [[ -n ${RGX1GEN11_KERNEL_LOG:-} ]]; then
     [[ -r $RGX1GEN11_KERNEL_LOG ]] || return 1
     blob=$(read_text_file "$RGX1GEN11_KERNEL_LOG")
   elif command -v journalctl >/dev/null 2>&1; then
-    blob=$(journalctl -k -o cat --no-pager -n 400 2>/dev/null || true)
+    cmd=(journalctl -k -b -o cat --no-pager)
+    if [[ -z $(journalctl -k -b -o cat --no-pager -n 1 2>/dev/null || true) ]]; then
+      cmd+=(--namespace=kernel)
+    fi
+    blob=$("${cmd[@]}" -g 'iwlwifi.*loaded firmware version' 2>/dev/null || true)
+    if [[ -z $blob ]] && command -v dmesg >/dev/null 2>&1; then
+      blob=$(dmesg 2>/dev/null | grep -E 'iwlwifi.*loaded firmware version' || true)
+    fi
   elif command -v dmesg >/dev/null 2>&1; then
-    blob=$(dmesg 2>/dev/null || true)
+    blob=$(dmesg 2>/dev/null | grep -E 'iwlwifi.*loaded firmware version' || true)
   else
     return 1
   fi
-  [[ -n $blob ]] || return 1
-  printf '%s\n' "$blob"
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ iwlwifi.*loaded[[:space:]]firmware[[:space:]]version ]] || continue
+    filtered+="$line"$'\n'
+  done <<<"$blob"
+  [[ -n $filtered ]] || return 1
+  printf '%s' "$filtered"
 }
 
 record_iwlwifi_firmware() {
@@ -438,7 +484,7 @@ record_iwlwifi_firmware() {
   fi
   if [[ -z $loaded_min ]] && { [[ -n ${RGX1GEN11_KERNEL_LOG:-} ]] ||
       { ((live)) && [[ ${sys_root:-} == /sys ]]; }; }; then
-    if blob=$(read_kernel_log) && api=$(api_in_fw_text "$blob"); then
+    if blob=$(read_kernel_log) && api=$(api_in_kernel_log "$blob"); then
       result ok iwlwifi-fw-loaded "kernel-log api=$api" recorded
       loaded_min=$api
     fi
