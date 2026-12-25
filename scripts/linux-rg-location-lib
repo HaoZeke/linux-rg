@@ -60,8 +60,10 @@ usage: linux-rg-location-profile [options] <iceland|frankfurt|tokyo|utc-lab>
 
 A profile is one position, the regulatory country, the time zone, and a
 virtual access point. --check validates that set. --setup-hwsim moves one
-mac80211_hwsim radio into --netns. The regulatory country is applied only
-when every radio is simulated, because a country hint is global.
+mac80211_hwsim radio into --netns. The country is set only when every
+radio is simulated. It is set in the initial namespace so the channel can
+be chosen, and again in the namespace that receives the radio. A physical
+radio is left alone.
 
 These programs are a local test fixture. They do not hide the machine from
 network geolocation, and they do not answer a scan of the air. --setup-hwsim
@@ -784,6 +786,10 @@ location_hwsim_dry() {
   printf '%s\n' 'ok hwsim dry-run'
   printf 'ok hwsim netns %s\n' "$netns"
   printf 'ok hwsim regdom-action %s\n' "$action"
+  if [ "$action" = apply ]; then
+    printf 'ok hwsim reg set init %s\n' "$cc"
+    printf 'ok hwsim reg set netns %s %s\n' "$netns" "$cc"
+  fi
 }
 
 # A real iproute2 binary. A shell function named ip is not inherited by a
@@ -1030,6 +1036,25 @@ location_hwsim_apply() {
   kill "$hold" 2>/dev/null || true
   wait "$hold" 2>/dev/null || true
   hold=
+  # A new namespace keeps the world domain. Set the profile country there
+  # too. The initial namespace stays set so the channel can be chosen.
+  if [ "$action" = apply ]; then
+    "$location_ip_bin" netns exec "$netns" "$location_iw_bin" reg set "$cc" ||
+      location_fail "namespace regulatory country $cc was not applied"
+    i=0
+    regdom_got=
+    while [ "$i" -lt 60 ]; do
+      regdom_got=$("$location_ip_bin" netns exec "$netns" "$location_iw_bin" reg get 2>/dev/null |
+        sed -n 's/^country \([0-9A-Z][0-9A-Z]\):.*/\1/p' | head -n 1 || true)
+      if [ "$regdom_got" = "$cc" ]; then
+        break
+      fi
+      i=$((i + 1))
+      sleep 0.25
+    done
+    [ "$regdom_got" = "$cc" ] ||
+      location_fail "namespace regulatory country $cc was not applied"
+  fi
   report=$(location_hwsim_inspect) || location_fail "could not inspect the namespace"
   n=$(printf '%s\n' "$report" | sed -n 's/^count //p' | head -n 1)
   [ "$n" = 1 ] || location_fail "the namespace shows ${n:-0} radios"
