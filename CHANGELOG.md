@@ -3,7 +3,12 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
-## Unreleased
+## 7.3.11.arch1-5 - 2026-12-25
+
+### Package
+
+- On exit, `asa-router` returns to the fair class and waits until sched_ext
+  says disabled. `scxctl stop` returns while the scheduler is still exiting.
 
 ### Tools
 
@@ -25,6 +30,9 @@ reason for each patch.
   Gbit/s with 3% loss were slow, most of them with 1.
 - `tcp.yml` measures `bbrrg` with three values of `loss_bundles` and fails when
   the cubic flow on the short queue keeps less than 95%.
+- `package.yml` builds `linux-rg` and `linux-rg-headers`, installs them into
+  a clean root, and boots that disk. The guest requires `sched_bore`, BBRv3,
+  and `fq_codel`.
 
 ## 7.3.11.arch1-4
 
@@ -201,8 +209,7 @@ reason for each patch.
 
 - `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
   `scx_rusty`. A path, a flag, or any other name is refused. On exit it
-  returns to the fair class and waits until sched_ext says disabled, and
-  the unit is sandboxed.
+  returns to the fair class, and the unit is sandboxed.
 
 ### Tools
 
