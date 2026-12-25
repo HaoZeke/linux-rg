@@ -170,6 +170,7 @@ _package() {
     "$pkgbase-headers: headers and scripts for building modules"
     'ddcutil: userspace DDC/CI monitor controls'
     'dkms: build external modules for linux-rg'
+    'ethtool: enable UDP GRO forwarding on uplinks'
     'python: linux-rg-bench'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
@@ -231,10 +232,8 @@ _package() {
     "$startdir/scripts/linux-rg-tailscale-gro"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/linux-rg-tailscale-gro.service"
-  install -Dm644 "$startdir/linux-rg-tailscale-gro.rules" \
-    "$pkgdir/usr/lib/udev/rules.d/linux-rg-tailscale-gro.rules"
-  install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 \
-    "$startdir/81-linux-rg-tailscale-gro.preset"
+  install -Dm644 "$startdir/99-linux-rg-tailscale-gro.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/99-linux-rg-tailscale-gro.rules"
   install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
     "$pkgdir/usr/lib/networkd-dispatcher/routable.d/50-linux-rg-tailscale-gro"
   install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
