@@ -17,8 +17,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "policy.h"
@@ -607,6 +609,119 @@ static void do_uring(const char *kind, const char *path)
 		close(file);
 }
 
+static socklen_t abstract_addr(struct sockaddr_un *addr, const char *name)
+{
+	size_t n = strlen(name);
+	size_t len;
+
+	if (n == 0 || n >= sizeof(addr->sun_path) - 1)
+		die("name");
+	memset(addr, 0, sizeof(*addr));
+	addr->sun_family = AF_UNIX;
+	addr->sun_path[0] = '\0';
+	memcpy(addr->sun_path + 1, name, n);
+	len = offsetof(struct sockaddr_un, sun_path) + 1 + n;
+	return (socklen_t)len;
+}
+
+static const char *errno_word(int err)
+{
+	const char *name = ename(err);
+
+	return name ? name : "OTHER";
+}
+
+static const char *connect_word(const char *name)
+{
+	struct sockaddr_un addr;
+	socklen_t len = abstract_addr(&addr, name);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int err;
+
+	if (fd < 0)
+		return errno_word(errno);
+	if (!connect(fd, (struct sockaddr *)&addr, len)) {
+		close(fd);
+		return "ok";
+	}
+	err = errno;
+	close(fd);
+	return errno_word(err);
+}
+
+static const char *signal_word(pid_t pid)
+{
+	if (!kill(pid, 0))
+		return "ok";
+	return errno_word(errno);
+}
+
+static pid_t parse_pid(const char *text)
+{
+	char *end;
+	unsigned long value;
+
+	if (!text || *text < '0' || *text > '9')
+		die("pid");
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (*end || errno || value == 0 || value > (unsigned long)INT_MAX)
+		die("pid");
+	return (pid_t)value;
+}
+
+/* Bind an abstract socket, record that it is listening, and wait. */
+static void do_ipc_listen(const char *name, const char *ready)
+{
+	struct sockaddr_un addr;
+	socklen_t len = abstract_addr(&addr, name);
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	int out;
+
+	if (fd < 0 || bind(fd, (struct sockaddr *)&addr, len) || listen(fd, 16))
+		die("listen");
+	out = open(ready, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (out < 0 || write(out, "listening\n", 10) != 10)
+		die("ready");
+	if (close(out))
+		die("ready");
+	for (;;)
+		pause();
+}
+
+/* One line: outside connect, outside signal, self signal, inside connect. */
+static void do_ipc_summary(const char *name, const char *pid_text)
+{
+	pid_t pid = parse_pid(pid_text);
+	char inside[108];
+	char line[192];
+	const char *outside_connect = connect_word(name);
+	const char *outside_signal = signal_word(pid);
+	const char *self_signal = signal_word(getpid());
+	const char *inside_connect;
+	struct sockaddr_un addr;
+	socklen_t len;
+	int fd;
+	int wrote;
+
+	if (strlen(name) + 4 >= sizeof(inside))
+		die("name");
+	snprintf(inside, sizeof(inside), "%s-in", name);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	len = abstract_addr(&addr, inside);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&addr, len) || listen(fd, 1))
+		die("inside");
+	inside_connect = connect_word(inside);
+	if (close(fd))
+		die("inside");
+	wrote = snprintf(line, sizeof(line),
+			 "outside-connect=%s outside-signal=%s self-signal=%s inside-connect=%s",
+			 outside_connect, outside_signal, self_signal, inside_connect);
+	if (wrote < 0 || (size_t)wrote >= sizeof(line))
+		die("summary");
+	say(line);
+}
+
 static int run(int argc, char **argv)
 {
 	if (argc < 2)
@@ -677,6 +792,14 @@ static int run(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "leak-exec") && argc >= 3) {
 		do_leak_exec(argv + 2);
+		return 0;
+	}
+	if (!strcmp(argv[1], "ipc-listen") && argc == 4) {
+		do_ipc_listen(argv[2], argv[3]);
+		return 0;
+	}
+	if (!strcmp(argv[1], "ipc-summary") && argc == 4) {
+		do_ipc_summary(argv[2], argv[3]);
 		return 0;
 	}
 	die("usage");

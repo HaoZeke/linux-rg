@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# enter denies an abstract Unix socket and a signal outside its Landlock
+# domain when the kernel ABI is 6 or newer. An older kernel prints a notice
+# and still enters. This does not load the sensor fence.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/.." && pwd)
+tmp=$(mktemp -d)
+listener=0
+trap '[[ $listener -eq 0 ]] || kill "$listener" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -Wconversion -DSANDBOX_POLICY_ONLY \
+  -I"$here" -o "$tmp/sandbox" "$here/linux-rg-sandbox.c"
+gcc -O2 -Wall -Wextra -Werror -I"$here" \
+  -o "$tmp/probe" "$repo/ci/sandbox/probe.c"
+
+help=$("$tmp/sandbox" --help)
+grep -q -- '--allow-io-uring' <<<"$help" || fail "help skipped --allow-io-uring"
+grep -q -- '--allow-abstract-unix' <<<"$help" || fail "help skipped --allow-abstract-unix"
+grep -q -- '--allow-signal-escape' <<<"$help" || fail "help skipped --allow-signal-escape"
+
+"$tmp/probe" ipc-listen rgipc "$tmp/ready" >/dev/null &
+listener=$!
+for _ in $(seq 1 100000); do
+  [[ -s $tmp/ready ]] && break
+done
+IFS= read -r ready <"$tmp/ready" || ready=
+[[ $ready == listening ]] || fail "listener said ${ready:-nothing}"
+
+scoped='outside-connect=EPERM outside-signal=EPERM self-signal=ok inside-connect=ok'
+abstract='outside-connect=ok outside-signal=EPERM self-signal=ok inside-connect=ok'
+signal='outside-connect=EPERM outside-signal=ok self-signal=ok inside-connect=ok'
+open='outside-connect=ok outside-signal=ok self-signal=ok inside-connect=ok'
+
+run_enter() {
+  "$tmp/sandbox" enter "$@" -- "$tmp/probe" ipc-summary rgipc "$listener"
+}
+
+open_got=$("$tmp/probe" ipc-summary rgipc "$listener")
+[[ $open_got == "$open" ]] || fail "outside the sandbox: $open_got"
+
+run_enter >"$tmp/out" 2>"$tmp/err"
+got=$(cat "$tmp/out")
+if [[ -s $tmp/err ]]; then
+  grep -q -E 'Landlock ABI [0-5] has no IPC scope|Landlock is disabled' "$tmp/err" ||
+    fail "notice: $(cat "$tmp/err")"
+  [[ $got == "$open" ]] || fail "an older Landlock still blocked IPC: $got"
+  echo 'sandbox ipc selftest: pass'
+  exit 0
+fi
+[[ $got == "$scoped" ]] || fail "scoped: $got"
+
+abs_got=$(run_enter --allow-abstract-unix 2>"$tmp/err")
+[[ $abs_got == "$abstract" ]] || fail "abstract opt-out: $abs_got"
+[[ ! -s $tmp/err ]] || fail "abstract opt-out notice: $(cat "$tmp/err")"
+sig_got=$(run_enter --allow-signal-escape 2>"$tmp/err")
+[[ $sig_got == "$signal" ]] || fail "signal opt-out: $sig_got"
+[[ ! -s $tmp/err ]] || fail "signal opt-out notice: $(cat "$tmp/err")"
+both_got=$(run_enter --allow-signal-escape --allow-abstract-unix 2>"$tmp/err")
+[[ $both_got == "$open" ]] || fail "both opt-outs: $both_got"
+[[ ! -s $tmp/err ]] || fail "both opt-outs notice: $(cat "$tmp/err")"
+
+echo 'sandbox ipc selftest: pass'

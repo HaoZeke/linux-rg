@@ -62,11 +62,6 @@ case ${1:-} in
 esac
 exit 0
 EOF
-cat >"$tmp/bin/linux-rg-location-audit" <<'EOF'
-#!/bin/bash
-printf 'audit %s\n' "$*" >> "${LINUX_RG_LOG:?}"
-exit 0
-EOF
 cat >"$tmp/bin/systemctl" <<'EOF'
 #!/bin/bash
 printf 'systemctl %s\n' "$*" >> "${LINUX_RG_LOG:?}"
@@ -101,6 +96,9 @@ grep -q 'profile apply' "$tmp/help" || fail "help skipped profile"
 grep -q -- '--dry-run' "$tmp/help" || fail "help skipped dry-run"
 grep -q 'kvm wallclock-shield' "$tmp/help" || fail "help skipped kvm"
 grep -q 'kvm halt-poll-cap' "$tmp/help" || fail "help skipped halt-poll-cap"
+grep -q 'audit \[--json\]' "$tmp/help" || fail "help skipped audit"
+grep -q -- '--allow-abstract-unix' "$tmp/help" || fail "help skipped abstract sockets"
+grep -q -- '--allow-signal-escape' "$tmp/help" || fail "help skipped signal escape"
 refuse "no command" "$ctl"
 refuse "json on apply" "$ctl" --json profile apply hardened
 refuse "bad profile" "$ctl" profile apply other
@@ -120,6 +118,8 @@ refuse "kvm cap sign" "$ctl" kvm halt-poll-cap -1
 refuse "kvm cap word" "$ctl" kvm halt-poll-cap fast
 refuse "kvm cap huge" "$ctl" kvm halt-poll-cap 4294967296
 refuse "kvm status option" "$ctl" kvm status --json
+refuse "audit option" "$ctl" audit --strict
+refuse "audit extra" "$ctl" audit --json extra
 refuse "kvm shield absent" "$ctl" kvm wallclock-shield on
 
 : >"$LINUX_RG_LOG"
@@ -302,12 +302,15 @@ grep -q 'enter --allow-io-uring --uid 5 -- /bin/true' "$tmp/out" ||
 "$ctl" --dry-run sandbox run --uid 5 --allow-io-uring -- /bin/true >"$tmp/out"
 grep -q 'enter --allow-io-uring --uid 5 -- /bin/true' "$tmp/out" ||
   fail "sandbox run reordered io_uring"
+"$ctl" --dry-run sandbox run --allow-abstract-unix --allow-signal-escape -- /bin/true >"$tmp/out"
+grep -q 'enter --allow-abstract-unix --allow-signal-escape -- /bin/true' "$tmp/out" ||
+  fail "sandbox run dropped an IPC opt-out"
+"$ctl" --dry-run sandbox run --allow-signal-escape --allow-io-uring -- /bin/true >"$tmp/out"
+grep -q -- '--allow-abstract-unix' "$tmp/out" && fail "sandbox run invented an abstract opt-out" || true
+grep -q 'enter --allow-io-uring --allow-signal-escape -- /bin/true' "$tmp/out" ||
+  fail "sandbox run dropped the signal opt-out"
 "$ctl" --dry-run sandbox sensor audit --exempt-uid 1000 >"$tmp/out"
 grep -q 'sensor --audit --exempt-uid 1000' "$tmp/out" || fail "sensor audit dropped the uid"
-: >"$LINUX_RG_LOG"
-"$ctl" --dry-run audit --json >"$tmp/out"
-grep -q 'linux-rg-location-audit --json' "$tmp/out" || fail "audit was not delegated"
-[[ ! -s $LINUX_RG_LOG ]] || fail "dry-run audit ran"
 
 mkdir -p "$tmp/root/sys/module/kvm/parameters"
 printf 'N\n' >"$tmp/root/sys/module/kvm/parameters/hide_host_wallclock"
@@ -363,5 +366,182 @@ if [[ ${EUID:-0} -ne 0 ]]; then
   grep -qx 'low_power_mode: unreadable' "$tmp/kvm" || fail "kvm status hid an unreadable parameter"
   chmod 644 "$tmp/root/sys/module/kvm/parameters/low_power_mode"
 fi
+
+mkdir -p "$tmp/root/proc/sys/kernel" \
+  "$tmp/root/sys/kernel/mm/lru_gen" \
+  "$tmp/root/sys/kernel/security/landlock" \
+  "$tmp/root/sys/class/thermal/thermal_zone0" \
+  "$tmp/root/sys/bus/iio/devices/iio:device0" \
+  "$tmp/root/sys/fs/bpf/linux-rg-fence/radio/1" \
+  "$tmp/root/sys/fs/bpf/linux-rg-fence/radio/2" \
+  "$tmp/root/sys/fs/bpf/linux-rg-fence/app/3" \
+  "$tmp/root/sys/fs/bpf/linux-rg-fence/radio/note"
+printf '7.4.0-linux-rg\n' >"$tmp/root/proc/sys/kernel/osrelease"
+printf '1\n' >"$tmp/root/proc/sys/kernel/sched_bore"
+printf '10\n' >"$tmp/root/proc/sys/kernel/sched_bore_vcpu_penalty_cap"
+printf '1\n' >"$tmp/root/proc/sys/kernel/dmi_restrict"
+printf '1000\n' >"$tmp/root/sys/kernel/mm/lru_gen/min_ttl_ms"
+printf '0x0007\n' >"$tmp/root/sys/kernel/mm/lru_gen/enabled"
+printf '6\n' >"$tmp/root/sys/kernel/security/landlock/abi"
+printf '42\n' >"$tmp/root/sys/class/thermal/thermal_zone0/temp"
+chmod 600 "$tmp/root/sys/class/thermal/thermal_zone0/temp"
+printf '1\n' >"$tmp/root/sys/bus/iio/devices/iio:device0/in_accel_x_raw"
+chmod 644 "$tmp/root/sys/bus/iio/devices/iio:device0/in_accel_x_raw"
+printf '1\n' >"$tmp/root/sys/bus/iio/devices/iio:device0/in_accel0_x_raw"
+chmod 640 "$tmp/root/sys/bus/iio/devices/iio:device0/in_accel0_x_raw"
+printf '1\n' >"$tmp/root/sys/bus/iio/devices/iio:device0/in_pressure_raw"
+chmod 600 "$tmp/root/sys/bus/iio/devices/iio:device0/in_pressure_raw"
+ln -s /etc/passwd "$tmp/root/sys/bus/iio/devices/iio:device0/in_magn_x_raw"
+: >"$tmp/root/sys/fs/bpf/linux-rg-fence/radio/1/link_socket_post_create"
+: >"$tmp/root/sys/fs/bpf/linux-rg-fence/radio/2/link_socket_post_create"
+: >"$tmp/root/sys/fs/bpf/linux-rg-fence/radio/1/link_netlink_send"
+: >"$tmp/root/sys/fs/bpf/linux-rg-fence/radio/1/config"
+: >"$tmp/root/sys/fs/bpf/linux-rg-fence/app/3/link_egress_connect"
+: >"$tmp/root/sys/fs/bpf/linux-rg-fence/radio/note/link_skipped"
+printf 'radio: enforce\napp: audit\n' >"$tmp/state/fence-status"
+printf 'sensor: audit\niio 1\n' >"$tmp/state/sensor-status"
+before=$(find "$tmp/root" -type f -exec cksum {} + | LC_ALL=C sort)
+: >"$LINUX_RG_LOG"
+"$ctl" audit --json >"$tmp/audit.json"
+"$ctl" --json audit >"$tmp/audit-flag.json"
+cmp -s "$tmp/audit.json" "$tmp/audit-flag.json" || fail "audit --json differed from --json audit"
+after=$(find "$tmp/root" -type f -exec cksum {} + | LC_ALL=C sort)
+[[ "$before" == "$after" ]] || fail "audit changed the fixture"
+grep -q 'unload' "$LINUX_RG_LOG" && fail "audit unloaded a fence" || true
+python3 - "$tmp/audit.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["release"] == "7.4.0-linux-rg"
+assert data["hide_host_wallclock"] == "1" or data["hide_host_wallclock"] == "0" or data["hide_host_wallclock"] == "N"
+assert data["hide_host_wallclock"] == "0"
+assert data["low_power_mode"] == "0"
+assert data["halt_poll_ns_low_power"] == "80"
+assert data["sched_bore"] == "1"
+assert data["sched_bore_vcpu_penalty_cap"] == "10"
+assert data["min_ttl_ms"] == "1000"
+assert data["mglru_enabled"] == "0x0007"
+assert data["dmi_restrict"] == "1"
+files = data["privacy_sysfs"]["files"]
+assert data["privacy_sysfs"]["checked"] == 4
+assert data["privacy_sysfs"]["world_readable"] == 1
+assert data["privacy_sysfs"]["private"] == 3
+modes = {item["path"]: item["mode"] for item in files}
+assert modes["class/thermal/thermal_zone0/temp"] == "0600"
+assert modes["bus/iio/devices/iio:device0/in_accel_x_raw"] == "0644"
+assert modes["bus/iio/devices/iio:device0/in_accel0_x_raw"] == "0640"
+assert modes["bus/iio/devices/iio:device0/in_pressure_raw"] == "0600"
+assert "bus/iio/devices/iio:device0/in_magn_x_raw" not in modes
+assert data["bpf_lsm"] is True
+assert data["lsm"] == ["landlock", "bpf"]
+assert data["net_fence"] == [
+    {"name": "app", "program": "egress_connect"},
+    {"name": "radio", "program": "netlink_send"},
+    {"name": "radio", "program": "socket_post_create"},
+]
+assert data["landlock_abi"] == 6
+assert data["radio"] == "enforce"
+assert data["sensor"] == "audit"
+assert list(data) == [
+    "release", "hide_host_wallclock", "low_power_mode", "halt_poll_ns_low_power",
+    "sched_bore", "sched_bore_vcpu_penalty_cap", "min_ttl_ms", "mglru_enabled",
+    "dmi_restrict", "privacy_sysfs", "bpf_lsm", "lsm", "net_fence",
+    "landlock_abi", "radio", "sensor",
+]
+PY
+"$ctl" audit >"$tmp/audit.txt"
+grep -qx 'release: 7.4.0-linux-rg' "$tmp/audit.txt" || fail "audit hid the release"
+grep -qx 'hide_host_wallclock: 0' "$tmp/audit.txt" || fail "audit hid the clock shield"
+grep -qx 'low_power_mode: 0' "$tmp/audit.txt" || fail "audit hid low power"
+grep -qx 'halt_poll_ns_low_power: 80' "$tmp/audit.txt" || fail "audit hid the halt cap"
+grep -qx 'sched_bore: 1' "$tmp/audit.txt" || fail "audit hid BORE"
+grep -qx 'sched_bore_vcpu_penalty_cap: 10' "$tmp/audit.txt" || fail "audit hid the vCPU cap"
+grep -qx 'min_ttl_ms: 1000' "$tmp/audit.txt" || fail "audit hid min_ttl_ms"
+grep -qx 'mglru_enabled: 0x0007' "$tmp/audit.txt" || fail "audit hid MGLRU"
+grep -qx 'dmi_restrict: 1' "$tmp/audit.txt" || fail "audit hid the DMI boundary"
+grep -qx 'privacy_sysfs: 4 checked, 1 world-readable, 3 private' "$tmp/audit.txt" ||
+  fail "audit hid the privacy summary"
+grep -qx 'privacy class/thermal/thermal_zone0/temp 0600' "$tmp/audit.txt" ||
+  fail "audit hid a private temperature"
+grep -qx 'privacy bus/iio/devices/iio:device0/in_accel_x_raw 0644' "$tmp/audit.txt" ||
+  fail "audit hid a world-readable sensor"
+grep -qx 'bpf_lsm: yes' "$tmp/audit.txt" || fail "audit hid the BPF LSM"
+grep -qx 'lsm: landlock,bpf' "$tmp/audit.txt" || fail "audit hid the LSM list"
+grep -qx 'net_fence: app/egress_connect' "$tmp/audit.txt" || fail "audit hid an egress program"
+grep -qx 'net_fence: radio/socket_post_create' "$tmp/audit.txt" || fail "audit hid a radio program"
+grep -qx 'landlock_abi: 6' "$tmp/audit.txt" || fail "audit hid the Landlock ABI"
+grep -qx 'radio: enforce' "$tmp/audit.txt" || fail "audit hid the radio fence"
+grep -qx 'sensor: audit' "$tmp/audit.txt" || fail "audit hid the sensor fence"
+grep -q 'in_magn_x_raw' "$tmp/audit.txt" && fail "audit followed a symlink" || true
+grep -q 'link_skipped' "$tmp/audit.txt" && fail "audit counted a non-generation pin" || true
+
+printf 'nope\n' >"$tmp/root/sys/kernel/security/landlock/abi"
+"$ctl" audit --json >"$tmp/bad-abi.json"
+python3 - "$tmp/bad-abi.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["landlock_abi"] is None
+PY
+grep -qx 'landlock_abi: unreadable' <("$ctl" audit) || fail "garbage ABI was not unreadable"
+rm -f "$tmp/root/sys/kernel/security/landlock/abi"
+"$ctl" audit --json >"$tmp/no-abi.json"
+python3 - "$tmp/no-abi.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["landlock_abi"] is None
+PY
+grep -qx 'landlock_abi: absent' <("$ctl" audit) || fail "missing ABI was not absent"
+printf '0004\n' >"$tmp/root/sys/kernel/security/landlock/abi"
+"$ctl" audit --json >"$tmp/abi4.json"
+python3 - "$tmp/abi4.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["landlock_abi"] == 4
+PY
+
+printf 'yama\n' >"$tmp/root/sys/kernel/security/lsm"
+"$ctl" audit --json >"$tmp/no-bpf.json"
+python3 - "$tmp/no-bpf.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["bpf_lsm"] is False
+assert data["lsm"] == ["yama"]
+PY
+rm -f "$tmp/root/sys/kernel/security/lsm"
+"$ctl" audit --json >"$tmp/no-lsm.json"
+python3 - "$tmp/no-lsm.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["bpf_lsm"] is None
+assert data["lsm"] is None
+PY
+
+rm -f "$tmp/state/fence-status" "$tmp/state/sensor-status"
+"$ctl" audit --json >"$tmp/idle.json"
+python3 - "$tmp/idle.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["radio"] == "inactive"
+assert data["sensor"] == "inactive"
+PY
+saved=$PATH
+PATH=/usr/bin:/bin
+"$ctl" audit --json >"$tmp/missing.json"
+PATH=$saved
+python3 - "$tmp/missing.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["radio"] == "missing"
+assert data["sensor"] == "missing"
+PY
+
+printf 'the kernel runs without the BPF LSM\n' >"$tmp/state/fence-error"
+if "$ctl" audit --json >"$tmp/err.json" 2>"$tmp/err"; then
+  fail "audit accepted a loader error"
+fi
+python3 - "$tmp/err.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["radio"] == "error"
+PY
+grep -q 'BPF LSM' "$tmp/err" || fail "audit hid the loader error"
+rm -f "$tmp/state/fence-error"
+printf 'landlock,bpf\n' >"$tmp/root/sys/kernel/security/lsm"
 
 printf 'ok\n'

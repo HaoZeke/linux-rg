@@ -356,6 +356,41 @@ run ok "on read" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe ur
 run ok "on write" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring write /tmp/rw
 run ok "on disabled read" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring disabled-read /tmp/rw
 
+title "landlock ipc scope"
+rm -f /tmp/ipc.ready
+probe ipc-listen rgipc /tmp/ipc.ready >/tmp/ipc-listen.err &
+lip=$!
+i=0
+while [ ! -s /tmp/ipc.ready ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 100000 ]; then
+		break
+	fi
+done
+ready=$(cat /tmp/ipc.ready 2>/dev/null) || ready=
+if [ "$ready" = listening ]; then
+	echo "ok    listening  ipc"
+else
+	echo "FAIL  ${ready:-empty}  ipc listen"
+	failed=$((failed + 1))
+	cat /tmp/ipc-listen.err 2>/dev/null || true
+fi
+open_ipc='outside-connect=ok outside-signal=ok self-signal=ok inside-connect=ok'
+scoped_ipc='outside-connect=EPERM outside-signal=EPERM self-signal=ok inside-connect=ok'
+abs_ipc='outside-connect=ok outside-signal=EPERM self-signal=ok inside-connect=ok'
+sig_ipc='outside-connect=EPERM outside-signal=ok self-signal=ok inside-connect=ok'
+run "$open_ipc" "ipc open" probe ipc-summary rgipc "$lip"
+run "$scoped_ipc" "ipc scoped" linux-rg-sandbox enter -- probe ipc-summary rgipc "$lip"
+run "$abs_ipc" "ipc allow abstract" \
+	linux-rg-sandbox enter --allow-abstract-unix -- probe ipc-summary rgipc "$lip"
+run "$sig_ipc" "ipc allow signal" \
+	linux-rg-sandbox enter --allow-signal-escape -- probe ipc-summary rgipc "$lip"
+run "$open_ipc" "ipc allow both" \
+	linux-rg-sandbox enter --allow-abstract-unix --allow-signal-escape -- \
+	probe ipc-summary rgipc "$lip"
+kill "$lip" 2>/dev/null || true
+wait "$lip" 2>/dev/null || true
+
 title "what stays closed on its own"
 if [ -f /proc/sys/kernel/perf_event_paranoid ]; then
 	n=$(cat /proc/sys/kernel/perf_event_paranoid)
