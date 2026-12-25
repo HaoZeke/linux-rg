@@ -16,6 +16,12 @@ run() {
 	"$@"
 }
 
+# The registered executable is /bin/probe. A copy is a different inode.
+load_radio() {
+	echo "\$ linux-rg-fence radio --allow-ftm-bin /bin/probe $*"
+	linux-rg-fence radio --allow-ftm-bin /bin/probe "$@"
+}
+
 # expect WANTED GOT TEXT
 expect() {
 	if [ "$1" = "$2" ]; then
@@ -118,11 +124,11 @@ trace_ready=0
 arm_ftm_trace() {
 	trace_ready=0
 	mkdir -p /tmp
-	ln -sf /bin/probe /tmp/wpa_supplicant
-	ln -sf /bin/probe /tmp/iwd
-	ln -sf /bin/probe /tmp/iw
-	ln -sf /bin/probe /tmp/iwd2
-	ln -sf /bin/probe /tmp/wpa_supplicant2
+	# /tmp/spoof is another inode. Naming it iwd must not allow it.
+	cp -f /bin/probe /tmp/spoof
+	chmod 755 /tmp/spoof
+	ln -sf /tmp/spoof /tmp/iwd
+	ln -sf /bin/probe /tmp/via-probe
 	if [ ! -d "$trace" ]; then
 		mkdir -p "$trace"
 	fi
@@ -193,8 +199,29 @@ ftm_case() {
 	if [ "$got" = REACHED ]; then
 		echo "        handler: reached"
 		grep -m 1 nl80211_pmsr_start "$trace/trace" | sed 's/^/        /'
+		grep -q 'ftm: send=accepted' /tmp/out || expect accepted refused "$text send"
 	else
 		echo "        handler: blocked"
+		grep -q 'ftm: errno=1 ' /tmp/out || expect 1 other "$text errno"
+		grep -q 'ftm: send=refused' /tmp/out || expect refused accepted "$text send"
+	fi
+	sed 's/^/        /' /tmp/out
+}
+
+# ftm_send WANTED TEXT COMMAND...: accepted when send() itself succeeds.
+ftm_send() {
+	wanted=$1
+	text=$2
+	shift 2
+	"$@" >/tmp/out 2>&1
+	if grep -q 'ftm: send=accepted' /tmp/out; then
+		got=accepted
+	else
+		got=refused
+	fi
+	expect "$wanted" "$got" "$text"
+	if [ "$got" = refused ]; then
+		grep -q 'ftm: errno=1 ' /tmp/out || expect 1 other "$text errno"
 	fi
 	sed 's/^/        /' /tmp/out
 }
@@ -260,15 +287,11 @@ still_works
 title "radio: fine timing before the fence"
 arm_ftm_trace
 ftm_case REACHED "root non-supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe ftm wlan1
-ftm_case REACHED "root wpa_supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/wpa_supplicant ftm wlan1
-ftm_case REACHED "root iwd: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/iwd ftm wlan1
-ftm_case REACHED "root lookalike: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/wpa_supplicant2 ftm wlan1
-ftm_case REACHED "root lead-in: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe ftm-lead wlan1
+	/tmp/spoof ftm-named iwd wlan1
+ftm_case REACHED "root registered inode: NL80211_CMD_PEER_MEASUREMENT_START" \
+	/bin/probe ftm wlan1
+ftm_send accepted "root responder stats before the fence" \
+	/tmp/spoof ftm-cmd wlan1 130
 
 title "radio: load"
 run linux-rg-fence status
@@ -279,7 +302,7 @@ early=$!
 probe nobody iwevent >/tmp/early-wext 2>&1 &
 early="$early $!"
 sleep 1
-run linux-rg-fence radio || failed=$((failed + 1))
+load_radio || failed=$((failed + 1))
 iw dev wlan2 scan >/dev/null 2>&1
 join_net
 sleep 1
@@ -306,43 +329,41 @@ title "radio: fine timing after the fence"
 arm_ftm_trace
 n=$(hits ftm-start)
 ftm_case BLOCKED "root non-supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe ftm wlan1
+	/tmp/spoof ftm-named iwd wlan1
+ftm_counted "$n" increased
+n=$(hits ftm-start)
+ftm_case BLOCKED "root symlink to other inode: NL80211_CMD_PEER_MEASUREMENT_START" \
+	/tmp/iwd ftm wlan1
 ftm_counted "$n" increased
 n=$(hits ftm-start)
 ftm_case BLOCKED "root lead-in: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe ftm-lead wlan1
+	/tmp/spoof ftm-lead wlan1
 ftm_counted "$n" increased
 n=$(hits ftm-start)
-ftm_case BLOCKED "root iw: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/iw ftm wlan1
+ftm_send refused "root responder stats" /tmp/spoof ftm-cmd wlan1 130
 ftm_counted "$n" increased
 n=$(hits ftm-start)
-ftm_case BLOCKED "root iwd2: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/iwd2 ftm wlan1
-ftm_counted "$n" increased
-n=$(hits ftm-start)
-ftm_case BLOCKED "root lookalike: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/wpa_supplicant2 ftm wlan1
-ftm_counted "$n" increased
-n=$(hits ftm-start)
-ftm_case REACHED "root wpa_supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/wpa_supplicant ftm wlan1
+ftm_case REACHED "root registered inode: NL80211_CMD_PEER_MEASUREMENT_START" \
+	/bin/probe ftm wlan1
 ftm_counted "$n" same
 n=$(hits ftm-start)
-ftm_case REACHED "root iwd: NL80211_CMD_PEER_MEASUREMENT_START" \
-	/tmp/iwd ftm wlan1
+ftm_case REACHED "root symlink to registered inode: NL80211_CMD_PEER_MEASUREMENT_START" \
+	/tmp/via-probe ftm wlan1
 ftm_counted "$n" same
 n=$(hits ftm-start)
-ftm_case BLOCKED "nobody non-supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe nobody probe ftm wlan1
+ftm_send accepted "root registered responder stats" /bin/probe ftm-cmd wlan1 130
+ftm_counted "$n" same
+n=$(hits ftm-start)
+ftm_case BLOCKED "nobody registered inode: NL80211_CMD_PEER_MEASUREMENT_START" \
+	probe nobody /bin/probe ftm wlan1
 ftm_counted "$n" increased
 n=$(hits ftm-start)
-ftm_case BLOCKED "nobody wpa_supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe nobody /tmp/wpa_supplicant ftm wlan1
+ftm_case BLOCKED "nobody named iwd: NL80211_CMD_PEER_MEASUREMENT_START" \
+	probe nobody /tmp/spoof ftm-named iwd wlan1
 ftm_counted "$n" increased
 n=$(hits ftm-start)
-ftm_case BLOCKED "user namespace wpa_supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	unshare -Ur /tmp/wpa_supplicant ftm wlan1
+ftm_case BLOCKED "user namespace registered inode: NL80211_CMD_PEER_MEASUREMENT_START" \
+	unshare -Ur /bin/probe ftm wlan1
 ftm_counted "$n" increased
 
 title "radio: what the fence met"
@@ -365,7 +386,7 @@ try OPEN root "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
 arm_ftm_trace
 n=$(hits ftm-start)
 ftm_case BLOCKED "root non-supplicant after reload: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe ftm wlan1
+	/tmp/spoof ftm-named iwd wlan1
 ftm_counted "$n" increased
 
 disarm_ftm_trace
@@ -376,7 +397,7 @@ for turn in 1 2 3 4 5; do
 	modprobe -r mac80211_hwsim mac80211 cfg80211
 	modprobe mac80211_hwsim radios=3 &
 	module=$!
-	linux-rg-fence radio || failed=$((failed + 1))
+	load_radio || failed=$((failed + 1))
 	wait $module
 	try SHUT nobody "nl80211, radios, turn $turn" "phy#" iw dev
 	try OPEN root "nl80211, radios, turn $turn" "phy#" iw dev
@@ -395,7 +416,7 @@ while [ ! -e /tmp/stop ]; do
 	echo turn
 done >/tmp/watch 2>&1 &
 watch=$!
-for _ in 1 2 3 4 5; do linux-rg-fence radio || failed=$((failed + 1)); done
+for _ in 1 2 3 4 5; do load_radio || failed=$((failed + 1)); done
 touch /tmp/stop
 wait $watch
 wait $reader
@@ -420,7 +441,7 @@ expect 1 "$(grep -c 'hci-socket uid 65534 ?\[31mred 1$' /tmp/status)" "names wit
 expect 0 "$(grep -c "$escape" /tmp/status)" "escapes that reach the terminal"
 
 title "radio: audit only counts"
-run linux-rg-fence radio --audit || failed=$((failed + 1))
+load_radio --audit || failed=$((failed + 1))
 radio OPEN nobody
 own OPEN nobody
 run linux-rg-fence status || failed=$((failed + 1))
@@ -430,24 +451,24 @@ done
 arm_ftm_trace
 n=$(hits ftm-start)
 ftm_case REACHED "root non-supplicant audit: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe ftm wlan1
+	/tmp/spoof ftm-named iwd wlan1
 ftm_counted "$n" increased
 
 title "radio: an exempt user"
-run linux-rg-fence radio --exempt-uid 65534 || failed=$((failed + 1))
+load_radio --exempt-uid 65534 || failed=$((failed + 1))
 radio OPEN nobody
 own OPEN nobody
 arm_ftm_trace
 n=$(hits ftm-start)
 ftm_case BLOCKED "exempt non-supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe nobody probe ftm wlan1
+	probe nobody /tmp/spoof ftm-named iwd wlan1
 ftm_counted "$n" increased
 n=$(hits ftm-start)
-ftm_case BLOCKED "exempt named wpa_supplicant: NL80211_CMD_PEER_MEASUREMENT_START" \
-	probe nobody /tmp/wpa_supplicant ftm wlan1
+ftm_case BLOCKED "exempt registered inode: NL80211_CMD_PEER_MEASUREMENT_START" \
+	probe nobody /bin/probe ftm wlan1
 ftm_counted "$n" increased
 disarm_ftm_trace
-run linux-rg-fence radio --exempt-uid 1000 || failed=$((failed + 1))
+load_radio --exempt-uid 1000 || failed=$((failed + 1))
 try SHUT nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
 for users in "1000 65534 SHUT" "65534 1000 OPEN"; do
 	# shellcheck disable=SC2086

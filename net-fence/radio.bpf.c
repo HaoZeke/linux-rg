@@ -7,9 +7,11 @@
  * and those whose effective user is in exempt_uids. A user can have every
  * capability in a user namespace of its own, so those do not count.
  *
- * Fine timing measurement is narrower than a scan. A privileged caller is
- * still refused NL80211_CMD_PEER_MEASUREMENT_START unless the process is
- * wpa_supplicant or iwd. An exempt uid is not enough for that command.
+ * Fine timing is narrower than a scan. A privileged caller is still refused
+ * NL80211_CMD_PEER_MEASUREMENT_START and NL80211_CMD_GET_FTM_RESPONDER_STATS
+ * unless the executable inode was named when the fence was loaded. The
+ * process name is not consulted: prctl and a symlink do not change the inode.
+ * An exempt uid is not enough for those commands.
  *
  * The kernel answers these reads for everyone, by nl80211 and by the wireless
  * extensions. Both also send events, so a filter on requests is not enough.
@@ -19,7 +21,6 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 #include "fence.h"
-#include "supplicant.h"
 #include "record.bpf.h"
 
 char LICENSE[] SEC("license") = "GPL";
@@ -52,6 +53,14 @@ struct {
 	__type(key, __u32);
 	__type(value, __u32);
 } nl80211_ids SEC(".maps");
+
+/* Inodes allowed to send a fine timing command. The loader fills this. */
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, FENCE_FTM_BINS);
+	__type(key, struct ftm_bin);
+	__type(value, __u32);
+} ftm_bins SEC(".maps");
 
 /*
  * Whether the creator of a netlink socket was privileged. A message arrives in
@@ -102,6 +111,7 @@ struct walk {
 	__u32 attr, attr_end; /* the next attribute of a link message */
 	bool route;
 	bool full; /* do not stop at the first nl80211 message */
+	bool cmds; /* read the generic netlink command */
 	bool ended;
 	bool found;
 	bool ftm;
@@ -142,16 +152,21 @@ static long walk_step(__u64 i, struct walk *w)
 		return 1;
 	}
 	if (!w->route && is_nl80211(h.nlmsg_type)) {
-		__u8 cmd = 0;
-
 		w->found = true;
-		/* The generic netlink command is the first byte after nlmsghdr. */
-		if (h.nlmsg_len >= sizeof(h) + 1) {
+		if (w->cmds) {
+			__u8 cmd = 0;
+
+			/* The generic netlink command is the first byte after nlmsghdr. */
+			if (h.nlmsg_len < sizeof(h) + 1)
+				return 1;
 			if (bpf_probe_read_kernel(&cmd, sizeof(cmd),
 						  w->data + w->message + sizeof(h)))
 				return 1;
-			if (cmd == FENCE_NL80211_PMSR_START)
+			if (cmd == FENCE_NL80211_PMSR_START ||
+			    cmd == FENCE_NL80211_GET_FTM_RESPONDER_STATS) {
 				w->ftm = true;
+				return 1;
+			}
 		}
 		if (!w->full)
 			return 1;
@@ -179,33 +194,58 @@ static __always_inline bool tells_radio(struct sk_buff *skb, bool route)
 	return w.found || !w.ended;
 }
 
-/* Whether a buffer holds NL80211_CMD_PEER_MEASUREMENT_START.
- * A buffer that cannot be read to its end counts as one.
+/* One pass over a generic netlink buffer. Sets found and ftm.
+ * A buffer that cannot be read to its end counts as fine timing.
  */
-static __always_inline bool holds_ftm(struct sk_buff *skb)
+static __always_inline bool classify(struct sk_buff *skb, struct walk *w)
 {
-	struct walk w = { .data = skb->data, .len = skb->len, .full = true };
-
-	if (skb->data_len || w.len > 1 << 24)
+	*w = (struct walk){
+		.data = skb->data,
+		.len = skb->len,
+		.full = true,
+		.cmds = true,
+	};
+	if (skb->data_len || w->len > 1 << 24)
 		return true;
-	bpf_loop(w.len / 4 + 2, walk_step, &w, 0);
-	return w.ftm || !w.ended;
+	bpf_loop(w->len / 4 + 2, walk_step, w, 0);
+	return w->ftm || !w->ended;
 }
 
-/* CAP_NET_ADMIN in the initial user namespace, and the supplicant's name.
+/* CAP_NET_ADMIN in the initial user namespace, and an allowed executable.
+ * The inode is exe_file's, so the process name cannot stand in for it.
  * An exempt uid can still scan. It cannot start a measurement.
  */
 static __always_inline bool ftm_allowed(void)
 {
-	const struct cred *cred = BPF_CORE_READ(bpf_get_current_task_btf(), cred);
-	char comm[FENCE_COMM] = {};
+	struct task_struct *task = bpf_get_current_task_btf();
+	const struct cred *cred = BPF_CORE_READ(task, cred);
+	struct mm_struct *mm;
+	struct file *exe;
+	struct inode *inode;
+	struct super_block *sb;
+	struct ftm_bin key = {};
 
-	if (BPF_CORE_READ(cred, user_ns, level))
+	if (!cred || BPF_CORE_READ(cred, user_ns, level))
 		return false;
 	if (!(BPF_CORE_READ(cred, cap_effective.val) & NET_ADMIN))
 		return false;
-	bpf_get_current_comm(comm, sizeof(comm));
-	return fence_is_supplicant(comm);
+	mm = BPF_CORE_READ(task, mm);
+	if (!mm)
+		return false;
+	exe = BPF_CORE_READ(mm, exe_file);
+	if (!exe)
+		return false;
+	inode = BPF_CORE_READ(exe, f_inode);
+	if (!inode)
+		return false;
+	sb = BPF_CORE_READ(inode, i_sb);
+	if (!sb)
+		return false;
+	key.dev = fence_encode_dev((__u32)BPF_CORE_READ(sb, s_dev));
+	key.ino = BPF_CORE_READ(inode, i_ino);
+	if (!key.ino)
+		return false;
+	return bpf_map_lookup_elem(&ftm_bins, &key);
 }
 
 SEC("fexit/genl_register_family")
@@ -241,11 +281,16 @@ int BPF_PROG(on_socket, struct socket *sock, int family, int type, int protocol,
 SEC("lsm/netlink_send")
 int BPF_PROG(on_send, struct sock *sk, struct sk_buff *skb)
 {
+	struct walk w = {};
+
 	if (sk->sk_protocol != NETLINK_GENERIC)
 		return 0;
-	if (holds_ftm(skb) && !ftm_allowed())
+	/* The supplicant is not walked. Everyone else is walked once. */
+	if (ftm_allowed())
+		return 0;
+	if (classify(skb, &w))
 		return refuse(WAY_FTM_START, caller(), true) ? -EPERM : 0;
-	if (caller_privileged(NET_ADMIN) || !tells_radio(skb, false))
+	if (caller_privileged(NET_ADMIN) || !w.found)
 		return 0;
 	return refuse(WAY_NL80211_SEND, caller(), true) ? -EPERM : 0;
 }

@@ -25,6 +25,7 @@
 #include <net/if.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,6 +74,7 @@ static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *form
 static void __attribute__((noreturn)) usage(int status)
 {
 	fputs("usage: linux-rg-fence radio [--audit] [--exempt-uid UID]...\n"
+	      "                             [--allow-ftm-bin PATH]...\n"
 	      "       linux-rg-fence egress --name NAME --cgroup DIR [--allow INTERFACE]...\n"
 	      "                             [--bind INTERFACE] [--audit]\n"
 	      "       linux-rg-fence status\n"
@@ -438,16 +440,48 @@ static bool fence_works(int map, bool audit)
 	       hits(map, WAY_WEXT_IOCTL) > before;
 }
 
+/* The installed supplicants, plus every --allow-ftm-bin. A missing default
+ * is skipped. An explicit path has to exist. stat.st_dev is already
+ * new_encode_dev(i_sb->s_dev), which is what the program compares.
+ */
+static int allow_ftm_bin(struct bpf_map *map, const char *path, bool required, int noted)
+{
+	struct ftm_bin key = {};
+	struct stat st;
+	__u32 one = 1;
+
+	if (stat(path, &st)) {
+		if (!required && errno == ENOENT)
+			return noted;
+		die("cannot stat %s: %s", path, strerror(errno));
+	}
+	if (!S_ISREG(st.st_mode))
+		die("%s is not a regular file", path);
+	if (st.st_dev > UINT32_MAX || !st.st_ino)
+		die("%s has no inode the fence can name", path);
+	if (noted == FENCE_FTM_BINS)
+		die("more than %d fine timing binaries", FENCE_FTM_BINS);
+	key.dev = (__u32)st.st_dev;
+	key.ino = st.st_ino;
+	if (bpf_map__update_elem(map, &key, sizeof(key), &one, sizeof(one), BPF_ANY))
+		die("cannot allow %s: %s", path, strerror(errno));
+	printf("ftm binary %s dev %u ino %llu\n", path, key.dev,
+	       (unsigned long long)key.ino);
+	return noted + 1;
+}
+
 static int load_radio(int argc, char **argv)
 {
 	static const struct option options[] = {
 		{ "audit", no_argument, NULL, 'a' },
 		{ "exempt-uid", required_argument, NULL, 'e' },
+		{ "allow-ftm-bin", required_argument, NULL, 'f' },
 		{},
 	};
+	const char *extra[FENCE_FTM_BINS];
 	struct radio_bpf *skel = radio_bpf__open();
 	char generation[16], *dir;
-	int option, id;
+	int option, id, extra_count = 0, noted = 0;
 	bool gone;
 
 	if (!skel)
@@ -463,6 +497,10 @@ static int load_radio(int argc, char **argv)
 			if (skel->rodata->exempt_count == FENCE_EXEMPT)
 				die("more than %d exempt users", FENCE_EXEMPT);
 			skel->rodata->exempt_uids[skel->rodata->exempt_count++] = uid;
+		} else if (option == 'f') {
+			if (extra_count == FENCE_FTM_BINS)
+				die("more than %d fine timing binaries", FENCE_FTM_BINS);
+			extra[extra_count++] = optarg;
 		} else {
 			usage(2);
 		}
@@ -473,6 +511,10 @@ static int load_radio(int argc, char **argv)
 	open_root(LOCK_EX);
 	if (radio_bpf__load(skel))
 		die("the kernel refuses the programs: %s", strerror(errno));
+	noted = allow_ftm_bin(skel->maps.ftm_bins, "/usr/bin/wpa_supplicant", false, noted);
+	noted = allow_ftm_bin(skel->maps.ftm_bins, "/usr/lib/iwd/iwd", false, noted);
+	for (option = 0; option < extra_count; option++)
+		noted = allow_ftm_bin(skel->maps.ftm_bins, extra[option], true, noted);
 	dir = new_generation(RADIO, generation, sizeof(generation));
 	if (!pin_maps(skel->obj, dir) || !attach(skel->obj, dir, -1))
 		give_up(RADIO, dir, "cannot attach");
@@ -492,7 +534,8 @@ static int load_radio(int argc, char **argv)
 	if (!fence_works(bpf_map__fd(skel->maps.hits), skel->rodata->audit))
 		give_up(RADIO, dir, "the hooks do not run");
 	gone = drop_generations(RADIO, generation);
-	printf("radio: %s, nl80211 is family %d\n", skel->rodata->audit ? "audit" : "enforce", id);
+	printf("radio: %s, nl80211 is family %d, ftm binaries %d\n",
+	       skel->rodata->audit ? "audit" : "enforce", id, noted);
 	return !gone;
 }
 
