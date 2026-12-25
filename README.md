@@ -111,6 +111,7 @@ block does not match.
 | 0055 | HID: i2c-hid: keep the bus of ELAN devices active on the Latitude 5340 | linux-rg <linux-rg@local>: The touchscreen ELAN900C and the touchpad 04F3:328E of the Dell Latitude 5340 freeze when the LPSS I2C controller above them is runtime suspended. |
 | 0056 | privacy: restrict sensor and Wi-Fi scan reads, drop EUI-64 by default | linux-rg <linux-rg@local>: A program without privilege can find out where a machine is from three places that 7.4 leaves open. |
 | 0057 | net: hold sockets to the device or the VRF they are bound to | linux-rg <linux-rg@local>: A program without privilege can leave the device or the VRF that its socket is bound to in four ways. |
+| 0058 | privacy: restrict hardware serial numbers and power readings to root | linux-rg <linux-rg@local>: A program without privilege can recognize a machine from the serial numbers of its parts, and can follow what the CPU does from its power draw. |
 | 0059 | genirq, perf: hide interrupt counts and add perf_event_paranoid 3 | linux-rg <linux-rg@local>: The count of the keyboard or touchpad interrupt goes up with every key press. |
 | 0062 | KVM: x86: add a switch that hides steal time from guests | linux-rg <linux-rg@local>: Add kvm.hide_host_steal_time, which stops KVM from telling a guest how long its vCPUs waited for a CPU of the host. |
 | 0063 | mm/madvise: allow remote cold and pageout hints to a ptrace-capable caller | linux-rg <linux-rg@local>: process_madvise() on another process needs CAP_SYS_NICE for every hint. |
@@ -373,6 +374,7 @@ drop-ins.
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
 - `.github/workflows/boot.yml` -- the series in a virtual machine
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
+- `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine

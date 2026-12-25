@@ -1,0 +1,224 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It reads the serial
+# numbers and the power as root and as a user without privilege, and then runs
+# the programs that need the files. Each line that is not what it has to be is
+# a FAIL.
+export PATH=/bin HOME=/tmp
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+# as WHO COMMAND: runs it, shows it with its output, and leaves the output in
+# /tmp/out. Bytes that are no text become a dot.
+as() {
+	echo "$1 \$ $2"
+	su -s /bin/sh "$1" -c "$2" 2>&1 | tr -cs '\040-\176\n' . >/tmp/out
+	[ -z "$(tail -c 1 /tmp/out)" ] || echo >>/tmp/out
+	head -n "${lines:-3}" /tmp/out
+}
+
+# denied WHO COMMAND TEXT: the kernel refuses it for want of a permission
+denied() {
+	as "$1" "$2"
+	got=allowed
+	grep -qi 'permission denied' /tmp/out && got=denied
+	check denied $got "$1: $3"
+}
+
+# finds PATTERN WHO COMMAND TEXT: the output holds PATTERN
+finds() {
+	as "$2" "$3"
+	got=missing
+	grep -q -- "$1" /tmp/out && got=found
+	check found $got "$2: $4"
+}
+
+# lacks PATTERN WHO COMMAND TEXT: the output does not hold PATTERN
+lacks() {
+	as "$2" "$3"
+	got=missing
+	grep -q -- "$1" /tmp/out && got=found
+	check missing $got "$2: $4"
+}
+
+# guarded PATTERN FILE TEXT: root reads PATTERN, and nobody reads nothing
+guarded() {
+	if [ ! -e "$2" ]; then
+		check present absent "$3"
+		return
+	fi
+	ls -lL "$2"
+	denied nobody "cat $2" "$3"
+	finds "$1" root "cat $2" "$3"
+}
+
+# open_to_all PATTERN FILE TEXT
+open_to_all() {
+	finds "$1" nobody "cat $2" "$3"
+}
+
+# holds TEXT FILE...: the directory of the first FILE that has TEXT
+holds() {
+	text=$1
+	shift
+	file=$(grep -l -- "$text" "$@" 2>/dev/null | head -n 1)
+	echo "${file%/*}"
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t configfs configfs /sys/kernel/config
+chmod 1777 /tmp
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+
+insmod /fixture.ko || check loaded failed 'the power zone'
+
+# A namespace of a target in this guest, with a UUID and an NGUID. The kernel
+# ignores those that a controller of QEMU reports (NVME_QUIRK_BOGUS_NID). The
+# target has no EUI-64, so there is no eui in this guest.
+nvmet=/sys/kernel/config/nvmet
+nqn=nqn.2026-12.test:rg-loop
+hostid=5a5a5a5a-0058-4058-8058-5a5a5a5a5a5a
+mkdir $nvmet/subsystems/$nqn
+echo 1 >$nvmet/subsystems/$nqn/attr_allow_any_host
+echo RGLOOP0058 >$nvmet/subsystems/$nqn/attr_serial
+mkdir $nvmet/subsystems/$nqn/namespaces/1
+echo /dev/nullb0 >$nvmet/subsystems/$nqn/namespaces/1/device_path
+echo 00580058-1111-4222-8333-444444440058 \
+	>$nvmet/subsystems/$nqn/namespaces/1/device_uuid
+echo 0a0b0c0d-0058-4058-8058-0a0b0c0d0e0f \
+	>$nvmet/subsystems/$nqn/namespaces/1/device_nguid
+echo 1 >$nvmet/subsystems/$nqn/namespaces/1/enable
+mkdir $nvmet/ports/1
+echo loop >$nvmet/ports/1/addr_trtype
+ln -s $nvmet/subsystems/$nqn $nvmet/ports/1/subsystems/$nqn
+echo "transport=loop,nqn=$nqn,hostnqn=nqn.2014-08.org.nvmexpress:uuid:$hostid,hostid=$hostid" \
+	>/dev/nvme-fabrics || check connected failed 'the NVMe target'
+
+# Until every device is there.
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+	[ -n "$(holds RGUSB0058 /sys/bus/usb/devices/*/serial)" ] &&
+		[ -n "$(holds RGUSB0058 /sys/class/scsi_device/*/device/serial)" ] &&
+		[ -n "$(holds RGLOOP0058 /sys/class/nvme/nvme*/serial)" ] &&
+		[ "$(grep -c RGKBD0058 /proc/bus/input/devices)" -gt 0 ] &&
+		ls /sys/block/nvme?n1/nguid >/dev/null 2>&1 && break
+	sleep 1
+done
+
+title 'DMI'
+dmi=/sys/class/dmi/id
+guarded RG-BOARD-ASSET $dmi/board_asset_tag board_asset_tag
+denied nobody "unshare -Ur cat $dmi/board_asset_tag" \
+	'board_asset_tag, root of an own user namespace'
+open_to_all RG-VENDOR $dmi/board_vendor board_vendor
+echo 0 >/proc/sys/kernel/dmi_restrict
+open_to_all RG-BOARD-ASSET $dmi/board_asset_tag \
+	'board_asset_tag with kernel.dmi_restrict=0'
+echo 1 >/proc/sys/kernel/dmi_restrict
+
+title 'NVMe'
+ctrl=$(holds RGNVME0058 /sys/class/nvme/nvme*/serial)
+subsys=$(holds RGNVME0058 /sys/class/nvme-subsystem/nvme-subsys*/serial)
+loop=$(holds RGLOOP0058 /sys/class/nvme/nvme*/serial)
+ns=$(holds nvme.1b36 /sys/block/nvme?n1/wwid)
+loopns=$(holds uuid.00580058 /sys/block/nvme?n1/wwid)
+guarded RGNVME0058 "$ctrl/serial" 'serial of a controller'
+guarded RGNVME0058 "$subsys/serial" 'serial of a subsystem'
+guarded rg-nvme-0058 "$ctrl/subsysnqn" 'subsysnqn of a controller'
+guarded rg-nvme-0058 "$subsys/subsysnqn" 'subsysnqn of a subsystem'
+guarded nvme.1b36 "$ns/wwid" 'wwid made of the serial'
+guarded uuid.00580058 "$loopns/wwid" 'wwid made of the UUID'
+guarded 00580058 "$loopns/uuid" uuid
+guarded 0a0b0c0d "$loopns/nguid" nguid
+denied nobody "unshare -Ur cat $ns/wwid" 'wwid, root of an own user namespace'
+open_to_all QEMU "$ctrl/model" model
+guarded $hostid "$loop/hostnqn" hostnqn
+guarded $hostid "$loop/hostid" hostid
+
+title 'SCSI'
+disk=$(holds RGSCSI0058 /sys/class/scsi_device/*/device/serial)
+guarded RGSCSI0058 "$disk/serial" serial
+guarded naa.5000c50000000058 "$disk/wwid" wwid
+guarded RGSCSI0058 "$disk/vpd_pg80" vpd_pg80
+guarded RGSCSI0058 "$disk/vpd_pg83" vpd_pg83
+open_to_all QEMU "$disk/vendor" vendor
+as nobody "od -An -tx1 $disk/vpd_pg0"
+check ok "$(grep -q '[0-9a-f]' /tmp/out && ! grep -qi denied /tmp/out && echo ok)" \
+	'nobody: vpd_pg0'
+
+title 'ATA'
+# IDENTIFY swaps the two characters of each word.
+ata=$(holds RGATA0058 /sys/class/scsi_device/*/device/serial)
+guarded 'GRTA0A50 8' "$ata/vpd_pg89" vpd_pg89
+
+title 'USB'
+stick=$(holds RGUSB0058 /sys/bus/usb/devices/*/serial)
+guarded RGUSB0058 "$stick/serial" serial
+open_to_all . "$stick/idVendor" idVendor
+open_to_all QEMU "$stick/product" product
+
+title 'battery'
+battery=/sys/class/power_supply/test_battery
+guarded "$(uname -r)" $battery/serial_number serial_number
+lacks SERIAL_NUMBER nobody "cat $battery/uevent" 'the serial number in uevent'
+lines=50 finds '^POWER_SUPPLY_CAPACITY=50' nobody "cat $battery/uevent" 'the capacity in uevent'
+open_to_all '^50$' $battery/capacity capacity
+open_to_all . $battery/status status
+
+title 'power of the CPU'
+power=$(holds package /sys/class/powercap/rg-fixture*/name)
+guarded '^4200000$' "$power/power_uw" power_uw
+guarded '^777$' "$power/energy_uj" energy_uj
+open_to_all '^65000000$' "$power/max_power_range_uw" max_power_range_uw
+
+title '/proc/bus/input/devices'
+devices=/proc/bus/input/devices
+lines=100
+finds '^U: Uniq=RGKBD0058$' root "cat $devices" 'the serial number of the keyboard'
+lacks RGKBD0058 nobody "cat $devices" 'the serial number of the keyboard'
+lacks RGKBD0058 nobody "unshare -Ur cat $devices" \
+	'the serial number of the keyboard, root of an own user namespace'
+su -s /bin/sh nobody -c "cat $devices" >/tmp/nobody
+sed 's/^U: Uniq=.*/U: Uniq=/' $devices >/tmp/root
+check same "$(cmp -s /tmp/root /tmp/nobody && echo same || echo different)" \
+	'all lines but Uniq, for root and nobody'
+finds '^N: Name="QEMU QEMU USB Keyboard"$' nobody "grep '^N:' $devices" 'the names'
+finds '^H: Handlers=.*event' nobody "grep '^H:' $devices" 'the handlers'
+
+title 'programs'
+/lib/systemd/systemd-udevd --daemon
+udevadm trigger --action=add
+udevadm settle
+lines=40
+finds '^E: ID_SERIAL_SHORT=RGNVME0058$' root \
+	"udevadm info /dev/${ns##*/} | grep -E 'ID_(SERIAL|WWN|MODEL)'" 'udevd reads the NVMe serial'
+finds '^E: ID_SERIAL=.*RGUSB0058' root \
+	"udevadm info $stick | grep -E 'ID_(SERIAL|MODEL)='" 'udevd reads the USB serial'
+finds 'nvme-uuid.00580058' root 'ls /dev/disk/by-id' 'links that udevd made from the wwid'
+finds "^${ns##*/} .*disk" nobody 'lsblk -d -o NAME,SIZE,TYPE,MODEL,TRAN' 'lsblk'
+lacks denied nobody 'lsblk -d -o NAME,SIZE,TYPE,MODEL,TRAN' 'an error of lsblk'
+# What root's udevd wrote into its database is open to everybody.
+finds RGNVME0058 nobody 'lsblk -d -o NAME,SERIAL,WWN' 'the serial from the udev database'
+finds 'Capabilities: *keyboard' desktop 'libinput list-devices | grep -E "^(Device|Kernel|Capa)"' \
+	'libinput, in the group input'
+finds 'Capabilities: *pointer' desktop 'libinput list-devices | grep -E "^(Device|Kernel|Capa)"' \
+	'libinput, in the group input'
+
+echo
+echo "hwid-boundary test: $failed checks failed"
+poweroff -f

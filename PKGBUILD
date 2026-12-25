@@ -75,6 +75,7 @@ _patches=(
   0055-hid-i2c-hid-elan-runtime-pm-s2idle.patch
   0056-privacy-location-surfaces.patch
   0057-net-l3scope-vrf-parity.patch
+  0058-privacy-hwid-powercap-boundary.patch
   0059-privacy-timing-pmu-boundary.patch
   0062-kvm-pv-stealtime-shield.patch
   0063-mm-process-madvise-same-uid.patch

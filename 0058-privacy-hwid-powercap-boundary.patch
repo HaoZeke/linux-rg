@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] privacy: restrict hardware serial numbers and power readings to root
+
+A program without privilege can recognize a machine from the serial numbers
+of its parts, and can follow what the CPU does from its power draw. Linux 7.4
+lets every user read both. Leave them to root:
+
+- DMI: board_asset_tag joins the strings that kernel.dmi_restrict covers.
+- NVMe: serial and subsysnqn of a controller and of a subsystem, hostnqn and
+  hostid, and wwid, nguid, uuid and eui of a namespace get mode 0400.
+- SCSI: serial, wwid and the VPD pages 80h and 83h get mode 0400. So does
+  page 89h, which holds the IDENTIFY data of an ATA disk with its serial
+  number. The visibility callback of the binary attributes returned 0444 for
+  each of them and now returns the mode of the attribute.
+- USB: serial gets mode 0400. The IDs, the names and the descriptors of a
+  device do not change.
+- Power supplies: serial_number gets mode 0400. The uevent leaves it out,
+  because everybody can read the uevent file and listen to uevents.
+- powercap: power_uw gets mode 0400, as energy_uj has since commit
+  949dd0104c49 ("powercap: restrict energy meter to root access").
+- amdgpu: unique_id, power1_average and power1_input get mode 0400. On an
+  APU the power includes that of the CPU.
+- input: /proc/bus/input/devices prints an empty Uniq unless the file was
+  opened with CAP_SYS_ADMIN in the initial user namespace. Uniq is the
+  address of a Bluetooth device or the serial number of a USB device. All
+  other lines stay, so parsers of the file keep working.
+
+udevd and other daemons that run as root read the same values as before.
+chmod opens a sysfs attribute again until its device is added again.
+
+There is no upstream commit.
+
+---
+diff --git a/drivers/firmware/dmi-id.c b/drivers/firmware/dmi-id.c
+index 09801e7..6fbb959 100644
+--- a/drivers/firmware/dmi-id.c
++++ b/drivers/firmware/dmi-id.c
+@@ -30,6 +30,7 @@ static bool dmi_field_is_ident(int field)
+ 	case DMI_PRODUCT_SERIAL:
+ 	case DMI_PRODUCT_UUID:
+ 	case DMI_BOARD_SERIAL:
++	case DMI_BOARD_ASSET_TAG:
+ 	case DMI_CHASSIS_SERIAL:
+ 	case DMI_CHASSIS_ASSET_TAG:
+ 		return true;
+diff --git a/drivers/gpu/drm/amd/pm/amdgpu_pm.c b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+index bf5d393..e5d409c 100644
+--- a/drivers/gpu/drm/amd/pm/amdgpu_pm.c
++++ b/drivers/gpu/drm/amd/pm/amdgpu_pm.c
+@@ -1578,7 +1578,7 @@ static ssize_t amdgpu_get_pcie_bw(struct device *dev,
+  * DOC: unique_id
+  *
+  * The amdgpu driver provides a sysfs API for providing a unique ID for the GPU
+- * The file unique_id is used for this.
++ * The file unique_id is used for this. Only root can read it.
+  * This will provide a Unique ID that will persist from machine to machine
+  *
+  * NOTE: This will only work for GFX9 and newer. This file will be absent
+@@ -2639,7 +2639,8 @@ static struct amdgpu_device_attr amdgpu_device_attrs[] = {
+ 	AMDGPU_DEVICE_ATTR_RO(vcn_busy_percent,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+ 	AMDGPU_DEVICE_ATTR_RO(pcie_bw,					ATTR_FLAG_BASIC),
+ 	AMDGPU_DEVICE_ATTR_RW(pp_features,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+-	AMDGPU_DEVICE_ATTR_RO(unique_id,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
++	__AMDGPU_DEVICE_ATTR(unique_id, 0400, amdgpu_get_unique_id, NULL,
++			     ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+ 	AMDGPU_DEVICE_ATTR_RW(thermal_throttling_logging,		ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+ 	AMDGPU_DEVICE_ATTR_RW(apu_thermal_cap,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+ 	AMDGPU_DEVICE_ATTR_RO(gpu_metrics,				ATTR_FLAG_BASIC|ATTR_FLAG_ONEVF),
+@@ -3623,6 +3624,9 @@ static ssize_t amdgpu_hwmon_show_mclk_label(struct device *dev,
+  *
+  * - power1_input: instantaneous power used by the SoC in microWatts.  On APUs this includes the CPU.
+  *
++ * Only root can read power1_average and power1_input, because the power of the
++ * CPU is a side channel.
++ *
+  * - power1_cap_min: minimum cap supported in microWatts
+  *
+  * - power1_cap_max: maximum cap supported in microWatts
+@@ -3692,8 +3696,8 @@ static SENSOR_DEVICE_ATTR(in1_input, S_IRUGO, amdgpu_hwmon_show_vddnb, NULL, 0);
+ static SENSOR_DEVICE_ATTR(in1_label, S_IRUGO, amdgpu_hwmon_show_vddnb_label, NULL, 0);
+ static SENSOR_DEVICE_ATTR(in2_input, S_IRUGO, amdgpu_hwmon_show_vddboard, NULL, 0);
+ static SENSOR_DEVICE_ATTR(in2_label, S_IRUGO, amdgpu_hwmon_show_vddboard_label, NULL, 0);
+-static SENSOR_DEVICE_ATTR(power1_average, S_IRUGO, amdgpu_hwmon_show_power_avg, NULL, 0);
+-static SENSOR_DEVICE_ATTR(power1_input, S_IRUGO, amdgpu_hwmon_show_power_input, NULL, 0);
++static SENSOR_DEVICE_ATTR(power1_average, 0400, amdgpu_hwmon_show_power_avg, NULL, 0);
++static SENSOR_DEVICE_ATTR(power1_input, 0400, amdgpu_hwmon_show_power_input, NULL, 0);
+ static SENSOR_DEVICE_ATTR(power1_cap_max, S_IRUGO, amdgpu_hwmon_show_power_cap_max, NULL, 0);
+ static SENSOR_DEVICE_ATTR(power1_cap_min, S_IRUGO, amdgpu_hwmon_show_power_cap_min, NULL, 0);
+ static SENSOR_DEVICE_ATTR(power1_cap, S_IRUGO | S_IWUSR, amdgpu_hwmon_show_power_cap, amdgpu_hwmon_set_power_cap, 0);
+diff --git a/drivers/input/input.c b/drivers/input/input.c
+index 4e73251..7ba2157 100644
+--- a/drivers/input/input.c
++++ b/drivers/input/input.c
+@@ -8,6 +8,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_BASENAME ": " fmt
+ 
++#include <linux/capability.h>
+ #include <linux/export.h>
+ #include <linux/init.h>
+ #include <linux/types.h>
+@@ -26,6 +27,7 @@
+ #include <linux/kstrtox.h>
+ #include <linux/mutex.h>
+ #include <linux/rcupdate.h>
++#include <linux/user_namespace.h>
+ #include "input-compat.h"
+ #include "input-core-private.h"
+ #include "input-poller.h"
+@@ -1094,6 +1096,7 @@ static inline void input_wakeup_procfs_readers(void)
+ struct input_seq_state {
+ 	unsigned short pos;
+ 	bool mutex_acquired;
++	bool show_uniq;
+ 	int input_devices_state;
+ };
+ 
+@@ -1170,6 +1173,7 @@ static int input_devices_seq_show(struct seq_file *seq, void *v)
+ {
+ 	struct input_dev *dev = container_of(v, struct input_dev, node);
+ 	const char *path = kobject_get_path(&dev->dev.kobj, GFP_KERNEL);
++	struct input_seq_state *state = seq->private;
+ 	struct input_handle *handle;
+ 
+ 	seq_printf(seq, "I: Bus=%04x Vendor=%04x Product=%04x Version=%04x\n",
+@@ -1178,7 +1182,8 @@ static int input_devices_seq_show(struct seq_file *seq, void *v)
+ 	seq_printf(seq, "N: Name=\"%s\"\n", dev->name ? dev->name : "");
+ 	seq_printf(seq, "P: Phys=%s\n", dev->phys ? dev->phys : "");
+ 	seq_printf(seq, "S: Sysfs=%s\n", path ? path : "");
+-	seq_printf(seq, "U: Uniq=%s\n", dev->uniq ? dev->uniq : "");
++	seq_printf(seq, "U: Uniq=%s\n",
++		   state->show_uniq && dev->uniq ? dev->uniq : "");
+ 	seq_puts(seq, "H: Handlers=");
+ 
+ 	list_for_each_entry(handle, &dev->h_list, d_node)
+@@ -1220,8 +1225,19 @@ static const struct seq_operations input_devices_seq_ops = {
+ 
+ static int input_proc_devices_open(struct inode *inode, struct file *file)
+ {
+-	return seq_open_private(file, &input_devices_seq_ops,
+-				sizeof(struct input_seq_state));
++	struct input_seq_state *state;
++
++	state = __seq_open_private(file, &input_devices_seq_ops, sizeof(*state));
++	if (!state)
++		return -ENOMEM;
++
++	/*
++	 * Uniq is a Bluetooth address or a USB serial number. Other readers
++	 * get an empty value, so that the format of the file stays the same.
++	 */
++	state->show_uniq = ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN);
++
++	return 0;
+ }
+ 
+ static const struct proc_ops input_devices_proc_ops = {
+diff --git a/drivers/nvme/host/sysfs.c b/drivers/nvme/host/sysfs.c
+index 7746921..1b2a605 100644
+--- a/drivers/nvme/host/sysfs.c
++++ b/drivers/nvme/host/sysfs.c
+@@ -130,14 +130,14 @@ static ssize_t wwid_show(struct device *dev, struct device_attribute *attr,
+ 		serial_len, subsys->serial, model_len, subsys->model,
+ 		head->ns_id);
+ }
+-static DEVICE_ATTR_RO(wwid);
++static DEVICE_ATTR_ADMIN_RO(wwid);
+ 
+ static ssize_t nguid_show(struct device *dev, struct device_attribute *attr,
+ 		char *buf)
+ {
+ 	return sysfs_emit(buf, "%pU\n", dev_to_ns_head(dev)->ids.nguid);
+ }
+-static DEVICE_ATTR_RO(nguid);
++static DEVICE_ATTR_ADMIN_RO(nguid);
+ 
+ static ssize_t uuid_show(struct device *dev, struct device_attribute *attr,
+ 		char *buf)
+@@ -154,14 +154,14 @@ static ssize_t uuid_show(struct device *dev, struct device_attribute *attr,
+ 	}
+ 	return sysfs_emit(buf, "%pU\n", &ids->uuid);
+ }
+-static DEVICE_ATTR_RO(uuid);
++static DEVICE_ATTR_ADMIN_RO(uuid);
+ 
+ static ssize_t eui_show(struct device *dev, struct device_attribute *attr,
+ 		char *buf)
+ {
+ 	return sysfs_emit(buf, "%8ph\n", dev_to_ns_head(dev)->ids.eui64);
+ }
+-static DEVICE_ATTR_RO(eui);
++static DEVICE_ATTR_ADMIN_RO(eui);
+ 
+ static ssize_t nsid_show(struct device *dev, struct device_attribute *attr,
+ 		char *buf)
+@@ -462,7 +462,7 @@ const struct attribute_group *nvme_ns_attr_groups[] = {
+ 	NULL,
+ };
+ 
+-#define nvme_show_str_function(field)						\
++#define nvme_show_str_function(field, mode)					\
+ static ssize_t  field##_show(struct device *dev,				\
+ 			    struct device_attribute *attr, char *buf)		\
+ {										\
+@@ -470,11 +470,11 @@ static ssize_t  field##_show(struct device *dev,				\
+         return sysfs_emit(buf, "%.*s\n",					\
+ 		(int)sizeof(ctrl->subsys->field), ctrl->subsys->field);		\
+ }										\
+-static DEVICE_ATTR(field, S_IRUGO, field##_show, NULL);
++static DEVICE_ATTR(field, mode, field##_show, NULL);
+ 
+-nvme_show_str_function(model);
+-nvme_show_str_function(serial);
+-nvme_show_str_function(firmware_rev);
++nvme_show_str_function(model, 0444);
++nvme_show_str_function(serial, 0400);
++nvme_show_str_function(firmware_rev, 0444);
+ 
+ #define nvme_show_int_function(field)						\
+ static ssize_t  field##_show(struct device *dev,				\
+@@ -548,7 +548,7 @@ static ssize_t nvme_sysfs_show_subsysnqn(struct device *dev,
+ 
+ 	return sysfs_emit(buf, "%s\n", ctrl->subsys->subnqn);
+ }
+-static DEVICE_ATTR(subsysnqn, S_IRUGO, nvme_sysfs_show_subsysnqn, NULL);
++static DEVICE_ATTR(subsysnqn, 0400, nvme_sysfs_show_subsysnqn, NULL);
+ 
+ static ssize_t nvme_sysfs_show_hostnqn(struct device *dev,
+ 					struct device_attribute *attr,
+@@ -558,7 +558,7 @@ static ssize_t nvme_sysfs_show_hostnqn(struct device *dev,
+ 
+ 	return sysfs_emit(buf, "%s\n", ctrl->opts->host->nqn);
+ }
+-static DEVICE_ATTR(hostnqn, S_IRUGO, nvme_sysfs_show_hostnqn, NULL);
++static DEVICE_ATTR(hostnqn, 0400, nvme_sysfs_show_hostnqn, NULL);
+ 
+ static ssize_t nvme_sysfs_show_hostid(struct device *dev,
+ 					struct device_attribute *attr,
+@@ -568,7 +568,7 @@ static ssize_t nvme_sysfs_show_hostid(struct device *dev,
+ 
+ 	return sysfs_emit(buf, "%pU\n", &ctrl->opts->host->id);
+ }
+-static DEVICE_ATTR(hostid, S_IRUGO, nvme_sysfs_show_hostid, NULL);
++static DEVICE_ATTR(hostid, 0400, nvme_sysfs_show_hostid, NULL);
+ 
+ static ssize_t nvme_sysfs_show_address(struct device *dev,
+ 					 struct device_attribute *attr,
+@@ -1278,7 +1278,7 @@ static ssize_t nvme_subsys_show_nqn(struct device *dev,
+ 
+ 	return sysfs_emit(buf, "%s\n", subsys->subnqn);
+ }
+-static SUBSYS_ATTR_RO(subsysnqn, S_IRUGO, nvme_subsys_show_nqn);
++static SUBSYS_ATTR_RO(subsysnqn, 0400, nvme_subsys_show_nqn);
+ 
+ static ssize_t nvme_subsys_show_type(struct device *dev,
+ 				    struct device_attribute *attr,
+@@ -1298,7 +1298,7 @@ static ssize_t nvme_subsys_show_type(struct device *dev,
+ }
+ static SUBSYS_ATTR_RO(subsystype, S_IRUGO, nvme_subsys_show_type);
+ 
+-#define nvme_subsys_show_str_function(field)				\
++#define nvme_subsys_show_str_function(field, mode)			\
+ static ssize_t subsys_##field##_show(struct device *dev,		\
+ 			    struct device_attribute *attr, char *buf)	\
+ {									\
+@@ -1307,11 +1307,11 @@ static ssize_t subsys_##field##_show(struct device *dev,		\
+ 	return sysfs_emit(buf, "%.*s\n",				\
+ 			   (int)sizeof(subsys->field), subsys->field);	\
+ }									\
+-static SUBSYS_ATTR_RO(field, S_IRUGO, subsys_##field##_show);
++static SUBSYS_ATTR_RO(field, mode, subsys_##field##_show);
+ 
+-nvme_subsys_show_str_function(model);
+-nvme_subsys_show_str_function(serial);
+-nvme_subsys_show_str_function(firmware_rev);
++nvme_subsys_show_str_function(model, 0444);
++nvme_subsys_show_str_function(serial, 0400);
++nvme_subsys_show_str_function(firmware_rev, 0444);
+ 
+ static struct attribute *nvme_subsys_attrs[] = {
+ 	&subsys_attr_model.attr,
+diff --git a/drivers/power/supply/power_supply_sysfs.c b/drivers/power/supply/power_supply_sysfs.c
+index 9704557..e7eb39d 100644
+--- a/drivers/power/supply/power_supply_sysfs.c
++++ b/drivers/power/supply/power_supply_sysfs.c
+@@ -496,6 +496,9 @@ static umode_t power_supply_attr_is_visible(struct kobject *kobj,
+ 	guard(rwsem_read)(&psy->extensions_sem);
+ 
+ 	if (power_supply_has_property(psy, attrno)) {
++		/* The serial number identifies one unit: root only. */
++		if (attrno == POWER_SUPPLY_PROP_SERIAL_NUMBER)
++			mode = S_IRUSR;
+ 		if (power_supply_property_is_writeable(psy, attrno) > 0)
+ 			mode |= S_IWUSR;
+ 		return mode;
+@@ -611,6 +614,13 @@ int power_supply_uevent(const struct device *dev, struct kobj_uevent_env *env)
+ 		goto out;
+ 
+ 	for (j = 0; j < POWER_SUPPLY_ATTR_CNT; j++) {
++		/*
++		 * Every user can read the uevent file and listen to uevents.
++		 * The serial_number attribute has the value for root.
++		 */
++		if (j == POWER_SUPPLY_PROP_SERIAL_NUMBER)
++			continue;
++
+ 		ret = add_prop_uevent(dev, env, j, prop_buf);
+ 		if (ret)
+ 			goto out;
+diff --git a/drivers/powercap/powercap_sys.c b/drivers/powercap/powercap_sys.c
+index 9197fa2..cb715e5 100644
+--- a/drivers/powercap/powercap_sys.c
++++ b/drivers/powercap/powercap_sys.c
+@@ -118,7 +118,8 @@ define_power_zone_show(max_energy_range_uj);
+ 
+ /* Power zone attributes */
+ static DEVICE_ATTR_RO(max_power_range_uw);
+-static DEVICE_ATTR_RO(power_uw);
++/* A power side channel, like energy_uj. */
++static DEVICE_ATTR_ADMIN_RO(power_uw);
+ static DEVICE_ATTR_RO(max_energy_range_uj);
+ static DEVICE_ATTR_RW(energy_uj);
+ 
+diff --git a/drivers/scsi/scsi_sysfs.c b/drivers/scsi/scsi_sysfs.c
+index fe54792..fe71fc6 100644
+--- a/drivers/scsi/scsi_sysfs.c
++++ b/drivers/scsi/scsi_sysfs.c
+@@ -876,7 +876,7 @@ store_queue_type_field(struct device *dev, struct device_attribute *attr,
+ static DEVICE_ATTR(queue_type, S_IRUGO | S_IWUSR, show_queue_type_field,
+ 		   store_queue_type_field);
+ 
+-#define sdev_vpd_pg_attr(_page)						\
++#define sdev_vpd_pg_attr(_page, _mode)					\
+ static ssize_t							\
+ show_vpd_##_page(struct file *filp, struct kobject *kobj,	\
+ 		 const struct bin_attribute *bin_attr,			\
+@@ -896,19 +896,20 @@ show_vpd_##_page(struct file *filp, struct kobject *kobj,	\
+ 	return ret;							\
+ }									\
+ static const struct bin_attribute dev_attr_vpd_##_page = {		\
+-	.attr =	{.name = __stringify(vpd_##_page), .mode = S_IRUGO },	\
++	.attr =	{.name = __stringify(vpd_##_page), .mode = _mode },	\
+ 	.size = 0,							\
+ 	.read = show_vpd_##_page,					\
+ };
+ 
+-sdev_vpd_pg_attr(pg83);
+-sdev_vpd_pg_attr(pg80);
+-sdev_vpd_pg_attr(pg89);
+-sdev_vpd_pg_attr(pgb0);
+-sdev_vpd_pg_attr(pgb1);
+-sdev_vpd_pg_attr(pgb2);
+-sdev_vpd_pg_attr(pgb7);
+-sdev_vpd_pg_attr(pg0);
++/* Pages 80h, 83h and 89h (ATA IDENTIFY data) hold serial numbers and WWNs. */
++sdev_vpd_pg_attr(pg83, 0400);
++sdev_vpd_pg_attr(pg80, 0400);
++sdev_vpd_pg_attr(pg89, 0400);
++sdev_vpd_pg_attr(pgb0, 0444);
++sdev_vpd_pg_attr(pgb1, 0444);
++sdev_vpd_pg_attr(pgb2, 0444);
++sdev_vpd_pg_attr(pgb7, 0444);
++sdev_vpd_pg_attr(pg0, 0444);
+ 
+ static ssize_t show_inquiry(struct file *filep, struct kobject *kobj,
+ 			    const struct bin_attribute *bin_attr,
+@@ -1050,7 +1051,7 @@ sdev_show_wwid(struct device *dev, struct device_attribute *attr,
+ 	}
+ 	return count;
+ }
+-static DEVICE_ATTR(wwid, S_IRUGO, sdev_show_wwid, NULL);
++static DEVICE_ATTR(wwid, 0400, sdev_show_wwid, NULL);
+ 
+ static ssize_t
+ sdev_show_serial(struct device *dev, struct device_attribute *attr, char *buf)
+@@ -1065,7 +1066,7 @@ sdev_show_serial(struct device *dev, struct device_attribute *attr, char *buf)
+ 	buf[ret] = '\n';
+ 	return ret + 1;
+ }
+-static DEVICE_ATTR(serial, S_IRUGO, sdev_show_serial, NULL);
++static DEVICE_ATTR(serial, 0400, sdev_show_serial, NULL);
+ 
+ #define BLIST_FLAG_NAME(name)					\
+ 	[const_ilog2((__force __u64)BLIST_##name)] = #name
+@@ -1300,7 +1301,7 @@ static umode_t scsi_sdev_bin_attr_is_visible(struct kobject *kobj,
+ 	if (attr == &dev_attr_vpd_pgb7 && !sdev->vpd_pgb7)
+ 		return 0;
+ 
+-	return S_IRUGO;
++	return attr->attr.mode;
+ }
+ 
+ /* Default template for device attributes.  May NOT be modified */
+diff --git a/drivers/usb/core/sysfs.c b/drivers/usb/core/sysfs.c
+index d22dc78..8a7a4e4 100644
+--- a/drivers/usb/core/sysfs.c
++++ b/drivers/usb/core/sysfs.c
+@@ -135,12 +135,17 @@ static ssize_t  name##_show(struct device *dev,				\
+ 	retval = sysfs_emit(buf, "%s\n", udev->name);			\
+ 	usb_unlock_device(udev);					\
+ 	return retval;							\
+-}									\
+-static DEVICE_ATTR_RO(name)
++}
++
++usb_string_attr(product)
++static DEVICE_ATTR_RO(product);
++
++usb_string_attr(manufacturer)
++static DEVICE_ATTR_RO(manufacturer);
+ 
+-usb_string_attr(product);
+-usb_string_attr(manufacturer);
+-usb_string_attr(serial);
++/* The serial number identifies one unit, so only root can read it. */
++usb_string_attr(serial)
++static DEVICE_ATTR_ADMIN_RO(serial);
+ 
+ static ssize_t speed_show(struct device *dev, struct device_attribute *attr,
+ 			  char *buf)

@@ -7,6 +7,26 @@ reason for each patch.
 
 ### Kernel
 
+- `0058` leaves hardware serial numbers and power readings to root. Mode
+  `0400` now applies to `serial`, `subsysnqn`, `hostnqn`, `hostid`, `wwid`,
+  `nguid`, `uuid` and `eui` of NVMe, to `serial`, `wwid`, `vpd_pg80`,
+  `vpd_pg83` and `vpd_pg89` of SCSI, to `serial` of USB, to `serial_number`
+  of a power supply, to `power_uw` of powercap, and to `unique_id`,
+  `power1_average` and `power1_input` of amdgpu.
+  `kernel.dmi_restrict` also covers `board_asset_tag`. The uevent of a
+  battery leaves out the serial number, also for root.
+  `/proc/bus/input/devices` prints an empty `Uniq` to a reader without
+  `CAP_SYS_ADMIN` in the initial user namespace, and all its other lines.
+- A monitor that runs without privilege, such as MangoHud or `sensors`, no
+  longer sees the power of an amdgpu card, and a program such as `adb` no
+  longer reads the serial number of a USB device from sysfs. `chmod` or a
+  udev rule opens a file again.
+- `0058` does not close every copy of these numbers. The udev database in
+  `/run/udev/data` and the names in `/dev/disk/by-id` still have them, so
+  `lsblk -o SERIAL` works for everyone. So do `uniq` and the uevent of an
+  input device, `HID_UNIQ`, `id` of an ATA device, `/proc/scsi/usb-storage`,
+  and `serial_number`, `gpu_metrics` and the KFD topology of amdgpu.
+
 - `0059` adds `kernel.irq_restrict`, default 1. For a user that is neither
   root nor has `CAP_SYS_ADMIN`, `/proc/interrupts`, `/proc/irq/IRQ/spurious`,
   `/proc/schedstat` and `/sys/kernel/irq/IRQ/per_cpu_count` return `EACCES`,
@@ -165,6 +185,11 @@ reason for each patch.
   with `--json`. No profile changes it.
 - `ci/kvm/run.sh` tests `0062`. The workflow also boots a kernel without
   that patch and checks that the tests tell the two apart.
+
+- `ci/hwid-boundary` boots the kernel under KVM with an NVMe, a SCSI, a SATA
+  and a USB disk, a USB keyboard and a board that have serial numbers. It
+  reads each file of `0058` but those of amdgpu and `eui` as root and as a
+  user without privilege, and then runs udevd, `lsblk` and `libinput`.
 
 ## 7.4-7 - 2026-12-25
 
