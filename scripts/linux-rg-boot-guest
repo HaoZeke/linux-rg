@@ -35,9 +35,14 @@ check_asa() {
 check_warp() {
 	created_nodes=
 	cleanup_warp() {
+		echo 0 >/proc/sys/net/ipv4/ip_forward 2>/dev/null || :
 		rm -f /dev/warp-hl-vfio /dev/warp-hl-rtc /tmp/warp-hl-rtc
+		ip link del warp_wg_ok 2>/dev/null || :
+		ip link del warp_wg_bad 2>/dev/null || :
+		ip link del warp_fwd_in 2>/dev/null || :
 		ip link del warp_phy0 2>/dev/null || :
 		ip link del warp_tun_u 2>/dev/null || :
+		ip netns del warp_fwd 2>/dev/null || :
 		ip netns del warp_isp 2>/dev/null || :
 		ip netns del warp_plane 2>/dev/null || :
 		for node in $created_nodes; do
@@ -104,8 +109,25 @@ check_warp() {
 	ip -n warp_plane link set warp_tun0 up
 	ip -n warp_plane route add default via 10.77.0.1 dev warp_tun0
 
+	ip link add warp_wg_ok type wireguard
+	ip addr add 10.99.1.1/24 dev warp_wg_ok
+	ip link set warp_wg_ok up
+
+	ip link add warp_wg_bad type wireguard
+	ip addr add 10.99.2.1/24 dev warp_wg_bad
+	ip link set warp_wg_bad up
+
+	ip netns add warp_fwd
+	ip link add warp_fwd_in type veth peer name warp_fwd_out netns warp_fwd
+	ip addr add 10.98.0.1/24 dev warp_fwd_in
+	ip link set warp_fwd_in up
+	ip -n warp_fwd addr add 10.98.0.2/24 dev warp_fwd_out
+	ip -n warp_fwd link set warp_fwd_out up
+	ip -n warp_fwd route add default via 10.98.0.1 dev warp_fwd_out
+	echo 1 >/proc/sys/net/ipv4/ip_forward
+
 	warp-lsm-test /run/netns/warp_plane /run/netns/warp_isp \
-		warp_phy0 warp_isp0 warp_tun0
+		warp_phy0 warp_isp0 warp_tun0 /run/netns/warp_fwd
 }
 
 # BPF LSM is active, the main image has type information, and the booted
