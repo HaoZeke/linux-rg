@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/../.." && pwd)
+checker=$here/rgSURFLat-machine-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable rgSURFLat machine checker"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 25 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+expect_rc 0 'ok config-CONFIG_DEFAULT_TCP_CONG found=CONFIG_DEFAULT_TCP_CONG="bbr3" expected=CONFIG_DEFAULT_TCP_CONG="bbr3"' \
+  "$checker" --config "$here/rgSURFLat.config"
+rg -q -F 'ok net-lowat found=net.ipv4.tcp_notsent_lowat = 131072 expected=net.ipv4.tcp_notsent_lowat = 131072' "$tmpdir/last.out"
+rg -q -F 'ok net-cong found=unset expected=unset' "$tmpdir/last.out"
+rg -q -F 'ok net-qdisc found=net.core.default_qdisc = fq expected=net.core.default_qdisc = fq' "$tmpdir/last.out"
+rg -q -F 'ok config-CONFIG_INTEL_ISH_HID found=CONFIG_INTEL_ISH_HID=m expected=CONFIG_INTEL_ISH_HID=m' "$tmpdir/last.out"
+rg -q -F 'ok config-CONFIG_BLK_DEV_NVME found=CONFIG_BLK_DEV_NVME=m expected=CONFIG_BLK_DEV_NVME=m' "$tmpdir/last.out"
+
+"$repo/scripts/linux-rg-configure" --print rgSURFLat | sed '/^CONFIG_USB4=/d' >"$tmpdir/bad.config"
+expect_rc 1 'FAIL config-CONFIG_USB4 found=missing expected=CONFIG_USB4=m' \
+  "$checker" --config "$tmpdir/bad.config"
+
+sys=$tmpdir/sys
+proc=$tmpdir/proc
+pci=$sys/bus/pci/devices
+mkdir -p "$pci/0000:00:02.0" "$pci/0000:00:14.3" "$pci/0000:00:1f.3" \
+  "$pci/0000:00:12.0" "$pci/0000:01:00.0" "$pci/0000:00:04.0" \
+  "$sys/bus/pci/drivers" "$proc/sys/net/ipv4" "$proc/sys/net/core"
+add_pci() {
+  local addr=$1 vendor=$2 device=$3 driver=$4
+  printf '0x%s\n' "$vendor" >"$pci/$addr/vendor"
+  printf '0x%s\n' "$device" >"$pci/$addr/device"
+  ln -s ../drivers/"$driver" "$pci/$addr/driver"
+}
+add_pci 0000:00:02.0 8086 46a8 i915
+add_pci 0000:00:14.3 8086 51f0 iwlwifi
+add_pci 0000:00:1f.3 8086 51c8 sof-audio-pci-intel-tgl
+add_pci 0000:00:12.0 8086 51fc intel_ish_ipc
+add_pci 0000:01:00.0 1e0f 000d nvme
+add_pci 0000:00:04.0 8086 461d int3400_thermal
+printf '131072\n' >"$proc/sys/net/ipv4/tcp_notsent_lowat"
+printf '0\n' >"$proc/sys/net/ipv4/tcp_slow_start_after_idle"
+printf '300\n' >"$proc/sys/net/core/netdev_budget"
+printf '2000\n' >"$proc/sys/net/core/netdev_budget_usecs"
+printf 'fq\n' >"$proc/sys/net/core/default_qdisc"
+printf 'bbr3\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
+cat >"$proc/cpuinfo" <<'EOF'
+processor	: 0
+vendor_id	: GenuineIntel
+cpu family	: 6
+model		: 154
+model name	: 12th Gen Intel(R) Core(TM) i7-1255U
+EOF
+
+live() {
+  "$checker" --config "$here/rgSURFLat.config" --sys-root "$sys" --proc-root "$proc" --live "$@"
+}
+
+expect_rc 0 'ok machine found=i7-1255U expected=i7-1255U' live
+rg -q -F 'ok pci-8086:46a8 found=i915 expected=i915' "$tmpdir/last.out"
+rg -q -F 'ok pci-8086:51f0 found=iwlwifi expected=iwlwifi' "$tmpdir/last.out"
+rg -q -F 'ok pci-8086:51c8 found=sof-audio-pci-intel-tgl expected=snd_hda_intel|sof-audio-pci-intel-tgl' "$tmpdir/last.out"
+rg -q -F 'ok pci-8086:51fc found=intel_ish_ipc expected=intel_ish_ipc' "$tmpdir/last.out"
+rg -q -F 'ok pci-1e0f:000d found=nvme expected=nvme' "$tmpdir/last.out"
+rg -q -F 'ok pci-8086:461d found=int3400_thermal expected=bound' "$tmpdir/last.out"
+rg -q -F 'ok proc-net.ipv4.tcp_congestion_control found=bbr3 expected=bbr3' "$tmpdir/last.out"
+rg -q -F 'ok proc-net.core.default_qdisc found=fq expected=fq' "$tmpdir/last.out"
+rg -q -F 'ok proc-net.ipv4.tcp_notsent_lowat found=131072 expected=131072' "$tmpdir/last.out"
+
+ln -sf ../drivers/snd_hda_intel "$pci/0000:00:1f.3/driver"
+expect_rc 0 'ok pci-8086:51c8 found=snd_hda_intel expected=snd_hda_intel|sof-audio-pci-intel-tgl' live
+ln -sf ../drivers/sof-audio-pci-intel-tgl "$pci/0000:00:1f.3/driver"
+
+rm "$pci/0000:01:00.0/driver"
+expect_rc 1 'FAIL pci-1e0f:000d found=unbound expected=nvme' live
+ln -s ../drivers/nvme "$pci/0000:01:00.0/driver"
+
+printf 'cubic\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
+expect_rc 1 'FAIL proc-net.ipv4.tcp_congestion_control found=cubic expected=bbr3' live
+printf 'bbr3\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
+
+cat >"$proc/cpuinfo" <<'EOF'
+processor	: 0
+cpu family	: 6
+model		: 154
+model name	: Intel(R) Core(TM) i5-1345U
+EOF
+expect_rc 2 'SKIP machine found=Intel(R) Core(TM) i5-1345U expected=i7-1255U' live
+printf 'CONFIG_USB4 is not set\n' | gzip -c >"$proc/config.gz"
+expect_rc 2 'SKIP machine found=Intel(R) Core(TM) i5-1345U expected=i7-1255U' \
+  "$checker" --sys-root "$sys" --proc-root "$proc" --live
+rg -q -F 'FAIL config-' "$tmpdir/last.out" && fail "wrong CPU must skip before symbol checks"
+
+cp "$here/51-linux-rg-net-rgSURFLat.conf" "$tmpdir/comment-net.conf"
+printf '# net.ipv4.tcp_congestion_control = cubic\n' >>"$tmpdir/comment-net.conf"
+expect_rc 0 'ok net-cong found=unset expected=unset' \
+  "$checker" --config "$here/rgSURFLat.config" --net-file "$tmpdir/comment-net.conf"
+printf 'net.ipv4.tcp_congestion_control=cubic\n' >>"$tmpdir/comment-net.conf"
+expect_rc 1 'FAIL net-cong found=set expected=unset' \
+  "$checker" --config "$here/rgSURFLat.config" --net-file "$tmpdir/comment-net.conf"
+
+sed '/^net.core.default_qdisc/d' "$here/51-linux-rg-net-rgSURFLat.conf" >"$tmpdir/no-qdisc.conf"
+expect_rc 1 'FAIL net-qdisc found=missing expected=net.core.default_qdisc = fq' \
+  "$checker" --config "$here/rgSURFLat.config" --net-file "$tmpdir/no-qdisc.conf"
+cat >"$proc/cpuinfo" <<'EOF'
+processor	: 0
+vendor_id	: GenuineIntel
+cpu family	: 6
+model		: 154
+model name	: 12th Gen Intel(R) Core(TM) i7-1255U
+EOF
+printf 'fq_codel\n' >"$proc/sys/net/core/default_qdisc"
+expect_rc 1 'FAIL proc-net.core.default_qdisc found=fq_codel expected=fq' live
+
+printf 'ok\n'

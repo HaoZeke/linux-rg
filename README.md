@@ -30,7 +30,7 @@ a profile builds ddcci or v4l2loopback in the kernel tree, the package installs
 `/etc/dkms/MODULE.conf`, which keeps dkms from building that driver a second
 time.
 
-When `<profile>.lsmod` exists, `localmodconfig` runs first
+When `machines/<profile>/<profile>.lsmod` exists, `localmodconfig` runs first
 (`LINUX_RG_LOCALMODCONFIG=0` skips it). The three laptop profiles then refuse
 the build if the module count exceeds 1500, unless `LINUX_RG_MODULE_BUDGET`
 is set higher. `rgam5terra` has no snapshot in the tree and no module cap.
@@ -81,7 +81,7 @@ block does not match.
 | 0048 | mm/mglru: cap priority in lruvec_is_reclaimable() | Xiang Liu <liuxiang.277@bytedance.com>: lruvec_is_reclaimable() currently evaluates lruvec_is_sizable() using total >> sc->priority. commit 38bc3863359f |
 <!-- linux-rg-patch-table:end -->
 
-`0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
+`patches/0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
 

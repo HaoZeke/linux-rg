@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+# Prove the rgx1gen11 hibernate path: encrypted btrfs root, swapfile resume,
+# and platform as the selected /sys/power/disk mode.
+# --live reads /sys/power, /proc, and the swapfile. RGX1GEN11_POWER_ROOT,
+# RGX1GEN11_PROC_ROOT, and RGX1GEN11_SWAPFILE_PATH replace those sources.
+# RGX1GEN11_DMI_ROOT replaces /sys/class/dmi/id when the machine identity
+# has to be read from somewhere else. Without --live nothing is proven.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../../linux-rg-check-lib ]]; then
+  lib=$here/../../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../../linux-rg-check-lib
+source "$lib"
+
+live=0
+max_image_size=${RGX1GEN11_HIBERNATE_MAX_IMAGE_SIZE:-8589934592}
+min_swapfile_size=${RGX1GEN11_HIBERNATE_MIN_SWAPFILE_SIZE:-8589934592}
+power_root=${RGX1GEN11_POWER_ROOT:-/sys/power}
+proc_root=${RGX1GEN11_PROC_ROOT:-/proc}
+swapfile_path=${RGX1GEN11_SWAPFILE_PATH:-}
+
+usage() {
+  cat <<'USAGE'
+usage: rgx1gen11-hibernate-check [options]
+
+Validate the rgx1gen11 hibernate path for encrypted btrfs root and swapfile
+resume. --live reads /sys/power, /proc, and the swapfile. Without --live the
+check has nothing to prove and exits 2.
+
+Options:
+  --live                Inspect live sysfs/procfs hibernate state
+  --max-image-size N    Maximum expected /sys/power/image_size in bytes
+  --min-swapfile-size N Minimum expected swapfile size in bytes
+  -h, --help            Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --live)
+      live=1
+      shift
+      ;;
+    --max-image-size)
+      max_image_size=$2
+      shift 2
+      ;;
+    --min-swapfile-size)
+      min_swapfile_size=$2
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if ((live != 1)); then
+  result SKIP mode "absent" "--live"
+  finish
+  exit 0
+fi
+
+if [[ -n ${RGX1GEN11_DMI_ROOT:-} || ( $power_root == /sys/power && $proc_root == /proc ) ]]; then
+  machine_gate_rgx1gen11 "${RGX1GEN11_DMI_ROOT:-/sys/class/dmi/id}" || finish
+fi
+
+want_state_disk() {
+  local path=$power_root/state value
+  if [[ ! -e $path ]]; then
+    result SKIP power-state "missing" "disk"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP power-state "unreadable" "disk"
+    return
+  fi
+  value=$(read_trimmed "$path")
+  if has_word "$value" "disk"; then
+    result ok power-state "$value" "disk"
+  else
+    result FAIL power-state "${value:-empty}" "disk"
+  fi
+}
+
+want_selected_platform() {
+  local path=$power_root/disk value selected
+  if [[ ! -e $path ]]; then
+    result SKIP power-disk "missing" "[platform]"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP power-disk "unreadable" "[platform]"
+    return
+  fi
+  value=$(read_trimmed "$path")
+  if ! selected=$(selected_bracket "$value"); then
+    result FAIL power-disk "${value:-empty}" "[platform]"
+    return
+  fi
+  if [[ $selected == "[platform]" ]]; then
+    result ok power-disk "$selected" "[platform]"
+  else
+    result FAIL power-disk "$selected" "[platform]"
+  fi
+}
+
+want_exact_file() {
+  local name=$1 path=$2 pattern=$3 value
+  if [[ ! -e $path ]]; then
+    result SKIP "$name" "missing" "$pattern"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP "$name" "unreadable" "$pattern"
+    return
+  fi
+  value=$(read_trimmed "$path")
+  if [[ $value =~ $pattern ]]; then
+    result ok "$name" "$value" "$pattern"
+  else
+    result FAIL "$name" "${value:-empty}" "$pattern"
+  fi
+}
+
+want_image_size() {
+  local path=$power_root/image_size value
+  if [[ ! -e $path ]]; then
+    result SKIP power-image_size "missing" "<=${max_image_size}"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP power-image_size "unreadable" "<=${max_image_size}"
+    return
+  fi
+  value=$(read_trimmed "$path")
+  if [[ $value =~ ^[0-9]+$ ]] && ((10#$value <= 10#$max_image_size)); then
+    result ok power-image_size "$value" "<=${max_image_size}"
+  else
+    result FAIL power-image_size "${value:-empty}" "<=${max_image_size}"
+  fi
+}
+
+want_cmdline_word() {
+  local token=$1
+  local path=$proc_root/cmdline value
+  if [[ ! -r $path ]]; then
+    result SKIP "cmdline-${token}" "unreadable" "$token"
+    return
+  fi
+  value=$(read_trimmed "$path")
+  value=${value//$'\0'/ }
+  if has_word "$value" "$token"; then
+    result ok "cmdline-${token}" "$token" "$token"
+  else
+    result FAIL "cmdline-${token}" "missing" "$token"
+  fi
+}
+
+want_cmdline_prefix() {
+  local prefix=$1
+  local path=$proc_root/cmdline value word
+  local -a words=()
+  if [[ ! -r $path ]]; then
+    result SKIP "cmdline-${prefix}" "unreadable" "${prefix}*"
+    return
+  fi
+  value=$(read_trimmed "$path")
+  value=${value//$'\0'/ }
+  read -r -a words <<<"$value" || true
+  for word in "${words[@]}"; do
+    if [[ $word == "$prefix"* ]]; then
+      result ok "cmdline-${prefix}" "$word" "${prefix}*"
+      return
+    fi
+  done
+  result FAIL "cmdline-${prefix}" "missing" "${prefix}*"
+}
+
+want_root_mount() {
+  local path=$proc_root/mounts source fstype
+  if [[ ! -r $path ]]; then
+    result SKIP root-mount "unreadable" "/dev/mapper/luks btrfs"
+    return
+  fi
+  source=$(awk '$2 == "/" { print $1; exit }' "$path" 2>/dev/null || true)
+  fstype=$(awk '$2 == "/" { print $3; exit }' "$path" 2>/dev/null || true)
+  if [[ $source == /dev/mapper/luks && $fstype == btrfs ]]; then
+    result ok root-mount "$source $fstype" "/dev/mapper/luks btrfs"
+  else
+    result FAIL root-mount "${source:-missing} ${fstype:-missing}" "/dev/mapper/luks btrfs"
+  fi
+}
+
+# Without a path this takes the largest swap file in use. The image goes to the
+# one that starts at resume_offset, which only root can look up.
+want_swapfile_active() {
+  local swaps=$proc_root/swaps
+  if [[ ! -r $swaps ]]; then
+    result SKIP swapfile-active "unreadable" "${swapfile_path:-a swap file}"
+    return
+  fi
+  if [[ -z $swapfile_path ]]; then
+    swapfile_path=$(awk '$2 == "file" && $3 > size { size = $3; path = $1 } END { print path }' "$swaps")
+  fi
+  if awk -v path="$swapfile_path" '$1 == path { found = 1 } END { exit(found ? 0 : 1) }' "$swaps"; then
+    result ok swapfile-active "$swapfile_path" "$swapfile_path"
+  else
+    result FAIL swapfile-active "missing" "${swapfile_path:-a swap file}"
+  fi
+}
+
+want_swapfile_capacity() {
+  local size
+  if [[ ! -e $swapfile_path ]]; then
+    result SKIP swapfile-size "missing" ">=${min_swapfile_size}"
+    return
+  fi
+  if ! command -v stat >/dev/null 2>&1; then
+    result SKIP swapfile-size "stat-missing" ">=${min_swapfile_size}"
+    return
+  fi
+  size=$(stat -c %s "$swapfile_path")
+  if [[ $size =~ ^[0-9]+$ ]] && ((10#$size >= 10#$min_swapfile_size)); then
+    result ok swapfile-size "$size" ">=${min_swapfile_size}"
+  else
+    result FAIL swapfile-size "${size:-empty}" ">=${min_swapfile_size}"
+  fi
+}
+
+want_state_disk
+want_selected_platform
+want_exact_file power-resume "$power_root/resume" '^[0-9]+:[0-9]+$'
+want_exact_file power-resume_offset "$power_root/resume_offset" '^[1-9][0-9]*$'
+want_image_size
+want_cmdline_prefix cryptdevice=
+want_cmdline_word root=/dev/mapper/luks
+want_cmdline_word rootflags=subvol=@
+want_cmdline_word resume=/dev/mapper/luks
+# The kernel writes the image to resume_offset, and the next boot looks for it
+# at the offset on its command line.
+if [[ -r $power_root/resume_offset ]]; then
+  want_cmdline_word "resume_offset=$(read_trimmed "$power_root/resume_offset")"
+else
+  want_cmdline_prefix resume_offset=
+fi
+want_root_mount
+want_swapfile_active
+want_swapfile_capacity
+finish

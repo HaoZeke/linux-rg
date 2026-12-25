@@ -15,11 +15,11 @@
 # On a real machine, FOLDER is on the file system to measure, host needs root,
 # and SIDE is the kernel that is booted. Boot both by turns, call host once for
 # each boot, and read the result with report.py. It empties the page cache. The
-# package with 0037 is LINUX_RG_TEST_PATCHES=0037-x86-exec-folio-16k.patch makepkg.
+# package with 0037 is LINUX_RG_TEST_PATCHES=patches/0037-x86-exec-folio-16k.patch makepkg.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd -- "$here/../.." && pwd)
-patch=$repo/0037-x86-exec-folio-16k.patch
+patch=$repo/patches/0037-x86-exec-folio-16k.patch
 
 usage() {
 	sed -n '5,9s/^# *//p' "${BASH_SOURCE[0]}" >&2

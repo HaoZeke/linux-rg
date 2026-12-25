@@ -12,7 +12,7 @@ fail() {
 }
 
 # A checkout with one machine.
-mkdir -p "$work"/{bin,scripts,tree}
+mkdir -p "$work"/{bin,scripts,tree,machines/box}
 cp "$repo/scripts/linux-rg-configure" "$work/scripts/"
 configure=$work/scripts/linux-rg-configure
 cat >"$work/config.x86_64" <<'EOF'
@@ -32,13 +32,13 @@ CONFIG_GOVERNOR="fast"
 # CONFIG_HIDDEN is not set
 # CONFIG_NOISE is not set
 EOF
-cat >"$work/box.config" <<'EOF'
+cat >"$work/machines/box/box.config" <<'EOF'
 # one machine
 # include config.desk
 CONFIG_DISC=m
 CONFIG_NOISE=m
 EOF
-echo 'Module Size Used by' >"$work/box.lsmod"
+echo 'Module Size Used by' >"$work/machines/box/box.lsmod"
 
 # Its kernel. localmodconfig drops the modules and the switch below one of
 # them. olddefconfig gives that switch the default of Kconfig when it has no
@@ -95,23 +95,24 @@ refuses 'box: CONFIG_NOISE=m was not taken, the result has nothing' \
   env REFUSED=NOISE PATH="$work/bin:$PATH" "$configure" "$work/tree" box
 refuses 'box: more modules than LINUX_RG_MODULE_BUDGET allows' \
   env LINUX_RG_MODULE_BUDGET=1 PATH="$work/bin:$PATH" "$configure" "$work/tree" box
-echo 'CONFIG_TYPO=y' >>"$work/box.config"
+echo 'CONFIG_TYPO=y' >>"$work/machines/box/box.config"
 refuses 'box: CONFIG_TYPO is no option of this kernel' run box
 
 # The profiles of this checkout. A file names what differs from the files
 # below it, and nothing that they say already.
 options() { grep -E '^CONFIG_\w+=|^# CONFIG_\w+ is not set$' "$@"; }
-cp "$repo"/config.* "$repo"/*.config "$work/"
-for file in "$repo"/config.seat "$repo"/*.config; do
+cp "$repo"/config.* "$repo/generic.config" "$work/"
+cp -r "$repo"/machines/* "$work/machines/"
+mkdir -p "$work/machines/below"
+for file in "$repo"/config.seat "$repo"/machines/*/*.config; do
   name=$(basename -- "$file")
-  [[ $name != generic.config ]] || continue
-  { grep '^# include ' "$file" || true; } >"$work/below.config"
+  { grep '^# include ' "$file" || true; } >"$work/machines/below/below.config"
   again=$("$configure" --print below | grep -xFf <(options "$file") || true)
   [[ -z $again ]] || fail "$name repeats $again"
 done
 
 # What programs from CernVM-FS and from containers need, and the firewall.
-for file in "$repo"/*.config; do
+for file in "$repo/generic.config" "$repo"/machines/*/*.config; do
   name=$(basename -- "$file" .config)
   text=$("$configure" --print "$name")
   for line in CONFIG_FUSE_PASSTHROUGH=y CONFIG_AUTOFS_FS=y CONFIG_USER_NS=y \

@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/../.." && pwd)
+checker=$here/rgx1gen11-nvme-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable NVMe checker"
+rg -q -F '/usr/lib/modules/${kver}/build/.config' "$repo/linux-rg-check-lib" \
+  || fail "running-kernel config fallback is missing from the shared helper"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 20 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+expect_rc 0 'ok config-CONFIG_BLK_DEV_NVME found=CONFIG_BLK_DEV_NVME=m expected=CONFIG_BLK_DEV_NVME=m' \
+  "$checker" --config "$here/rgx1gen11.config"
+
+symbols=()
+while IFS= read -r line; do
+  [[ $line == ok\ config-CONFIG_* ]] || continue
+  name=${line#ok config-}
+  name=${name%% *}
+  symbols+=("$name")
+done <"$tmpdir/last.out"
+[[ ${#symbols[@]} -ge 5 ]] || fail "expected the NVMe config checks, got ${#symbols[@]}"
+
+"$repo/scripts/linux-rg-configure" --print rgx1gen11 >"$tmpdir/profile.config"
+for symbol in "${symbols[@]}"; do
+  grep -Ev "^(# )?${symbol}(=| is not set)" "$tmpdir/profile.config" >"$tmpdir/bad.config"
+  expect_rc 1 "FAIL config-${symbol} found=missing expected=" \
+    "$checker" --config "$tmpdir/bad.config"
+done
+
+sys_root=$tmpdir/sys
+mkdir -p \
+  "$tmpdir/bin" \
+  "$sys_root/class/nvme/nvme-test/device/power" \
+  "$sys_root/module/nvme_core/parameters" \
+  "$sys_root/block/nvme-testn1/queue"
+
+printf 'KXG8AZNV1T02 LA KIOXIA\n' >"$sys_root/class/nvme/nvme-test/model"
+printf '5108APLA\n' >"$sys_root/class/nvme/nvme-test/firmware_rev"
+printf 'auto\n' >"$sys_root/class/nvme/nvme-test/device/power/control"
+printf '100000\n' >"$sys_root/module/nvme_core/parameters/default_ps_max_latency_us"
+printf 'none [bfq]\n' >"$sys_root/block/nvme-testn1/queue/scheduler"
+printf 'root=/dev/mapper/luks pcie_aspm.policy=powersave quiet\n' >"$tmpdir/cmdline"
+
+cat >"$tmpdir/good.pci" <<'EOF'
+0000:04:00.0 Non-Volatile memory controller [0108]: KIOXIA Corporation NVMe SSD Controller XG8 [1e0f:0010]
+	Kernel driver in use: nvme
+	Kernel modules: nvme
+EOF
+cat >"$tmpdir/split.pci" <<'EOF'
+0000:04:00.0 Non-Volatile memory controller [0108]: KIOXIA [1e0f:0010]
+	Kernel driver in use: vfio-pci
+	Kernel modules: nvme
+
+0000:05:00.0 Non-Volatile memory controller [0108]: KIOXIA [1e0f:0010]
+	Kernel driver in use: nvme
+	Kernel modules: vfio-pci
+EOF
+cat >"$tmpdir/longid.pci" <<'EOF'
+0000:04:00.0 Non-Volatile memory controller [0108]: Other [1e0f:00100]
+	Kernel driver in use: nvme
+	Kernel modules: nvme
+EOF
+
+cat >"$tmpdir/bin/lspci" <<'SH'
+#!/usr/bin/env bash
+cat -- "$LSPCI_OUT"
+SH
+cat >"$tmpdir/bin/nvme" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "${NVME_FEATURE_OUTPUT:?}"
+[[ $NVME_FEATURE_OUTPUT != get-feature:*denied ]]
+SH
+chmod +x "$tmpdir/bin/lspci" "$tmpdir/bin/nvme"
+
+cat >"$tmpdir/config" <<'EOF'
+CONFIG_BLK_DEV_NVME=m
+CONFIG_NVME_HWMON=y
+CONFIG_PCIEASPM=y
+CONFIG_PCIEASPM_POWER_SUPERSAVE=y
+CONFIG_PM_ADVANCED_DEBUG=y
+EOF
+
+live() {
+  LSPCI_OUT=$1 NVME_FEATURE_OUTPUT=$2 PATH="$tmpdir/bin:$PATH" \
+    "$checker" --config "$tmpdir/config" --sys-root "$sys_root" --cmdline "$tmpdir/cmdline" \
+    --nvme nvme-test --block nvme-testn1 --feature-device /dev/fake-nvme --live --require-feature
+}
+
+expect_rc 0 'ok nvme-apst found=enabled expected=enabled' \
+  live "$tmpdir/good.pci" 'Autonomous Power State Transition Enable (APSTE): Enabled'
+rg -q -F 'ok nvme-latency found=100000 expected=100000' "$tmpdir/last.out"
+rg -q -F 'ok cmdline-aspm found=pcie_aspm.policy=powersave expected=pcie_aspm.policy=powersave' "$tmpdir/last.out"
+rg -q -F 'ok nvme-pci found=nvme nvme expected=nvme nvme' "$tmpdir/last.out"
+rg -q -F 'ok nvme-scheduler found=[bfq] expected=[bfq]' "$tmpdir/last.out"
+
+expect_rc 1 'FAIL nvme-apst found=disabled expected=enabled' \
+  live "$tmpdir/good.pci" 'Autonomous Power State Transition Enable (APSTE): Disabled'
+
+expect_rc 1 'FAIL nvme-apst found=disabled expected=enabled' \
+  live "$tmpdir/good.pci" $'Autonomous Power State Transition Enable (APSTE): Disabled\nOther Feature: Enabled'
+
+expect_rc 1 'FAIL nvme-apst found=unknown expected=enabled' \
+  live "$tmpdir/good.pci" 'Autonomous Power State Transition (APST): Current value:0x000010'
+
+expect_rc 0 'ok nvme-apst found=enabled expected=enabled' \
+  live "$tmpdir/good.pci" 'Autonomous Power State Transition (APST): Current value:0x000001'
+
+# Only root can ask the drive, and only a live check asks it.
+expect_rc 2 'SKIP nvme-apst found=needs-root expected=enabled' \
+  live "$tmpdir/good.pci" 'get-feature: /dev/nvme0: Permission denied'
+expect_rc 2 'SKIP nvme-apst found=not-live expected=enabled' \
+  "$checker" --config "$tmpdir/config" --require-feature
+
+expect_rc 1 'FAIL nvme-pci found=' \
+  live "$tmpdir/split.pci" 'Autonomous Power State Transition Enable (APSTE): Enabled'
+
+expect_rc 1 'FAIL nvme-pci found=none expected=nvme nvme' \
+  live "$tmpdir/longid.pci" 'Autonomous Power State Transition Enable (APSTE): Enabled'
+
+printf 'XKXG8AZNV1T02 LA\n' >"$sys_root/class/nvme/nvme-test/model"
+expect_rc 1 'FAIL nvme-model found=XKXG8AZNV1T02 LA expected=KXG8AZNV1T02 LA' \
+  live "$tmpdir/good.pci" 'Autonomous Power State Transition Enable (APSTE): Enabled'
+printf 'KXG8AZNV1T02 LA KIOXIA\n' >"$sys_root/class/nvme/nvme-test/model"
+
+printf 'bfq [none]\n' >"$sys_root/block/nvme-testn1/queue/scheduler"
+expect_rc 1 'FAIL nvme-scheduler found=bfq [none] expected=[bfq]' \
+  live "$tmpdir/good.pci" 'Autonomous Power State Transition Enable (APSTE): Enabled'
+printf 'none [bfq]\n' >"$sys_root/block/nvme-testn1/queue/scheduler"
+
+printf 'pcie_aspm.policy=powersaver quiet\n' >"$tmpdir/cmdline"
+expect_rc 1 'FAIL cmdline-aspm found=missing expected=pcie_aspm.policy=powersave' \
+  live "$tmpdir/good.pci" 'Autonomous Power State Transition Enable (APSTE): Enabled'
+printf 'root=/dev/mapper/luks pcie_aspm.policy=powersave quiet\n' >"$tmpdir/cmdline"
+
+mkdir -p "$tmpdir/proc" "$tmpdir/decoy"
+printf 'CONFIG_BLK_DEV_NVME=n\n' >"$tmpdir/decoy/rgx1gen11.config"
+gzip -c "$tmpdir/config" >"$tmpdir/proc/config.gz"
+(
+  cd "$tmpdir/decoy"
+  LSPCI_OUT=$tmpdir/good.pci NVME_FEATURE_OUTPUT='Autonomous Power State Transition Enable (APSTE): Enabled' \
+    PATH="$tmpdir/bin:$PATH" \
+    expect_rc 0 'ok config-source found='"$tmpdir/proc/config.gz"' expected=running-kernel' \
+    "$checker" --live --proc-root "$tmpdir/proc" --sys-root "$sys_root" --cmdline "$tmpdir/cmdline" \
+    --nvme nvme-test --block nvme-testn1 --feature-device /dev/fake-nvme --require-feature
+)
+printf 'CONFIG_PCIEASPM=n\n' | gzip -c >"$tmpdir/proc/config.gz"
+(
+  cd "$tmpdir/decoy"
+  LSPCI_OUT=$tmpdir/good.pci NVME_FEATURE_OUTPUT='Autonomous Power State Transition Enable (APSTE): Enabled' \
+    PATH="$tmpdir/bin:$PATH" \
+    expect_rc 1 'FAIL config-CONFIG_PCIEASPM found=CONFIG_PCIEASPM=n expected=CONFIG_PCIEASPM=y' \
+    "$checker" --live --proc-root "$tmpdir/proc" --sys-root "$sys_root" --cmdline "$tmpdir/cmdline" \
+    --nvme nvme-test --block nvme-testn1 --feature-device /dev/fake-nvme --require-feature
+)
+
+mkdir -p "$tmpdir/dmi"
+printf 'Other Laptop\n' >"$tmpdir/dmi/product_name"
+RGX1GEN11_DMI_ROOT=$tmpdir/dmi expect_rc 2 'SKIP machine found=Other Laptop expected=21HM002GUS' \
+  "$checker" --config "$tmpdir/config"
+
+printf 'ok\n'

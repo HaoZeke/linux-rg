@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Prove the rgx1gen11 KIOXIA XG8 NVMe contract.
+# Without --live, --config names the Kconfig file (default rgx1gen11.config).
+# --live reads sysfs, the kernel command line, and lspci for one PCI device.
+# The running kernel config comes from /proc/config.gz unless --config was given.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../../linux-rg-check-lib ]]; then
+  lib=$here/../../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../../linux-rg-check-lib
+source "$lib"
+
+config_explicit=0
+if [[ -n ${RGX1GEN11_CONFIG:-} ]]; then
+  config_path=$RGX1GEN11_CONFIG
+  config_explicit=1
+elif [[ -f $here/rgx1gen11.config ]]; then
+  config_path=$here/rgx1gen11.config
+else
+  config_path=machines/rgx1gen11/rgx1gen11.config
+fi
+sys_root=${RGX1GEN11_SYS_ROOT:-/sys}
+cmdline_path=${RGX1GEN11_CMDLINE:-/proc/cmdline}
+proc_root=${RGX1GEN11_PROC_ROOT:-/proc}
+nvme_name=nvme0
+block_name=nvme0n1
+pci_id=1e0f:0010
+expected_driver=nvme
+expected_model="KXG8AZNV1T02 LA"
+expected_firmware="5108APLA"
+expected_scheduler=bfq
+expected_power_control=auto
+expected_latency_us=100000
+feature_device=/dev/nvme0
+require_feature=0
+live=0
+running_tmp=
+
+usage() {
+  cat <<'USAGE'
+usage: rgx1gen11-nvme-check [options]
+
+Validate the rgx1gen11 KIOXIA XG8 NVMe/APST kernel and live policy contract.
+Live lspci fields are taken from one device. APST enabled state is taken from
+one feature line.
+
+Options:
+  --config PATH             Kconfig file to inspect (default: rgx1gen11.config)
+  --sys-root PATH           sysfs root to inspect (default: /sys)
+  --cmdline PATH            kernel command line path (default: /proc/cmdline)
+  --proc-root PATH          procfs root for the running kernel config (default: /proc)
+  --nvme NAME               NVMe controller sysfs name (default: nvme0)
+  --block NAME              Block device sysfs name (default: nvme0n1)
+  --pci-id ID               NVMe PCI ID for lspci (default: 1e0f:0010)
+  --driver NAME             Expected kernel driver (default: nvme)
+  --model TEXT              Expected model prefix (default: KXG8AZNV1T02 LA)
+  --firmware TEXT           Expected firmware revision (default: 5108APLA)
+  --scheduler NAME          Expected active queue scheduler (default: bfq)
+  --power-control VALUE     Expected PCI runtime PM control (default: auto)
+  --latency-us VALUE        Expected nvme_core default_ps_max_latency_us (default: 100000)
+  --feature-device PATH     Device for nvme-cli APST feature reads (default: /dev/nvme0)
+  --require-feature         With --live and as root, require APST feature 0x0c
+                            to report enabled
+  --live                    Check live lspci and sysfs state
+  -h, --help                Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      config_path=$2
+      config_explicit=1
+      shift 2
+      ;;
+    --sys-root) sys_root=$2; shift 2 ;;
+    --cmdline) cmdline_path=$2; shift 2 ;;
+    --proc-root) proc_root=$2; shift 2 ;;
+    --nvme) nvme_name=$2; shift 2 ;;
+    --block) block_name=$2; shift 2 ;;
+    --pci-id) pci_id=$2; shift 2 ;;
+    --driver) expected_driver=$2; shift 2 ;;
+    --model) expected_model=$2; shift 2 ;;
+    --firmware) expected_firmware=$2; shift 2 ;;
+    --scheduler) expected_scheduler=$2; shift 2 ;;
+    --power-control) expected_power_control=$2; shift 2 ;;
+    --latency-us) expected_latency_us=$2; shift 2 ;;
+    --feature-device) feature_device=$2; shift 2 ;;
+    --require-feature) require_feature=1; shift ;;
+    --live) live=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+cleanup() {
+  if [[ -n $running_tmp ]]; then
+    rm -f -- "$running_tmp"
+  fi
+}
+trap cleanup EXIT
+
+if [[ -n ${RGX1GEN11_DMI_ROOT:-} ]]; then
+  machine_gate_rgx1gen11 "$RGX1GEN11_DMI_ROOT" || finish
+elif [[ $live -eq 1 && $config_explicit -eq 0 && $sys_root == /sys && $proc_root == /proc ]]; then
+  machine_gate_rgx1gen11 /sys/class/dmi/id || finish
+fi
+
+check_symbols() {
+  local path=$1
+  want_config_file "$path" CONFIG_BLK_DEV_NVME 'CONFIG_BLK_DEV_NVME=m'
+  want_config_file "$path" CONFIG_NVME_HWMON 'CONFIG_NVME_HWMON=y'
+  want_config_file "$path" CONFIG_PCIEASPM 'CONFIG_PCIEASPM=y'
+  want_config_file "$path" CONFIG_PCIEASPM_POWER_SUPERSAVE 'CONFIG_PCIEASPM_POWER_SUPERSAVE=y'
+  want_config_file "$path" CONFIG_PM_ADVANCED_DEBUG 'CONFIG_PM_ADVANCED_DEBUG=y'
+}
+
+if [[ $live -eq 1 && $config_explicit -eq 0 ]]; then
+  running_tmp=$(mktemp)
+  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+    result ok config-source "$source_path" "running-kernel"
+    check_symbols "$running_tmp"
+  else
+    result SKIP config-source "missing" "running-kernel"
+  fi
+elif [[ ! -r $config_path ]]; then
+  result SKIP config-source "missing" "$config_path"
+else
+  result ok config-source "$config_path" "given-file"
+  check_symbols "$config_path"
+fi
+
+want_exact() {
+  local name=$1 path=$2 expected=$3 got
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if [[ ! -e $path ]]; then
+    result FAIL "$name" "missing" "$expected"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP "$name" "unreadable" "$expected"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == "$expected" ]]; then
+    result ok "$name" "$got" "$expected"
+  else
+    result FAIL "$name" "${got:-empty}" "$expected"
+  fi
+}
+
+want_model() {
+  local path=$sys_root/class/nvme/$nvme_name/model got
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if [[ ! -r $path ]]; then
+    result FAIL nvme-model "unreadable" "$expected_model"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == "$expected_model"* ]]; then
+    result ok nvme-model "$got" "$expected_model"
+  else
+    result FAIL nvme-model "${got:-empty}" "$expected_model"
+  fi
+}
+
+want_scheduler() {
+  local path=$sys_root/block/$block_name/queue/scheduler got selected
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if [[ ! -r $path ]]; then
+    result FAIL nvme-scheduler "unreadable" "[$expected_scheduler]"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if selected=$(selected_bracket "$got") && [[ $selected == "[$expected_scheduler]" ]]; then
+    result ok nvme-scheduler "$selected" "[$expected_scheduler]"
+  else
+    result FAIL nvme-scheduler "${got:-empty}" "[$expected_scheduler]"
+  fi
+}
+
+want_cmdline() {
+  local value
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if [[ ! -r $cmdline_path ]]; then
+    result SKIP cmdline-aspm "unreadable" "pcie_aspm.policy=powersave"
+    return
+  fi
+  value=$(read_trimmed "$cmdline_path")
+  if has_word "$value" "pcie_aspm.policy=powersave"; then
+    result ok cmdline-aspm "pcie_aspm.policy=powersave" "pcie_aspm.policy=powersave"
+  else
+    result FAIL cmdline-aspm "missing" "pcie_aspm.policy=powersave"
+  fi
+}
+
+want_pci() {
+  local output seen="" block driver mods
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if ! command -v lspci >/dev/null 2>&1; then
+    result SKIP nvme-pci "lspci-missing" "$expected_driver $expected_driver"
+    return
+  fi
+  if ! output=$(lspci -nnk -d "$pci_id" 2>&1); then
+    result SKIP nvme-pci "${output:-lspci-failed}" "$expected_driver $expected_driver"
+    return
+  fi
+  if pci_device_matches "$output" "$pci_id" "$expected_driver" "$expected_driver"; then
+    result ok nvme-pci "$expected_driver $expected_driver" "$expected_driver $expected_driver"
+    return
+  fi
+  while IFS= read -r -d '' block; do
+    driver=$(lspci_driver "$block")
+    mods=$(lspci_modules "$block")
+    seen+="${driver:-none}/${mods:-none};"
+  done < <(lspci_blocks "$output" "$pci_id")
+  result FAIL nvme-pci "${seen:-none}" "$expected_driver $expected_driver"
+}
+
+want_pci
+want_model
+want_exact nvme-firmware "$sys_root/class/nvme/$nvme_name/firmware_rev" "$expected_firmware"
+want_exact nvme-power "$sys_root/class/nvme/$nvme_name/device/power/control" "$expected_power_control"
+want_exact nvme-latency "$sys_root/module/nvme_core/parameters/default_ps_max_latency_us" "$expected_latency_us"
+want_scheduler
+want_cmdline
+if [[ $require_feature -eq 1 ]]; then
+  want_apst "$feature_device"
+fi
+finish

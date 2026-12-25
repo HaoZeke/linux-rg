@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# Prove the rgSURFLat machine: the Latitude 7430 pins and the probed devices.
+# Without --live this reads the overlay, the modprobe file, and the network
+# sysctl. --live also reads proc and sysfs. A CPU that is not this machine
+# is a skip. A matching CPU with the wrong device fails.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../../linux-rg-check-lib ]]; then
+  lib=$here/../../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../../linux-rg-check-lib
+source "$lib"
+
+need_value() {
+  if [[ $# -lt 2 || -z ${2:-} ]]; then
+    printf 'missing value for %s\n' "$1" >&2
+    exit 2
+  fi
+}
+
+config_explicit=0
+if [[ -n ${RGSURFLAT_CONFIG:-} ]]; then
+  config_path=$RGSURFLAT_CONFIG
+  config_explicit=1
+elif [[ -f $here/rgSURFLat.config ]]; then
+  config_path=$here/rgSURFLat.config
+else
+  config_path=machines/rgSURFLat/rgSURFLat.config
+fi
+sys_root=${RGSURFLAT_SYS_ROOT:-/sys}
+proc_root=${RGSURFLAT_PROC_ROOT:-/proc}
+live=0
+running_tmp=
+
+beside_or_installed() {
+  local name=$1 installed=$2
+  if [[ -f $here/$name ]]; then
+    printf '%s\n' "$here/$name"
+  else
+    printf '%s\n' "$installed"
+  fi
+}
+
+modprobe_file=$(beside_or_installed rgSURFLat-iwlwifi.conf /usr/lib/modprobe.d/rgSURFLat-iwlwifi.conf)
+net_file=$(beside_or_installed 51-linux-rg-net-rgSURFLat.conf /usr/lib/sysctl.d/51-linux-rg-net-rgSURFLat.conf)
+
+usage() {
+  cat <<'USAGE'
+usage: rgSURFLat-machine-check [options]
+
+Validate the Latitude 7430 kernel pins and, with --live, the probed
+hardware: i7-1255U, Iris Xe 8086:46a8 on i915, AX211 8086:51f0 on
+iwlwifi, HD Audio 8086:51c8 on snd_hda_intel or sof-audio-pci-intel-tgl,
+sensor hub 8086:51fc on intel_ish_ipc, KIOXIA XG7 1e0f:000d, and DTT
+8086:461d.
+
+Options:
+  --config PATH        Kconfig file (default: rgSURFLat.config)
+  --modprobe-file PATH iwlwifi drop-in
+  --net-file PATH      Network sysctl drop-in
+  --sys-root PATH      sysfs root (default: /sys)
+  --proc-root PATH     procfs root (default: /proc)
+  --live               Read proc and sysfs as well as the files
+  -h, --help           Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config) need_value "$@"; config_path=$2; config_explicit=1; shift 2 ;;
+    --modprobe-file) need_value "$@"; modprobe_file=$2; shift 2 ;;
+    --net-file) need_value "$@"; net_file=$2; shift 2 ;;
+    --sys-root) need_value "$@"; sys_root=$2; shift 2 ;;
+    --proc-root) need_value "$@"; proc_root=$2; shift 2 ;;
+    --live) live=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+cleanup() {
+  if [[ -n $running_tmp ]]; then
+    rm -f -- "$running_tmp"
+  fi
+}
+trap cleanup EXIT
+
+hex_id() {
+  local value=${1,,}
+  value=${value#0x}
+  printf '%s' "$value"
+}
+
+check_symbols() {
+  local path=$1
+  want_config_file "$path" CONFIG_DEFAULT_TCP_CONG 'CONFIG_DEFAULT_TCP_CONG="bbr3"'
+  want_config_file "$path" CONFIG_DEFAULT_BBR3 'CONFIG_DEFAULT_BBR3=y'
+  want_config_file "$path" CONFIG_DRM_I915 'CONFIG_DRM_I915=m'
+  want_config_file "$path" CONFIG_IWLWIFI 'CONFIG_IWLWIFI=m'
+  want_config_file "$path" CONFIG_IWLMVM 'CONFIG_IWLMVM=m'
+  want_config_file "$path" CONFIG_INTEL_ISH_HID 'CONFIG_INTEL_ISH_HID=m'
+  want_config_file "$path" CONFIG_INT340X_THERMAL 'CONFIG_INT340X_THERMAL=m'
+  want_config_file "$path" CONFIG_USB4 'CONFIG_USB4=m'
+  want_config_file "$path" CONFIG_SND_HDA_INTEL 'CONFIG_SND_HDA_INTEL=m'
+  want_config_file "$path" CONFIG_SND_SOC_SOF_INTEL_TGL 'CONFIG_SND_SOC_SOF_INTEL_TGL=m'
+  want_config_file "$path" CONFIG_BLK_DEV_NVME 'CONFIG_BLK_DEV_NVME=m'
+  want_config_file "$path" CONFIG_X86_KERNEL_IBT 'CONFIG_X86_KERNEL_IBT=y'
+  want_config_file "$path" CONFIG_INTEL_HFI_THERMAL 'CONFIG_INTEL_HFI_THERMAL=y'
+  want_config_file "$path" CONFIG_X86_INTEL_PSTATE 'CONFIG_X86_INTEL_PSTATE=y'
+  want_config_file "$path" CONFIG_SND_SOC_INTEL_AVS '# CONFIG_SND_SOC_INTEL_AVS is not set'
+  want_config_file "$path" CONFIG_VIDEO_INTEL_IPU6 '# CONFIG_VIDEO_INTEL_IPU6 is not set'
+  want_config_file "$path" CONFIG_DRM_AMDGPU '# CONFIG_DRM_AMDGPU is not set'
+  want_config_file "$path" CONFIG_LENOVO_WMI_HOTKEY_UTILITIES '# CONFIG_LENOVO_WMI_HOTKEY_UTILITIES is not set'
+}
+
+load_config() {
+  if [[ $live -eq 1 && $config_explicit -eq 0 ]]; then
+    running_tmp=$(mktemp)
+    if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+      result ok config-source "$source_path" "running-kernel"
+      check_symbols "$running_tmp"
+    else
+      result SKIP config-source "missing" "running-kernel"
+    fi
+  elif [[ ! -r $config_path ]]; then
+    result SKIP config-source "missing" "$config_path"
+  else
+    result ok config-source "$config_path" "given-file"
+    check_symbols "$config_path"
+  fi
+}
+
+want_modprobe() {
+  local line found=0
+  local -a words=()
+  local word
+  if [[ ! -r $modprobe_file ]]; then
+    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
+    return
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r -a words <<<"$line" || true
+    [[ ${#words[@]} -ge 2 ]] || continue
+    [[ ${words[0]} == options && ${words[1]} == iwlwifi ]] || continue
+    for word in "${words[@]:2}"; do
+      if [[ $word == bt_coex_active=1 ]]; then
+        found=1
+      fi
+    done
+  done <"$modprobe_file"
+  if ((found)); then
+    result ok modprobe-bt_coex_active "bt_coex_active=1" "bt_coex_active=1"
+  else
+    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
+  fi
+}
+
+want_exact_line() {
+  local name=$1 file=$2 line=$3
+  if [[ ! -r $file ]]; then
+    result FAIL "$name" "missing" "$line"
+    return
+  fi
+  if grep -qxF -- "$line" "$file"; then
+    result ok "$name" "$line" "$line"
+  else
+    result FAIL "$name" "missing" "$line"
+  fi
+}
+
+want_key_unset() {
+  local name=$1 file=$2 key=$3 escaped
+  if [[ ! -r $file ]]; then
+    result FAIL "$name" "missing" "unset"
+    return
+  fi
+  escaped=${key//./\\.}
+  # A comment may name the key. Only an assignment counts, with or without spaces.
+  if grep -Eq -- "^[[:space:]]*${escaped}[[:space:]]*=" "$file"; then
+    result FAIL "$name" "set" "unset"
+  else
+    result ok "$name" "unset" "unset"
+  fi
+}
+
+want_net_file() {
+  want_exact_line net-lowat "$net_file" 'net.ipv4.tcp_notsent_lowat = 131072'
+  want_exact_line net-slow-start "$net_file" 'net.ipv4.tcp_slow_start_after_idle = 0'
+  want_exact_line net-budget "$net_file" 'net.core.netdev_budget = 300'
+  want_exact_line net-budget-usecs "$net_file" 'net.core.netdev_budget_usecs = 2000'
+  want_key_unset net-cong "$net_file" net.ipv4.tcp_congestion_control
+  want_exact_line net-qdisc "$net_file" 'net.core.default_qdisc = fq'
+}
+
+want_proc_sysctl() {
+  local key=$1 want=$2 path got
+  [[ $live -eq 1 ]] || return 0
+  path=$proc_root/sys/${key//./\/}
+  if [[ ! -r $path ]]; then
+    result FAIL "proc-${key}" "missing" "$want"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == "$want" ]]; then
+    result ok "proc-${key}" "$got" "$want"
+  else
+    result FAIL "proc-${key}" "${got:-empty}" "$want"
+  fi
+}
+
+cpu_is_this() {
+  local blob family model name
+  blob=$(<"$proc_root/cpuinfo")
+  name=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
+  # Family 6 model 154 is every Alder Lake-U. A printed model name wins.
+  if [[ -n $name ]]; then
+    [[ $name == *i7-1255U* ]]
+    return
+  fi
+  family=$(sed -n 's/^cpu family[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
+  model=$(sed -n 's/^model[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
+  [[ $family == 6 && $model == 154 ]]
+}
+
+want_machine() {
+  local name
+  [[ $live -eq 1 ]] || return 0
+  if [[ ! -r $proc_root/cpuinfo ]]; then
+    result SKIP machine "missing" "i7-1255U"
+    finish
+  fi
+  if cpu_is_this; then
+    result ok machine "i7-1255U" "i7-1255U"
+    return 0
+  fi
+  name=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' "$proc_root/cpuinfo" | head -n 1)
+  result SKIP machine "${name:-other}" "i7-1255U"
+  finish
+}
+
+driver_name() {
+  local dir=$1
+  if [[ -L $dir/driver ]]; then
+    basename -- "$(readlink -- "$dir/driver")"
+  else
+    printf 'unbound'
+  fi
+}
+
+find_pci() {
+  local id=$1
+  local vendor device dir
+  vendor=${id%%:*}
+  device=${id##*:}
+  shopt -s nullglob
+  for dir in "$sys_root"/bus/pci/devices/*; do
+    [[ -r $dir/vendor && -r $dir/device ]] || continue
+    [[ $(hex_id "$(read_trimmed "$dir/vendor")") == "$vendor" ]] || continue
+    [[ $(hex_id "$(read_trimmed "$dir/device")") == "$device" ]] || continue
+    printf '%s\n' "$dir"
+    shopt -u nullglob
+    return 0
+  done
+  shopt -u nullglob
+  return 1
+}
+
+want_pci() {
+  local id=$1
+  shift
+  local dir got_driver need joined=
+  [[ $live -eq 1 ]] || return 0
+  for need in "$@"; do
+    joined+=${joined:+|}$need
+  done
+  if ! dir=$(find_pci "$id"); then
+    result FAIL "pci-${id}" "missing" "$joined"
+    return
+  fi
+  got_driver=$(driver_name "$dir")
+  for need in "$@"; do
+    if [[ $got_driver == "$need" ]]; then
+      result ok "pci-${id}" "$got_driver" "$joined"
+      return
+    fi
+  done
+  result FAIL "pci-${id}" "$got_driver" "$joined"
+}
+
+want_pci_bound() {
+  local id=$1 dir got_driver
+  [[ $live -eq 1 ]] || return 0
+  if ! dir=$(find_pci "$id"); then
+    result FAIL "pci-${id}" "missing" "bound"
+    return
+  fi
+  got_driver=$(driver_name "$dir")
+  if [[ $got_driver == unbound ]]; then
+    result FAIL "pci-${id}" "unbound" "bound"
+  else
+    result ok "pci-${id}" "$got_driver" "bound"
+  fi
+}
+
+want_machine
+load_config
+want_modprobe
+want_net_file
+want_pci 8086:46a8 i915
+want_pci 8086:51f0 iwlwifi
+want_pci 8086:51c8 snd_hda_intel sof-audio-pci-intel-tgl
+want_pci 8086:51fc intel_ish_ipc
+want_pci 1e0f:000d nvme
+want_pci_bound 8086:461d
+want_proc_sysctl net.ipv4.tcp_notsent_lowat 131072
+want_proc_sysctl net.ipv4.tcp_slow_start_after_idle 0
+want_proc_sysctl net.core.netdev_budget 300
+want_proc_sysctl net.core.netdev_budget_usecs 2000
+want_proc_sysctl net.core.default_qdisc fq
+want_proc_sysctl net.ipv4.tcp_congestion_control bbr3
+finish

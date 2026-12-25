@@ -1,0 +1,514 @@
+#!/usr/bin/env bash
+# Prove the rgx1gen11 AX211 Wi-Fi and Bluetooth contract.
+# Without --live, --config and --modprobe-file name the files to read
+# (defaults: rgx1gen11.config and rgx1gen11-iwlwifi.conf in the working directory).
+# --live reads the running kernel config from /proc/config.gz, the modules
+# of the running kernel, and /usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf,
+# unless those paths were given explicitly. It does not read the package overlay.
+# When firmware files or a loaded fw_ver are in scope, it records the AX211
+# ucode API from iwlwifi-so-a0-gf-a0 (PCI 8086:51f1) and from
+# iwlwifi-ma-b0-gf-a0. API 81 and newer is api-81-plus. An older API is
+# ftm-capable-older, the firmware that still answers fine timing measurement.
+# A loaded fw_ver decides the class. The first "FW id:" line is that version.
+# Without one, "FW:" or a bare version is used. "FW prefix:" is not a version.
+# Without a loaded version, the class is the highest installed API, and an
+# older file on disk is recorded beside it.
+# RGX1GEN11_KERNEL_LOG, when set, is read instead of journalctl. Only the
+# token after "loaded firmware version" on an iwlwifi line is the API.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../../linux-rg-check-lib ]]; then
+  lib=$here/../../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../../linux-rg-check-lib
+source "$lib"
+
+config_explicit=0
+modules_explicit=0
+modprobe_explicit=0
+if [[ -n ${RGX1GEN11_CONFIG:-} ]]; then
+  config_path=$RGX1GEN11_CONFIG
+  config_explicit=1
+elif [[ -f $here/rgx1gen11.config ]]; then
+  config_path=$here/rgx1gen11.config
+else
+  config_path=machines/rgx1gen11/rgx1gen11.config
+fi
+modules_dir=
+firmware_root=/lib/firmware
+firmware_root_set=0
+if [[ -f $here/rgx1gen11-iwlwifi.conf ]]; then
+  modprobe_file=$here/rgx1gen11-iwlwifi.conf
+else
+  modprobe_file=machines/rgx1gen11/rgx1gen11-iwlwifi.conf
+fi
+require_firmware=0
+live=0
+proc_root=/proc
+sys_root=
+sys_root_set=0
+running_tmp=
+
+usage() {
+  cat <<'USAGE'
+usage: rgx1gen11-ax211-check [options]
+
+Validate the AX211 Wi-Fi and Bluetooth kernel contract for rgx1gen11.
+
+Options:
+  --config PATH          Kconfig file to inspect (default: rgx1gen11.config)
+  --modules-dir PATH     Installed module tree, for example /usr/lib/modules/7.0.12-1-rg
+  --modprobe-file PATH   iwlwifi modprobe drop-in (default: rgx1gen11-iwlwifi.conf)
+  --firmware-root PATH   Firmware directory (default: /lib/firmware)
+  --proc-root PATH       procfs root for the running kernel config (default: /proc)
+  --sys-root PATH        sysfs root for the loaded iwlwifi fw_ver
+  --require-firmware     Require AX211 firmware files under --firmware-root
+  --live                 Check the running kernel module tree and system drop-in
+  -h, --help             Show this help
+USAGE
+}
+
+need_value() {
+  if [[ $# -lt 2 ]]; then
+    printf 'missing argument for %s\n' "$1" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      need_value "$@"
+      config_path=$2
+      config_explicit=1
+      shift 2
+      ;;
+    --modules-dir)
+      need_value "$@"
+      modules_dir=$2
+      modules_explicit=1
+      shift 2
+      ;;
+    --modprobe-file)
+      need_value "$@"
+      modprobe_file=$2
+      modprobe_explicit=1
+      shift 2
+      ;;
+    --firmware-root)
+      need_value "$@"
+      firmware_root=$2
+      firmware_root_set=1
+      shift 2
+      ;;
+    --sys-root)
+      need_value "$@"
+      sys_root=$2
+      sys_root_set=1
+      shift 2
+      ;;
+    --proc-root)
+      need_value "$@"
+      proc_root=$2
+      shift 2
+      ;;
+    --require-firmware)
+      require_firmware=1
+      shift
+      ;;
+    --live)
+      live=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+cleanup() {
+  if [[ -n $running_tmp ]]; then
+    rm -f -- "$running_tmp"
+  fi
+}
+trap cleanup EXIT
+
+if ((live)); then
+  require_firmware=1
+  if (( ! modules_explicit )); then
+    modules_dir=/usr/lib/modules/$(uname -r)
+  fi
+  if (( ! modprobe_explicit )); then
+    modprobe_file=/usr/lib/modprobe.d/rgx1gen11-iwlwifi.conf
+  fi
+  if (( ! sys_root_set )) && [[ $proc_root == /proc ]]; then
+    sys_root=/sys
+  fi
+fi
+
+if [[ -n ${RGX1GEN11_DMI_ROOT:-} ]]; then
+  machine_gate_rgx1gen11 "$RGX1GEN11_DMI_ROOT" || finish
+elif [[ $live -eq 1 && $config_explicit -eq 0 && $modules_explicit -eq 0 && $proc_root == /proc ]]; then
+  machine_gate_rgx1gen11 /sys/class/dmi/id || finish
+fi
+
+check_symbols() {
+  local path=$1
+  want_config_file "$path" CONFIG_FW_LOADER 'CONFIG_FW_LOADER=y'
+  want_config_file "$path" CONFIG_EXTRA_FIRMWARE 'CONFIG_EXTRA_FIRMWARE=""'
+  want_config_file "$path" CONFIG_CFG80211 'CONFIG_CFG80211=m'
+  want_config_file "$path" CONFIG_MAC80211 'CONFIG_MAC80211=m'
+  want_config_file "$path" CONFIG_WLAN_VENDOR_INTEL 'CONFIG_WLAN_VENDOR_INTEL=y'
+  want_config_file "$path" CONFIG_IWLWIFI 'CONFIG_IWLWIFI=m'
+  want_config_file "$path" CONFIG_IWLMVM 'CONFIG_IWLMVM=m'
+  want_config_file "$path" CONFIG_IWLMLD 'CONFIG_IWLMLD=m'
+  want_config_file "$path" CONFIG_IWLWIFI_LEDS 'CONFIG_IWLWIFI_LEDS=y'
+  want_config_file "$path" CONFIG_BT 'CONFIG_BT=m'
+  want_config_file "$path" CONFIG_BT_INTEL 'CONFIG_BT_INTEL=m'
+  want_config_file "$path" CONFIG_BT_HCIBTUSB 'CONFIG_BT_HCIBTUSB=m'
+  want_config_file "$path" CONFIG_BT_HCIBTUSB_AUTOSUSPEND 'CONFIG_BT_HCIBTUSB_AUTOSUSPEND=y'
+  want_config_file "$path" CONFIG_BT_HCIBTUSB_POLL_SYNC 'CONFIG_BT_HCIBTUSB_POLL_SYNC=y'
+  want_config_file "$path" CONFIG_BT_HCIUART 'CONFIG_BT_HCIUART=m'
+  want_config_file "$path" CONFIG_BT_HCIUART_INTEL 'CONFIG_BT_HCIUART_INTEL=y'
+  want_config_file "$path" CONFIG_BT_INTEL_PCIE '# CONFIG_BT_INTEL_PCIE is not set'
+}
+
+if ((live && ! config_explicit)); then
+  running_tmp=$(mktemp)
+  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+    result ok config-source "$source_path" "running-kernel"
+    check_symbols "$running_tmp"
+  else
+    result SKIP config-source "missing" "running-kernel"
+  fi
+elif [[ ! -r $config_path ]]; then
+  result SKIP config-source "missing" "$config_path"
+else
+  result ok config-source "$config_path" "given-file"
+  check_symbols "$config_path"
+fi
+
+want_modprobe() {
+  local line found=0
+  local -a words=()
+  local word
+  if [[ ! -e $modprobe_file ]]; then
+    result SKIP modprobe-bt_coex_active "missing" "bt_coex_active=1"
+    return
+  fi
+  if [[ ! -r $modprobe_file ]]; then
+    result SKIP modprobe-bt_coex_active "unreadable" "bt_coex_active=1"
+    return
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r -a words <<<"$line" || true
+    [[ ${#words[@]} -ge 2 ]] || continue
+    [[ ${words[0]} == options && ${words[1]} == iwlwifi ]] || continue
+    for word in "${words[@]:2}"; do
+      if [[ $word == bt_coex_active=1 ]]; then
+        found=1
+      fi
+    done
+  done <"$modprobe_file"
+  if ((found)); then
+    result ok modprobe-bt_coex_active "bt_coex_active=1" "bt_coex_active=1"
+  else
+    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
+  fi
+}
+
+want_module() {
+  local module=$1
+  local found
+  if [[ -z $modules_dir ]]; then
+    return 0
+  fi
+  if [[ ! -d $modules_dir ]]; then
+    result SKIP "module-${module}" "missing-tree" "$module.ko"
+    return
+  fi
+  found=$(find "$modules_dir" -type f \( -name "$module.ko" -o -name "$module.ko.*" \) -print -quit)
+  if [[ -n $found ]]; then
+    result ok "module-${module}" "${found#"$modules_dir"/}" "$module.ko"
+  else
+    result FAIL "module-${module}" "missing" "$module.ko"
+  fi
+}
+
+want_firmware() {
+  local pattern=$1
+  local firmware_dir=$firmware_root
+  local firmware_name=$pattern
+  local found
+  if ((require_firmware != 1)); then
+    return 0
+  fi
+  if [[ ! -d $firmware_root ]]; then
+    result SKIP "firmware-${pattern}" "missing-root" "$pattern"
+    return
+  fi
+  if [[ $pattern == */* ]]; then
+    firmware_dir=$firmware_root/${pattern%/*}
+    firmware_name=${pattern##*/}
+  fi
+  if [[ ! -d $firmware_dir ]]; then
+    result FAIL "firmware-${pattern}" "missing" "$pattern"
+    return
+  fi
+  found=$(find "$firmware_dir" -maxdepth 1 \( -type f -o -type l \) -name "$firmware_name" -print -quit)
+  if [[ -n $found ]]; then
+    result ok "firmware-${pattern}" "${found#"$firmware_root"/}" "$pattern"
+  else
+    result FAIL "firmware-${pattern}" "missing" "$pattern"
+  fi
+}
+
+want_modprobe
+want_module cfg80211
+want_module mac80211
+want_module iwlwifi
+want_module iwlmvm
+want_module iwlmld
+want_module btusb
+want_module btintel
+want_firmware 'iwlwifi-so-a0-gf-a0-*.ucode*'
+want_firmware 'iwlwifi-so-a0-gf-a0.pnvm*'
+want_firmware 'iwlwifi-ma-b0-gf-a0.pnvm*'
+want_firmware 'intel/ibt-0040-0041.sfi*'
+want_firmware 'intel/ibt-0040-0041.ddc*'
+
+# The number in iwlwifi-{so,ma}-a0-gf-a0-<api>.ucode, after .gz, .zst or .xz.
+# The result is base 10, so a leading zero is not an octal number.
+api_in_ucode_name() {
+  local base=$1 stem api
+  stem=$base
+  case $stem in
+    *.zst|*.xz|*.gz) stem=${stem%.*} ;;
+  esac
+  case $stem in
+    *.ucode) stem=${stem%.ucode} ;;
+    *) return 1 ;;
+  esac
+  api=${stem##*-}
+  [[ $api =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$((10#$api))"
+}
+
+# fw_ver only. The first "FW id:" line that carries a version wins, and a
+# later "FW:" line cannot replace it. With no "FW id:" line, the first "FW:"
+# line or a bare version is used. "FW prefix:" is a name, not a version.
+api_in_fw_text() {
+  local blob=$1 line rest saw_id=0
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=$(trim "$line")
+    [[ -n $line ]] || continue
+    case $line in
+      "FW prefix:"*) continue ;;
+      "FW id:"*)
+        saw_id=1
+        rest=$(trim "${line#"FW id:"}")
+        rest=${rest%%[[:space:]]*}
+        if [[ $rest =~ ^([0-9]+)\.[0-9A-Fa-f] ]]; then
+          printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
+          return 0
+        fi
+        ;;
+    esac
+  done <<<"$blob"
+  if ((saw_id)); then
+    return 1
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=$(trim "$line")
+    [[ -n $line ]] || continue
+    case $line in
+      "FW prefix:"*) continue ;;
+      "FW:"*) rest=$(trim "${line#"FW:"}") ;;
+      *":"*) rest=$(trim "${line#*:}") ;;
+      *) rest=$line ;;
+    esac
+    rest=${rest%%[[:space:]]*}
+    if [[ $rest =~ ^([0-9]+)\.[0-9A-Fa-f] ]]; then
+      printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
+      return 0
+    fi
+  done <<<"$blob"
+  return 1
+}
+
+# Kernel log only. The token immediately after "loaded firmware version" on
+# an iwlwifi line is the version. A dmesg timestamp and an IPv4 address are not.
+api_in_kernel_log() {
+  local blob=$1 line rest api=""
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ iwlwifi.*loaded[[:space:]]firmware[[:space:]]version[[:space:]] ]] || continue
+    rest=${line##*loaded firmware version }
+    rest=${rest%%[[:space:]]*}
+    if [[ $rest =~ ^([0-9]+)\.[0-9A-Fa-f] ]]; then
+      api=$((10#${BASH_REMATCH[1]}))
+    fi
+  done <<<"$blob"
+  [[ -n $api ]] || return 1
+  printf '%s\n' "$api"
+}
+
+ftm_class_of() {
+  local api=$((10#$1))
+  if ((api >= 81)); then
+    printf 'api-81-plus'
+  else
+    printf 'ftm-capable-older'
+  fi
+}
+
+# The whole small debugfs file, including a last line with no newline.
+read_text_file() {
+  local path=$1 line blob=
+  while IFS= read -r line || [[ -n $line ]]; do
+    blob+="$line"$'\n'
+    if ((${#blob} > 4096)); then
+      break
+    fi
+  done <"$path" || true
+  printf '%s' "$blob"
+}
+
+# This boot's iwlwifi firmware line. RGX1GEN11_KERNEL_LOG is a fixture.
+# The default journal is tried first; an empty one is the kernel namespace.
+# dmesg is filtered to the same line.
+read_kernel_log() {
+  local blob="" line filtered=""
+  local -a cmd=()
+  if [[ -n ${RGX1GEN11_KERNEL_LOG:-} ]]; then
+    [[ -r $RGX1GEN11_KERNEL_LOG ]] || return 1
+    blob=$(read_text_file "$RGX1GEN11_KERNEL_LOG")
+  elif command -v journalctl >/dev/null 2>&1; then
+    cmd=(journalctl -k -b -o cat --no-pager)
+    if [[ -z $(journalctl -k -b -o cat --no-pager -n 1 2>/dev/null || true) ]]; then
+      cmd+=(--namespace=kernel)
+    fi
+    blob=$("${cmd[@]}" -g 'iwlwifi.*loaded firmware version' 2>/dev/null || true)
+    if [[ -z $blob ]] && command -v dmesg >/dev/null 2>&1; then
+      blob=$(dmesg 2>/dev/null | grep -E 'iwlwifi.*loaded firmware version' || true)
+    fi
+  elif command -v dmesg >/dev/null 2>&1; then
+    blob=$(dmesg 2>/dev/null | grep -E 'iwlwifi.*loaded firmware version' || true)
+  else
+    return 1
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ iwlwifi.*loaded[[:space:]]firmware[[:space:]]version ]] || continue
+    filtered+="$line"$'\n'
+  done <<<"$blob"
+  [[ -n $filtered ]] || return 1
+  printf '%s' "$filtered"
+}
+
+record_iwlwifi_firmware() {
+  local base api path id show blob
+  local loaded_min="" file_max="" older=""
+  local -a files=() loaded=() roots=()
+  local scan_files=0
+
+  if ((require_firmware || firmware_root_set)); then
+    scan_files=1
+  fi
+  if ((scan_files == 0)) && [[ -z $sys_root ]]; then
+    return 0
+  fi
+  if ((scan_files)) && [[ -d $firmware_root ]]; then
+    while IFS= read -r path; do
+      [[ -n $path ]] || continue
+      files+=("$path")
+    done < <(find "$firmware_root" -maxdepth 1 \( -type f -o -type l \) \
+      \( -name 'iwlwifi-so-a0-gf-a0-*.ucode' -o -name 'iwlwifi-so-a0-gf-a0-*.ucode.gz' \
+         -o -name 'iwlwifi-so-a0-gf-a0-*.ucode.zst' -o -name 'iwlwifi-so-a0-gf-a0-*.ucode.xz' \
+         -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode' -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode.gz' \
+         -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode.zst' -o -name 'iwlwifi-ma-b0-gf-a0-*.ucode.xz' \
+      \) | sort)
+  fi
+  if [[ -n $sys_root ]]; then
+    [[ -d $sys_root/kernel/debug/iwlwifi ]] && roots+=("$sys_root/kernel/debug/iwlwifi")
+    [[ -d $sys_root/kernel/debug/ieee80211 ]] && roots+=("$sys_root/kernel/debug/ieee80211")
+  fi
+  if ((${#roots[@]} > 0)); then
+    while IFS= read -r path; do
+      [[ -n $path ]] || continue
+      loaded+=("$path")
+    done < <(find "${roots[@]}" -name fw_ver \( -type f -o -type l \) | sort)
+  fi
+  if ((${#files[@]} > 0)); then
+    for path in "${files[@]}"; do
+      base=${path##*/}
+      if api=$(api_in_ucode_name "$base"); then
+        result ok iwlwifi-fw-file "$base api=$api" recorded
+        if [[ -z $file_max || $api -gt $file_max ]]; then
+          file_max=$api
+        fi
+        if ((api < 81)) && [[ -z $older || $api -lt $older ]]; then
+          older=$api
+        fi
+      else
+        result FAIL iwlwifi-fw-file "$base" "api-number"
+      fi
+    done
+  fi
+  if ((${#loaded[@]} > 0)); then
+    declare -A seen_fw=()
+    for path in "${loaded[@]}"; do
+      id=$(stat -L -c '%d:%i' -- "$path" 2>/dev/null || printf '%s' "$path")
+      if [[ -n ${seen_fw[$id]:-} ]]; then
+        continue
+      fi
+      seen_fw[$id]=1
+      if [[ ! -r $path ]]; then
+        result SKIP iwlwifi-fw-loaded needs-root "${path#"$sys_root"/}"
+        continue
+      fi
+      blob=$(read_text_file "$path")
+      show=${blob%%$'\n'*}
+      show=$(trim "$show")
+      show=${show:0:80}
+      if api=$(api_in_fw_text "$blob"); then
+        result ok iwlwifi-fw-loaded "$show api=$api" recorded
+        if [[ -z $loaded_min || $api -lt $loaded_min ]]; then
+          loaded_min=$api
+        fi
+      else
+        result ok iwlwifi-fw-loaded "${show:-empty}" unparsed
+      fi
+    done
+  fi
+  if [[ -z $loaded_min ]] && { [[ -n ${RGX1GEN11_KERNEL_LOG:-} ]] ||
+      { ((live)) && [[ ${sys_root:-} == /sys ]]; }; }; then
+    if blob=$(read_kernel_log) && api=$(api_in_kernel_log "$blob"); then
+      result ok iwlwifi-fw-loaded "kernel-log api=$api" recorded
+      loaded_min=$api
+    fi
+  fi
+  if [[ -n $loaded_min ]]; then
+    result ok iwlwifi-ftm-firmware "$(ftm_class_of "$loaded_min") api=$loaded_min" recorded
+  elif [[ -n $file_max ]]; then
+    result ok iwlwifi-ftm-firmware "$(ftm_class_of "$file_max") api=$file_max" recorded
+  fi
+  if [[ -n $older && -n $file_max ]] && ((file_max >= 81)); then
+    result ok iwlwifi-ftm-older-file "$older" recorded
+  fi
+}
+
+record_iwlwifi_firmware
+finish

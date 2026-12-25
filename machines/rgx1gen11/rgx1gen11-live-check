@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Run the rgx1gen11 checks after a boot.
+# --dry-run prints the commands and does not run them.
+# A missing command is SKIP. A child exit of 2 is SKIP. Any other child
+# failure is FAIL. The process exits 1 when a check failed, and 2 when the
+# only problems were checks that could not run.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../../linux-rg-check-lib ]]; then
+  lib=$here/../../linux-rg-check-lib
+elif [[ -r /usr/bin/linux-rg-check-lib ]]; then
+  # A copy of this program in ~/.local/bin uses the library of the package.
+  lib=/usr/bin/linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../../linux-rg-check-lib
+source "$lib"
+
+dry_run=0
+require_boot_log=1
+with_userspace=0
+
+usage() {
+  cat <<'USAGE'
+usage: rgx1gen11-live-check [options]
+
+Run the rgx1gen11 post-reboot linux-rg validation bundle.
+
+Options:
+  --dry-run          Print commands without running them
+  --no-boot-log      Do not require GPU/SOF boot-log signatures
+  --with-userspace   Also run host userspace policy checks from PATH
+  -h, --help         Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) dry_run=1; shift ;;
+    --no-boot-log) require_boot_log=0; shift ;;
+    --with-userspace) with_userspace=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+resolve_cmd() {
+  local name=$1
+  if [[ -x $here/$name ]]; then
+    printf '%s\n' "$here/$name"
+  elif [[ -x $here/../../scripts/$name ]]; then
+    printf '%s\n' "$here/../../scripts/$name"
+  elif command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+  else
+    return 1
+  fi
+}
+
+run_check() {
+  local name=$1
+  shift
+  local cmd rc output
+  if [[ $dry_run -eq 1 ]]; then
+    printf '%s' "$name"
+    if [[ $# -gt 0 ]]; then
+      printf ' %q' "$@"
+    fi
+    printf '\n'
+    return
+  fi
+  if ! cmd=$(resolve_cmd "$name"); then
+    result SKIP "check-${name}" "missing" "$name"
+    return
+  fi
+  set +e
+  output=$("$cmd" "$@" 2>&1)
+  rc=$?
+  set -e
+  case $rc in
+    0) result ok "check-${name}" "exit-0" "exit-0" ;;
+    2)
+      result SKIP "check-${name}" "exit-2" "exit-0"
+      printf '%s\n' "$output" >&2
+      ;;
+    *)
+      result FAIL "check-${name}" "exit-${rc}" "exit-0"
+      printf '%s\n' "$output" >&2
+      ;;
+  esac
+}
+
+boot_args=(--live)
+if [[ $require_boot_log -eq 1 ]]; then
+  boot_args+=(--require-boot-log)
+fi
+
+run_check linux-rg-grokos-seat-check /usr/share/linux-rg/profiles/rgx1gen11.config
+run_check linux-rg-criu-check /usr/share/linux-rg/profiles/rgx1gen11.config
+run_check rgx1gen11-network-policy-check --live
+run_check rgx1gen11-net-check --live
+run_check linux-rg-grokos-tune-check /usr/lib/sysctl.d/50-linux-rg-grokos.conf
+run_check linux-rg-asa-router-check
+run_check linux-rg-grokos-sessiond-check
+run_check rgx1gen11-boot-check "${boot_args[@]}"
+run_check rgx1gen11-memory-check --live --require-oomd
+run_check rgx1gen11-nvme-check --live --require-feature
+run_check rgx1gen11-idle-check --live
+run_check rgx1gen11-s0ix-preflight
+
+if [[ $with_userspace -eq 1 ]]; then
+  run_check rg-memory-sysctl-check
+  run_check rg-pipewire-rt-check --check
+  run_check rg-oomd-policy-check --check
+  run_check rg-ksm-policy --check
+  run_check rg-storage-trim-check --check
+  run_check rg-zswap-tune check
+  run_check rg-thermal-stack-check --check
+  run_check rg-x1gen11-profile doctor --check
+fi
+
+if [[ $dry_run -eq 1 ]]; then
+  exit 0
+fi
+finish

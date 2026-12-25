@@ -40,31 +40,31 @@ options=(
 _srcname=linux-${pkgver%.arch*}
 # The patches of this tree, in the order they are applied.
 _patches=(
-  0000-arch-userns-clone.patch
-  0001-bore-cachy.patch
-  0002-bore-group-weight.patch
-  0003-bbr3-zen.patch
-  0005-v4l2loopback-pf.patch
-  0006-ddcci-driver.patch
-  0007-block-cachy.patch
-  0008-adios-cachy.patch
-  0009-asa-sched-router.patch
-  0016-cpuidle-teo-default.patch
-  0017-cpuidle-teo-keep-tick.patch
-  0018-cachy-mm-ratios.patch
-  0035-tcp-bbrrg.patch
-  0036-fuse-passthrough-unpriv-ro.patch
-  0038-ipv4-onlink-fallback.patch
-  0039-ipv4-pktinfo-l3scope.patch
-  0040-cfg80211-netns-regdom.patch
-  0041-timens-realtime-tcp-ts-warp.patch
-  0042-netns-request-key-bt-vhci.patch
-  0043-warp-lsm-underlay-allowlist.patch
-  0044-dmi-profile-overwrite.patch
-  0045-timens-rtc-tai-sock-ts-shield.patch
-  0046-rust-remap-proc-macro-paths.patch
-  0047-mglru-skip-boosted-aging.patch
-  0048-mglru-cap-ttl-priority.patch
+  patches/0000-arch-userns-clone.patch
+  patches/0001-bore-cachy.patch
+  patches/0002-bore-group-weight.patch
+  patches/0003-bbr3-zen.patch
+  patches/0005-v4l2loopback-pf.patch
+  patches/0006-ddcci-driver.patch
+  patches/0007-block-cachy.patch
+  patches/0008-adios-cachy.patch
+  patches/0009-asa-sched-router.patch
+  patches/0016-cpuidle-teo-default.patch
+  patches/0017-cpuidle-teo-keep-tick.patch
+  patches/0018-cachy-mm-ratios.patch
+  patches/0035-tcp-bbrrg.patch
+  patches/0036-fuse-passthrough-unpriv-ro.patch
+  patches/0038-ipv4-onlink-fallback.patch
+  patches/0039-ipv4-pktinfo-l3scope.patch
+  patches/0040-cfg80211-netns-regdom.patch
+  patches/0041-timens-realtime-tcp-ts-warp.patch
+  patches/0042-netns-request-key-bt-vhci.patch
+  patches/0043-warp-lsm-underlay-allowlist.patch
+  patches/0044-dmi-profile-overwrite.patch
+  patches/0045-timens-rtc-tai-sock-ts-shield.patch
+  patches/0046-rust-remap-proc-macro-paths.patch
+  patches/0047-mglru-skip-boosted-aging.patch
+  patches/0048-mglru-cap-ttl-priority.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
@@ -87,12 +87,22 @@ export KBUILD_BUILD_HOST=archlinux
 export KBUILD_BUILD_USER=$pkgbase
 export KBUILD_BUILD_TIMESTAMP="$(date -Ru${SOURCE_DATE_EPOCH:+d @$SOURCE_DATE_EPOCH})"
 
+# Path to the overlay file of profile $1. generic lives at the root;
+# each named machine or guest lives under machines/<profile>/.
+_linux_rg_profile_config() {
+  if [[ $1 == generic ]]; then
+    echo "$startdir/generic.config"
+  else
+    echo "$startdir/machines/$1/$1.config"
+  fi
+}
+
 # LINUX_RG_PROFILE names the overlay. Without it, this machine's own
 # overlay when there is one, else the one that fits any machine.
 _linux_rg_profile() {
   local name=${LINUX_RG_PROFILE:-$(uname -n)}
-  [[ -n ${LINUX_RG_PROFILE:-} || -f $startdir/$name.config ]] || name=generic
-  if [[ ! -f $startdir/$name.config ]]; then
+  [[ -n ${LINUX_RG_PROFILE:-} || -f $(_linux_rg_profile_config "$name") ]] || name=generic
+  if [[ ! -f $(_linux_rg_profile_config "$name") ]]; then
     echo "there is no $name.config for this profile" >&2
     return 1
   fi
@@ -289,7 +299,7 @@ _package() {
     > "$pkgdir/usr/share/linux-rg/profiles/$profile.config"
 
   # What the overlays with config.seat share.
-  if grep -qx '# include config.seat' "$startdir/$profile.config"; then
+  if grep -qx '# include config.seat' "$(_linux_rg_profile_config "$profile")"; then
     install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
     # The preset enables asa-router. A headless build host does not:
     # that unit loads a sched_ext scheduler and drops cgroup weights.
@@ -311,26 +321,22 @@ _package() {
       "$startdir/scripts/rgx1gen11-network-policy-check"
   fi
 
-  # What one machine needs is named PROFILE-NAME.
+  # What one machine needs lives in machines/<profile>/.
   local file name
-  for file in "$startdir/$profile"-*; do
-    [[ -e $file ]] || continue
-    name=${file##*/}
-    case $name in
-      *-selftest) ;;
-      *.conf) install -Dt "$pkgdir/usr/lib/modprobe.d" -m644 "$file" ;;
-      *.profile) install -Dt "$pkgdir/usr/lib/linux-rg" -m644 "$file" ;;
-      *.rules) install -Dm644 "$file" "$pkgdir/usr/lib/udev/rules.d/$name" ;;
-      *.service) install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$file" ;;
-      *) install -Dt "$pkgdir/usr/bin" -m755 "$file" ;;
-    esac
-  done
-  file=$startdir/51-linux-rg-net-$profile.conf
-  if [[ -e $file ]]; then
-    install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$file"
-  fi
-  if [[ $profile == rgam5terra ]]; then
-    install -Dt "$pkgdir/usr/bin" -m755 "$startdir/rg-terra-power"
+  if [[ -d $startdir/machines/$profile ]]; then
+    for file in "$startdir/machines/$profile"/*; do
+      [[ -e $file ]] || continue
+      name=${file##*/}
+      case $name in
+        *.config | *.lsmod | *-selftest) ;;
+        51-linux-rg-net-*.conf) install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$file" ;;
+        *.conf) install -Dt "$pkgdir/usr/lib/modprobe.d" -m644 "$file" ;;
+        *.profile) install -Dt "$pkgdir/usr/lib/linux-rg" -m644 "$file" ;;
+        *.rules) install -Dm644 "$file" "$pkgdir/usr/lib/udev/rules.d/$name" ;;
+        *.service) install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$file" ;;
+        *) install -Dt "$pkgdir/usr/bin" -m755 "$file" ;;
+      esac
+    done
   fi
 }
 

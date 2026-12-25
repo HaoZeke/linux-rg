@@ -8,7 +8,7 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if (($# == 0)); then
   if [[ -f $repo/config.seat ]]; then
-    mapfile -t configs < <(grep -lx '# include config.seat' "$repo"/*.config)
+    mapfile -t configs < <(grep -lx '# include config.seat' "$repo/generic.config" "$repo"/machines/*/*.config)
     set -- "${configs[@]}"
   else
     set -- /usr/share/linux-rg/profiles/*.config
@@ -65,13 +65,15 @@ for cfg in "$@"; do
     continue
   fi
   # An overlay in a checkout is read together with the files below it.
-  configure=$(dirname -- "$cfg")/scripts/linux-rg-configure
-  if [[ -x $configure ]]; then
-    text=$("$configure" --print "$(basename -- "$cfg" .config)")
+  cfg_dir=$(cd -- "$(dirname -- "$cfg")" && pwd)
+  profile=$(basename -- "$cfg" .config)
+  if [[ -x $cfg_dir/scripts/linux-rg-configure ]]; then
+    text=$("$cfg_dir/scripts/linux-rg-configure" --print "$profile")
+  elif [[ -x $cfg_dir/../../scripts/linux-rg-configure && $cfg_dir == */machines/"$profile" ]]; then
+    text=$("$cfg_dir/../../scripts/linux-rg-configure" --print "$profile")
   else
     text=$(<"$cfg")
   fi
-  profile=$(basename -- "$cfg" .config)
   for key in "${need[@]}"; do
     if [[ $key == CONFIG_CGROUP_FAVOR_DYNMODS=y && $profile == rgam5terra ]]; then
       # A headless build leaves this off. Forks and exits are the work,

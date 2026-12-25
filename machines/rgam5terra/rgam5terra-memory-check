@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Prove the rgam5terra memory-pressure contract.
+# Without --live, --config names the Kconfig file (default rgam5terra.config).
+# --live reads /proc and /sys, and the running kernel config from
+# /proc/config.gz unless --config was given. It does not read the package overlay.
+# lru_gen/enabled must be 0x0007. 0x0000 is the kill switch and is a failure.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../../linux-rg-check-lib ]]; then
+  lib=$here/../../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../../linux-rg-check-lib
+source "$lib"
+
+config_explicit=0
+if [[ -n ${RGAM5TERRA_CONFIG:-} ]]; then
+  config_path=$RGAM5TERRA_CONFIG
+  config_explicit=1
+elif [[ -f $here/rgam5terra.config ]]; then
+  config_path=$here/rgam5terra.config
+else
+  config_path=machines/rgam5terra/rgam5terra.config
+fi
+proc_root=${RGAM5TERRA_PROC_ROOT:-/proc}
+sys_root=${RGAM5TERRA_SYS_ROOT:-/sys}
+live=0
+require_oomd=0
+running_tmp=
+
+usage() {
+  cat <<'USAGE'
+usage: rgam5terra-memory-check [options]
+
+Validate the rgam5terra memory-pressure kernel contract for a 48 GiB desktop.
+Without --live this reads the Kconfig file named by --config.
+With --live, and without --config, it reads the running kernel config.
+
+Options:
+  --config PATH      Kconfig file to inspect (default: rgam5terra.config)
+  --proc-root PATH   procfs root to inspect (default: /proc)
+  --sys-root PATH    sysfs root to inspect (default: /sys)
+  --live             Also inspect running memory-pressure interfaces
+  --require-oomd     With --live, require systemd-oomd to be active
+  -h, --help         Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      config_path=$2
+      config_explicit=1
+      shift 2
+      ;;
+    --proc-root) proc_root=$2; shift 2 ;;
+    --sys-root) sys_root=$2; shift 2 ;;
+    --live) live=1; shift ;;
+    --require-oomd) require_oomd=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+cleanup() {
+  if [[ -n $running_tmp ]]; then
+    rm -f -- "$running_tmp"
+  fi
+}
+trap cleanup EXIT
+
+check_symbols() {
+  local path=$1
+  want_config_file "$path" CONFIG_PSI 'CONFIG_PSI=y'
+  want_config_file "$path" CONFIG_PSI_DEFAULT_DISABLED '# CONFIG_PSI_DEFAULT_DISABLED is not set'
+  want_config_file "$path" CONFIG_CGROUPS 'CONFIG_CGROUPS=y'
+  want_config_file "$path" CONFIG_MEMCG 'CONFIG_MEMCG=y'
+  want_config_file "$path" CONFIG_CGROUP_BPF 'CONFIG_CGROUP_BPF=y'
+  want_config_file "$path" CONFIG_UCLAMP_TASK 'CONFIG_UCLAMP_TASK=y'
+  want_config_file "$path" CONFIG_UCLAMP_TASK_GROUP 'CONFIG_UCLAMP_TASK_GROUP=y'
+  want_config_file "$path" CONFIG_LRU_GEN 'CONFIG_LRU_GEN=y'
+  want_config_file "$path" CONFIG_LRU_GEN_ENABLED 'CONFIG_LRU_GEN_ENABLED=y'
+  want_config_file "$path" CONFIG_ANON_MIN_RATIO 'CONFIG_ANON_MIN_RATIO=1'
+  want_config_file "$path" CONFIG_CLEAN_LOW_RATIO 'CONFIG_CLEAN_LOW_RATIO=15'
+  want_config_file "$path" CONFIG_CLEAN_MIN_RATIO 'CONFIG_CLEAN_MIN_RATIO=4'
+  want_config_file "$path" CONFIG_KSM 'CONFIG_KSM=y'
+  want_config_file "$path" CONFIG_ZSWAP 'CONFIG_ZSWAP=y'
+  want_config_file "$path" CONFIG_ZSWAP_DEFAULT_ON 'CONFIG_ZSWAP_DEFAULT_ON=y'
+  want_config_file "$path" CONFIG_ZSWAP_COMPRESSOR_DEFAULT_ZSTD 'CONFIG_ZSWAP_COMPRESSOR_DEFAULT_ZSTD=y'
+  want_config_file "$path" CONFIG_ZSWAP_SHRINKER_DEFAULT_ON 'CONFIG_ZSWAP_SHRINKER_DEFAULT_ON=y'
+  want_config_file "$path" CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS '# CONFIG_TRANSPARENT_HUGEPAGE_ALWAYS is not set'
+  want_config_file "$path" CONFIG_TRANSPARENT_HUGEPAGE_MADVISE 'CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y'
+  want_config_file "$path" CONFIG_ZRAM 'CONFIG_ZRAM=m'
+  want_config_file "$path" CONFIG_ZSMALLOC 'CONFIG_ZSMALLOC=y'
+  want_config_file "$path" CONFIG_ZRAM_WRITEBACK 'CONFIG_ZRAM_WRITEBACK=y'
+  want_config_file "$path" CONFIG_ZRAM_MEMORY_TRACKING 'CONFIG_ZRAM_MEMORY_TRACKING=y'
+  want_config_file "$path" CONFIG_DAMON 'CONFIG_DAMON=y'
+  want_config_file "$path" CONFIG_DAMON_SYSFS 'CONFIG_DAMON_SYSFS=y'
+  want_config_file "$path" CONFIG_DAMON_RECLAIM 'CONFIG_DAMON_RECLAIM=y'
+  want_config_file "$path" CONFIG_DAMON_LRU_SORT 'CONFIG_DAMON_LRU_SORT=y'
+}
+
+if [[ $live -eq 1 && $config_explicit -eq 0 ]]; then
+  running_tmp=$(mktemp)
+  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+    result ok config-source "$source_path" "running-kernel"
+    check_symbols "$running_tmp"
+  else
+    result SKIP config-source "missing" "running-kernel"
+  fi
+elif [[ ! -r $config_path ]]; then
+  result SKIP config-source "missing" "$config_path"
+else
+  result ok config-source "$config_path" "given-file"
+  check_symbols "$config_path"
+fi
+
+want_exact() {
+  local name=$1 path=$2 expected=$3 got
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if [[ ! -e $path ]]; then
+    result FAIL "$name" "missing" "$expected"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP "$name" "unreadable" "$expected"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == "$expected" ]]; then
+    result ok "$name" "$got" "$expected"
+  else
+    result FAIL "$name" "${got:-empty}" "$expected"
+  fi
+}
+
+want_zswap() {
+  local path=$sys_root/module/zswap/parameters/enabled got
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if [[ ! -e $path ]]; then
+    result FAIL zswap-enabled "missing" "Y"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP zswap-enabled "unreadable" "Y"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == Y || $got == 1 ]]; then
+    result ok zswap-enabled "$got" "Y"
+  else
+    result FAIL zswap-enabled "${got:-empty}" "Y"
+  fi
+}
+
+want_present() {
+  local name=$1 path=$2
+  if [[ $live -ne 1 ]]; then
+    return 0
+  fi
+  if [[ -r $path ]]; then
+    result ok "$name" "present" "present"
+  elif [[ -e $path ]]; then
+    result SKIP "$name" "unreadable" "present"
+  else
+    result FAIL "$name" "missing" "present"
+  fi
+}
+
+want_oomd() {
+  local state
+  if [[ $require_oomd -ne 1 || $live -ne 1 ]]; then
+    return 0
+  fi
+  if ! command -v systemctl >/dev/null 2>&1; then
+    result SKIP systemd-oomd "systemctl-missing" "active"
+    return
+  fi
+  if state=$(systemctl is-active systemd-oomd.service 2>&1); then
+    result ok systemd-oomd "$state" "active"
+  else
+    result FAIL systemd-oomd "${state:-empty}" "active"
+  fi
+}
+
+want_present pressure-memory "$proc_root/pressure/memory"
+want_present pressure-cpu "$proc_root/pressure/cpu"
+want_present pressure-io "$proc_root/pressure/io"
+want_exact vm-workingset_protection "$proc_root/sys/vm/workingset_protection" 1
+want_exact vm-anon_min_ratio "$proc_root/sys/vm/anon_min_ratio" 1
+want_exact vm-clean_low_ratio "$proc_root/sys/vm/clean_low_ratio" 15
+want_exact vm-clean_min_ratio "$proc_root/sys/vm/clean_min_ratio" 4
+want_exact lru_gen-enabled "$sys_root/kernel/mm/lru_gen/enabled" 0x0007
+want_zswap
+want_present ksm-run "$sys_root/kernel/mm/ksm/run"
+want_oomd
+finish
