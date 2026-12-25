@@ -5,10 +5,32 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0038` makes an IPv4 routing rule hold for a program that names the output
+  device. With `SO_BINDTODEVICE`, `IP_UNICAST_IF` or `IP_PKTINFO` any program
+  could send past `ip rule add ... unreachable`, also past the kill switch of a
+  VPN. It is a fix of mainline after 7.4. Multicast with an output device still
+  passes such a rule.
 - `0039` holds an IPv4 socket to the device or VRF that it is bound to.
   `IP_PKTINFO` could name any other device, also for a program without
   privilege, and gets `EINVAL` now as in IPv6. The patch is written for mainline.
   `docs/patches.org` says which programs it can break.
+
+### Tools
+
+- `ci/text-folios` compares the kernel with and without `0037`, which reads
+  program text in 16K folios on AMD Zen. `0037` is not in the package. In KVM
+  guests clang compiled a file in 6 to 13% less time with an empty page cache,
+  because the kernel worked less; its own code did not run faster. Random calls
+  over 8 MiB of text took 6 to 7% longer on Zen 5. TLB misses are not measured
+  yet.
+- `linux-rg-fence` loads BPF programs that keep what the radios hear from
+  programs without privilege, and pin the traffic of a cgroup to an interface.
+  `CONFIG_CFG80211_WEXT` stays on. `docs/net-fence.org` describes both. The
+  packages do not hold it yet.
+- The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
+  without privilege and fails when a frame reaches the other end of the link.
 
 ## 7.3.11.arch1-3
 
@@ -23,11 +45,6 @@ reason for each patch.
   files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
   It is off by default. `user.max_fuse_backing_files` limits the files of one
   user.
-- `0038` makes an IPv4 routing rule hold for a program that names the output
-  device. With `SO_BINDTODEVICE`, `IP_UNICAST_IF` or `IP_PKTINFO` any program
-  could send past `ip rule add ... unreachable`, also past the kill switch of a
-  VPN. It is a fix of mainline after 7.4. Multicast with an output device still
-  passes such a rule.
 - `0013` is not applied. 400 us of migration cost showed no difference, so
   the default stays 500 us.
 
@@ -42,18 +59,6 @@ reason for each patch.
 - `scripts/linux-rg-cpuidle-ab` compares menu, TEO and TEO with that fix in one
   boot. `LINUX_RG_TEST_PATCHES` names patches that only such a measurement needs.
 - The boot test runs both idle governors on the idle states of a laptop.
-- `ci/text-folios` compares the kernel with and without `0037`, which reads
-  program text in 16K folios on AMD Zen. `0037` is not in the package. In KVM
-  guests clang compiled a file in 6 to 13% less time with an empty page cache,
-  because the kernel worked less; its own code did not run faster. Random calls
-  over 8 MiB of text took 6 to 7% longer on Zen 5. TLB misses are not measured
-  yet.
-- `linux-rg-fence` loads BPF programs that keep what the radios hear from
-  programs without privilege, and pin the traffic of a cgroup to an interface.
-  `CONFIG_CFG80211_WEXT` stays on. `docs/net-fence.org` describes both. The
-  packages do not hold it yet.
-- The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
-  without privilege and fails when a frame reaches the other end of the link.
 
 ## 7.3.11.arch1-2
 
