@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -81,6 +82,17 @@ _Static_assert(sizeof(struct sandbox_cqe) == 16, "cqe");
 _Static_assert(sizeof(struct sandbox_sq_off) == 40, "sq off");
 _Static_assert(sizeof(struct sandbox_cq_off) == 40, "cq off");
 _Static_assert(sizeof(struct sandbox_params) == 120, "params");
+
+static int sysret(long value)
+{
+	if (value < 0)
+		return -1;
+	if (value > INT_MAX) {
+		errno = ERANGE;
+		return -1;
+	}
+	return (int)value;
+}
 
 static void say(const char *text)
 {
@@ -166,7 +178,7 @@ static void do_chmod(const char *path, const char *text)
 	bits = strtoul(text, &end, 8);
 	if (*end || errno || bits > 0777)
 		die("mode");
-	if (chmod(path, bits))
+	if (chmod(path, (mode_t)bits))
 		die(path);
 	show_mode(path);
 }
@@ -193,11 +205,25 @@ static void write_text(const char *path, const char *text)
 	close(fd);
 }
 
-/* Root in a new user namespace, mapped to root outside it. */
-static void userns_root(const char *path)
+static unsigned long parse_u(const char *text)
+{
+	char *end;
+	unsigned long value;
+
+	if (!text || *text < '0' || *text > '9')
+		die("uid");
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (*end || errno || value > 65535)
+		die("uid");
+	return value;
+}
+
+/* Inside uid 0 is outside `outside`. outside 65534 keeps that kuid. */
+static void userns_open(const char *path, unsigned long outside)
 {
 	int go[2], done[2], status;
-	char map[64], token;
+	char map[64], line[64], token;
 	pid_t pid;
 
 	if (pipe(go) || pipe(done))
@@ -223,10 +249,11 @@ static void userns_root(const char *path)
 		die("unshare");
 	snprintf(map, sizeof(map), "/proc/%d/setgroups", pid);
 	write_text(map, "deny\n");
+	snprintf(line, sizeof(line), "0 %lu 1\n", outside);
 	snprintf(map, sizeof(map), "/proc/%d/uid_map", pid);
-	write_text(map, "0 0 1\n");
+	write_text(map, line);
 	snprintf(map, sizeof(map), "/proc/%d/gid_map", pid);
-	write_text(map, "0 0 1\n");
+	write_text(map, line);
 	if (write(done[1], "1", 1) != 1)
 		die("map");
 	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status))
@@ -242,12 +269,14 @@ static void on_alarm(int signal)
 
 static void *map_at(int fd, size_t len, unsigned long off)
 {
-	void *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, off);
+	void *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+			 (off_t)off);
 
 	return mem == MAP_FAILED ? NULL : mem;
 }
 
-static void submit(unsigned char opcode, int file, uint64_t off, const void *addr, uint32_t len)
+static void submit(unsigned char opcode, int file, uint64_t off, const void *addr, uint32_t len,
+		   uint32_t setup_flags, int enable)
 {
 	struct sandbox_params params;
 	struct sandbox_sqe *sqes, *sqe;
@@ -257,7 +286,8 @@ static void submit(unsigned char opcode, int file, uint64_t off, const void *add
 	int ring, got;
 
 	memset(&params, 0, sizeof(params));
-	ring = syscall(SYS_io_uring_setup, ENTRIES, &params);
+	params.flags = setup_flags;
+	ring = sysret(syscall(SYS_io_uring_setup, ENTRIES, &params));
 	if (ring < 0) {
 		say_err(errno);
 		return;
@@ -292,10 +322,14 @@ static void submit(unsigned char opcode, int file, uint64_t off, const void *add
 	sqe->user_data = 1;
 	array[tail & mask] = tail & mask;
 	__atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
+	if (enable && syscall(SYS_io_uring_register, ring, SANDBOX_REG_ENABLE_RINGS, NULL, 0) < 0) {
+		say_err(errno);
+		return;
+	}
 
 	signal(SIGALRM, on_alarm);
 	alarm(5);
-	got = syscall(SYS_io_uring_enter, ring, 1, 1, IORING_ENTER_GETEVENTS, NULL, 0);
+	got = sysret(syscall(SYS_io_uring_enter, ring, 1, 1, IORING_ENTER_GETEVENTS, NULL, 0));
 	alarm(0);
 	if (got < 0) {
 		say_err(errno);
@@ -318,20 +352,122 @@ static void submit(unsigned char opcode, int file, uint64_t off, const void *add
 		say_err(-got);
 }
 
+static void do_widen(void)
+{
+	struct sandbox_params params;
+	struct sandbox_restriction one;
+	int ring;
+
+	memset(&params, 0, sizeof(params));
+	memset(&one, 0, sizeof(one));
+	params.flags = SANDBOX_SETUP_R_DISABLED;
+	one.opcode = SANDBOX_RESTRICTION_SQE_OP;
+	one.sqe_op = SANDBOX_OP_MSG_RING;
+	ring = sysret(syscall(SYS_io_uring_setup, ENTRIES, &params));
+	if (ring < 0) {
+		say_err(errno);
+		return;
+	}
+	if (syscall(SYS_io_uring_register, ring, SANDBOX_REG_RESTRICTIONS, &one, 1) < 0)
+		say_err(errno);
+	else
+		say("ok");
+	close(ring);
+}
+
+static void do_reg(const char *kind)
+{
+	struct sandbox_params params;
+	int ring, got, err;
+
+	if (!strcmp(kind, "send")) {
+		if (syscall(SYS_io_uring_register, -1, SANDBOX_REG_SEND_MSG_RING, NULL, 1) < 0)
+			say_err(errno);
+		else
+			say("ok");
+		return;
+	}
+	memset(&params, 0, sizeof(params));
+	ring = sysret(syscall(SYS_io_uring_setup, ENTRIES, &params));
+	if (ring < 0) {
+		say_err(errno);
+		return;
+	}
+	if (!strcmp(kind, "personality"))
+		got = sysret(syscall(SYS_io_uring_register, ring, SANDBOX_REG_PERSONALITY, NULL, 0));
+	else if (!strcmp(kind, "enable"))
+		got = sysret(syscall(SYS_io_uring_register, ring, SANDBOX_REG_ENABLE_RINGS, NULL, 0));
+	else {
+		close(ring);
+		die("kind");
+	}
+	err = errno;
+	close(ring);
+	if (got < 0)
+		say_err(err);
+	else
+		say("ok");
+}
+
+static void do_uring(const char *kind, const char *path);
+
+/* do_exec replaces the child with /bin/probe. Otherwise the child submits. */
+static void child_uring(int do_exec, const char *kind)
+{
+	int fds[2], status;
+	char buf[64];
+	ssize_t n;
+	pid_t pid;
+
+	if (pipe(fds))
+		die("pipe");
+	pid = fork();
+	if (pid < 0)
+		die("fork");
+	if (!pid) {
+		if (dup2(fds[1], STDOUT_FILENO) < 0)
+			_exit(1);
+		close(fds[0]);
+		close(fds[1]);
+		if (do_exec) {
+			char *args[] = { "probe", "uring", (char *)kind, NULL };
+
+			execv("/bin/probe", args);
+			_exit(1);
+		}
+		do_uring(kind, NULL);
+		_exit(0);
+	}
+	close(fds[1]);
+	n = read(fds[0], buf, sizeof(buf) - 1);
+	close(fds[0]);
+	waitpid(pid, &status, 0);
+	if (n < 0)
+		die("read");
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
+		n--;
+	buf[n] = '\0';
+	say(n ? buf : "none");
+}
+
 static void do_uring(const char *kind, const char *path)
 {
 	unsigned char opcode;
 	char buf[16] = "wxyz";
-	int file = -1;
-	uint32_t len = 0;
+	int file = -1, enable = 0;
+	uint32_t len = 0, setup_flags = 0;
 
-	if (!strcmp(kind, "read")) {
+	if (!strcmp(kind, "widen")) {
+		do_widen();
+		return;
+	}
+	if (!strcmp(kind, "read") || !strcmp(kind, "disabled-read")) {
 		opcode = SANDBOX_OP_READ;
 		len = sizeof(buf);
 	} else if (!strcmp(kind, "write")) {
 		opcode = SANDBOX_OP_WRITE;
 		len = 4;
-	} else if (!strcmp(kind, "msg_ring")) {
+	} else if (!strcmp(kind, "msg_ring") || !strcmp(kind, "disabled-msg")) {
 		opcode = SANDBOX_OP_MSG_RING;
 	} else if (!strcmp(kind, "futex_wait")) {
 		opcode = SANDBOX_OP_FUTEX_WAIT;
@@ -344,14 +480,18 @@ static void do_uring(const char *kind, const char *path)
 	} else {
 		die("kind");
 	}
-	if (!strcmp(kind, "read") || !strcmp(kind, "write")) {
+	if (!strcmp(kind, "disabled-read") || !strcmp(kind, "disabled-msg")) {
+		setup_flags = SANDBOX_SETUP_R_DISABLED;
+		enable = 1;
+	}
+	if (!strcmp(kind, "read") || !strcmp(kind, "write") || !strcmp(kind, "disabled-read")) {
 		if (!path)
 			die("file");
 		file = open(path, O_RDWR | O_CLOEXEC);
 		if (file < 0)
 			die(path);
 	}
-	submit(opcode, file, 0, buf, len);
+	submit(opcode, file, 0, buf, len, setup_flags, enable);
 	if (file >= 0)
 		close(file);
 }
@@ -377,8 +517,39 @@ static int run(int argc, char **argv)
 		do_open(argv[2]);
 		return 0;
 	}
+	if (!strcmp(argv[1], "open-uid") && argc == 4) {
+		uid_t uid = (uid_t)parse_u(argv[2]);
+
+		if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid))
+			die("drop");
+		do_open(argv[3]);
+		return 0;
+	}
+	if (!strcmp(argv[1], "id") && argc == 2) {
+		char buf[32];
+
+		snprintf(buf, sizeof(buf), "%lu", (unsigned long)geteuid());
+		say(buf);
+		return 0;
+	}
 	if (!strcmp(argv[1], "userns-root") && argc == 3) {
-		userns_root(argv[2]);
+		userns_open(argv[2], 0);
+		return 0;
+	}
+	if (!strcmp(argv[1], "userns-uid") && argc == 4) {
+		userns_open(argv[3], parse_u(argv[2]));
+		return 0;
+	}
+	if (!strcmp(argv[1], "child-fork") && argc == 3) {
+		child_uring(0, argv[2]);
+		return 0;
+	}
+	if (!strcmp(argv[1], "child-exec") && argc == 3) {
+		child_uring(1, argv[2]);
+		return 0;
+	}
+	if (!strcmp(argv[1], "reg") && argc == 3) {
+		do_reg(argv[2]);
 		return 0;
 	}
 	if (!strcmp(argv[1], "uring") && argc >= 3 && argc <= 4) {

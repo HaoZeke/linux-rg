@@ -12,7 +12,9 @@
  * this process ends. enter registers an io_uring allow list on this task,
  * with IORING_REGISTER_RESTRICTIONS and a blind file descriptor, then execs
  * COMMAND. Rings that COMMAND creates inherit the list. READ and WRITE stay
- * allowed. MSG_RING, FUTEX_WAIT and FUTEX_WAITV do not.
+ * allowed. MSG_RING, FUTEX_WAIT and FUTEX_WAITV do not. Register opcodes
+ * other than buffers, files, provided-buffer rings, probe and enable-rings
+ * do not either, so SEND_MSG_RING cannot stand in for MSG_RING.
  *
  * SANDBOX_POLICY_ONLY builds the policy and enter commands without libbpf,
  * for the selftest on a machine that has no kernel tree.
@@ -62,6 +64,30 @@ static const struct sandbox_op sandbox_deny[] = {
 	{ "IORING_OP_FUTEX_WAITV", SANDBOX_OP_FUTEX_WAITV },
 };
 
+/* What io_uring_register may do on a ring of this task. */
+static const struct sandbox_op sandbox_allow_reg[] = {
+	{ "IORING_REGISTER_BUFFERS", SANDBOX_REG_BUFFERS },
+	{ "IORING_UNREGISTER_BUFFERS", SANDBOX_REG_UNREG_BUFFERS },
+	{ "IORING_REGISTER_FILES", SANDBOX_REG_FILES },
+	{ "IORING_UNREGISTER_FILES", SANDBOX_REG_UNREG_FILES },
+	{ "IORING_REGISTER_FILES_UPDATE", SANDBOX_REG_FILES_UPDATE },
+	{ "IORING_REGISTER_PROBE", SANDBOX_REG_PROBE },
+	{ "IORING_REGISTER_ENABLE_RINGS", SANDBOX_REG_ENABLE_RINGS },
+	{ "IORING_REGISTER_FILES2", SANDBOX_REG_FILES2 },
+	{ "IORING_REGISTER_FILES_UPDATE2", SANDBOX_REG_FILES_UPDATE2 },
+	{ "IORING_REGISTER_BUFFERS2", SANDBOX_REG_BUFFERS2 },
+	{ "IORING_REGISTER_BUFFERS_UPDATE", SANDBOX_REG_BUFFERS_UPDATE },
+	{ "IORING_REGISTER_PBUF_RING", SANDBOX_REG_PBUF_RING },
+	{ "IORING_UNREGISTER_PBUF_RING", SANDBOX_REG_UNREG_PBUF_RING },
+	{ "IORING_REGISTER_FILE_ALLOC_RANGE", SANDBOX_REG_FILE_ALLOC_RANGE },
+	{ "IORING_REGISTER_PBUF_STATUS", SANDBOX_REG_PBUF_STATUS },
+};
+
+static const struct sandbox_op sandbox_deny_reg[] = {
+	{ "IORING_REGISTER_SEND_MSG_RING", SANDBOX_REG_SEND_MSG_RING },
+	{ "IORING_REGISTER_RESTRICTIONS", SANDBOX_REG_RESTRICTIONS },
+};
+
 static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *format, ...)
 {
 	va_list args;
@@ -97,55 +123,88 @@ static unsigned long number(const char *text, unsigned long max)
 	return value;
 }
 
-static void policy_sane(void)
+/* (uid_t)-1 makes setresuid return 0 and leave the process as root. */
+static uid_t uid_arg(const char *text)
+{
+	return (uid_t)number(text, (unsigned long)UINT_MAX - 1);
+}
+
+static void disjoint(const struct sandbox_op *deny, size_t ndeny,
+		     const struct sandbox_op *allow, size_t nallow)
 {
 	size_t i, j;
 
-	for (i = 0; i < sizeof(sandbox_deny) / sizeof(sandbox_deny[0]); i++)
-		for (j = 0; j < sizeof(sandbox_allow) / sizeof(sandbox_allow[0]); j++)
-			if (sandbox_deny[i].op == sandbox_allow[j].op)
-				die("%s is both allowed and denied", sandbox_deny[i].name);
+	for (i = 0; i < ndeny; i++)
+		for (j = 0; j < nallow; j++)
+			if (deny[i].op == allow[j].op)
+				die("%s is both allowed and denied", deny[i].name);
+}
+
+static void policy_sane(void)
+{
+	disjoint(sandbox_deny, sizeof(sandbox_deny) / sizeof(sandbox_deny[0]),
+		 sandbox_allow, sizeof(sandbox_allow) / sizeof(sandbox_allow[0]));
+	disjoint(sandbox_deny_reg, sizeof(sandbox_deny_reg) / sizeof(sandbox_deny_reg[0]),
+		 sandbox_allow_reg, sizeof(sandbox_allow_reg) / sizeof(sandbox_allow_reg[0]));
+}
+
+static void print_ops(const char *kind, const struct sandbox_op *ops, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		printf("%s %s %u\n", kind, ops[i].name, (unsigned)ops[i].op);
 }
 
 static int policy_main(void)
 {
-	size_t i;
-
 	policy_sane();
-	for (i = 0; i < sizeof(sandbox_allow) / sizeof(sandbox_allow[0]); i++)
-		printf("allowed %s %u\n", sandbox_allow[i].name, (unsigned)sandbox_allow[i].op);
-	for (i = 0; i < sizeof(sandbox_deny) / sizeof(sandbox_deny[0]); i++)
-		printf("denied %s %u\n", sandbox_deny[i].name, (unsigned)sandbox_deny[i].op);
+	print_ops("allowed", sandbox_allow, sizeof(sandbox_allow) / sizeof(sandbox_allow[0]));
+	print_ops("denied", sandbox_deny, sizeof(sandbox_deny) / sizeof(sandbox_deny[0]));
+	print_ops("allowed", sandbox_allow_reg,
+		  sizeof(sandbox_allow_reg) / sizeof(sandbox_allow_reg[0]));
+	print_ops("denied", sandbox_deny_reg,
+		  sizeof(sandbox_deny_reg) / sizeof(sandbox_deny_reg[0]));
 	return 0;
 }
 
 /* Registers the allow list on this task. Later rings, and a child, inherit it. */
 static void register_restrictions(void)
 {
-	struct sandbox_restriction item[sizeof(sandbox_allow) / sizeof(sandbox_allow[0]) + 1];
-	size_t n = sizeof(sandbox_allow) / sizeof(sandbox_allow[0]), i, bytes;
+#define N_SQE (sizeof(sandbox_allow) / sizeof(sandbox_allow[0]))
+#define N_REG (sizeof(sandbox_allow_reg) / sizeof(sandbox_allow_reg[0]))
+	struct sandbox_restriction item[N_SQE + N_REG + 1];
+	size_t n = 0, i, bytes;
 	struct sandbox_task_restriction *task;
 
 	policy_sane();
 	memset(item, 0, sizeof(item));
-	for (i = 0; i < n; i++) {
-		item[i].opcode = SANDBOX_RESTRICTION_SQE_OP;
-		item[i].sqe_op = sandbox_allow[i].op;
+	for (i = 0; i < N_SQE; i++, n++) {
+		item[n].opcode = SANDBOX_RESTRICTION_SQE_OP;
+		item[n].sqe_op = sandbox_allow[i].op;
+	}
+	for (i = 0; i < N_REG; i++, n++) {
+		item[n].opcode = SANDBOX_RESTRICTION_REGISTER_OP;
+		item[n].register_op = sandbox_allow_reg[i].op;
 	}
 	item[n].opcode = SANDBOX_RESTRICTION_SQE_FLAGS_ALLOWED;
 	item[n].sqe_flags = SANDBOX_SQE_FLAGS;
 	n++;
+	if (n > UINT16_MAX)
+		die("too many restrictions");
 	bytes = sizeof(*task) + n * sizeof(item[0]);
 	task = calloc(1, bytes);
 	if (!task)
 		die("no memory");
-	task->nr_res = n;
+	task->nr_res = (uint16_t)n;
 	memcpy(task->restrictions, item, n * sizeof(item[0]));
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
 		die("cannot set no_new_privs: %s", strerror(errno));
 	if (syscall(SYS_io_uring_register, -1, SANDBOX_REG_RESTRICTIONS, task, 1))
 		die("cannot register restrictions: %s", strerror(errno));
 	free(task);
+#undef N_SQE
+#undef N_REG
 }
 
 static void drop_uid(uid_t uid)
@@ -166,7 +225,7 @@ static int enter_main(int argc, char **argv)
 			break;
 		}
 		if (!strcmp(argv[i], "--uid") && i + 1 < argc) {
-			uid = number(argv[++i], UINT_MAX);
+			uid = uid_arg(argv[++i]);
 			have_uid = true;
 			i++;
 			continue;
@@ -175,6 +234,17 @@ static int enter_main(int argc, char **argv)
 	}
 	if (i >= argc)
 		usage(2);
+#ifdef SANDBOX_ENTER_DRYRUN
+	if (have_uid)
+		printf("uid %lu\n", (unsigned long)uid);
+	else
+		printf("uid keep\n");
+	printf("cmd");
+	for (; i < argc; i++)
+		printf(" %s", argv[i]);
+	printf("\n");
+	return 0;
+#endif
 	register_restrictions();
 	if (have_uid)
 		drop_uid(uid);
@@ -430,7 +500,7 @@ static int load_sensor(int argc, char **argv)
 		if (option == 'a') {
 			skel->rodata->audit = true;
 		} else if (option == 'e') {
-			__u32 uid = number(optarg, UINT_MAX);
+			__u32 uid = (__u32)uid_arg(optarg);
 
 			if (!uid)
 				die("root is exempt as root, not by its number");
@@ -557,7 +627,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "policy") && argc == 2)
 		return policy_main();
 	if (!strcmp(argv[1], "enter"))
-		return enter_main(argc, argv);
+		return enter_main(argc - 1, argv + 1);
 #ifndef SANDBOX_POLICY_ONLY
 	if (!strcmp(argv[1], "sensor"))
 		return load_sensor(argc - 1, argv + 1);

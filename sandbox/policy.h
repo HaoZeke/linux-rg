@@ -19,9 +19,33 @@
 #define SANDBOX_OP_FUTEX_WAKE 52
 #define SANDBOX_OP_FUTEX_WAITV 53
 
+/* io_uring_register opcodes. The same number is the register_op in a
+ * restriction and the opcode of the syscall. */
+#define SANDBOX_REG_BUFFERS 0
+#define SANDBOX_REG_UNREG_BUFFERS 1
+#define SANDBOX_REG_FILES 2
+#define SANDBOX_REG_UNREG_FILES 3
+#define SANDBOX_REG_FILES_UPDATE 6
+#define SANDBOX_REG_PROBE 8
+#define SANDBOX_REG_PERSONALITY 9
 #define SANDBOX_REG_RESTRICTIONS 11
+#define SANDBOX_REG_ENABLE_RINGS 12
+#define SANDBOX_REG_FILES2 13
+#define SANDBOX_REG_FILES_UPDATE2 14
+#define SANDBOX_REG_BUFFERS2 15
+#define SANDBOX_REG_BUFFERS_UPDATE 16
+#define SANDBOX_REG_PBUF_RING 22
+#define SANDBOX_REG_UNREG_PBUF_RING 23
+#define SANDBOX_REG_FILE_ALLOC_RANGE 25
+#define SANDBOX_REG_PBUF_STATUS 26
+#define SANDBOX_REG_SEND_MSG_RING 31
+
+#define SANDBOX_RESTRICTION_REGISTER_OP 0
 #define SANDBOX_RESTRICTION_SQE_OP 1
 #define SANDBOX_RESTRICTION_SQE_FLAGS_ALLOWED 2
+
+/* IORING_SETUP_R_DISABLED. A ring created this way still inherits the task list. */
+#define SANDBOX_SETUP_R_DISABLED (1U << 6)
 
 /* IOSQE bits 0 through 6. sqe_flags in the restriction is one byte. */
 #define SANDBOX_SQE_FLAGS 0x7f
