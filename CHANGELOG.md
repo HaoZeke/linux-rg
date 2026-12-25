@@ -103,9 +103,10 @@ reason for each patch.
   `rx-gro-list` on a physical uplink, and only when forwarding is on.
   A link that cannot is skipped. The unit is not enabled until
   `/etc/linux-rg/udp-gro-forwarding` exists. `ethtool` is optional.
-- The boot guest checks those settings, forwards one UDP datagram, carries
-  another through WireGuard, and checks that a new device takes the `fq`
-  queue.
+- The boot guest checks those settings on a virtio uplink, skips a
+  virtual route, forwards one UDP datagram, coalesces a segmented UDP
+  payload, carries another through WireGuard, and checks that a new
+  device takes the `fq` queue.
 
 ## 7.3.11.arch1-3
 
