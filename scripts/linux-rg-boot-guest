@@ -480,6 +480,122 @@ check_memory() {
 	[ "$high" -ge 20 ] || fail "the floor does not hold"
 }
 
+# The value of a counter in /proc/vmstat.
+count() {
+	awk -v name="$1" '$1 == name { print $2 }' /proc/vmstat
+}
+
+# Waits until guest-helper has its memory. Fails when it ended before.
+await() {
+	while [ ! -e /tmp/ready ]; do
+		kill -0 "$1" 2>/dev/null || fail "guest-helper got no memory"
+		usleep 100000
+	done
+	rm /tmp/ready
+}
+
+available() {
+	awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo
+}
+
+# With min_ttl_ms the multi-gen LRU calls the OOM killer when every page that it
+# could take is younger than that. In both cases here there is enough that is
+# older, or enough that is free, so nothing may be killed.
+mglru_cleanup() {
+	echo 0 >$ttl
+	echo "$proactiveness" >/proc/sys/vm/compaction_proactiveness
+	[ -z "$holder" ] || kill "$holder" 2>/dev/null || :
+	[ -z "$holder" ] || wait "$holder" || :
+	exec 3<&-
+	rm -f /tmp/ready
+	rmdir $groups/* $groups 2>/dev/null || :
+}
+
+# Fills 4 MiB of page cache in each of the groups $1 to $2.
+fill_groups() {
+	for group in $(seq "$1" "$2"); do
+		mkdir $groups/$group
+		(echo 0 >$groups/$group/cgroup.procs &&
+			exec dd if=/dev/nullb0 of=/dev/null bs=1M count=4 skip=$((group * 4)) 2>/dev/null) ||
+			fail "group $group cannot read"
+		usleep 5000
+	done
+}
+
+check_mglru() {
+	groups=/sys/fs/cgroup/ttl
+	ttl=/sys/kernel/mm/lru_gen/min_ttl_ms
+	proactiveness=$(cat /proc/sys/vm/compaction_proactiveness)
+	holder=
+	trap mglru_cleanup EXIT
+	swapoff /dev/zram0 2>/dev/null || :
+	echo 1 >/sys/block/zram0/reset
+	echo 2G >/sys/block/zram0/disksize
+	mkswap /dev/zram0 >/dev/null
+	echo 1 >/proc/sys/vm/anon_min_ratio
+	echo 15 >/proc/sys/vm/clean_low_ratio
+	echo 4 >/proc/sys/vm/clean_min_ratio
+
+	# 200 groups with 4 MiB of page cache each, in memory for half of them. A
+	# group alone is too small to be scanned at the first priority. The first 80
+	# fit, and they are older than min_ttl_ms when it is set. The pause after
+	# each group keeps most of the others older than that, however fast the
+	# machine reads.
+	echo +memory >/sys/fs/cgroup/cgroup.subtree_control
+	mkdir $groups
+	echo +memory >$groups/cgroup.subtree_control
+	echo 3 >/proc/sys/vm/drop_caches
+	exec 3</dev/nullb0
+	guest-helper lock $(($(available) - 400)) /tmp/ready &
+	holder=$!
+	await $holder
+	fill_groups 1 80
+	sleep 1
+	echo 100 >$ttl
+	kills=$(count oom_kill)
+	taken=$(count pgsteal_kswapd)
+	fill_groups 81 200
+	kills=$(($(count oom_kill) - kills))
+	taken=$(($(count pgsteal_kswapd) - taken))
+	echo 0 >$ttl
+	kill $holder 2>/dev/null || :
+	wait $holder || :
+	holder=
+	exec 3<&-
+	rmdir $groups/* 2>/dev/null || :
+	echo "mglru: kswapd took $taken pages from small groups, $kills processes were killed"
+	[ "$kills" -eq 0 ] || fail "min_ttl_ms kills although the small groups have old pages"
+	[ "$taken" -gt 0 ] || fail "kswapd did not reclaim from the small groups"
+
+	# Memory that is free in pieces of 64 KiB, almost no page cache, and old
+	# anonymous pages with swap. Pages that cannot move take over blocks of
+	# movable ones, which raises the watermarks. kswapd runs for that with half
+	# of the memory free, and it may not swap.
+	swapon /dev/zram0
+	echo 3 >/proc/sys/vm/drop_caches
+	# Compaction in the background would join the pieces again.
+	echo 0 >/proc/sys/vm/compaction_proactiveness
+	guest-helper fragment $(($(available) - 100)) /tmp/ready &
+	holder=$!
+	await $holder
+	echo 100 >$ttl
+	sleep 1
+	kills=$(count oom_kill)
+	runs=$(count pageoutrun)
+	guest-helper pipes 500 || fail "the pipes got no memory"
+	usleep 500000
+	kills=$(($(count oom_kill) - kills))
+	runs=$(($(count pageoutrun) - runs))
+	free=$(awk '/^MemFree/ { print int($2 / 1024) }' /proc/meminfo)
+	echo 0 >$ttl
+	kill $holder 2>/dev/null || :
+	wait $holder || :
+	holder=
+	echo "mglru: kswapd ran $runs times for raised watermarks with $free MiB free, $kills processes were killed"
+	[ "$runs" -gt 0 ] || fail "the watermarks were not raised"
+	[ "$kills" -eq 0 ] || fail "min_ttl_ms kills although memory is free"
+}
+
 # Arch's switch for user namespaces of processes without privilege.
 check_userns() {
 	switch=/proc/sys/kernel/unprivileged_userns_clone
@@ -933,7 +1049,7 @@ mount -t devtmpfs devtmpfs /dev
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
-parts="location bpf userns asa bore adios tcp gro rules memory loopback fuse pktinfo regdom idle timens tcpts netns_isolation dmi_warp location_profile warp"
+parts="location bpf userns asa bore adios tcp gro rules memory mglru loopback fuse pktinfo regdom idle timens tcpts netns_isolation dmi_warp location_profile warp"
 read -r cmdline </proc/cmdline
 for arg in $cmdline; do
 	case "$arg" in
