@@ -27,19 +27,28 @@ It refuses =open= of three kinds of sysfs file, with =EACCES=:
 
 | File | Where it lives after symlinks |
 |------+-------------------------------|
-| =in_accel_*=, =in_anglvel_*=, =in_magn_*=, =in_pressure_*= | under =iio:device*= |
+| =in_accel*=, =in_anglvel*=, =in_magn*=, =in_pressure*=, =in_illuminance*=, =in_intensity*= | under =iio:device*= |
 | =temp= | under =thermal_zone*= |
+| =temp*_input= | under =hwmon*= |
 | =scaling_cur_freq= | =cpufreq/policy*=, which is what =cpu*/cpufreq/scaling_cur_freq= opens |
 
-=in_voltage*=, the thermal zone's =type=, and =cpuinfo_cur_freq= stay as they
-are. =cpuinfo_cur_freq= is mode =0400= already. =energy_uj= is left to the
-kernel, which does not make it world-readable. =perf_event_paranoid= is not
-changed.
+An indexed IIO channel has no underscore before the index, so =in_pressure0_raw=
+and =in_accel0_x_raw= are the same kind of file as =in_pressure_raw= and
+=in_accel_x_raw=. =CONFIG_THERMAL_HWMON=y= mirrors a zone at
+=hwmonN/tempM_input=, mode =0444=, and that file is refused with the zone's
+=temp=. The count for both is =thermal=.
 
-Root in the initial user namespace can still read the three. Root in a user
+=in_voltage*=, the thermal zone's =type=, an hwmon =name=, and
+=cpuinfo_cur_freq= stay as they are. =cpuinfo_cur_freq= is mode =0400= already.
+=energy_uj= is left to the kernel, which does not make it world-readable.
+=perf_event_paranoid= is not changed. =cpufreq/stats/time_in_state= and the
+=cpu MHz= line in =/proc/cpuinfo= stay world-readable.
+
+Root in the initial user namespace can still read these files. Root in a user
 namespace of its own cannot: its capabilities belong to that namespace. An
 exempt uid is an effective uid in the initial namespace, and root is not given
-by number.
+by number. The same uid in a child user namespace is refused. A value of
+4294967295 is rejected, because =setresuid= treats it as "leave the uid alone".
 
 =chmod= on these files does stick until the attribute is created again. kernfs
 stores the mode, and the permission check uses it. IIO sets =0444= when it
@@ -84,15 +93,20 @@ including =IORING_OP_FUTEX_WAKE=. The kernel checks the list before it
 prepares the request, and a miss is =EACCES=. A futex wait therefore cannot
 block. =READ= and =WRITE= of a file the program already holds still complete.
 
+The same registration allows only these =io_uring_register= opcodes: buffers,
+files, provided-buffer rings, probe, and enable-rings. =IORING_REGISTER_SEND_MSG_RING=
+and =IORING_REGISTER_RESTRICTIONS= are not among them, so a blind send cannot
+stand in for =MSG_RING=, and a ring created with =IORING_SETUP_R_DISABLED=
+cannot replace the list before it is enabled. Any other register opcode is
+refused the same way.
+
 With =--uid=, the process drops to that user after the list is registered,
 then execs =COMMAND=. A ring =COMMAND= creates inherits the list, and so does
-a child. The list can be registered once. A second =enter= in the same
-process gets =EPERM= from the kernel.
+a child after =fork= or =exec=. The list can be registered once. A second
+=enter= is refused. A ring that was created before =enter=, or passed in
+afterwards, keeps the rules it was created with.
 
-Register opcodes are not restricted. A restricted ring refuses
-=IORING_REGISTER_RESTRICTIONS=, so the program cannot widen its own list.
-
-=linux-rg-sandbox policy= prints the allow list and the three named refusals.
+=linux-rg-sandbox policy= prints both allow lists and the named refusals.
 It does not register anything.
 
 * No lease
@@ -111,10 +125,14 @@ nothing is loaded or the link is gone.
 - A file descriptor opened before the load can still be read.
 - =cpuinfo_cur_freq= is root-only by its mode. Other cpufreq files, such as
   =scaling_available_frequencies=, stay world-readable.
-- IIO channels that are not acceleration, angular velocity, magnetic field or
-  pressure stay world-readable. =in_voltage*= is one of them.
-- The thermal zone's =type= and trip points stay world-readable. Only the
-  file named =temp= is refused.
+- IIO channels other than acceleration, angular velocity, magnetic field,
+  pressure, illuminance and intensity stay world-readable. =in_voltage*= is
+  one of them. Indexed and plain names of the six are both refused.
+- The thermal zone's =type= and trip points stay world-readable, and so does
+  an hwmon file that is not =temp*_input=. =cpufreq= statistics
+  (=time_in_state=) and =/proc/cpuinfo= stay world-readable.
+- A ring descriptor opened before =enter=, or received later, is not covered
+  by the allow list. The list applies to rings created afterwards.
 - =energy_uj= and =perf_event_paranoid= are not touched.
 - =enter= does not confine =read=, =write= or =open=. It confines =io_uring=
   opcodes. A program that does not use =io_uring= is unchanged.
@@ -124,18 +142,24 @@ nothing is loaded or the link is gone.
 
 =ci/sandbox/run.sh TREE WORKDIR= builds a kernel, boots it under KVM and runs
 the guest in =ci/sandbox/guest=. The guest loads =ci/sandbox/rg-sandbox-fixture=,
-which makes an IIO device, a thermal zone and, when the guest has no cpufreq
-driver, =scaling_cur_freq=. It chmods an IIO attribute, recreates it, and
-checks that the mode is =0444= again. Unprivileged opens then succeed. After
-=linux-rg-sandbox sensor= the same opens, now from =enter --uid 65534=, are
-=EACCES= while the mode is still =0444=. Root still reads. Root in a new user
-namespace does not. =in_voltage*= and the zone's =type= still open.
+which makes an IIO device (plain and indexed channels, including light), a
+thermal zone with its hwmon mirror and, when the guest has no cpufreq driver,
+=scaling_cur_freq=. It chmods an IIO attribute, recreates it, and checks that
+the mode is =0444= again. Unprivileged opens then succeed. After
+=linux-rg-sandbox sensor= the same opens, now from =enter --uid 65534 --=,
+are =EACCES= while the mode is still =0444=. That includes a bind mount and a
+symlink. Root still reads. Root in a new user namespace does not. An exempt
+uid reads in the initial namespace and does not in a child namespace.
+=in_voltage*=, the zone's =type= and the hwmon =name= still open. =--audit=
+counts an open and allows it. A uid of 4294967295 is refused.
 
 =probe as-user uring= submits =IORING_OP_MSG_RING=, =IORING_OP_FUTEX_WAIT= and
 =IORING_OP_FUTEX_WAITV= without the allow list, and =enter= submits them with
-it. The first result is not =EACCES=. The second is. =READ= and =WRITE= return
-a byte count both times.
+it. The first result is not =EACCES=. The second is. The same split covers a
+blind =IORING_REGISTER_SEND_MSG_RING=, a try to widen an
+=IORING_SETUP_R_DISABLED= ring, and a child after =fork= and after =exec=.
+=READ= and =WRITE= return a byte count both times.
 
-=.github/workflows/sandbox.yml= runs this on =ubuntu-latest= with KVM.
-=sandbox/policy-selftest= checks the allow list without a kernel, and
-=sandbox/unit-selftest= checks the unit.
+=.github/workflows/sandbox.yml= runs this on =ubuntu-24.04= with KVM, and
+again with KASAN. =sandbox/policy-selftest= checks the allow list and =enter=
+parsing without a kernel, and =sandbox/unit-selftest= checks the unit.

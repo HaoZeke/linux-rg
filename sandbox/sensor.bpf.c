@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Denies an open of the sysfs files that leak a local sensor, for every
- * caller except root in the initial user namespace and an exempt uid.
+ * caller except root and an exempt uid, both only in the initial user
+ * namespace. A child namespace keeps the same kuid and is refused.
  *
  * chmod on these files does stick: kernfs stores the new mode. It does not
  * last. IIO sets mode 0444 again each time it creates the attribute, and a
@@ -38,12 +39,17 @@ struct {
 static __always_inline bool privileged(void)
 {
 	const struct cred *cred = BPF_CORE_READ(bpf_get_current_task_btf(), cred);
+	const struct user_namespace *ns;
 	__u32 uid, i;
 
 	if (!cred)
 		return false;
+	ns = BPF_CORE_READ(cred, user_ns);
+	/* A missing namespace is not the initial one. Fail closed. */
+	if (!ns || BPF_CORE_READ(ns, level))
+		return false;
 	uid = BPF_CORE_READ(cred, euid.val);
-	if (!BPF_CORE_READ(cred, user_ns, level) && !uid)
+	if (!uid)
 		return true;
 	for (i = 0; i < SANDBOX_EXEMPT && i < exempt_count; i++)
 		if (exempt_uids[i] == uid)
@@ -64,6 +70,29 @@ static __always_inline bool copy_name(struct dentry *dentry, char *out)
 /* lit is a string literal. The size is its length without the NUL. */
 #define PREFIX(buf, lit) (!bpf_strncmp((buf), sizeof(lit) - 1, (lit)))
 #define EXACT(buf, lit) (PREFIX((buf), lit) && (buf)[sizeof(lit) - 1] == '\0')
+/* Indexed IIO names put the channel number right after the type: in_accel0_x_raw. */
+#define STEM(buf, lit) (PREFIX((buf), lit) && \
+	(((buf)[sizeof(lit) - 1] == '_') || \
+	 ((buf)[sizeof(lit) - 1] >= '0' && (buf)[sizeof(lit) - 1] <= '9')))
+
+/* hwmon temp1_input, temp12_input, temp123_input. Nothing shorter or longer. */
+static __always_inline bool temp_input(const char *leaf)
+{
+	if (bpf_strncmp(leaf, 4, "temp") || leaf[4] < '0' || leaf[4] > '9')
+		return false;
+	if (leaf[5] == '_')
+		return leaf[6] == 'i' && leaf[7] == 'n' && leaf[8] == 'p' &&
+		       leaf[9] == 'u' && leaf[10] == 't' && leaf[11] == '\0';
+	if (leaf[5] < '0' || leaf[5] > '9')
+		return false;
+	if (leaf[6] == '_')
+		return leaf[7] == 'i' && leaf[8] == 'n' && leaf[9] == 'p' &&
+		       leaf[10] == 'u' && leaf[11] == 't' && leaf[12] == '\0';
+	if (leaf[6] < '0' || leaf[6] > '9' || leaf[7] != '_')
+		return false;
+	return leaf[8] == 'i' && leaf[9] == 'n' && leaf[10] == 'p' &&
+	       leaf[11] == 'u' && leaf[12] == 't' && leaf[13] == '\0';
+}
 
 static __always_inline int classify(struct file *file)
 {
@@ -82,11 +111,16 @@ static __always_inline int classify(struct file *file)
 	if (!up2 || !copy_name(up2, grand))
 		return -1;
 
-	if ((PREFIX(leaf, "in_accel_") || PREFIX(leaf, "in_anglvel_") ||
-	     PREFIX(leaf, "in_magn_") || PREFIX(leaf, "in_pressure_")) &&
+	if ((STEM(leaf, "in_accel") || STEM(leaf, "in_anglvel") ||
+	     STEM(leaf, "in_magn") || STEM(leaf, "in_pressure") ||
+	     STEM(leaf, "in_illuminance") || STEM(leaf, "in_intensity")) &&
 	    PREFIX(parent, "iio:device"))
 		return SANDBOX_WAY_IIO;
 	if (EXACT(leaf, "temp") && PREFIX(parent, "thermal_zone"))
+		return SANDBOX_WAY_THERMAL;
+	/* CONFIG_THERMAL_HWMON mirrors a zone at hwmonN/tempM_input, mode 0444. */
+	if (temp_input(leaf) && PREFIX(parent, "hwmon") &&
+	    parent[5] >= '0' && parent[5] <= '9')
 		return SANDBOX_WAY_THERMAL;
 	if (EXACT(leaf, "scaling_cur_freq") &&
 	    ((EXACT(parent, "cpufreq") && PREFIX(grand, "cpu")) ||

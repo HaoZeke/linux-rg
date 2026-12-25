@@ -17,7 +17,7 @@
 static int rg_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const *chan,
 		       int *val, int *val2, long mask)
 {
-	if (mask != IIO_CHAN_INFO_RAW)
+	if (mask != IIO_CHAN_INFO_RAW && mask != IIO_CHAN_INFO_PROCESSED)
 		return -EINVAL;
 	*val = 1;
 	return IIO_VAL_INT;
@@ -48,6 +48,42 @@ static const struct iio_chan_spec rg_channels[] = {
 	},
 	{
 		.type = IIO_PRESSURE,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	},
+	{
+		.type = IIO_PRESSURE,
+		.indexed = 1,
+		.channel = 0,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	},
+	{
+		.type = IIO_ACCEL,
+		.indexed = 1,
+		.modified = 1,
+		.channel = 0,
+		.channel2 = IIO_MOD_X,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	},
+	{
+		.type = IIO_LIGHT,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
+	},
+	{
+		.type = IIO_LIGHT,
+		.indexed = 1,
+		.channel = 0,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_PROCESSED),
+	},
+	{
+		.type = IIO_INTENSITY,
+		.modified = 1,
+		.channel2 = IIO_MOD_LIGHT_BOTH,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	},
+	{
+		.type = IIO_INTENSITY,
+		.indexed = 1,
+		.channel = 0,
 		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
 	},
 	{
@@ -105,10 +141,6 @@ static int rg_get_temp(struct thermal_zone_device *tz, int *temp)
 
 static const struct thermal_zone_device_ops rg_tz_ops = {
 	.get_temp = rg_get_temp,
-};
-
-static const struct thermal_zone_params rg_tzp = {
-	.no_hwmon = true,
 };
 
 static struct thermal_zone_device *rg_tz;
@@ -188,7 +220,8 @@ static int __init rg_init(void)
 		ret = PTR_ERR(rg_pdev);
 		goto driver;
 	}
-	rg_tz = thermal_tripless_zone_device_register("rg-sandbox", NULL, &rg_tz_ops, &rg_tzp);
+	/* tzp NULL keeps the hwmon mirror. CONFIG_THERMAL_HWMON publishes temp1_input. */
+	rg_tz = thermal_tripless_zone_device_register("rg-sandbox", NULL, &rg_tz_ops, NULL);
 	if (IS_ERR(rg_tz)) {
 		ret = PTR_ERR(rg_tz);
 		goto device;

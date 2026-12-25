@@ -8,9 +8,11 @@ reason for each patch.
 ### Tools
 
 - `linux-rg-sandbox` loads a BPF program that refuses unprivileged opens of
-  IIO motion and pressure channels, thermal zone temperature and
-  `scaling_cur_freq`, and `enter` denies `IORING_OP_MSG_RING`,
-  `IORING_OP_FUTEX_WAIT` and `IORING_OP_FUTEX_WAITV` on later rings. Nothing
+  IIO motion, pressure and light channels, including indexed names, thermal
+  zone temperature, the hwmon `temp*_input` mirror, and `scaling_cur_freq`.
+  `enter` drops to `--uid` and denies `IORING_OP_MSG_RING`,
+  `IORING_OP_FUTEX_WAIT`, `IORING_OP_FUTEX_WAITV` and register opcodes other
+  than buffers, files, provided-buffer rings, probe and enable-rings. Nothing
   is on until the program is run. `docs/sandbox.org` describes both. The
   packages do not hold it yet.
 
