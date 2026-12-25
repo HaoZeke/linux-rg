@@ -1,0 +1,437 @@
+From a739eede4a0affc5efe086e519e992dad985fd38 Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Tue, 8 Dec 2026 13:04:29 +0100
+Subject: [PATCH] landlock: serialize TSYNC without exec_update_lock
+
+Backport of the upstream commits 111ba87e521a ("landlock: use TASK_IDLE in
+the TSYNC task work"), 504648012463 ("landlock: wait for the TSYNC siblings
+in TASK_IDLE"), a739eede4a0a ("landlock: serialize TSYNC without
+exec_update_lock") and a66d6f5a7e08 ("selftests/landlock: add a TSYNC test
+with a sibling in vfork()").
+
+landlock_restrict_self() with LANDLOCK_RESTRICT_SELF_TSYNC applies a domain
+to every thread of the caller. It held exec_update_lock for writing until
+each of them had run its task work. A thread that sleeps in vfork() runs it
+only when its child calls execve() or exits, so a program without privilege
+decides how long that takes. Every reader of the lock waited with it, mostly
+in D state: /proc/PID/stat, wchan, syscall and io, mm_access(),
+pidfd_getfd(), kcmp() and perf_event_open(). One such program stops the ps
+and top of root. /proc/PID/cmdline does not take the lock.
+
+A second caller of the same program did not sleep. It restarted the system
+call again and again for as long as the lock was held.
+
+Now the calls in progress are in a small hash table of Landlock, with the
+signal_struct as the key, and exec_update_lock is not taken. A second caller
+sleeps interruptibly. The first one interrupts that sleep with its task
+work, which the second one runs before it queues up again. The end of a call
+wakes one waiter.
+
+The threads of the program wait for each other in TASK_IDLE and no longer in
+TASK_UNINTERRUPTIBLE, so the detector of hung tasks does not report them.
+The call itself still takes as long as the thread in vfork().
+
+This is version 3 of the series. An earlier proposal by another author,
+which marks the call in signal_struct.flags, is not part of it and must not
+be added to it.
+
+Mainline has the commits after v7.4, and 7.5-rc1 will have them. They ask
+for a stable backport. Drop this patch when the base kernel has them. The
+four commits are one patch here, and the added and removed lines are the
+same as upstream.
+
+Fixes: 42fc7e6543f6 ("landlock: Multithreading support for landlock_restrict_self()")
+Fixes: ff88df67dbf7 ("landlock: Serialize TSYNC thread restriction")
+Reported-by: Lee Seong Hyeon <ihopenre@gmail.com>
+Tested-by: Lee Seong Hyeon <ihopenre@gmail.com>
+Link: https://patch.msgid.link/20261208-work-landlock-tsync-v3-1-1ae3f5699eff@kernel.org
+Link: https://patch.msgid.link/20261208-work-landlock-tsync-v3-2-1ae3f5699eff@kernel.org
+Link: https://patch.msgid.link/20261208-work-landlock-tsync-v3-3-1ae3f5699eff@kernel.org
+Link: https://patch.msgid.link/20261208-work-landlock-tsync-v3-4-1ae3f5699eff@kernel.org
+Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>
+---
+ security/landlock/setup.c                     |   2 +
+ security/landlock/tsync.c                     | 152 ++++++++++++++++++++++++--
+ security/landlock/tsync.h                     |   3 +
+ tools/testing/selftests/landlock/tsync_test.c | 110 +++++++++++++++++++
+ 4 files changed, 259 insertions(+), 8 deletions(-)
+
+diff --git a/security/landlock/setup.c b/security/landlock/setup.c
+index 971419d663bb..8da8870a08e0 100644
+--- a/security/landlock/setup.c
++++ b/security/landlock/setup.c
+@@ -21,6 +21,7 @@
+ #include "ns.h"
+ #include "setup.h"
+ #include "task.h"
++#include "tsync.h"
+ 
+ bool landlock_initialized __ro_after_init = false;
+ 
+@@ -73,6 +74,7 @@ static int __init landlock_init(void)
+ 	landlock_add_ns_hooks();
+ 	landlock_add_cap_hooks();
+ 	landlock_init_id();
++	landlock_init_tsync();
+ 	landlock_initialized = true;
+ 	pr_info("Up and running.\n");
+ 	return 0;
+diff --git a/security/landlock/tsync.c b/security/landlock/tsync.c
+index cfa73a2a67ca..aa87b745ac93 100644
+--- a/security/landlock/tsync.c
++++ b/security/landlock/tsync.c
+@@ -10,12 +10,15 @@
+ #include <linux/completion.h>
+ #include <linux/cred.h>
+ #include <linux/errno.h>
++#include <linux/hash.h>
++#include <linux/list.h>
+ #include <linux/overflow.h>
+ #include <linux/rcupdate.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+ #include <linux/sched/task.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/task_work.h>
+ #include <uapi/linux/landlock.h>
+ 
+@@ -131,8 +134,13 @@ static void restrict_one_thread(struct tsync_shared_context *ctx)
+ 	/*
+ 	 * Wait for signal from calling thread that it's safe to read the
+ 	 * preparation error now and we are ready to commit (or abort).
++	 *
++	 * A sibling that doesn't get to run its task work holds this up for
++	 * as long as it likes, so don't trip the hung task detector.  There's
++	 * no need to be killable.  A fatal signal interrupts the calling
++	 * thread as well and it releases us right away.
+ 	 */
+-	wait_for_completion(&ctx->ready_to_commit);
++	wait_for_completion_state(&ctx->ready_to_commit, TASK_IDLE);
+ 
+ 	/* Abort the commit if any of the other threads had an error. */
+ 	err = atomic_read(&ctx->preparation_error);
+@@ -479,6 +487,129 @@ static void cancel_tsync_works(const struct tsync_works *works,
+ 	}
+ }
+ 
++/*
++ * TSYNC operations in progress, at most one per thread group, hashed by the
++ * signal_struct of the thread group.
++ *
++ * An operation lives on the stack of the thread that runs it.  Other TSYNC
++ * callers of the thread group queue up on it and sleep.  When it ends, it
++ * wakes up the first of them and leaves the others queued on the operation
++ * of that one, which either starts it or takes them along when it queues up
++ * behind an operation that started in the meantime.  The queues are only
++ * touched under the bucket lock, so nothing refers to an operation once it
++ * ended.  An operation that waits for its siblings indefinitely only stalls
++ * other TSYNC callers of its own thread group.
++ */
++#define TSYNC_HASH_BITS 6
++
++static struct tsync_bucket {
++	/* Protects the operations in the bucket and their waiters. */
++	spinlock_t lock;
++	struct hlist_head ops;
++} tsync_buckets[1 << TSYNC_HASH_BITS];
++
++struct tsync_op {
++	struct hlist_node node;
++	const struct signal_struct *signal;
++	struct list_head waiters;
++};
++
++struct tsync_waiter {
++	struct list_head node;
++	struct tsync_op *op;
++	struct completion woken;
++};
++
++static struct tsync_bucket *tsync_bucket(const struct signal_struct *signal)
++{
++	return &tsync_buckets[hash_ptr(signal, TSYNC_HASH_BITS)];
++}
++
++/* Wake up the first of @waiters and leave the others to its operation. */
++static void tsync_wake_next(struct list_head *waiters)
++{
++	struct tsync_waiter *next;
++
++	next = list_first_entry_or_null(waiters, struct tsync_waiter, node);
++	if (!next)
++		return;
++
++	list_del_init(&next->node);
++	list_splice_init(waiters, &next->op->waiters);
++	complete(&next->woken);
++}
++
++/*
++ * Start @op unless an operation of the thread group is in progress, in which
++ * case queue up on that one, followed by the waiters left to @op.  Return
++ * true if we have to wait.
++ */
++static bool tsync_op_queue(struct tsync_op *op, struct tsync_waiter *waiter)
++{
++	struct tsync_bucket *bucket = tsync_bucket(op->signal);
++	struct tsync_op *busy;
++
++	guard(spinlock)(&bucket->lock);
++	hlist_for_each_entry(busy, &bucket->ops, node) {
++		if (busy->signal == op->signal) {
++			list_add_tail(&waiter->node, &busy->waiters);
++			list_splice_tail_init(&op->waiters, &busy->waiters);
++			return true;
++		}
++	}
++
++	hlist_add_head(&op->node, &bucket->ops);
++	return false;
++}
++
++/*
++ * tsync_op_begin - start a TSYNC operation for the current thread group
++ *
++ * Sleep until no other TSYNC operation of the thread group is in progress.
++ * The other operation queues task work for us that we can only run on our
++ * way back to user space, so the sleep has to be interruptible: the
++ * TWA_SIGNAL notification wakes us up, the system call is restarted after
++ * the task work ran, and we come back here to queue up again.
++ *
++ * Return: 0 on success, -ERESTARTNOINTR if a signal or task work is pending.
++ */
++static int tsync_op_begin(struct tsync_op *op)
++{
++	struct tsync_waiter waiter = { .op = op };
++
++	op->signal = current->signal;
++	INIT_LIST_HEAD(&op->waiters);
++	init_completion(&waiter.woken);
++
++	while (tsync_op_queue(op, &waiter)) {
++		if (wait_for_completion_interruptible(&waiter.woken)) {
++			guard(spinlock)(&tsync_bucket(op->signal)->lock);
++			/* If we were woken up, pass the waiters behind us on. */
++			if (list_empty(&waiter.node))
++				tsync_wake_next(&op->waiters);
++			else
++				list_del(&waiter.node);
++			return -ERESTARTNOINTR;
++		}
++	}
++
++	return 0;
++}
++
++/* End the operation and wake up the first waiter. */
++static void tsync_op_end(struct tsync_op *op)
++{
++	guard(spinlock)(&tsync_bucket(op->signal)->lock);
++	hlist_del(&op->node);
++	tsync_wake_next(&op->waiters);
++}
++
++void __init landlock_init_tsync(void)
++{
++	for (size_t i = 0; i < ARRAY_SIZE(tsync_buckets); i++)
++		spin_lock_init(&tsync_buckets[i].lock);
++}
++
+ /*
+  * restrict_sibling_threads - enables a Landlock policy for all sibling threads
+  */
+@@ -487,6 +618,7 @@ int landlock_restrict_sibling_threads(const struct cred *old_cred,
+ 				      const u32 restrict_flags)
+ {
+ 	int err;
++	struct tsync_op op;
+ 	struct tsync_shared_context shared_ctx;
+ 	struct tsync_works works = {};
+ 	size_t newly_discovered_threads;
+@@ -506,12 +638,12 @@ int landlock_restrict_sibling_threads(const struct cred *old_cred,
+ 	/*
+ 	 * Serialize concurrent TSYNC operations to prevent deadlocks when
+ 	 * multiple threads call landlock_restrict_self() simultaneously.
+-	 * If the lock is already held, we gracefully yield by restarting the
+-	 * syscall. This allows the current thread to process pending
+-	 * task_works before retrying.
++	 * If another operation is in progress, sleep until it is done and
++	 * restart the system call whenever we have to run its task work.
+ 	 */
+-	if (!down_write_trylock(&current->signal->exec_update_lock))
+-		return restart_syscall();
++	err = tsync_op_begin(&op);
++	if (err)
++		return err;
+ 
+ 	/*
+ 	 * We schedule a pseudo-signal task_work for each of the calling task's
+@@ -629,11 +761,15 @@ int landlock_restrict_sibling_threads(const struct cred *old_cred,
+ 	/*
+ 	 * Decrement num_unfinished for current, to undo that we initialized it
+ 	 * to 1 at the beginning.
++	 *
++	 * The siblings use shared_ctx on our stack, so we can't bail out.  A
++	 * sibling that already dequeued its task work may first run other task
++	 * work for as long as it likes, so don't trip the hung task detector.
+ 	 */
+ 	if (atomic_dec_return(&shared_ctx.num_unfinished) > 0)
+-		wait_for_completion(&shared_ctx.all_finished);
++		wait_for_completion_state(&shared_ctx.all_finished, TASK_IDLE);
+ 
+ 	tsync_works_release(&works);
+-	up_write(&current->signal->exec_update_lock);
++	tsync_op_end(&op);
+ 	return atomic_read(&shared_ctx.preparation_error);
+ }
+diff --git a/security/landlock/tsync.h b/security/landlock/tsync.h
+index 2ae4f938ca00..f1d84b84951a 100644
+--- a/security/landlock/tsync.h
++++ b/security/landlock/tsync.h
+@@ -9,8 +9,11 @@
+ #define _SECURITY_LANDLOCK_TSYNC_H
+ 
+ #include <linux/cred.h>
++#include <linux/init.h>
+ #include <linux/types.h>
+ 
++void __init landlock_init_tsync(void);
++
+ int landlock_restrict_sibling_threads(const struct cred *old_cred,
+ 				      const struct cred *new_cred,
+ 				      u32 restrict_flags);
+diff --git a/tools/testing/selftests/landlock/tsync_test.c b/tools/testing/selftests/landlock/tsync_test.c
+index 2b53596c986e..7d05fcf27acd 100644
+--- a/tools/testing/selftests/landlock/tsync_test.c
++++ b/tools/testing/selftests/landlock/tsync_test.c
+@@ -6,10 +6,12 @@
+  */
+ 
+ #define _GNU_SOURCE
++#include <fcntl.h>
+ #include <linux/landlock.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <sys/prctl.h>
++#include <time.h>
+ 
+ #include "common.h"
+ 
+@@ -319,6 +321,114 @@ TEST(tsync_interrupt)
+ 	EXPECT_EQ(0, close(ruleset_fd));
+ }
+ 
++/* How long a sibling in vfork() holds up a TSYNC operation, in ms. */
++#define VFORK_STALL_MS 2000
++
++static long long now_ms(void)
++{
++	struct timespec ts;
++
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
++}
++
++/*
++ * Sleeps in vfork() until the child exits; the child signals @data first.
++ * Closes @data afterwards, so the readers see EOF instead of blocking if
++ * vfork() or the child's write failed.
++ */
++static void *vfork_sibling(void *data)
++{
++	const int *ready_fd = data;
++	const struct timespec stall = {
++		.tv_sec = VFORK_STALL_MS / 1000,
++	};
++	pid_t child;
++
++	child = vfork();
++	if (child == 0) {
++		/* One for the TSYNC caller and one for the reader. */
++		if (write(*ready_fd, "..", 2) != 2)
++			_exit(1);
++		nanosleep(&stall, NULL);
++		_exit(0);
++	}
++	close(*ready_fd);
++	if (child > 0)
++		waitpid(child, NULL, 0);
++	return NULL;
++}
++
++/*
++ * A sibling in vfork() holds up a TSYNC operation until its child exits.
++ * Readers of the process must not have to wait for that.
++ */
++TEST(sibling_in_vfork)
++{
++	const int ruleset_fd = create_ruleset(_metadata);
++	long long start, tsync_ms, read_ms;
++	int ready[2], result[2], status;
++	pthread_t sibling;
++	pid_t reader;
++	char c;
++
++	disable_caps(_metadata);
++
++	ASSERT_EQ(0, prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
++	ASSERT_EQ(0, pipe2(ready, O_CLOEXEC));
++	ASSERT_EQ(0, pipe2(result, O_CLOEXEC));
++
++	reader = fork();
++	ASSERT_LE(0, reader);
++	if (reader == 0) {
++		char path[64], buf[4096];
++		int fd;
++
++		close(ready[1]);
++		close(result[0]);
++
++		/* Waits for the vfork() child and for the TSYNC call to start. */
++		if (read(ready[0], &c, 1) != 1)
++			_exit(1);
++		usleep(200 * 1000);
++
++		snprintf(path, sizeof(path), "/proc/%d/stat", getppid());
++		start = now_ms();
++		fd = open(path, O_RDONLY | O_CLOEXEC);
++		if (fd < 0 || read(fd, buf, sizeof(buf)) <= 0)
++			_exit(1);
++		read_ms = now_ms() - start;
++		if (write(result[1], &read_ms, sizeof(read_ms)) !=
++		    sizeof(read_ms))
++			_exit(1);
++		_exit(0);
++	}
++	ASSERT_EQ(0, close(result[1]));
++
++	ASSERT_EQ(0, pthread_create(&sibling, NULL, vfork_sibling, &ready[1]));
++	ASSERT_EQ(1, read(ready[0], &c, 1));
++
++	start = now_ms();
++	EXPECT_EQ(0, landlock_restrict_self(ruleset_fd,
++					    LANDLOCK_RESTRICT_SELF_TSYNC));
++	tsync_ms = now_ms() - start;
++
++	ASSERT_EQ(sizeof(read_ms), read(result[0], &read_ms, sizeof(read_ms)));
++	ASSERT_EQ(reader, waitpid(reader, &status, 0));
++	ASSERT_EQ(1, WIFEXITED(status));
++	ASSERT_EQ(EXIT_SUCCESS, WEXITSTATUS(status));
++	ASSERT_EQ(0, pthread_join(sibling, NULL));
++
++	/* The TSYNC operation waited for the sibling... */
++	EXPECT_LE(VFORK_STALL_MS / 2, tsync_ms);
++	/* ...but reading /proc/<pid>/stat didn't wait for the operation. */
++	EXPECT_GT(VFORK_STALL_MS / 2, read_ms);
++
++	EXPECT_EQ(0, close(ready[0]));
++	EXPECT_EQ(0, close(result[0]));
++	EXPECT_EQ(0, close(ruleset_fd));
++}
++
+ /* clang-format off */
+ FIXTURE(tsync_without_ruleset) {};
+ /* clang-format on */
+-- 
+2.53.0

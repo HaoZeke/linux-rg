@@ -5,6 +5,14 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0074` takes four commits from after Linux 7.4 for
+  `landlock_restrict_self()` with `LANDLOCK_RESTRICT_SELF_TSYNC`. A program
+  without privilege could hold `exec_update_lock` for as long as one of its
+  threads slept in `vfork()`, and `ps` and `top` of root waited for it in
+  `/proc/PID/stat`. The call does not take that lock any more.
+
 ## 7.4-7 - 2026-12-25
 
 ### Kernel
