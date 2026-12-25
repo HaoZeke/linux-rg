@@ -14,12 +14,101 @@ if [[ -z ${ASA_SYSFS:-} ]]; then
 	fi
 fi
 
-# SCX_LOADER overrides the client of scx_loader (path or argv string).
-if [[ -n ${SCX_LOADER:-} ]]; then
-	read -r -a SCX_CMD <<< "$SCX_LOADER"
-else
-	SCX_CMD=(scxctl)
-fi
+# scxctl is the client of the scx_loader service. SCX_LOADER replaces it
+# (path or argv). SCX_PROTO=loader makes that client speak the loader
+# verbs: current, start NAME, switch NAME, stop. With no scxctl,
+# SCX_BUSCTL is that client, and otherwise busctl calls org.scx.Loader.
+resolve_loader() {
+	loader_mode=scxctl
+	SCX_CMD=()
+	if [[ -n ${SCX_LOADER:-} ]]; then
+		read -r -a SCX_CMD <<< "$SCX_LOADER"
+		if [[ ${SCX_PROTO:-scxctl} == loader ]]; then
+			loader_mode=loader
+		fi
+		return
+	fi
+	if command -v scxctl >/dev/null 2>&1; then
+		SCX_CMD=(scxctl)
+		return
+	fi
+	if [[ -n ${SCX_BUSCTL:-} ]]; then
+		read -r -a SCX_CMD <<< "$SCX_BUSCTL"
+		loader_mode=loader
+		return
+	fi
+	if command -v busctl >/dev/null 2>&1; then
+		SCX_CMD=(busctl)
+		loader_mode=bus
+		return
+	fi
+	loader_mode=absent
+}
+resolve_loader
+
+scx_is_idle() {
+	local out=$1
+	[[ $out == *"no scx scheduler"* || $out == *"not running"* || $out == unknown || $out == none ]]
+}
+
+# Property CurrentScheduler is 's "name"' or 's "unknown"'.
+bus_current() {
+	local line name
+	line=$(busctl get-property org.scx.Loader /org/scx/Loader org.scx.Loader CurrentScheduler) || return 1
+	name=${line#*\"}
+	name=${name%%\"*}
+	if [[ -z $name || $name == unknown ]]; then
+		printf 'no scx scheduler running\n'
+	else
+		printf 'running %s\n' "$name"
+	fi
+}
+
+loader_query() {
+	case $loader_mode in
+	scxctl) "${SCX_CMD[@]}" get ;;
+	loader) "${SCX_CMD[@]}" current ;;
+	bus) bus_current ;;
+	*) return 1 ;;
+	esac
+}
+
+# Mode 0 is the loader's auto mode: the configured flags for scx_bpfland
+# and scx_p2dq, not a one-off argument list.
+loader_exec() {
+	local verb=$1 name=${2:-}
+	case $loader_mode in
+	scxctl)
+		if [[ $verb == stop ]]; then
+			"${SCX_CMD[@]}" stop
+		else
+			"${SCX_CMD[@]}" "$verb" -s "$name"
+		fi
+		;;
+	loader)
+		if [[ $verb == stop ]]; then
+			"${SCX_CMD[@]}" stop
+		else
+			"${SCX_CMD[@]}" "$verb" "$name"
+		fi
+		;;
+	bus)
+		case $verb in
+		stop)
+			busctl call org.scx.Loader /org/scx/Loader org.scx.Loader.StopScheduler
+			;;
+		start)
+			busctl call org.scx.Loader /org/scx/Loader org.scx.Loader.StartScheduler su "$name" 0
+			;;
+		switch)
+			busctl call org.scx.Loader /org/scx/Loader org.scx.Loader.SwitchScheduler su "$name" 0
+			;;
+		*) return 1 ;;
+		esac
+		;;
+	*) return 1 ;;
+	esac
+}
 
 # SCX_STATE overrides the kernel's sched_ext state file (mock selftest).
 : "${SCX_STATE:=/sys/kernel/sched_ext/state}"
@@ -141,21 +230,28 @@ restore_fair() {
 	if [[ -n ${ASA_SYSFS:-} && -f $ASA_SYSFS/enabled ]]; then
 		echo 0 >"$ASA_SYSFS/enabled" || true
 	fi
+	if [[ $loader_mode == absent ]]; then
+		if [[ -f $SCX_STATE ]]; then
+			wait_sched_ext_disabled || return 1
+		fi
+		printf 'ASA: scx_loader absent; fair class\n'
+		return 0
+	fi
 	if [[ ${#SCX_CMD[@]} -eq 0 ]] || ! command -v "${SCX_CMD[0]}" >/dev/null 2>&1; then
 		printf 'ASA: fair class not restored: loader missing\n' >&2
 		return 1
 	fi
-	if out=$("${SCX_CMD[@]}" get 2>&1) && [[ $out == *"no scx scheduler running"* ]]; then
+	if out=$(loader_query 2>&1) && scx_is_idle "$out"; then
 		wait_sched_ext_disabled || return 1
 		printf 'ASA: fair class\n'
 		return 0
 	fi
-	if out=$("${SCX_CMD[@]}" stop 2>&1); then
+	if out=$(loader_exec stop 2>&1); then
 		wait_sched_ext_disabled || return 1
 		printf 'ASA: fair class\n'
 		return 0
 	fi
-	if [[ $out == *"no scx scheduler"* || $out == *"not running"* ]]; then
+	if scx_is_idle "$out"; then
 		wait_sched_ext_disabled || return 1
 		printf 'ASA: fair class\n'
 		return 0
@@ -164,11 +260,22 @@ restore_fair() {
 	return 1
 }
 
-# scxctl has one verb for the first scheduler and one for the next.
+# start the first scheduler, switch after that. Both go through scx_loader.
 load() {
-	local verb=switch
-	[[ $("${SCX_CMD[@]}" get) != *"no scx scheduler running"* ]] || verb=start
-	"${SCX_CMD[@]}" "$verb" -s "$1"
+	local name=$1 have verb
+	if [[ $loader_mode == absent ]]; then
+		echo 'scx_loader absent' >&2
+		return 1
+	fi
+	if ! have=$(running_name); then
+		return 1
+	fi
+	if [[ -z $have ]]; then
+		verb=start
+	else
+		verb=switch
+	fi
+	loader_exec "$verb" "$name"
 }
 
 current=
@@ -258,19 +365,26 @@ apply_power_source() {
 	apply_scheduler "$(<"$ASA_SYSFS/recommended_scheduler")"
 }
 
-# Prints the scheduler scxctl get reports, or nothing when none is running.
+# Prints the running scheduler, or nothing when none is running.
 running_name() {
 	local out
-	if ! out=$("${SCX_CMD[@]}" get 2>&1); then
+	if [[ $loader_mode == absent ]]; then
+		return 0
+	fi
+	if ! out=$(loader_query 2>&1); then
 		printf '%s\n' "$out" >&2
 		return 1
 	fi
-	if [[ $out == *"no scx scheduler"* || $out == *"not running"* ]]; then
+	if scx_is_idle "$out"; then
 		return 0
 	fi
 	if [[ $out == running\ * ]]; then
 		out=${out#running }
 		printf '%s' "${out%% *}"
+		return 0
+	fi
+	if [[ $out =~ ^scx_[A-Za-z0-9_]+$ ]]; then
+		printf '%s' "$out"
 	fi
 }
 
@@ -278,9 +392,11 @@ running_name() {
 # in the window after the stop returns and before the machine freezes.
 enter_sleep() {
 	local name
-	if [[ ${#SCX_CMD[@]} -eq 0 ]] || ! command -v "${SCX_CMD[0]}" >/dev/null 2>&1; then
-		printf 'ASA: fair class not restored: loader missing\n' >&2
-		return 1
+	if [[ $loader_mode != absent ]]; then
+		if [[ ${#SCX_CMD[@]} -eq 0 ]] || ! command -v "${SCX_CMD[0]}" >/dev/null 2>&1; then
+			printf 'ASA: fair class not restored: loader missing\n' >&2
+			return 1
+		fi
 	fi
 	mkdir -p -- "$ASA_RUN"
 	if ! name=$(running_name); then
@@ -399,7 +515,12 @@ fi
 
 if [[ $probe -eq 1 ]]; then
 	printf 'ASA_SYSFS=%s\n' "$ASA_SYSFS"
-	printf 'SCX_LOADER=%s\n' "${SCX_CMD[*]}"
+	if [[ $loader_mode == absent ]]; then
+		printf 'SCX_LOADER=absent\n'
+	else
+		printf 'SCX_LOADER=%s\n' "${SCX_CMD[*]}"
+	fi
+	printf 'SCX_PROTO=%s\n' "$loader_mode"
 	[[ -d $ASA_SYSFS ]]
 	exit
 fi

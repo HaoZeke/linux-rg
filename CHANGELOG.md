@@ -91,6 +91,11 @@ reason for each patch.
   waits until sched_ext is disabled. On resume it loads the allowlisted
   scheduler that was running. The router does not load while that is in
   progress.
+- Scheduler changes go through `scx_loader`. `scxctl` is the client, and
+  the system bus is used when that client is missing. A missing service
+  or a failed switch stays on the fair class. `scx_bpfland` and
+  `scx_p2dq` are the schedulers the router is built to switch; `scx_lavd`
+  and `scx_rusty` stay allowed.
 
 ### Tools
 

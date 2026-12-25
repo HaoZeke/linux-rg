@@ -407,4 +407,107 @@ out=$("$router" --resume 2>&1) || fail "resume without a sleep: $out"
 grep -qx 'ASA: fair class' <<<"$out" || fail "second resume: $out"
 printf 'ok sleep-resume\n'
 
+# scx_loader verbs, then the same client when scxctl is not on PATH.
+# A failed switch stays off the exit status used for an unknown name.
+scx_loader=$tmp/scx_loader
+cat >"$scx_loader" <<EOF
+#!/bin/bash
+case \$1 in
+current)
+	if [[ -f $tmp/running ]]; then
+		cat "$tmp/running"
+	else
+		echo "no scx scheduler running"
+	fi
+	;;
+stop)
+	echo stop >>"$log"
+	rm -f "$tmp/running"
+	echo disabling >"$state"
+	( sleep 0.2; echo disabled >"$state" ) >/dev/null 2>&1 &
+	echo stopped
+	;;
+start|switch)
+	printf '%s %s\n' "\$1" "\$2" >>"$log"
+	if [[ -e $tmp/refuse ]]; then
+		echo "no such scheduler" >&2
+		exit 1
+	fi
+	echo enabled >"$state"
+	echo "running \$2" >"$tmp/running"
+	;;
+*)
+	echo "bad verb \$1" >&2
+	exit 1
+	;;
+esac
+EOF
+chmod +x "$scx_loader"
+rm -f "$tmp/running" "$tmp/refuse"
+: >"$log"
+echo disabled >"$state"
+echo scx_bpfland >"$asa/recommended_scheduler"
+out=$(SCX_PROTO=loader SCX_LOADER=$scx_loader "$router" --once 2>&1) \
+	|| fail "scx_loader start: $out"
+printf '%s\n' "$out"
+grep -qx 'ASA: loaded scx_bpfland' <<<"$out" || fail "scx_loader start output: $out"
+grep -qx 'start scx_bpfland' "$log" || fail "scx_loader start log: $(<"$log")"
+echo scx_p2dq >"$asa/recommended_scheduler"
+out=$(SCX_PROTO=loader SCX_LOADER=$scx_loader "$router" --once 2>&1) \
+	|| fail "scx_loader switch: $out"
+printf '%s\n' "$out"
+grep -qx 'ASA: loaded scx_p2dq' <<<"$out" || fail "scx_loader switch output: $out"
+grep -qx 'switch scx_p2dq' "$log" || fail "scx_loader switch log: $(<"$log")"
+# The allowlist is unchanged: lavd may be loaded, an unknown name may not.
+echo scx_lavd >"$asa/recommended_scheduler"
+out=$(SCX_PROTO=loader SCX_LOADER=$scx_loader "$router" --once 2>&1) \
+	|| fail "scx_loader lavd: $out"
+grep -qx 'switch scx_lavd' "$log" || fail "lavd was not switched: $(<"$log")"
+echo scx_evil >"$asa/recommended_scheduler"
+rc=0
+out=$(SCX_PROTO=loader SCX_LOADER=$scx_loader "$router" --once 2>&1) || rc=$?
+[[ $rc -eq 2 ]] || fail "unlisted loader name exit $rc: $out"
+grep -q 'switch scx_evil' "$log" && fail "unlisted name reached scx_loader" || true
+echo scx_bpfland >"$asa/recommended_scheduler"
+: >"$tmp/refuse"
+rc=0
+out=$(SCX_PROTO=loader SCX_LOADER=$scx_loader "$router" --once 2>&1) || rc=$?
+[[ $rc -eq 1 ]] || fail "failed switch exit $rc (want 1): $out"
+grep -q 'ASA: loaded' <<<"$out" && fail "failed switch reported a load: $out" || true
+grep -q 'not loaded' <<<"$out" || fail "failed switch message: $out"
+grep -q scx_lavd "$tmp/running" || fail "failed switch dropped the running scheduler"
+rm -f "$tmp/refuse"
+
+mkdir -p "$tmp/empty"
+for cmd in sleep id cat; do
+	ln -s "$(command -v "$cmd")" "$tmp/empty/$cmd"
+done
+: >"$log"
+rm -f "$tmp/running"
+echo scx_bpfland >"$asa/recommended_scheduler"
+out=$(env -u SCX_LOADER SCX_BUSCTL=$scx_loader PATH=$tmp/empty "$router" --once 2>&1) \
+	|| fail "fallback client start: $out"
+grep -qx 'start scx_bpfland' "$log" || fail "fallback client log: $(<"$log")"
+echo scx_p2dq >"$asa/recommended_scheduler"
+out=$(env -u SCX_LOADER SCX_BUSCTL=$scx_loader PATH=$tmp/empty "$router" --once 2>&1) \
+	|| fail "fallback client switch: $out"
+grep -qx 'switch scx_p2dq' "$log" || fail "fallback client did not switch: $(<"$log")"
+echo disabled >"$state"
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty "$router" --fair 2>&1) \
+	|| fail "absent loader: $out"
+grep -qx 'ASA: scx_loader absent; fair class' <<<"$out" || fail "absent loader: $out"
+echo enabled >"$state"
+rc=0
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty SCX_WAIT_ATTEMPTS=2 \
+	"$router" --fair 2>&1) || rc=$?
+[[ $rc -eq 1 ]] || fail "absent loader while enabled exit $rc: $out"
+grep -q 'sched_ext still enabled' <<<"$out" || fail "absent loader wait: $out"
+echo scx_p2dq >"$asa/recommended_scheduler"
+rc=0
+out=$(env -u SCX_LOADER -u SCX_BUSCTL PATH=$tmp/empty "$router" --once 2>&1) || rc=$?
+[[ $rc -eq 1 ]] || fail "absent switch exit $rc: $out"
+grep -q 'scx_loader absent' <<<"$out" || fail "absent switch message: $out"
+grep -q 'ASA: loaded' <<<"$out" && fail "absent switch reported a load: $out" || true
+printf 'ok scx_loader scx_bpfland scx_p2dq\n'
+
 echo ok
