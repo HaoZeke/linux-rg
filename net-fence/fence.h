@@ -9,10 +9,36 @@
 #define FENCE_SEEN 256 /* entries of the list of who ran into a fence */
 #define FENCE_GENL_IDS 1024 /* GENL_MAX_ID + 1 */
 
-/* NL80211_CMD_PEER_MEASUREMENT_START in include/uapi/linux/nl80211.h.
- * The number is part of the netlink ABI and is not renumbered.
+/* NL80211_CMD_GET_FTM_RESPONDER_STATS and NL80211_CMD_PEER_MEASUREMENT_START.
+ * The numbers are part of the netlink ABI and are not renumbered.
  */
+#define FENCE_NL80211_GET_FTM_RESPONDER_STATS 130
 #define FENCE_NL80211_PMSR_START 131
+
+/* Executables allowed to start fine timing. The loader fills the map. */
+#define FENCE_FTM_BINS 16
+
+/* stat.st_dev is new_encode_dev(inode->i_sb->s_dev). The program encodes
+ * s_dev the same way before it looks an inode up.
+ */
+struct ftm_bin {
+	__u32 dev;
+	__u32 pad;
+	__u64 ino;
+};
+
+#ifndef __always_inline
+#define __always_inline inline __attribute__((__always_inline__))
+#endif
+
+/* new_encode_dev() in include/linux/kdev_t.h. major is 12 bits, minor 20. */
+static __always_inline __u32 fence_encode_dev(__u32 dev)
+{
+	__u32 major = dev >> 20;
+	__u32 minor = dev & 0xfffff;
+
+	return (minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12);
+}
 
 /* The ways that a fence closes. Each one has a counter. */
 enum fence_way {

@@ -382,6 +382,8 @@ struct ftm_req {
 
 _Static_assert(FENCE_NL80211_PMSR_START == NL80211_CMD_PEER_MEASUREMENT_START,
 	       "fence command number");
+_Static_assert(FENCE_NL80211_GET_FTM_RESPONDER_STATS == NL80211_CMD_GET_FTM_RESPONDER_STATS,
+	       "fence responder stats command");
 _Static_assert(offsetof(struct ftm_req, g) == sizeof(struct nlmsghdr),
 	       "the command is the first byte after nlmsghdr");
 
@@ -414,18 +416,22 @@ static int read_errs(int fd)
 	int last = 0, saw = 0, i;
 
 	for (i = 0; i < 8; i++) {
-		char buf[2048];
+		union {
+			struct nlmsghdr hdr;
+			char buf[2048];
+		} storage;
 		struct pollfd p = { fd, POLLIN, 0 };
 		ssize_t got, left;
 		struct nlmsghdr *h;
 
 		if (poll(&p, 1, saw ? 100 : 2000) < 1)
 			break;
-		got = recv(fd, buf, sizeof(buf), 0);
+		got = recv(fd, storage.buf, sizeof(storage.buf), 0);
 		if (got < NLMSG_HDRLEN)
 			break;
 		left = got;
-		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+		h = &storage.hdr;
+		for (; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
 			if (h->nlmsg_type == NLMSG_ERROR &&
 			    h->nlmsg_len >= NLMSG_LENGTH(sizeof(int))) {
 				last = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
@@ -438,33 +444,45 @@ static int read_errs(int fd)
 	return saw ? last : -ETIMEDOUT;
 }
 
-/* ftm DEVICE, or ftm-lead DEVICE: a get-interface message and then the start. */
-static int ftm(const char *device, int lead)
+static void say_comm(void)
+{
+	char comm[16] = {};
+
+	if (!prctl(PR_GET_NAME, (unsigned long)comm))
+		printf("ftm: comm=%s\n", comm);
+}
+
+/* ftm DEVICE [CMD]: one command. A lead-in puts GET_INTERFACE in front. */
+static int ftm(const char *device, int lead, unsigned int cmd)
 {
 	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
 	int family = 0, ifindex = if_nametoindex(device);
 	struct ftm_req msg[2];
 	int count = 0;
 
+	say_comm();
 	if (fd >= 0)
 		family = family_id(fd);
-	printf("ftm: cmd=%u family=%d ifindex=%u%s\n", NL80211_CMD_PEER_MEASUREMENT_START,
-	       family, ifindex, lead ? " lead-in=get-interface" : "");
-	if (fd < 0 || family <= 0 || !ifindex) {
+	printf("ftm: cmd=%u family=%d ifindex=%u%s\n", cmd, family, ifindex,
+	       lead ? " lead-in=get-interface" : "");
+	if (fd < 0 || family <= 0 || !ifindex || cmd > 255) {
 		say_ftm(-ENODEV);
+		printf("ftm: send=refused\n");
 		if (fd >= 0)
 			close(fd);
 		return 1;
 	}
 	if (lead)
 		fill_req(&msg[count++], family, NL80211_CMD_GET_INTERFACE, ifindex);
-	fill_req(&msg[count++], family, NL80211_CMD_PEER_MEASUREMENT_START, ifindex);
+	fill_req(&msg[count++], family, cmd, ifindex);
 	if (send(fd, msg, sizeof(msg[0]) * count, 0) < 0) {
 		say_ftm(-errno);
+		printf("ftm: send=refused\n");
 		close(fd);
 		return 1;
 	}
 	say_ftm(read_errs(fd));
+	printf("ftm: send=accepted\n");
 	close(fd);
 	return 0;
 }
@@ -506,9 +524,16 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (!strcmp(command, "ftm") && argc == 3)
-		return ftm(argv[2], 0);
+		return ftm(argv[2], 0, FENCE_NL80211_PMSR_START);
 	if (!strcmp(command, "ftm-lead") && argc == 3)
-		return ftm(argv[2], 1);
+		return ftm(argv[2], 1, FENCE_NL80211_PMSR_START);
+	if (!strcmp(command, "ftm-cmd") && argc == 4)
+		return ftm(argv[2], 0, atoi(argv[3]));
+	if (!strcmp(command, "ftm-named") && argc == 4) {
+		if (prctl(PR_SET_NAME, (unsigned long)argv[2]))
+			die("name");
+		return ftm(argv[3], 0, FENCE_NL80211_PMSR_START);
+	}
 	fputs("probe: unknown command\n", stderr);
 	return 2;
 }
