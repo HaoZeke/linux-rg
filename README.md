@@ -67,6 +67,7 @@ block does not match.
 | 0039 | ipv4: honor the socket binding in IP_PKTINFO on send | linux-rg <linux-rg@local>: A program without privilege cannot leave the device or the VRF that its socket is bound to by naming another device in IP_PKTINFO. |
 | 0040 | wifi: cfg80211: isolate regulatory domain reads and events per netns | linux-rg <linux-rg@local>: Isolate cfg80211 regulatory domain queries, synthetic overrides, and multicast notifications by network namespace so non-initial namespaces do not observe the host country code or cross-namespace wiphy regulatory domains. |
 | 0041 | timens, tcp: add per-namespace CLOCK_REALTIME offsets and wire-level TCP TS warp | linux-rg <linux-rg@local>: Extend time namespaces to support per-namespace CLOCK_REALTIME and CLOCK_REALTIME_COARSE offsets through /proc/<pid>/timens_offsets while preserving host wall-clock integrity, and add an opt-in admin-only per-netns sysctl net.ipv4.tcp_ts_warp_ppm for wire-level synthetic TCP timestamp rate warping. |
+| 0042 | netns: isolate dns_resolver request_key upcalls and Bluetooth HCI/vhci | linux-rg <linux-rg@local>: Block non-init_net network-domain request_key() upcalls by default and scope Bluetooth HCI devices and vhci controllers per network namespace. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

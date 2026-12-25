@@ -56,6 +56,8 @@ _patches=(
   0039-ipv4-pktinfo-l3scope.patch
   0040-cfg80211-netns-regdom.patch
   0041-timens-realtime-tcp-ts-warp.patch
+  0042-netns-request-key-bt-vhci.patch
+
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
