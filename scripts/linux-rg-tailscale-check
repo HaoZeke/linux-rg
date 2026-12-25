@@ -13,13 +13,18 @@
 #
 # The options are CONFIG_TUN, CONFIG_WIREGUARD, CONFIG_IP_ADVANCED_ROUTER,
 # CONFIG_IP_MULTIPLE_TABLES, CONFIG_IPV6_MULTIPLE_TABLES, CONFIG_NET_CLS_BPF,
-# CONFIG_BPF_LSM and CONFIG_NET_UDP_TUNNEL (UDP segmentation and UDP GRO).
+# CONFIG_BPF_LSM, CONFIG_CGROUP_BPF and CONFIG_NET_UDP_TUNNEL. WireGuard
+# selects CONFIG_NET_UDP_TUNNEL. UDP segmentation and UDP GRO forwarding
+# come with CONFIG_INET. The egress fence also needs CONFIG_CGROUP_BPF.
 # The mark match is CONFIG_NETFILTER_XT_MATCH_MARK or CONFIG_NFT_META.
 #
 # --live reads the running system: tailscale0, rules 5210, 5230, 5250 and
 # 5270 for IPv4 and IPv6, fwmark 0x80000/0xff0000, the route to
-# 100.100.100.100, the MTU, and UDP segmentation and UDP GRO forwarding.
+# 100.100.100.100, the MTU, and UDP segmentation on tailscale0. UDP GRO
+# forwarding belongs on the physical underlay of the main default route.
+# It is reported and not required. A missing ethtool is SKIP.
 # --sys-root and --command-path point those reads at a fixture.
+# --command-path is the only directory searched for ip and ethtool.
 #
 # Rule 5270 is the lookup of table 52. Rules 5210, 5230 and 5250 match only
 # the bypass mark. 5250 is unreachable, so a marked packet with no main or
@@ -55,10 +60,10 @@ usage: linux-rg-tailscale-check [--config FILE]... [--live]
        linux-rg-tailscale-check --selftest
 
   --config FILE   Read FILE. A profile in this checkout is merged first.
-  --live          Read tailscale0, the policy rules, MagicDNS, MTU and GRO
+  --live          Read tailscale0, the policy rules, MagicDNS and the MTU
   --sys-root DIR  sysfs root for --live (default: /sys)
   --command-path DIR
-                  Directory of ip and ethtool for --live
+                  Only this directory is searched for ip and ethtool
   --selftest      Run the fixture checks
   -h, --help      Show this help
 USAGE
@@ -90,9 +95,34 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -n $command_path ]]; then
-  PATH=$command_path:$PATH
-fi
+# ip and ethtool. --command-path is the only directory searched for them.
+# The rest of PATH stays, so mktemp and the other tools still resolve.
+have_tool() {
+  local name=$1
+  if [[ -n $command_path ]]; then
+    if [[ -x $command_path/$name ]]; then
+      return 0
+    fi
+    return 1
+  fi
+  if command -v -- "$name" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+run_tool() {
+  local name=$1
+  shift
+  if [[ -n $command_path ]]; then
+    if [[ ! -x $command_path/$name ]]; then
+      return 127
+    fi
+    "$command_path/$name" "$@"
+    return
+  fi
+  command "$name" "$@"
+}
 
 # y or m. The last assignment wins, and a later "is not set" hides it.
 enabled_line() {
@@ -145,7 +175,8 @@ check_text() {
   fi
   for key in CONFIG_TUN CONFIG_WIREGUARD CONFIG_IP_ADVANCED_ROUTER \
     CONFIG_IP_MULTIPLE_TABLES CONFIG_IPV6_MULTIPLE_TABLES \
-    CONFIG_NET_CLS_BPF CONFIG_BPF_LSM CONFIG_NET_UDP_TUNNEL; do
+    CONFIG_NET_CLS_BPF CONFIG_BPF_LSM CONFIG_CGROUP_BPF \
+    CONFIG_NET_UDP_TUNNEL; do
     require_enabled "$file" "$label" "$key"
   done
   require_mark "$file" "$label"
@@ -157,6 +188,10 @@ check_file() {
   local base slug printed repo_file this
   base=$(basename -- "$file")
   slug=${base%.config}
+  if [[ ! -r $file ]]; then
+    check_text "$file" "$slug"
+    return
+  fi
   if [[ $base == config.x86_64 && -f $repo/config.x86_64 ]]; then
     this=$(realpath -- "$file")
     repo_file=$(realpath -- "$repo/config.x86_64")
@@ -212,13 +247,13 @@ check_family() {
   local family=$1
   local text=$2
   local pref pattern name line
-  text=$(printf '%s' "$text" | tr 'A-Z' 'a-z')
+  text=${text,,}
   local -a prefs=(5210 5230 5250 5270)
   local -a patterns=(
     'fwmark[[:space:]]+0x0*80000/0x0*ff0000.*lookup[[:space:]]+main([^[:alnum:]_]|$)'
     'fwmark[[:space:]]+0x0*80000/0x0*ff0000.*lookup[[:space:]]+default([^[:alnum:]_]|$)'
     'fwmark[[:space:]]+0x0*80000/0x0*ff0000.*unreachable'
-    'lookup[[:space:]]+52([^[:digit:]]|$)'
+    'lookup[[:space:]]+(52|tailscale)([^[:alnum:]_]|$)'
   )
   local i
   for i in 0 1 2 3; do
@@ -231,7 +266,7 @@ check_family() {
       continue
     fi
     if [[ $pref == 5270 && $line == *fwmark* ]]; then
-      result FAIL "$name" "fwmark" "lookup 52"
+      result FAIL "$name" "fwmark" "lookup 52|tailscale"
       continue
     fi
     if [[ $line =~ $pattern ]]; then
@@ -240,6 +275,36 @@ check_family() {
       result FAIL "$name" "missing" "$pattern"
     fi
   done
+}
+
+# The first word after "feature:". No pipeline, so a short read cannot raise SIGPIPE.
+feature_state() {
+  local blob=$1
+  local feature=$2
+  local line
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*"${feature}":[[:space:]]*([^[:space:]]+) ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  done <<<"$blob"
+  return 1
+}
+
+# The device of the main default route, when it is not the tunnel.
+default_underlay() {
+  local text=$1
+  local line dev
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^default([[:space:]]|$) ]] || continue
+    if [[ $line =~ dev[[:space:]]+([^[:space:]]+) ]]; then
+      dev=${BASH_REMATCH[1]}
+      [[ $dev == tailscale0 ]] && continue
+      printf '%s\n' "$dev"
+      return 0
+    fi
+  done <<<"$text"
+  return 1
 }
 
 check_live() {
@@ -262,21 +327,25 @@ check_live() {
     if [[ -r $sys_root/class/net/tailscale0/operstate ]]; then
       local state
       state=$(tr -d '[:space:]' <"$sys_root/class/net/tailscale0/operstate")
-      result ok tailscale0-operstate "${state:-empty}" "present"
+      if [[ $state == up || $state == unknown ]]; then
+        result ok tailscale0-operstate "$state" "up|unknown"
+      else
+        result FAIL tailscale0-operstate "${state:-empty}" "up|unknown"
+      fi
     fi
   fi
 
-  if ! command -v ip >/dev/null 2>&1; then
+  if ! have_tool ip; then
     result FAIL ip "missing" "ip"
   else
     set +e
-    text=$(ip -4 rule show 2>&1)
+    text=$(run_tool ip -4 rule show 2>&1)
     rc=$?
     set -e
     if ((rc == 0)); then
       check_family 4 "$text"
-      if printf '%s\n' "$text" | tr 'A-Z' 'a-z' |
-        grep -Eq 'fwmark[[:space:]]+0x0*80000/0x0*ff0000'; then
+      local lower=${text,,}
+      if [[ $lower =~ fwmark[[:space:]]+0x0*80000/0x0*ff0000 ]]; then
         result ok fwmark "0x80000/0xff0000" "0x80000/0xff0000"
       else
         result FAIL fwmark "missing" "0x80000/0xff0000"
@@ -285,7 +354,7 @@ check_live() {
       result FAIL rule4 "exit-${rc}" "ip -4 rule show"
     fi
     set +e
-    text=$(ip -6 rule show 2>&1)
+    text=$(run_tool ip -6 rule show 2>&1)
     rc=$?
     set -e
     if ((rc == 0)); then
@@ -294,7 +363,7 @@ check_live() {
       result FAIL rule6 "exit-${rc}" "ip -6 rule show"
     fi
     set +e
-    out=$(ip route get 100.100.100.100 2>&1)
+    out=$(run_tool ip route get 100.100.100.100 2>&1)
     rc=$?
     set -e
     if ((rc == 0)) && [[ $out == *'dev tailscale0'* ]]; then
@@ -306,30 +375,57 @@ check_live() {
     fi
   fi
 
-  if ! command -v ethtool >/dev/null 2>&1; then
-    result FAIL gro "no-ethtool" "ethtool -k tailscale0"
+  # ethtool is not part of a base install. UDP GRO forwarding is not a
+  # property of tailscale0: it is off there, and it is only advised on the
+  # physical underlay of a subnet router or an exit node.
+  if ! have_tool ethtool; then
+    result SKIP gro "no-ethtool" "ethtool"
     return
   fi
+  local state route dev under
   set +e
-  out=$(ethtool -k tailscale0 2>&1)
+  out=$(run_tool ethtool -k tailscale0 2>&1)
   rc=$?
   set -e
   if ((rc != 0)); then
-    result FAIL gro "exit-${rc}" "ethtool -k tailscale0"
+    result FAIL gro-tx-udp-segmentation "exit-${rc}" "on"
+  else
+    state=$(feature_state "$out" tx-udp-segmentation || true)
+    if [[ $state == on ]]; then
+      result ok gro-tx-udp-segmentation "on" "on"
+    elif [[ -n $state ]]; then
+      result FAIL gro-tx-udp-segmentation "$state" "on"
+    else
+      result FAIL gro-tx-udp-segmentation "missing" "on"
+    fi
+  fi
+
+  if ! have_tool ip; then
+    result SKIP gro-underlay-rx-udp-gro-forwarding "no-ip" "advisory"
     return
   fi
-  local feature state
-  for feature in tx-udp-segmentation rx-udp-gro-forwarding; do
-    state=$(printf '%s\n' "$out" | sed -n "s/^[[:space:]]*${feature}:[[:space:]]*//p" | head -n 1)
-    state=${state%% *}
-    if [[ $state == on ]]; then
-      result ok "gro-${feature}" "on" "on"
-    elif [[ -n $state ]]; then
-      result FAIL "gro-${feature}" "$state" "on"
-    else
-      result FAIL "gro-${feature}" "missing" "on"
-    fi
-  done
+  set +e
+  route=$(run_tool ip route show default 2>&1)
+  rc=$?
+  set -e
+  dev=
+  if ((rc == 0)); then
+    dev=$(default_underlay "$route" || true)
+  fi
+  if [[ -z $dev ]]; then
+    result SKIP gro-underlay-rx-udp-gro-forwarding "no-underlay" "advisory"
+    return
+  fi
+  set +e
+  under=$(run_tool ethtool -k "$dev" 2>&1)
+  rc=$?
+  set -e
+  if ((rc != 0)); then
+    result SKIP gro-underlay-rx-udp-gro-forwarding "exit-${rc}" "advisory"
+    return
+  fi
+  state=$(feature_state "$under" rx-udp-gro-forwarding || true)
+  result ok gro-underlay-rx-udp-gro-forwarding "${state:-missing}" "advisory"
 }
 
 run_selftest() {
@@ -367,6 +463,7 @@ run_selftest() {
   run_expect 0 "$0"
   need 'ok config-generic-CONFIG_TUN '
   need 'ok config-generic-CONFIG_NET_UDP_TUNNEL '
+  need 'ok config-generic-CONFIG_CGROUP_BPF '
   need 'ok config-generic-mark '
   need 'ok config-rgx1gen11-CONFIG_WIREGUARD '
   need 'ok config-rglat5340-CONFIG_BPF_LSM '
@@ -383,6 +480,7 @@ CONFIG_IP_MULTIPLE_TABLES=y
 CONFIG_IPV6_MULTIPLE_TABLES=y
 CONFIG_NET_CLS_BPF=m
 CONFIG_BPF_LSM=y
+CONFIG_CGROUP_BPF=y
 CONFIG_NET_UDP_TUNNEL=m
 CONFIG_NETFILTER_XT_MATCH_MARK=m
 EOF
@@ -398,6 +496,7 @@ CONFIG_IP_MULTIPLE_TABLES=y
 CONFIG_IPV6_MULTIPLE_TABLES=y
 CONFIG_NET_CLS_BPF=y
 CONFIG_BPF_LSM=y
+CONFIG_CGROUP_BPF=y
 CONFIG_NET_UDP_TUNNEL=y
 CONFIG_NFT_META=m
 EOF
@@ -412,6 +511,7 @@ CONFIG_IP_MULTIPLE_TABLES=y
 CONFIG_IPV6_MULTIPLE_TABLES=y
 CONFIG_NET_CLS_BPF=y
 CONFIG_BPF_LSM=y
+CONFIG_CGROUP_BPF=y
 CONFIG_NET_UDP_TUNNEL=y
 EOF
   run_expect 1 "$0" --config "$work/bad.config"
@@ -438,14 +538,22 @@ case "$*" in
   "route get 100.100.100.100")
     printf '%s\n' '100.100.100.100 dev tailscale0 table 52 src 100.64.0.1'
     ;;
+  "route show default")
+    printf '%s\n' 'default via 198.18.0.2 dev underlay0'
+    ;;
   *) printf 'bad ip: %s\n' "$*" >&2; exit 1 ;;
 esac
 EOF
+    # UDP GRO forwarding stays off on the tunnel. ${gro} is segmentation.
     cat >"$dir/bin/ethtool" <<EOF
 #!/bin/sh
-printf '%s\n' 'Features for tailscale0:'
-printf '%s\n' 'tx-udp-segmentation: ${gro}'
-printf '%s\n' 'rx-udp-gro-forwarding: ${gro}'
+iface=\$2
+if [ "\$iface" = tailscale0 ]; then
+  printf '%s\n' 'tx-udp-segmentation: ${gro}'
+  printf '%s\n' 'rx-udp-gro-forwarding: off'
+else
+  printf '%s\n' 'rx-udp-gro-forwarding: off'
+fi
 EOF
     chmod 755 "$dir/bin/ip" "$dir/bin/ethtool"
   }
@@ -467,9 +575,35 @@ EOF
   need 'ok fwmark '
   need 'ok magicdns '
   need 'ok mtu found=1280 '
-  need 'ok gro-tx-udp-segmentation '
-  need 'ok gro-rx-udp-gro-forwarding '
+  need 'ok gro-tx-udp-segmentation found=on '
+  need 'ok gro-underlay-rx-udp-gro-forwarding found=off expected=advisory'
+  none 'FAIL gro-'
   none '^FAIL '
+
+  # A long rule list used to make grep close the fwmark pipe and fail the check.
+  {
+    printf '%s\n' "$rules"
+    i=0
+    while ((i < 8000)); do
+      printf '# pad %s\n' "$i"
+      i=$((i + 1))
+    done
+  } >"$work/live/bin/rules"
+  run_expect 0 "$0" --live --sys-root "$work/live/sys" --command-path "$work/live/bin"
+  need 'ok fwmark '
+  none '^FAIL '
+
+  named=${rules//lookup 52/lookup tailscale}
+  write_live "$work/named" "$named" on 1
+  run_expect 0 "$0" --live --sys-root "$work/named/sys" --command-path "$work/named/bin"
+  need 'ok rule4-5270 '
+  need 'ok rule6-5270 '
+  none '^FAIL '
+
+  printf 'down\n' >"$work/live/sys/class/net/tailscale0/operstate"
+  run_expect 1 "$0" --live --sys-root "$work/live/sys" --command-path "$work/live/bin"
+  need 'FAIL tailscale0-operstate found=down '
+  printf 'unknown\n' >"$work/live/sys/class/net/tailscale0/operstate"
 
   printf '%s\n' '0:	from all lookup local' '5210:	from all fwmark 0x80000/0xff0000 lookup main' \
     '5230:	from all fwmark 0x80000/0xff0000 lookup default' '5270:	from all lookup 52' \
@@ -480,11 +614,27 @@ EOF
   write_live "$work/groff" "$rules" off 1
   run_expect 1 "$0" --live --sys-root "$work/groff/sys" --command-path "$work/groff/bin"
   need 'FAIL gro-tx-udp-segmentation found=off '
-  need 'FAIL gro-rx-udp-gro-forwarding found=off '
+  none 'FAIL gro-underlay'
+
+  write_live "$work/noeth" "$rules" on 1
+  rm -f "$work/noeth/bin/ethtool"
+  run_expect 2 "$0" --live --sys-root "$work/noeth/sys" --command-path "$work/noeth/bin"
+  need 'SKIP gro found=no-ethtool '
+  none '^FAIL '
 
   write_live "$work/nodev" "$rules" on 0
   run_expect 1 "$0" --live --sys-root "$work/nodev/sys" --command-path "$work/nodev/bin"
   need 'FAIL tailscale0 found=missing '
+
+  run_expect 1 "$0" --config /no-such-dir/rgx1gen11.config
+  need 'FAIL config-rgx1gen11 found=missing expected=readable'
+
+  mkdir -p "$work/noroot/scripts"
+  cp "$repo/linux-rg-check-lib" "$work/noroot/linux-rg-check-lib"
+  cp "$0" "$work/noroot/scripts/linux-rg-tailscale-check"
+  chmod 755 "$work/noroot/scripts/linux-rg-tailscale-check"
+  run_expect 1 "$work/noroot/scripts/linux-rg-tailscale-check"
+  need 'FAIL configs found=none '
 
   run_expect 0 "$0" --help
   run_expect 2 "$0" --no-such
@@ -499,15 +649,21 @@ if ((selftest)); then
   exit 0
 fi
 
+config_count=0
 if ((explicit)); then
   for config in "${configs[@]}"; do
     check_file "$config"
+    config_count=$((config_count + 1))
   done
 elif ((live == 0)); then
   while IFS= read -r config; do
     [[ -n $config ]] || continue
     check_file "$config"
+    config_count=$((config_count + 1))
   done < <(machine_configs)
+  if ((config_count == 0)); then
+    result FAIL configs "none" "a profile"
+  fi
 fi
 
 if ((live)); then

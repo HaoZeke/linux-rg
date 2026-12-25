@@ -49,8 +49,10 @@ reason for each patch.
   without privilege and fails when a frame reaches the other end of the link.
 - `scripts/linux-rg-tailscale-check` reads the options a Tailscale tunnel needs
   from each machine config, and with `--live` the `tailscale0` device, policy
-  rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS and the tun MTU
-  and UDP offload. `--selftest` checks those paths without a tunnel.
+  rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS, the tun MTU
+  and UDP segmentation on the tunnel. UDP GRO forwarding is reported on the
+  physical underlay and is not required. `--selftest` checks those paths
+  without a tunnel.
 - `ci/tailscale` boots a guest with those rules, table 52 and the egress fence.
   Personal prefixes, MagicDNS and marked UDP keep working. After the exit route
   is removed, unmarked traffic still follows main, and the fence drops it.
