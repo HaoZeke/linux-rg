@@ -66,7 +66,7 @@ int parse_bounded(const char *text, unsigned long max, unsigned long *out)
 	char *end = NULL;
 	unsigned long value;
 
-	if (!text || text[0] == '\0')
+	if (!text || text[0] < '0' || text[0] > '9')
 		return -EINVAL;
 	errno = 0;
 	value = strtoul(text, &end, 10);
@@ -120,10 +120,12 @@ int fill_random(void *buf, size_t n)
 		ssize_t r = read(fd, p, left);
 
 		if (r < 0) {
-			if (errno == EINTR)
+			int err = errno;
+
+			if (err == EINTR)
 				continue;
 			close(fd);
-			return -errno;
+			return -err;
 		}
 		if (r == 0) {
 			close(fd);
@@ -206,17 +208,19 @@ static ssize_t write_retry(int fd, const void *buf, size_t n)
 int read_key_file(const char *path, unsigned char key[32])
 {
 	char buf[80];
-	int fd, rc;
+	int fd, rc = 0;
 	ssize_t n;
 
 	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return -errno;
 	n = read_retry(fd, buf, sizeof(buf) - 1);
+	if (n < 0)
+		rc = errno;
 	close(fd);
 	if (n < 0) {
 		secret_wipe(buf, sizeof(buf));
-		return -errno;
+		return -rc;
 	}
 	if (n == (ssize_t)sizeof(buf) - 1) {
 		secret_wipe(buf, sizeof(buf));
@@ -280,7 +284,7 @@ int write_text_file(const char *path, const char *text)
 
 int read_text_file(const char *path, char *buf, size_t cap)
 {
-	int fd;
+	int fd, rc = 0;
 	ssize_t n;
 
 	if (cap == 0)
@@ -289,9 +293,11 @@ int read_text_file(const char *path, char *buf, size_t cap)
 	if (fd < 0)
 		return -errno;
 	n = read_retry(fd, buf, cap - 1);
+	if (n < 0)
+		rc = errno;
 	close(fd);
 	if (n < 0)
-		return -errno;
+		return -rc;
 	if ((size_t)n == cap - 1)
 		return -E2BIG;
 	buf[n] = '\0';

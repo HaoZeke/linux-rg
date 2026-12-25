@@ -28,10 +28,12 @@ static int write_line(const char *path, const char *line)
 	while (off < (size_t)n) {
 		w = write(fd, buf + off, (size_t)n - off);
 		if (w < 0) {
-			if (errno == EINTR)
+			int err = errno;
+
+			if (err == EINTR)
 				continue;
 			close(fd);
-			return -errno;
+			return -err;
 		}
 		off += (size_t)w;
 	}
