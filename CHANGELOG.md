@@ -10,17 +10,24 @@ reason for each patch.
 - `linux-rg-cve-sync` reads the packaged version and kernel.org's latest
   `7.4.y` release. It reads published CVE 5.x records from the Linux kernel
   CNA and keeps the ones that affect this package. A fix that is in a newer
-  `7.4.y` names that release and the upstream commit. A fix that is only in
-  mainline names that commit, for a backport before the next `7.4.y`.
-  `programFiles` paths are matched to `config.x86_64` as built-in, module,
-  disabled, or unknown.
-- `linux-rg-stable-bump` checks `sha256sums.asc` for a `7.4.y` release. It
-  checks the OpenPGP signature when the key is on the keyring, and it checks
-  the tarball or `patch-7.4.y.xz` hash either way. The default is `--dry-run`.
-  `--apply` writes `pkgver`, `pkgrel`, the checksums, and `.SRCINFO`. The
-  carried series is replayed with `patch -Np1 -F0`, and each patch is reported
-  as applied, already upstream, or in collision. `--fetch-cve-commit` fetches
-  one upstream fix and prints a candidate diff.
+  `7.4.y` names that release and the upstream commit from the ledger `.dyad`
+  pair. A fix that is in a later mainline, with no `7.4.y` tarball yet, is
+  pending. A fix that exists only on an older stable branch is `stable-only`
+  and needs review; it is not a backport. A closed affected range ending at
+  a released version counts as fixed in that version. `programFiles` paths
+  are matched to `config.x86_64` as built-in, module, disabled, or unknown.
+  Always-built files such as `fs/namespace.c` stay visible with
+  `--only-enabled`.
+- `linux-rg-stable-bump` checks `sha256sums.asc` for a `7.4.y` release. The
+  signature counts only for a kernel.org release key. Hashes are taken from
+  the signed body. The tarball or `patch-7.4.y.xz` hash is checked either
+  way. The default is `--dry-run`. `--apply` writes `pkgver`, `pkgrel`, the
+  checksums, and `.SRCINFO` together, and only after
+  `linux-rg-srcinfo-check` accepts both. It refuses the write when a carried
+  patch collides or is already upstream, unless `--drop-merged` removes the
+  upstream ones. A collision is never written. The series is replayed with
+  `patch -Np1 -F0`. `--fetch-cve-commit` fetches one upstream fix and prints
+  a candidate diff.
 - `.github/workflows/cve-stable-watch.yml` runs that triage every day and
   uploads the report. When a newer `7.4.y` tarball is published, it dry-runs
   the bump so a collision in the series shows up before the package moves.

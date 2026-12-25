@@ -6,9 +6,12 @@
       [--offline DIR] [--cache-dir DIR] [--repo DIR] [--output FILE]
 
 --dry-run is the default. It does not change tracked files. --apply writes
-PKGBUILD (pkgver, pkgrel, sha256sums, b2sums) and .SRCINFO when the target
-tarball differs and every carried patch either applies or is already
-upstream. A collision leaves the tree untouched and exits 5.
+PKGBUILD (pkgver, pkgrel, sha256sums, b2sums) and .SRCINFO only when every
+carried patch applies. A merged patch is already upstream and would make
+prepare() fail, so --apply refuses it unless --drop-merged removes those
+names from _patches. A collision always refuses the write. Either refusal
+leaves the tree untouched and exits 5. The two files are written together
+after scripts/linux-rg-srcinfo-check accepts them.
 
 The target is --version, or the newest release in the packaged series from
 https://www.kernel.org/releases.json with --latest. With neither flag the
@@ -16,8 +19,11 @@ target is --latest, except when the only request is --fetch-cve-commit:
 that checks the fix against the packaged version.
 
 Checksums come from cdn.kernel.org sha256sums.asc. The OpenPGP signature
-is checked when the key is on the keyring. A missing key is a warning and
-the hashes in the file are still checked. A bad signature is an error.
+is accepted only when gpg reports a fingerprint from the kernel.org release
+keys (the developers on kernel.org/signature.html, and the checksum
+autosigner). Any other key is an error. A missing key is a warning. Hashes
+are read from the signed body, not from lines placed before it. A bad
+signature is an error.
 The linux-VER.tar.xz hash is required. patch-VER.xz is checked when the
 signed list contains it. --offline DIR supplies those files and
 releases.json instead of the network. A CVE patch for --fetch-cve-commit
@@ -52,6 +58,17 @@ PATCH_URLS = (
 )
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 SUM_RE = re.compile(r"^([0-9a-f]{64})  (\S+)$")
+# kernel.org/signature.html, plus the checksum autosigner from kernel.org WKD
+# (autosigner@kernel.org). sha256sums.asc is signed by the autosigner.
+OFFICIAL_FINGERPRINTS = frozenset(
+    {
+        "ABAF11C65A2970B130ABE3C479BE3E4300411886",
+        "647F28654894E3BD457199BE38DBBDC86092693E",
+        "E27E5D8A3403A2EF66873BBCDEA66FF797772CDC",
+        "AC2B29BD34A6AFDDB3F68F35E7BFC8EC95861109",
+        "B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1",
+    }
+)
 
 
 def die(msg, code=2):
@@ -219,15 +236,50 @@ def latest_in_series(doc, series):
     return best_text
 
 
-def sums_body(text):
-    if "-----BEGIN PGP SIGNATURE-----" in text:
-        text = text.split("-----BEGIN PGP SIGNATURE-----", 1)[0]
-    return text
+def clearsign_body(text):
+    """Return the signed payload. Lines before the armor are not part of it."""
+    if "-----BEGIN PGP SIGNED MESSAGE-----" not in text:
+        return None
+    rest = text.split("-----BEGIN PGP SIGNED MESSAGE-----", 1)[1]
+    rest = rest.split("-----BEGIN PGP SIGNATURE-----", 1)[0]
+    lines = rest.lstrip("\n").splitlines()
+    index = 0
+    while index < len(lines) and lines[index].strip() != "":
+        index += 1
+    if index < len(lines) and lines[index].strip() == "":
+        index += 1
+    body = []
+    for line in lines[index:]:
+        if line.startswith("- "):
+            line = line[2:]
+        body.append(line)
+    payload = "\n".join(body).rstrip("\n")
+    return payload + ("\n" if payload else "")
+
+
+def signer_fingerprints(status):
+    found = []
+    for line in status.splitlines():
+        parts = line.split()
+        if "VALIDSIG" not in parts:
+            continue
+        fields = parts[parts.index("VALIDSIG") + 1 :]
+        for field in fields:
+            if re.fullmatch(r"[0-9A-Fa-f]{40}", field):
+                found.append(field.upper())
+    return found
+
+
+def trusted_fingerprint(status):
+    for fingerprint in signer_fingerprints(status):
+        if fingerprint in OFFICIAL_FINGERPRINTS:
+            return fingerprint
+    return ""
 
 
 def parse_sums(text):
     found = {}
-    for line in sums_body(text).splitlines():
+    for line in text.splitlines():
         match = SUM_RE.match(line.strip())
         if match:
             found[match.group(2)] = match.group(1)
@@ -237,40 +289,53 @@ def parse_sums(text):
 
 
 def gpg_status(path, text):
+    """Return (status, checksum text). Checksums never include unsigned preamble."""
     if "-----BEGIN PGP SIGNED MESSAGE-----" not in text:
         warn("sha256sums.asc has no OpenPGP signature; using the checksum lines")
-        return "unsigned"
+        return "unsigned", text
+    body = clearsign_body(text) or ""
     if shutil.which("gpg") is None:
         warn("gpg is not installed; sha256sums.asc signature was not checked")
-        return "no-gpg"
-    result = subprocess.run(
-        ["gpg", "--batch", "--status-fd", "1", "--verify", str(path)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    status = result.stdout + "\n" + result.stderr
-    if "GOODSIG" in status or "VALIDSIG" in status:
-        return "good"
-    if "BADSIG" in status:
-        die("sha256sums.asc has a bad OpenPGP signature", 1)
-    key = ""
-    match = re.search(r"NO_PUBKEY\s+([0-9A-F]+)", status)
-    if match:
-        key = match.group(1)
-    elif "Can't check signature" in status or "No public key" in status:
-        match = re.search(r"using [A-Z0-9]+ key ([0-9A-F]+)", status)
-        key = match.group(1) if match else ""
-    if key or "NO_PUBKEY" in status or "ERRSIG" in status:
-        warn(
-            "kernel.org signing key "
-            + (key or "is not in the keyring")
-            + " is not in the keyring; sha256sums.asc signature was not checked"
+        return "no-gpg", body
+    plain_dir = Path(tempfile.mkdtemp(prefix="linux-rg-gpg-"))
+    plain = plain_dir / "plain"
+    try:
+        result = subprocess.run(
+            ["gpg", "--batch", "--status-fd", "1", "--output", str(plain), "--decrypt", str(path)],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
         )
-        return "no-public-key"
-    warn("sha256sums.asc signature was not checked")
-    return "unverified"
+        status = result.stdout + "\n" + result.stderr
+        if "BADSIG" in status:
+            die("sha256sums.asc has a bad OpenPGP signature", 1)
+        fingerprint = trusted_fingerprint(status)
+        if fingerprint and result.returncode == 0 and plain.is_file():
+            return "good", plain.read_text(encoding="utf-8", errors="replace")
+        if signer_fingerprints(status) and not fingerprint:
+            shown = signer_fingerprints(status)[0]
+            die(f"sha256sums.asc signer {shown} is not a kernel.org release key", 1)
+        if "GOODSIG" in status and not fingerprint:
+            die("sha256sums.asc signer is not a kernel.org release key", 1)
+        key = ""
+        match = re.search(r"NO_PUBKEY\s+([0-9A-F]+)", status)
+        if match:
+            key = match.group(1)
+        elif "NO_PUBKEY" in status or "ERRSIG" in status or "No public key" in status:
+            found = re.search(r"using [A-Z0-9]+ key ([0-9A-F]+)", status)
+            key = found.group(1) if found else ""
+        if key or "NO_PUBKEY" in status or "ERRSIG" in status:
+            warn(
+                "kernel.org signing key "
+                + (key or "is not in the keyring")
+                + " is not in the keyring; sha256sums.asc signature was not checked"
+            )
+            return "no-public-key", body
+        warn("sha256sums.asc signature was not checked; using the signed checksum lines")
+        return "unverified", body
+    finally:
+        shutil.rmtree(plain_dir, ignore_errors=True)
 
 
 def cdn_base(version):
@@ -519,6 +584,64 @@ def update_pkgbuild(text, version, pkgrel, sha256, b2):
     return text2
 
 
+def drop_patch_names(text, names):
+    drop = set(names)
+    kept = []
+    for line in text.splitlines(keepends=True):
+        token = line.strip().strip(",").strip("'\"")
+        if token in drop:
+            continue
+        kept.append(line)
+    return "".join(kept)
+
+
+def commit_package(repo, pkg_text, src_text):
+    """Replace PKGBUILD and .SRCINFO together, or leave both untouched."""
+    pkg = repo / "PKGBUILD"
+    src = repo / ".SRCINFO"
+    if not src.is_file():
+        die("no .SRCINFO to update")
+    original_pkg = pkg.read_bytes()
+    original_src = src.read_bytes()
+    checker = Path(__file__).resolve().parent / "linux-rg-srcinfo-check"
+    stage = Path(tempfile.mkdtemp(prefix="linux-rg-srcinfo-"))
+    pkg_tmp = repo / "PKGBUILD.linux-rg-tmp"
+    src_tmp = repo / ".SRCINFO.linux-rg-tmp"
+    replaced_pkg = False
+    try:
+        (stage / "PKGBUILD").write_text(pkg_text, encoding="utf-8")
+        (stage / ".SRCINFO").write_text(src_text, encoding="utf-8")
+        result = subprocess.run(
+            ["bash", str(checker), str(stage)],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            die(".SRCINFO check failed; package files were not changed: " + detail)
+        pkg_tmp.write_text(pkg_text, encoding="utf-8")
+        src_tmp.write_text(src_text, encoding="utf-8")
+        os.replace(pkg_tmp, pkg)
+        replaced_pkg = True
+        os.replace(src_tmp, src)
+    except SystemExit:
+        if replaced_pkg:
+            pkg.write_bytes(original_pkg)
+            src.write_bytes(original_src)
+        raise
+    except OSError as exc:
+        if replaced_pkg:
+            pkg.write_bytes(original_pkg)
+            src.write_bytes(original_src)
+        die(f"could not replace package files: {exc}")
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        pkg_tmp.unlink(missing_ok=True)
+        src_tmp.unlink(missing_ok=True)
+
+
 def planned_pkgrel(info, version, sha256, b2):
     if version != info["kver"]:
         return "1"
@@ -558,6 +681,11 @@ def main(argv):
     parser = argparse.ArgumentParser(description="Dry-run or apply a stable point-release bump.")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--drop-merged",
+        action="store_true",
+        help="with --apply, remove patches that are already upstream",
+    )
     parser.add_argument("--version", help="target 7.4.y version")
     parser.add_argument("--latest", action="store_true", help="newest release in the packaged series")
     parser.add_argument("--fetch-cve-commit", help="upstream fix commit to test against the series")
@@ -599,8 +727,8 @@ def main(argv):
         sums_path = cache / "sha256sums.asc"
         print(f"fetching {base}/sha256sums.asc", file=sys.stderr)
         download(f"{base}/sha256sums.asc", sums_path)
-    sums_text = sums_path.read_text(encoding="utf-8", errors="replace")
-    signature = gpg_status(sums_path, sums_text)
+    raw_sums = sums_path.read_text(encoding="utf-8", errors="replace")
+    signature, sums_text = gpg_status(sums_path, raw_sums)
     print(f"signature={signature}")
     official = parse_sums(sums_text)
     tarball_name = f"linux-{target}.tar.xz"
@@ -655,33 +783,39 @@ def main(argv):
                 print("--- candidate diff ---")
                 sys.stdout.write(cve_text if cve_text.endswith("\n") else cve_text + "\n")
                 print("--- end candidate diff ---")
-        collision = tally["collide"] > 0
-        if apply and not collision:
+        reasons = []
+        if tally["collide"]:
+            reasons.append("collision")
+        if tally["merged"] and not args.drop_merged:
+            reasons.append("merged")
+        if apply and not reasons:
             pkg_path = repo / "PKGBUILD"
             src_path = repo / ".SRCINFO"
-            if not src_path.is_file():
-                die("no .SRCINFO to update")
-            pkg_path.write_text(
-                update_pkgbuild(pkg_path.read_text(encoding="utf-8"), target, pkgrel, tarball_sha, b2),
-                encoding="utf-8",
+            pkg_text = update_pkgbuild(
+                pkg_path.read_text(encoding="utf-8"), target, pkgrel, tarball_sha, b2
             )
-            src_path.write_text(
-                update_srcinfo(src_path.read_text(encoding="utf-8"), target, pkgrel, tarball_sha, b2),
-                encoding="utf-8",
+            if args.drop_merged:
+                merged_names = [row["name"] for row in results if row["status"] == "merged"]
+                pkg_text = drop_patch_names(pkg_text, merged_names)
+                for name in merged_names:
+                    print(f"dropped={name}")
+            src_text = update_srcinfo(
+                src_path.read_text(encoding="utf-8"), target, pkgrel, tarball_sha, b2
             )
+            commit_package(repo, pkg_text, src_text)
             print("pkgbuild=written")
             if args.output and cve_text:
                 out = Path(args.output)
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_text(cve_text if cve_text.endswith("\n") else cve_text + "\n", encoding="utf-8")
                 print(f"candidate={out}")
-        elif apply and collision:
-            print("pkgbuild=not-written reason=collision")
+        elif apply:
+            print("pkgbuild=not-written reason=" + ",".join(reasons))
         else:
             print("pkgbuild=dry-run")
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    if collision:
+    if reasons:
         return 5
     return 0
 
