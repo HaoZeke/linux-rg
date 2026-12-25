@@ -95,15 +95,20 @@ gcc -O2 -Wall -Wextra -Werror -I"$work/headers/include" -I"$repo/sandbox" \
 rm -rf -- "$work/fixture"
 mkdir -p "$work/fixture"
 cp -- "$here/rg-sandbox-fixture.c" "$here/Kbuild" "$work/fixture/"
-# bzImage runs modpost without KBUILD_MODULES, so the export list is named
-# vmlinux.symvers. The fixture is an out-of-tree module and modpost refuses
-# it unless Module.symvers is present. Rebuild that list from the linked
-# vmlinux instead of compiling every =m driver.
+# The final link of an out-of-tree module needs scripts/module.lds, which
+# bzImage does not build. It also reads Module.symvers. bzImage's modpost
+# writes that list as vmlinux.symvers.
+kmake modules_prepare
 if [[ ! -s $work/build/Module.symvers ]]; then
-  : >"$work/build/modules.order"
-  kmake KBUILD_MODULES=1 modpost
+  if [[ -s $work/build/vmlinux.symvers ]]; then
+    cp -a -- "$work/build/vmlinux.symvers" "$work/build/Module.symvers"
+  else
+    : >"$work/build/modules.order"
+    kmake KBUILD_MODULES=1 modpost
+  fi
 fi
 [[ -s $work/build/Module.symvers ]] || die "Module.symvers was not written"
+[[ -s $work/build/scripts/module.lds ]] || die "scripts/module.lds was not written"
 kmake M="$work/fixture" modules
 pack
 status=0
