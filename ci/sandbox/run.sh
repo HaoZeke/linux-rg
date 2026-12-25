@@ -71,7 +71,10 @@ pack() {
     "$stage/bin/bash" "$stage/bin/linux-rg-ctl"
   install_bin "$work/sandbox/linux-rg-sandbox"
   install_bin "$(command -v bash)"
-  install -m 0755 "$repo/scripts/linux-rg-ctl" "$stage/bin/linux-rg-ctl"
+  # The guest has no /usr/bin/env. The host shebang cannot start there.
+  sed '1s|^#!/usr/bin/env bash|#!/bin/bash|' \
+    "$repo/scripts/linux-rg-ctl" >"$stage/bin/linux-rg-ctl"
+  chmod 0755 "$stage/bin/linux-rg-ctl"
   gcc -O2 -Wall -Wextra -Werror -static -I"$repo/sandbox" \
     -o "$stage/bin/probe" "$here/probe.c"
   install -D "$work/fixture/rg-sandbox-fixture.ko" "$stage/fixture.ko"

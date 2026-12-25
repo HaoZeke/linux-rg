@@ -24,7 +24,8 @@ reason for each patch.
   `linux-rg-fence`, `sensor`, `status` and `unload` while they run.
 - `linux-rg-ctl sandbox run` forwards `--allow-userns`. `audit` still
   reports `landlock_abi`. Without perl or python it reads that number
-  from `linux-rg-sandbox abi`.
+  from `linux-rg-sandbox abi`. The sandbox guest starts that program
+  with bash, because the guest has no `env`.
 
 ## 7.4-4 - 2026-12-25
 
