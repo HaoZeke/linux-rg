@@ -41,8 +41,8 @@ int main(void)
 		fprintf(stderr, "FAIL: Bluetooth protocol ABI mismatch\n");
 		failures++;
 	}
-	if (WAY_BT_SOCKET + 1 != WAY_COUNT) {
-		fprintf(stderr, "FAIL: bt way is not the last counter\n");
+	if (WAY_BT_SOCKET != 10 || WAY_BT_SOCKET >= WAY_COUNT) {
+		fprintf(stderr, "FAIL: bt way is not a counter\n");
 		failures++;
 	}
 	if (!fence_mountinfo_text(text, 46, &dev)) {

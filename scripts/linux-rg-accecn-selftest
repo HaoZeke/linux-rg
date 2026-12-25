@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The pins that survive localmodconfig, and the seat AccECN sysctl.
+# Linux 7.4 accepts net.ipv4.tcp_ecn from 0 through 5. 3 requests AccECN.
+# tcp_ecn_fallback stays at the kernel default.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+for key in 'CONFIG_NET_SCH_DUALPI2=m' 'CONFIG_FUSE_IO_URING=y' 'CONFIG_SECRETMEM=y'; do
+	grep -qx -- "$key" "$repo/generic.config" || fail "generic.config is missing $key"
+	grep -qx -- "$key" "$repo/config.x86_64" || fail "config.x86_64 is missing $key"
+done
+
+for seat in rglat5340 rgx1gen11 rgSURFLat rgam5terra; do
+	file=$repo/51-linux-rg-net-$seat.conf
+	grep -qx -- 'net.ipv4.tcp_ecn = 3' "$file" || fail "$seat does not set tcp_ecn to 3"
+	if grep -q -- '^net.ipv4.tcp_ecn_fallback' "$file"; then
+		fail "$seat sets tcp_ecn_fallback"
+	fi
+done
+
+echo 'linux-rg accecn selftest: pass'

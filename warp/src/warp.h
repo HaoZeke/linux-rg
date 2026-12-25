@@ -8,6 +8,24 @@ extern const char *warp_prog;
 
 void die(const char *fmt, ...);
 void secret_wipe(void *p, size_t n);
+
+/* Ephemeral key bytes. backed is 1 when p is memfd_secret memory, which
+ * the kernel removes from the direct map. backed is 0 on the anonymous
+ * fallback. fd is -1 in that case.
+ */
+struct secret_buf {
+	unsigned char *p;
+	size_t n;
+	size_t map_len;
+	int fd;
+	int backed;
+	int fallback_errno;
+};
+
+int secret_buf_create(struct secret_buf *b, size_t n);
+int secret_buf_fallback(struct secret_buf *b, size_t n);
+void secret_buf_free(struct secret_buf *b);
+int secret_buf_selftest(void);
 void watch_child(pid_t pid);
 void *xmalloc(size_t n);
 int parse_bounded(const char *text, unsigned long max, unsigned long *out);

@@ -5,6 +5,12 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `generic.config` pins `CONFIG_NET_SCH_DUALPI2=m`, `CONFIG_FUSE_IO_URING=y`,
+  and `CONFIG_SECRETMEM=y`. A module snapshot does not drop DualPI2, the
+  FUSE io-uring channel, or `memfd_secret(2)`.
+
 ### Machines
 
 - Every package installs `linux-rg-seat.slice`, `linux-rg-llm.slice`,
@@ -32,6 +38,13 @@ reason for each patch.
   48 GiB. The agent slice sets both to 0. A child floor is clamped
   to 0 when an ancestor stays at 0.
 
+- The four seat sysctls set `net.ipv4.tcp_ecn` to 3. Linux 7.4 accepts
+  0 through 5. The handshake keeps the highest variant both peers
+  support, and `tcp_ecn_fallback` stays at the kernel default.
+- Seat and Terra profiles install `linux-rg-fuse.conf` and
+  `50-linux-rg-fuse-uring.conf`, which set `fuse.enable_uring` to 1.
+  `generic` and `warp-guest` do not.
+
 ### Tools
 
 - `net-fence/bluetooth.bpf.c` adds an opt-in BPF LSM Bluetooth privacy fence
@@ -57,6 +70,13 @@ reason for each patch.
   `systemctl show -p ControlGroup`, or
   `linux.slice/linux-rg.slice/<name>` when that property is empty.
   The flat slice name is not a path.
+
+- `warpctl` keeps ephemeral session and seed keys in `memfd_secret(2)`
+  memory. If the call returns `ENOSYS`, `EPERM`, `ENFILE`, or `ENOMEM`,
+  it uses anonymous memory and still wipes it.
+- `linux-rg-fence netlink` refuses unprivileged `NETLINK_KOBJECT_UEVENT`
+  sockets and `RTM_GETNEIGH` in one cgroup. Root, NetworkManager,
+  systemd-networkd, and tailscaled stay allowed.
 
 ## 7.4-5 - 2026-12-25
 

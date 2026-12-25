@@ -54,7 +54,13 @@ The machine overlays share PSI, MGLRU (`min_ttl_ms` 1000 at boot), zswap
 `50-linux-rg-mthp.conf`, which sets the 16K, 32K, and 64K transparent
 hugepage orders to `madvise` at boot. The 2M order keeps the top-level
 policy. Orders from 128K through 1024K stay off. `generic` and `warp-guest`
-do not install that file. `rgx1gen11`, `rgSURFLat`, and
+do not install that file. Seat profiles also install `linux-rg-fuse.conf`
+and `50-linux-rg-fuse-uring.conf`, which set `fuse.enable_uring` to 1.
+FUSE is built in, so the tmpfiles line writes the parameter. Their
+sysctls set `net.ipv4.tcp_ecn` to 3. `generic.config` keeps
+`CONFIG_NET_SCH_DUALPI2` as a module, and keeps the FUSE io-uring channel
+and `memfd_secret(2)` built in, when a module snapshot would drop them.
+`rgx1gen11`, `rgSURFLat`, and
 `rgam5terra` build BBRv3 in and select it. `rglat5340` builds BBRv3 as a
 module and selects cubic. `rgam5terra` leaves PCIe ASPM supersave off and
 turns the Intel iGPU and iwlwifi options off. That profile also installs

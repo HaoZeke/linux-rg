@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# The allow and deny table always runs. No root and no kernel tree.
+# When the BPF helpers header is installed, clang also checks the
+# program against a stub of the types it reads. That compile is left
+# as it is on a machine that has the header. Loading is a separate run.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/gate" "$here/netlink-selftest.c"
+"$tmp/gate"
+
+# The decision table above needs no BPF headers. The compile below is the
+# same check as a machine that has them: it is not skipped, and it is not
+# weakened, when the header is installed.
+if [[ -f /usr/include/bpf/bpf_helpers.h ]]; then
+  command -v clang >/dev/null || fail "clang is missing"
+  cat >"$tmp/vmlinux.h" <<'EOF'
+typedef unsigned char __u8;
+typedef unsigned short __u16;
+typedef unsigned int __u32;
+typedef unsigned long long __u64;
+typedef short __s16;
+typedef int __s32;
+typedef long long __s64;
+typedef __u16 __be16;
+typedef __u32 __be32;
+typedef __u32 __wsum;
+typedef _Bool bool;
+enum { false = 0, true = 1 };
+
+enum bpf_map_type {
+	BPF_MAP_TYPE_UNSPEC = 0,
+	BPF_MAP_TYPE_HASH = 1,
+	BPF_MAP_TYPE_ARRAY = 2,
+	BPF_MAP_TYPE_LRU_HASH = 9,
+};
+
+enum {
+	BPF_ANY = 0,
+	BPF_NOEXIST = 1,
+	BPF_EXIST = 2,
+};
+
+#define __preserve __attribute__((preserve_access_index))
+
+struct sk_buff {
+	unsigned char *data;
+	__u32 len;
+	__u32 data_len;
+} __preserve;
+
+struct sock {
+	__u16 sk_protocol;
+} __preserve;
+
+struct super_block {
+	__u32 s_dev;
+} __preserve;
+
+struct inode {
+	unsigned long i_ino;
+	struct super_block *i_sb;
+} __preserve;
+
+struct file {
+	struct inode *f_inode;
+} __preserve;
+
+struct mm_struct {
+	struct file *exe_file;
+} __preserve;
+
+struct user_namespace {
+	int level;
+} __preserve;
+
+struct cred {
+	struct user_namespace *user_ns;
+} __preserve;
+
+struct task_struct {
+	const struct cred *cred;
+	struct mm_struct *mm;
+} __preserve;
+
+struct nlmsghdr {
+	__u32 nlmsg_len;
+	__u16 nlmsg_type;
+	__u16 nlmsg_flags;
+	__u32 nlmsg_seq;
+	__u32 nlmsg_pid;
+} __preserve;
+EOF
+
+  clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 \
+    -Wall -Wextra -Werror -Wno-unused-parameter -Wno-missing-declarations \
+    -I"$tmp" -I"$here" \
+    -c "$here/netlink.bpf.c" -o "$tmp/netlink.bpf.o"
+  [[ -s $tmp/netlink.bpf.o ]] || fail "clang wrote no object"
+fi
+
+echo 'net-fence netlink selftest: pass'

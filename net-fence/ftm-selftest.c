@@ -105,8 +105,10 @@ int main(void)
 		fprintf(stderr, "FAIL: command abi\n");
 		failures++;
 	}
-	if (WAY_FTM_START >= WAY_COUNT) {
-		fprintf(stderr, "FAIL: ftm way is out of range\n");
+	if (WAY_FTM_START != 9 || WAY_BT_SOCKET != 10 ||
+	    WAY_NETLINK_UEVENT != 11 || WAY_NETLINK_NEIGH != 12 ||
+	    WAY_COUNT != 13) {
+		fprintf(stderr, "FAIL: fence counters moved\n");
 		failures++;
 	}
 	return failures ? 1 : 0;
