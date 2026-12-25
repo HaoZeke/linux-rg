@@ -281,6 +281,7 @@ calls.
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
+- `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine

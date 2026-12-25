@@ -63,6 +63,7 @@ reason for each patch.
 - `ci/i2c-hid-elan` boots the kernel and the rule in a KVM guest. It checks
   that the controllers stay active with an ELAN device, suspend without one
   and on another machine, and reach D3hot in suspend-to-idle.
+- `ci/kvm/run.sh` tests `0051` and `0052` with guests inside a virtual machine.
 
 ### Docs
 

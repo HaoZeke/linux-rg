@@ -1,0 +1,110 @@
+#!/bin/busybox sh
+# First process of the machine whose KVM is tested. It prints what the guests
+# in it can read and how long KVM polls for them, and then switches off.
+/bin/busybox --install -s /bin
+PATH=/bin
+export PATH
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs dev /dev
+mount -t tracefs tracefs /sys/kernel/tracing
+param=/sys/module/kvm/parameters
+
+finish() {
+	echo "kvm test: end"
+	sleep 1
+	poweroff -f
+}
+trap finish EXIT
+
+# show COMMAND...: the line as it is run, then its output.
+show() {
+	echo "\$ $*"
+	"$@" 2>&1 || echo "exit status $?"
+}
+
+put() {
+	echo "\$ echo $1 > $param/$2"
+	# /sys has no file for a parameter that the kernel does not know.
+	{ echo "$1" >"$param/$2"; } 2>&1
+}
+
+# A Linux guest under the QEMU of the outer machine. Its clock chip says 2020.
+linux_guest() {
+	echo "\$ qemu-system-x86_64 -accel kvm -cpu host -machine hpet=off -rtc base=2020-01-15,clock=vm ..."
+	timeout 120 chroot /host qemu-system-x86_64 -accel kvm -cpu host -m 512 \
+		-machine hpet=off \
+		-nodefaults -display none -no-reboot -serial stdio \
+		-rtc base=2020-01-15,clock=vm \
+		-kernel "$work/bzImage" -initrd "$work/linux.gz" \
+		-append "console=ttyS0 quiet panic=-1" </dev/null 2>&1 |
+		tr -d '\r' | grep -aE 'linux:|qemu|KVM internal error|WARNING|unchecked|Oops|panic'
+	echo "host: CLOCK_REALTIME $(date +%s)"
+}
+
+[ -c /dev/kvm ] || { echo "FAIL this kernel has no /dev/kvm"; exit 1; }
+# shellcheck disable=SC2013
+for word in $(cat /proc/cmdline); do
+	case $word in work=*) work=${word#work=} ;; esac
+done
+mkdir -p /host
+mount -t 9p -o trans=virtio,version=9p2000.L,ro host /host || exit 1
+mount -t devtmpfs dev /host/dev
+mount -t tmpfs tmpfs /host/tmp
+
+# The kernel starts on tsc-early and calibrates for a few seconds. KVM refuses
+# KVM_HC_CLOCK_PAIRING until then, also when nothing is hidden.
+source=/sys/devices/system/clocksource/clocksource0/current_clocksource
+tries=60
+until [ "$(cat $source)" = tsc ]; do
+	tries=$((tries - 1))
+	[ $tries -gt 0 ] || { echo "FAIL the clock source is $(cat $source)"; exit 1; }
+	sleep 1
+done
+
+echo "== machine"
+show uname -r
+show grep -m1 "model name" /proc/cpuinfo
+show cat $source
+show ls "$param"
+
+echo "== clock, as the kernel starts"
+show probe clock
+linux_guest
+
+echo "== clock, hide_host_wallclock=1"
+put 1 hide_host_wallclock
+if [ -e $param/hide_host_wallclock ]; then
+	show cat $param/hide_host_wallclock
+	show probe clock
+	linux_guest
+	echo "== clock, ignore_msrs=1 as well"
+	put 1 ignore_msrs
+	show probe clock
+	put 0 ignore_msrs
+	echo "== clock, hide_host_wallclock=0 again"
+	put 0 hide_host_wallclock
+	show probe clock
+fi
+
+echo "== halt polling, as the kernel starts"
+show cat $param/halt_poll_ns
+show probe poll 0 - asis
+echo "== halt polling, low_power_mode=1"
+put 1 low_power_mode
+if [ -e $param/low_power_mode ]; then
+	show cat $param/low_power_mode
+	show cat $param/halt_poll_ns_low_power
+	put 0 low_power_mode
+	# One VM, and the parameters change while it runs.
+	show probe poll 0 - 0:10000 1:10000 1:80000 1:0 1:4000000000 0:10000
+	echo "== halt polling, a VM with its own limit"
+	show probe poll 0 150000 0:10000 1:10000
+	echo "== halt polling, CPU 1 is an efficiency core"
+	show insmod /efficiency-cpu.ko cpu=1
+	show probe poll 1 - 0:10000 0:80000 0:10000
+	show probe poll 0 - 0:10000
+	show rmmod efficiency_cpu
+	show probe poll 1 - 0:10000
+fi
