@@ -4,8 +4,8 @@
  * sensors the fence names, so this module makes them: an IIO device, a
  * tripless thermal zone, and a cpufreq driver when the guest has none.
  *
- * IIO gives every readable attribute mode 0444 at creation. Unbinding and
- * binding the platform device creates those attributes again.
+ * IIO registers a write method beside each channel read, so the attribute
+ * is mode 0644. Unbinding and binding the platform device creates it again.
  */
 #include <linux/cpufreq.h>
 #include <linux/err.h>
