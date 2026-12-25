@@ -134,6 +134,67 @@ plane is gone.
 =warpctl session -- CMD ARGS= forks, writes =session_seal=, and execs CMD.
 The =warpctl= process that waits stays outside the plane.
 
+* Secret taint
+
+A process can arm itself so that it loses the network beyond loopback when it
+opens a secret. This needs no privilege, no seal and no plane. Label the
+secret first:
+
+: setfattr -n user.rg.secret -v 1 FILE
+
+The owner of a file can set =user.rg.secret=. Only root can set
+=security.rg.secret=. Any value that is not empty counts, and both names mean
+the same. An error while the kernel reads the label counts as a label.
+
+The interface is =prctl()=, with the constants in =linux/warp.h=. The last
+three arguments are 0.
+
+| Call | Result |
+| =PR_WARP_SET_TAINT_ENFORCE=, 1 | arms the process and sets =no_new_privs=; =EBUSY= when it has other threads |
+| =PR_WARP_SET_TAINT_SECRET=, 1 | taints the armed process, for a secret that did not come from a labeled file; =EINVAL= when it is not armed |
+| either one, 0 | =EPERM= once the bit is set |
+| =PR_WARP_GET_TAINT_STATE=, 0 | bit 0 is armed, bit 1 is tainted |
+
+An armed process is tainted when it opens a labeled regular file, or receives
+a descriptor of one over a Unix socket. =fork()= copies the state and
+=execve()= keeps it. Processes and threads that share memory or a file table
+share one state. A parent is not tainted by what a child opens.
+
+A tainted process can use Unix sockets, netlink, and TCP, MPTCP, UDP, ICMP and
+raw sockets to 127.0.0.0/8, ::1 and ::ffff:127.0.0.0/104. Every other
+=connect()= and send fails with =EPERM=. That includes sockets that were
+connected before, the address 0.0.0.0, other address families and protocols,
+and a loopback address on a socket or message that names another device or a
+source route, or whose connection still has a route through another device.
+
+=setsockopt()= fails with =EPERM= for the options that pick a device or a
+route, also to clear one: =SO_BINDTODEVICE=, =SO_BINDTOIFINDEX=,
+=IP_UNICAST_IF=, =IP_OPTIONS=, =IPV6_UNICAST_IF=, =IPV6_PKTINFO=,
+=IPV6_RTHDR=, =IPV6_2292PKTOPTIONS=, =IPV6_FLOWLABEL_MGR= and
+=IPV6_FLOWINFO_SEND=. So does =bind()= to an IPv6 address with the scope of
+another device. Another thread could otherwise change the route between the
+check of a send and the send.
+
+An armed process cannot remove a label or make it empty.
+
+Secret taint does not cover the following.
+
+- Data that reaches another process through a pipe, a Unix socket, shared
+  memory or =ptrace()=, and copies that a process writes to a file without a
+  label. An armed parent that reads a secret from the output of a child stays
+  clean. =PR_WARP_SET_TAINT_SECRET= is for that case.
+- A proxy or a DNS resolver on loopback, and a daemon behind a Unix socket.
+  They are not tainted and can pass data on. Pair this with a network
+  namespace or Landlock rules where that matters.
+- Files that were open before the process armed itself.
+- A send that is already inside the kernel when the process is tainted, and
+  data that it queued before. The kernel can still read the memory of the
+  process for these: a large =send()= that waits for the peer copies the rest
+  later, and =MSG_ZEROCOPY= and =sendfile()= send pages that can still
+  change. A program that prepares this before it opens the secret can get data
+  out. A network namespace without a route stops that.
+- Root. It can load a module or change the routes.
+
 * Guest check
 
 =scripts/linux-rg-warp-userspace-test= builds the patched tree and boots
@@ -147,3 +208,7 @@ unmounting a sysfs cover, mounting sysfs, and =clock_settime= all fail.
 =/run/local.priv= is not visible. Portal get, submit and status succeed.
 =clock_gettime= still returns the host clock. The plain guest and the KASAN
 guest both end with =ok warp-userspace= and no kernel fault.
+
+=ci/warp-secret-taint/run.sh= builds the patched tree and checks secret taint
+against a veth peer in a guest with KASAN and lockdep. The workflow
+=warp-secret-taint= runs it under KVM.

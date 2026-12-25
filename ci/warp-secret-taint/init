@@ -1,0 +1,61 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It makes a veth pair whose
+# other end is in a network namespace, labels files on tmpfs, and runs
+# taint-test once for each of the two xattrs.
+export PATH=/bin HOME=/tmp
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t securityfs securityfs /sys/kernel/security
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+uname -r
+echo "lsm: $(cat /sys/kernel/security/lsm)"
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+
+# taint-test uses it without privilege, for a fault inside a system call.
+echo 1 >/proc/sys/vm/unprivileged_userfaultfd
+
+/bin/ip link set lo up
+unshare -n sleep 100000 &
+peer=$!
+while [ "$(readlink /proc/$peer/ns/net)" = "$(readlink /proc/self/ns/net)" ]; do
+	sleep 0.1
+done
+in_peer() { nsenter -t $peer -n "$@"; }
+/bin/ip link add veth0 type veth peer name veth1
+/bin/ip link set veth1 netns $peer
+/bin/ip addr add 198.51.100.2/24 dev veth0
+/bin/ip addr add 2001:db8:51::2/64 dev veth0 nodad
+/bin/ip link set veth0 up
+in_peer /bin/ip addr add 198.51.100.1/24 dev veth1
+in_peer /bin/ip addr add 2001:db8:51::1/64 dev veth1 nodad
+in_peer /bin/ip link set lo up
+in_peer /bin/ip link set veth1 up
+# The peer answers ARP requests for 127.0.0.1.
+in_peer sh -c 'echo 1 >/proc/sys/net/ipv4/conf/veth1/route_localnet'
+/bin/ip addr show dev veth0
+
+mkdir -p /tmp/lower /tmp/upper /tmp/work /tmp/merged
+echo key >/tmp/lower/secret.key
+echo text >/tmp/plain.txt
+ln -s /tmp/lower/secret.key /tmp/secret.key
+chown 1000:1000 /tmp/lower/secret.key /tmp/plain.txt
+mount -t overlay overlay \
+	-o lowerdir=/tmp/lower,upperdir=/tmp/upper,workdir=/tmp/work /tmp/merged ||
+	failed=1
+
+for label in user.rg.secret security.rg.secret; do
+	printf '\n=== %s\n' "$label"
+	/bin/taint-test /proc/$peer/ns/net veth0 $label \
+		/tmp/secret.key /tmp/merged/secret.key /tmp/plain.txt ||
+		failed=$((failed + 1))
+done
+
+printf '\n=== the kernel log\n'
+dmesg | grep 'warp:' | head -n 4
+echo "warp-secret-taint test: $failed runs failed"
+poweroff -f

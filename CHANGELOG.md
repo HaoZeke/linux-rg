@@ -16,6 +16,14 @@ reason for each patch.
 - `0059` also adds level 3 to `kernel.perf_event_paranoid`:
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
+- `0065` adds secret taint to the Warp LSM. A process arms it on itself with
+  `prctl(PR_WARP_SET_TAINT_ENFORCE, 1)` and needs no privilege for that. Once
+  it opens a file that has the `user.rg.secret` or `security.rg.secret` xattr,
+  it and its later children can connect and send only to loopback addresses,
+  Unix sockets and netlink. Everything else fails with `EPERM`, and nothing
+  clears that state. Label a file with
+  `setfattr -n user.rg.secret -v 1 FILE`. `docs/warp.org` has the limits. A
+  process that does not arm it is not affected.
 - `0068` replaces unkeyed `jhash2` in global and private futex bucket hashing
   (`kernel/futex/core.c`) with per-boot `__ro_after_init` keyed SipHash-2-4
   (HalfSipHash on 32-bit), and replaces raw `struct signal_struct *` hashing
