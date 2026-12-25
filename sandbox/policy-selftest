@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# The allow list names READ and WRITE, and the three opcodes a sandbox refuses
+# are not on it. This does not call io_uring_register: the host kernel is not
+# the one under test.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -DSANDBOX_POLICY_ONLY -I"$here" \
+  -o "$tmp/sandbox" "$here/linux-rg-sandbox.c"
+gcc -O2 -Wall -Wextra -Werror -I"$here" \
+  -o "$tmp/probe" "$here/../ci/sandbox/probe.c"
+
+out=$("$tmp/sandbox" policy)
+while IFS= read -r line; do
+  [[ $line =~ ^(allowed|denied)\ IORING_OP_[A-Z0-9_]+\ [0-9]+$ ]] || fail "bad policy line: $line"
+done <<<"$out"
+
+for line in \
+  'allowed IORING_OP_READ 22' \
+  'allowed IORING_OP_WRITE 23' \
+  'denied IORING_OP_MSG_RING 40' \
+  'denied IORING_OP_FUTEX_WAIT 51' \
+  'denied IORING_OP_FUTEX_WAITV 53'
+do
+  grep -qxF "$line" <<<"$out" || fail "missing $line"
+done
+
+while read -r kind name num; do
+  [[ $kind == denied ]] || continue
+  grep -q "^allowed ${name} " <<<"$out" && fail "$name is allowed"
+  grep -q "^allowed [^ ]* ${num}$" <<<"$out" && fail "opcode $num is allowed"
+done <<<"$out"
+
+mode=$("$tmp/probe" mode /etc/passwd)
+[[ $mode =~ ^[0-7]{4}$ ]] || fail "probe mode printed $mode"
+if "$tmp/probe" >/dev/null 2>&1; then
+  fail "probe without arguments succeeded"
+fi
+
+echo 'sandbox policy selftest: pass'

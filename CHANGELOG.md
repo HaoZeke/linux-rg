@@ -45,6 +45,12 @@ reason for each patch.
   programs without privilege, and pin the traffic of a cgroup to an interface.
   `CONFIG_CFG80211_WEXT` stays on. `docs/net-fence.org` describes both. The
   packages do not hold it yet.
+- `linux-rg-sandbox` loads a BPF program that refuses unprivileged opens of
+  IIO motion and pressure channels, thermal zone temperature and
+  `scaling_cur_freq`, and `enter` denies `IORING_OP_MSG_RING`,
+  `IORING_OP_FUTEX_WAIT` and `IORING_OP_FUTEX_WAITV` on later rings. Nothing
+  is on until the program is run. `docs/sandbox.org` describes both. The
+  packages do not hold it yet.
 - The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
   without privilege and fails when a frame reaches the other end of the link.
 
