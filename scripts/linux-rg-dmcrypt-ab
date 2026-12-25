@@ -142,14 +142,18 @@ EOF
 }
 
 feature_ok() {
-  local name
+  local name line
   for name in "$@"; do
-    if modprobe -S "$KVER" --show-depends "$name" 2>/dev/null | grep -q '^insmod '; then
-      return 0
-    fi
-    if modprobe -S "$KVER" -n -v "$name" 2>/dev/null | grep -qi builtin; then
-      return 0
-    fi
+    # Capture the whole listing. A pipe into grep -q closes early, and
+    # pipefail then treats the module as missing.
+    line=$(modprobe -S "$KVER" --show-depends "$name" 2>/dev/null || true)
+    case $line in
+    *insmod* | *builtin*) return 0 ;;
+    esac
+    line=$(modprobe -S "$KVER" -n -v "$name" 2>/dev/null || true)
+    case ${line,,} in
+    *builtin*) return 0 ;;
+    esac
   done
   return 1
 }
@@ -195,7 +199,7 @@ choose_kernel() {
     vmlinuz=$img
     return 0
   done
-  die "no bootable kernel with dm-crypt, btrfs, virtio-blk, xts, and aes"
+  die "no bootable kernel with dm-crypt, btrfs, virtio-blk, xts, and aes (tried ${versions[*]})"
 }
 
 kvm() {
