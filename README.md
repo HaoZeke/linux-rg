@@ -114,6 +114,14 @@ To go back, select the stock Arch entry. Uninstalling `linux` is not how to
 undo a bad linux-rg boot. The other profiles have no bootloader installer
 here: add a non-default entry for the linux-rg image and keep the stock one.
 
+## Install image profile
+
+`scripts/linux-rg-archiso-profile` prints `profile`, `kernel_profile`,
+`source`, and `detected` for an install image. `--profile NAME` selects
+`generic`, `rgx1gen11`, `rglat5340`, `surf`, or `rgam5terra`. With no
+argument it reads DMI and otherwise prints `generic`. `surf` is the
+Latitude 7430 overlay, whose kernel profile is `rgSURFLat`.
+
 ## Taking a new kernel version
 
 `scripts/linux-rg-upstream-check` compares `pkgver` with Arch's tags and with
