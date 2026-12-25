@@ -594,10 +594,11 @@ static int allow_bin(struct bpf_map *map, const char *path, bool required,
 {
 	struct fence_statx stx;
 	struct ftm_bin key = {};
-	__u32 one = 1;
+	__u32 one = 1, existing = 0;
 	__u32 dev = 0;
 	unsigned long long encoded;
 	long rc;
+	bool fallback = false;
 
 	memset(&stx, 0, sizeof(stx));
 	rc = syscall(__NR_statx, AT_FDCWD, path, 0, STATX_MNT_ID | STATX_INO | STATX_TYPE, &stx);
@@ -610,8 +611,6 @@ static int allow_bin(struct bpf_map *map, const char *path, bool required,
 		die("%s is not a regular file", path);
 	if (!(stx.stx_mask & STATX_INO) || !stx.stx_ino)
 		die("%s has no inode the fence can name", path);
-	if (noted == limit)
-		die("more than %d %s binaries", limit, label);
 	if ((stx.stx_mask & STATX_MNT_ID) && mountinfo_super_dev(stx.stx_mnt_id, &dev) == 0) {
 		key.dev = dev;
 	} else {
@@ -619,12 +618,21 @@ static int allow_bin(struct bpf_map *map, const char *path, bool required,
 		if (encoded > UINT32_MAX)
 			die("%s device does not fit the fence key", path);
 		key.dev = (__u32)encoded;
+		fallback = true;
+	}
+	key.ino = stx.stx_ino;
+	/* A usr-merge symlink and its target are one inode. Counting both
+	 * would use two of the eight netlink slots for one binary.
+	 */
+	if (!bpf_map__lookup_elem(map, &key, sizeof(key), &existing, sizeof(existing), 0))
+		return noted;
+	if (noted == limit)
+		die("more than %d %s binaries", limit, label);
+	if (fallback)
 		fprintf(stderr,
 			"noted: %s: mountinfo has no mount id %llu, using device %u:%u\n",
 			path, (unsigned long long)stx.stx_mnt_id, stx.stx_dev_major,
 			stx.stx_dev_minor);
-	}
-	key.ino = stx.stx_ino;
 	if (bpf_map__update_elem(map, &key, sizeof(key), &one, sizeof(one), BPF_ANY))
 		die("cannot allow %s: %s", path, strerror(errno));
 	printf("%s %s dev %u ino %llu\n", label, path, key.dev, (unsigned long long)key.ino);

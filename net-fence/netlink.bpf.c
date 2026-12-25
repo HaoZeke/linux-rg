@@ -33,12 +33,18 @@ struct {
 static __always_inline bool exe_allowed(void)
 {
 	struct task_struct *task = bpf_get_current_task_btf();
+	const struct cred *cred = BPF_CORE_READ(task, cred);
 	struct mm_struct *mm;
 	struct file *exe;
 	struct inode *inode;
 	struct super_block *sb;
 	struct ftm_bin key = {};
 
+	/* level is 0 only in the initial user namespace. A nested
+	 * namespace cannot pass by naming an allowlisted binary.
+	 */
+	if (!cred || BPF_CORE_READ(cred, user_ns, level))
+		return false;
 	mm = BPF_CORE_READ(task, mm);
 	if (!mm)
 		return false;
