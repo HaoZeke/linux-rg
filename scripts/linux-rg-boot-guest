@@ -371,6 +371,19 @@ check_memory() {
 	[ "$high" -ge 20 ] || fail "the floor does not hold"
 }
 
+# Arch's switch for user namespaces of processes without privilege.
+check_userns() {
+	switch=/proc/sys/kernel/unprivileged_userns_clone
+	[ "$(cat $switch)" = 1 ] || fail "the switch is not on by default"
+	guest-helper drop unshare -U true || fail "no user namespace with the switch on"
+	echo 0 >$switch
+	if guest-helper drop unshare -U true 2>/dev/null; then
+		fail "a user namespace with the switch off"
+	fi
+	unshare -U true || fail "root gets no user namespace with the switch off"
+	echo 1 >$switch
+}
+
 # The loopback camera is a module on the machines of this package. It does not
 # leave while a device is open, and its devices leave with it. The numbers are
 # 64 apart, so each device has a node of its own in the index of the driver.
@@ -447,7 +460,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
 failed=0
-for part in bpf asa bore adios tcp rules memory loopback fuse pktinfo idle; do
+for part in bpf userns asa bore adios tcp rules memory loopback fuse pktinfo idle; do
 	(
 		set -eu
 		"check_$part"

@@ -72,6 +72,11 @@ field. Writers use WRITE_ONCE() and readers READ_ONCE().
 The gate compares the lost packets with the delivered ones of one loss
 round, which starts at the first loss and lasts one round trip.
 
+On Linux 7.4, bbrrg_tso_segs() takes a u32 and returns the sysctl when
+that is zero, the same guard as bbr3_tso_segs() in 0003. The helper
+divides by mss_now. tcp_bbrrg.o is inserted before tcp_roccet.o, which
+7.4 adds between v1 BBR and BIC.
+
 ---
 diff --git a/net/ipv4/Kconfig b/net/ipv4/Kconfig
 index b7476c55f..5d9444bbe 100644
@@ -97,20 +102,21 @@ diff --git a/net/ipv4/Makefile b/net/ipv4/Makefile
 index 21598216d..99b64fde6 100644
 --- a/net/ipv4/Makefile
 +++ b/net/ipv4/Makefile
-@@ -46,6 +46,7 @@ obj-$(CONFIG_INET_UDP_DIAG) += udp_diag.o
+@@ -45,7 +45,8 @@ obj-$(CONFIG_INET_UDP_DIAG) += udp_diag.o
  obj-$(CONFIG_INET_RAW_DIAG) += raw_diag.o
  obj-$(CONFIG_TCP_CONG_BBR) += tcp_bbr.o
  obj-$(CONFIG_TCP_CONG_BBR3) += tcp_bbr3.o
 +obj-$(CONFIG_TCP_CONG_BBRRG) += tcp_bbrrg.o
+ obj-$(CONFIG_TCP_CONG_ROCCET) += tcp_roccet.o
  obj-$(CONFIG_TCP_CONG_BIC) += tcp_bic.o
  obj-$(CONFIG_TCP_CONG_CDG) += tcp_cdg.o
  obj-$(CONFIG_TCP_CONG_CUBIC) += tcp_cubic.o
 diff --git a/net/ipv4/tcp_bbrrg.c b/net/ipv4/tcp_bbrrg.c
 new file mode 100644
-index 000000000..79b840cb9
+index 000000000..412912761
 --- /dev/null
 +++ b/net/ipv4/tcp_bbrrg.c
-@@ -0,0 +1,2647 @@
+@@ -0,0 +1,2652 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* tcp_bbrrg is the BBRv3 module with a loss-rate gate on its lower-bound
 + * response, a higher loss limit for its inflight_hi check and a larger pacing
@@ -786,8 +792,13 @@ index 000000000..79b840cb9
 +}
 +
 +/* Custom tcp_tso_autosize() for BBR, used at transmit time to cap skb size. */
-+__bpf_kfunc static u32 bbrrg_tso_segs(struct sock *sk, unsigned int mss_now)
++/* A BPF caller of this kfunc may pass mss_now == 0. The helper below
++ * divides by mss_now, so return the floor that helper uses.
++ */
++__bpf_kfunc static u32 bbrrg_tso_segs(struct sock *sk, u32 mss_now)
 +{
++	if (unlikely(!mss_now))
++		return READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_min_tso_segs);
 +	return bbr_tso_segs_generic(sk, mss_now, sk->sk_gso_max_size);
 +}
 +
