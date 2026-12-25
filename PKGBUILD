@@ -74,6 +74,7 @@ _patches=(
   0054-warp-reversible-session-plane.patch
   0055-hid-i2c-hid-elan-runtime-pm-s2idle.patch
   0056-privacy-location-surfaces.patch
+  0063-mm-process-madvise-same-uid.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

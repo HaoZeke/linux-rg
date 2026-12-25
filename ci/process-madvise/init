@@ -1,0 +1,100 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It calls process_madvise()
+# as a user without privilege, with vm.process_madvise_same_uid at 0 and at 1.
+# Each line that is not what it has to be is a FAIL.
+export PATH=/bin HOME=/tmp
+failed=0
+knob=/proc/sys/vm/process_madvise_same_uid
+scope=/proc/sys/kernel/yama/ptrace_scope
+test=process-madvise-test
+refused='MADV_WILLNEED=EPERM MADV_COLLAPSE=EPERM MADV_DONTNEED=EINVAL MADV_FREE=EINVAL'
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+# as USER COMMAND
+as() {
+	echo "$1 \$ $2"
+	su -s /bin/sh "$1" -c "$2" || failed=$((failed + 1))
+}
+
+put() {
+	echo "root \$ echo $1 > $2"
+	echo "$1" >"$2"
+	check "$1" "$(cat "$2")" "$2"
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+echo 'root:x:0:0::/tmp:/bin/sh
+agent:x:1000:1000::/tmp:/bin/sh
+nobody:x:65534:65534::/tmp:/bin/sh' >/etc/passwd
+echo 'root:x:0:
+agent:x:1000:
+nobody:x:65534:' >/etc/group
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+echo 128M >/sys/block/zram0/disksize
+mkswap /dev/zram0 >/dev/null
+swapon /dev/zram0 || check on failed swap
+check 1 "$(cat $knob)" "$knob after boot"
+check 1 "$(cat $scope)" "$scope after boot"
+
+title 'vm.process_madvise_same_uid = 0: every hint needs CAP_SYS_NICE'
+put 0 $knob
+as agent "$test child MADV_COLD=EPERM MADV_PAGEOUT=EPERM $refused"
+
+title 'vm.process_madvise_same_uid = 1: a parent can reclaim its child'
+put 1 $knob
+as agent "$test child MADV_COLD=ok MADV_PAGEOUT=ok $refused"
+as agent "$test child -u MADV_COLD=EACCES MADV_PAGEOUT=EACCES"
+
+title 'a process that is not a descendant'
+su -s /bin/sh agent -c "exec $test target /tmp/target" &
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	[ -s /tmp/target ] && break
+	sleep 1
+done
+both='MADV_COLD=EPERM MADV_PAGEOUT=EPERM'
+as agent "$test other /tmp/target $both $refused"
+# Another user fails the older check for read access, which returns EACCES.
+# CAP_PERFMON passes that check, and then the check for attach has to refuse.
+as nobody "$test other /tmp/target MADV_COLD=EACCES MADV_PAGEOUT=EACCES"
+as root "$test other -p 65534 /tmp/target $both $refused"
+
+title 'kernel.yama.ptrace_scope = 0: any process of the same user'
+put 0 $scope
+as nobody "$test other /tmp/target MADV_COLD=EACCES MADV_PAGEOUT=EACCES"
+as root "$test other -p 65534 /tmp/target $both"
+as agent "$test other /tmp/target MADV_COLD=ok MADV_PAGEOUT=ok $refused"
+
+title 'kernel.yama.ptrace_scope = 2: attach needs CAP_SYS_PTRACE'
+put 2 $scope
+as agent "$test child $both"
+put 1 $scope
+
+title 'the sysctl itself, and root'
+echo 2 2>/dev/null >$knob
+check 1 "$(cat $knob)" "$knob after a write of 2"
+su -s /bin/sh agent -c "echo 0 >$knob" 2>/dev/null
+check 1 "$(cat $knob)" "$knob after a write by agent"
+put 0 $knob
+as agent "$test child $both"
+as root "$test child MADV_COLD=ok MADV_PAGEOUT=ok MADV_WILLNEED=ok MADV_DONTNEED=EINVAL MADV_FREE=EINVAL"
+
+echo
+echo "process-madvise test: $failed checks failed"
+poweroff -f

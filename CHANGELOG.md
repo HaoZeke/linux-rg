@@ -21,6 +21,13 @@ reason for each patch.
     and through the wireless extensions. `iw dev DEVICE scan dump`,
     `iw dev DEVICE link` and `iwlist DEVICE scanning last` now need root.
 
+- `0063` adds the sysctl `vm.process_madvise_same_uid`, which is 1 by
+  default. A program without `CAP_SYS_NICE` can use `MADV_COLD` and
+  `MADV_PAGEOUT` of `process_madvise` on a process that it could attach to
+  with ptrace. With `kernel.yama.ptrace_scope=1` these are its own
+  descendants. Every other hint is refused as before. Set the sysctl to 0
+  for the behavior of Linux 7.4.
+
 ### Machines
 
 - The `rglat5340`, `rgSURFLat`, and `rgx1gen11` overlays pin `CONFIG_SND_SOC_SOF_ALDERLAKE=m`. Without it,

@@ -1,0 +1,71 @@
+name: process-madvise
+
+# process_madvise() on another process as a user without privilege, in a KVM
+# guest with the patched kernel.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.patch'
+      - PKGBUILD
+      - 'ci/process-madvise/**'
+      - .github/workflows/process-madvise.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: process-madvise-${{ hashFiles('*.patch', 'ci/process-madvise/guest.config') }}
+          restore-keys: process-madvise-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run the guest
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/process-madvise/run.sh \
+            ~/replay/linux-* ~/process-madvise-work
+      - name: The touched object has no warning with W=1
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          touch "$tree/mm/madvise.c"
+          make -C "$tree" O="$HOME/process-madvise-work/build" ARCH=x86 W=1 \
+            mm/madvise.o 2>&1 | tee ~/w1.log
+          grep -q 'CC .*mm/madvise.o' ~/w1.log
+          ! grep -i 'warning:' ~/w1.log
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: process-madvise
+          path: |
+            ~/process-madvise-work/serial.log
+            ~/w1.log
