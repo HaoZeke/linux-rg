@@ -17,6 +17,10 @@ not repeat the version number.
 Hardware, drivers, targets, and boot safety: `docs/rgx1gen11.org`,
 `docs/rglat5340.org`, `docs/rgSURFLat.org`, `docs/rgam5terra.org`.
 
+`warp-guest` is the interactive guest of the split-kernel layout, not one
+of these machines. The overlay, the launcher, and the virtio-only device
+list are in `docs/warp-vm.org`.
+
 ## How this differs from Arch's kernel
 
 `prepare()` starts from Arch's `config.x86_64`, applies the numbered patches
@@ -31,8 +35,8 @@ When `<profile>.lsmod` exists, `localmodconfig` runs first
 the build if the module count exceeds 1500, unless `LINUX_RG_MODULE_BUDGET`
 is set higher. `rgam5terra` has no snapshot in the tree and no module cap.
 
-The overlays share PSI, MGLRU, zswap (zstd, on), DAMON, BORE, sched_ext, ASA,
-BFQ, modular ADIOS (not the default), and fq. `rgx1gen11`, `rgSURFLat`, and
+The machine overlays share PSI, MGLRU, zswap (zstd, on), DAMON, BORE,
+sched_ext, ASA, BFQ, modular ADIOS (not the default), and fq. `rgx1gen11`, `rgSURFLat`, and
 `rgam5terra` build BBRv3 in and select it. `rglat5340` builds BBRv3 as a
 module and selects cubic. `rgam5terra` leaves PCIe ASPM supersave off and
 turns the Intel iGPU and iwlwifi options off. The desktop GPU driver is the
@@ -161,6 +165,23 @@ and TEO with the tick fix of `0017`. It reads power, idle states and wakeup
 delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
 2026" of `docs/literature.org` has the commands for a laptop, and
 `ci/cpuidle/run.sh` runs the same program in a virtual machine.
+
+## A position for a test
+
+`linux-rg-location-profile` describes one position: coordinates, the regulatory
+country, the time zone, and a virtual access point on a channel that country
+allows. The names are `iceland`, `frankfurt`, `tokyo`, and `utc-lab`.
+`linux-rg-gnss-sim` prints that position as NMEA 0183, on the standard output
+or on a pseudo-terminal. `--setup-hwsim` moves a mac80211_hwsim radio into a
+network namespace. The country is set only when every radio is simulated.
+The initial namespace is set so the channel can be chosen, and the namespace
+that receives the radio is set to the same country. A physical radio is left
+alone. The boot test checks the feed and that namespace.
+
+The feed and the radio are a local test boundary. They do not hide the machine
+from network geolocation, and they do not answer a scan of the air.
+`--setup-hwsim` does not start an access point and does not send beacons.
+After the radio moves, its interface is down.
 
 ## Where the rest is
 

@@ -3,7 +3,7 @@
 
 pkgbase=linux-rg
 pkgver=7.3.11.arch1
-pkgrel=4
+pkgrel=5
 pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
@@ -186,6 +186,8 @@ build() {
   make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
   gcc $CPPFLAGS $CFLAGS $LDFLAGS -pthread \
     -o "$srcdir/linux-rg-frame" "$startdir/bench/linux-rg-frame.c"
+  gcc $CPPFLAGS $CFLAGS -Wall -Wextra $LDFLAGS \
+    -o "$srcdir/linux-rg-location-clock" "$startdir/ci/linux-rg-location-clock.c"
 }
 
 _package() {
@@ -200,7 +202,8 @@ _package() {
     'ddcutil: userspace DDC/CI monitor controls'
     'dkms: build external modules for linux-rg'
     'ethtool: enable UDP GRO forwarding on uplinks'
-    'python: linux-rg-bench'
+    'iw: configure a simulated radio with linux-rg-location-profile'
+    'python: linux-rg-bench and a pseudo-terminal for linux-rg-gnss-sim'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
     'sof-firmware: sound on laptops whose audio DSP runs SOF'
@@ -258,7 +261,14 @@ _package() {
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
     "$startdir/scripts/linux-rg-sysrq-check" \
-    "$startdir/scripts/linux-rg-tailscale-gro"
+    "$startdir/scripts/linux-rg-tailscale-gro" \
+    "$startdir/scripts/linux-rg-location-audit" \
+    "$srcdir/linux-rg-location-clock" \
+    "$startdir/scripts/linux-rg-location-profile" \
+    "$startdir/scripts/linux-rg-gnss-sim"
+  install -Dt "$pkgdir/usr/lib/linux-rg" -m644 \
+    "$startdir/scripts/linux-rg-location-lib" \
+    "$startdir/scripts/linux-rg-location.awk"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/linux-rg-tailscale-gro.service"
   install -Dm644 "$startdir/99-linux-rg-tailscale-gro.rules" \

@@ -34,8 +34,9 @@ finish() {
 }
 trap finish EXIT
 
-rate='' rtt='' loss='' queue='' runs='' bundles='' acks='' beside=''
-for word in $(cat /proc/cmdline); do
+rate='' rtt='' loss='' queue='' runs='' bundles='' acks='' beside='' repeat=1
+read -r cmdline </proc/cmdline
+for word in $cmdline; do
 	case $word in tcp.*=*) eval "${word#tcp.}" ;; esac
 done
 
@@ -135,10 +136,17 @@ if [ -n "$acks" ]; then
 		slot "${acks%:*}" "${acks#*:}"
 fi
 
+# run ARM: ARM is a congestion control, or bbrrg+N for its loss_bundles=N.
+allowance=/sys/module/tcp_bbrrg/parameters/loss_bundles
 run() {
+	control=${1%+*}
+	case $1 in
+	*+*) echo "${1#*+}" >"$allowance" ;;
+	*) echo 0 >"$allowance" ;;
+	esac
 	sleep 1
 	before=$(counters)
-	flow "$1" 5201 20 >/tmp/flow &
+	flow "$control" 5201 20 >/tmp/flow &
 	first=$!
 	if [ -n "$beside" ]; then
 		flow cubic 5202 20 >/tmp/beside &
@@ -148,8 +156,9 @@ run() {
 	fi
 	wait "$first"
 	{
-		printf '{"kind":"run","control":"%s","before":[%s],"after":[%s],"flow":' \
-			"$1" "$before" "$(counters)"
+		printf '{"kind":"run","control":"%s","loss_bundles":%s,' \
+			"$control" "$(cat "$allowance")"
+		printf '"before":[%s],"after":[%s],"flow":' "$before" "$(counters)"
 		flat /tmp/flow
 		printf ',"beside":'
 		flat /tmp/beside
@@ -157,10 +166,18 @@ run() {
 	} >"$out"
 }
 
+# A line with repeat= gets more rounds of the arms that the gate compares.
 round=0
-while [ "$round" -lt "$runs" ]; do
-	order='cubic bbr bbr3 bbrrg'
-	[ $((round % 2)) -eq 0 ] || order='bbrrg bbr3 bbr cubic'
-	for control in $order; do run "$control"; done
+while [ "$round" -lt $((runs * repeat)) ]; do
+	order='bbrrg bbrrg+1 bbrrg+2'
+	[ $((round % 2)) -eq 0 ] || order='bbrrg+2 bbrrg+1 bbrrg'
+	if [ "$round" -lt "$runs" ]; then
+		if [ $((round % 2)) -eq 0 ]; then
+			order="cubic bbr bbr3 $order"
+		else
+			order="$order bbr3 bbr cubic"
+		fi
+	fi
+	for arm in $order; do run "$arm"; done
 	round=$((round + 1))
 done

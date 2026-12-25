@@ -4,8 +4,10 @@
 #   run.sh build TREE OUT      compile the guest's kernel and modules
 #   run.sh guest LINE DIST OUT boot them and measure one line of lines.json
 #
-# RUNS is the number of runs for each congestion control, 7 by default. The
-# guest needs KVM, busybox (static), iproute2, ethtool, iperf3, and jq.
+# RUNS is the number of runs for each congestion control, 7 by default. bbrrg
+# runs once for each loss_bundles of 0, 1, and 2, and repeat in lines.json
+# multiplies its runs. The guest needs KVM, busybox (static), iproute2,
+# ethtool, iperf3, and jq.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
@@ -27,8 +29,8 @@ build() {
 }
 
 guest() {
-	local id=$1 dist=$2 out=$3 runs=${RUNS:-7} words name lib
-	words=$(jq -r --arg id "$id" '.[] | select(.id == $id) | del(.id, .name)
+	local id=$1 dist=$2 out=$3 runs=${RUNS:-7} words name lib flows
+	words=$(jq -r --arg id "$id" '.[] | select(.id == $id) | del(.id, .name, .gate)
 		| to_entries[] | "tcp.\(.key)=\(.value)"' "$here/lines.json" | tr '\n' ' ')
 	[[ -n $words ]] || {
 		echo "lines.json has no line $id" >&2
@@ -56,7 +58,9 @@ guest() {
 	cp "$dist"/*.ko "$stage/"
 	(cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$out/initramfs.gz"
 
-	timeout --kill-after=10 $((120 + runs * 4 * 28)) qemu-system-x86_64 \
+	flows=$(jq --arg id "$id" --argjson runs "$runs" \
+		'.[] | select(.id == $id) | $runs * (3 + 3 * (.repeat // 1))' "$here/lines.json")
+	timeout --kill-after=10 $((120 + flows * 28)) qemu-system-x86_64 \
 		-accel kvm -cpu host -smp 4 -m 3G -nic none -display none -monitor none \
 		-no-reboot -serial "file:$out/console.log" -serial "file:$out/records.jsonl" \
 		-kernel "$dist/bzImage" -initrd "$out/initramfs.gz" \

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Install a clean Arch root: image PKGS IMAGE
+# pacstrap gets base, mkinitcpio, linux-rg and linux-rg-headers, not the
+# package linux. scx-scheds, scx-tools, dkms and acpi_call-dkms are for
+# the guest. IMAGE.vmlinuz and IMAGE.initramfs come from that install.
+set -euo pipefail
+pkgs=$1
+image=$2
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=/mnt/pkg-root
+cleanup() {
+	if mountpoint -q "$root"; then
+		gpgconf --homedir "$root/etc/pacman.d/gnupg" --kill all || true
+		umount -R "$root" || umount -l "$root" || true
+	fi
+}
+trap cleanup EXIT
+sync_arch() { pacman -Syu --noconfirm --needed arch-install-scripts e2fsprogs; }
+if ! sync_arch; then
+	pacman-key --init
+	pacman-key --populate archlinux
+	sync_arch
+fi
+
+rm -f "$image" "$image.vmlinuz" "$image.initramfs"
+truncate -s 16G "$image"
+mkfs.ext4 -F -L archroot "$image"
+mkdir -p "$root"
+mount -o loop "$image" "$root"
+repo=$(mktemp -d)
+cp "$pkgs"/linux-rg-*.pkg.tar.zst "$repo"/
+repo-add "$repo/linux-rg.db.tar.gz" "$repo"/*.pkg.tar.zst
+conf=$(mktemp)
+cp /etc/pacman.conf "$conf"
+# This container does not extract etc/pacman.conf. The new root needs it.
+sed -i '/^NoExtract.*etc\/pacman\.conf/d' "$conf"
+# These packages are unsigned. Arch's repositories keep their checks.
+cat >>"$conf" <<EOF
+
+[linux-rg]
+SigLevel = Optional TrustAll
+Server = file://$repo
+EOF
+pacstrap -C "$conf" "$root" base mkinitcpio linux-rg linux-rg-headers \
+	scx-scheds scx-tools dkms acpi_call-dkms
+if arch-chroot "$root" pacman -Qq linux >/dev/null 2>&1; then
+	echo "the package linux is installed" >&2
+	exit 1
+fi
+arch-chroot "$root" pacman -Q linux-rg linux-rg-headers >/dev/null
+arch-chroot "$root" systemd-machine-id-setup
+
+kver=$(basename "$(dirname "$root"/usr/lib/modules/*/pkgbase)")
+[[ -f $root/usr/lib/modules/$kver/pkgbase ]]
+printf '%s\n' "$kver" >"$root/etc/linux-rg-release"
+printf '%s\n' '/dev/vda / ext4 rw,relatime 0 1' >"$root/etc/fstab"
+printf '%s\n' linux-rg >"$root/etc/hostname"
+# A getty on ttyS0 would consume the proof's lines.
+ln -sf /dev/null "$root/etc/systemd/system/serial-getty@ttyS0.service"
+install -Dm755 "$here/guest" "$root/usr/local/bin/linux-rg-package-proof"
+mkdir -p "$root/etc/systemd/system/multi-user.target.wants"
+cat >"$root/etc/systemd/system/linux-rg-package-proof.service" <<'EOF'
+[Unit]
+After=systemd-user-sessions.service
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/linux-rg-package-proof
+TimeoutStartSec=15min
+[Install]
+WantedBy=multi-user.target
+EOF
+ln -sf /etc/systemd/system/linux-rg-package-proof.service \
+	"$root/etc/systemd/system/multi-user.target.wants/linux-rg-package-proof.service"
+# modules-load wants acpi_call at boot. -k names linux-rg, not the host.
+ver=$(basename "$root"/usr/src/acpi_call-*)
+ver=${ver#acpi_call-}
+if ! arch-chroot "$root" dkms status -m acpi_call -v "$ver" -k "$kver" | grep -q ': installed'; then
+	arch-chroot "$root" dkms install -m acpi_call -v "$ver" -k "$kver"
+fi
+test -f "$root/boot/vmlinuz-linux-rg"
+test -f "$root/boot/initramfs-linux-rg.img"
+cp "$root/boot/vmlinuz-linux-rg" "$image.vmlinuz"
+cp "$root/boot/initramfs-linux-rg.img" "$image.initramfs"
+sync
+chmod 666 "$image" "$image.vmlinuz" "$image.initramfs"
