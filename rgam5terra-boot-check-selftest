@@ -56,8 +56,13 @@ SH
 chmod +x "$tmpdir/bin/pacman"
 printf '#!/usr/bin/env bash\nexec cat -- "$1"\n' >"$tmpdir/bin/lsinitcpio"
 chmod +x "$tmpdir/bin/lsinitcpio"
+export CHILD_ARGS=$tmpdir/child-args
 for helper in rgam5terra-memory-check rgam5terra-nvme-check rgam5terra-thermal-check; do
-  printf '#!/usr/bin/env bash\nexit 0\n' >"$tmpdir/bin/$helper"
+  cat >"$tmpdir/bin/$helper" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${CHILD_ARGS:?}"
+exit 0
+SH
   chmod +x "$tmpdir/bin/$helper"
 done
 
@@ -133,5 +138,93 @@ expect_rc 1 'FAIL cmdline-pcie_aspm.policy=powersave found=pcie_aspm.policy=powe
 printf 'quiet\n' >"$tmpdir/cmdline"
 
 expect_rc 1 'FAIL uname found=6.1.0-arch expected=*-rg' live --uname-release 6.1.0-arch
+
+printf 'usr/lib/modules/9.9.9-rg/kernel/drivers/nvme/host/nvme_core.ko\nkernel/x86/microcode/AuthenticAMD.bin\n' \
+  >"$tmpdir/initramfs"
+expect_rc 1 'FAIL initramfs-nvme found=missing expected=nvme' installed
+cat >"$tmpdir/initramfs" <<'EOF'
+usr/lib/modules/9.9.9-rg/kernel/drivers/nvme/host/nvme.ko
+usr/lib/modules/1.0.0-rg/kernel/drivers/nvme/host/nvme.ko
+kernel/x86/microcode/AuthenticAMD.bin
+EOF
+expect_rc 1 'FAIL initramfs-modules' installed
+cat >"$tmpdir/initramfs" <<'EOF'
+usr/lib/modules/9.9.9-rg/kernel/drivers/nvme/host/nvme.ko
+kernel/x86/microcode/AuthenticAMD.bin
+usr/lib/firmware/amd-ucode/microcode_amd_fam19h.bin
+EOF
+
+printf '# NVreg_PreserveVideoMemoryAllocations=1\noptions nvidia_drm modeset=1\nblacklist nouveau\n' \
+  >"$tmpdir/nvidia-comment.conf"
+expect_rc 1 'FAIL nvidia-preserve found=missing expected=NVreg_PreserveVideoMemoryAllocations=1' \
+  installed --nvidia-conf "$tmpdir/nvidia-comment.conf"
+
+mkdir -p "$tmpdir/modules/9.9.9-rg/build"
+cp "$repo/rgam5terra.config" "$tmpdir/modules/9.9.9-rg/build/.config"
+: >"$CHILD_ARGS"
+expect_rc 0 "ok config-source found=$tmpdir/modules/9.9.9-rg/build/.config expected=installed" \
+  env PATH="$tmpdir/bin:$PATH" RGAM5TERRA_HELPER_DIR=$tmpdir/bin \
+  "$checker" --installed \
+  --mkinitcpio-conf "$tmpdir/mkinitcpio.conf" \
+  --boot-kernel "$tmpdir/vmlinuz" \
+  --boot-initramfs "$tmpdir/initramfs" \
+  --modules-root "$tmpdir/modules" \
+  --preset "$tmpdir/no-such-preset"
+rg -q -F -- "--config $tmpdir/modules/9.9.9-rg/build/.config" "$CHILD_ARGS" \
+  || fail "installed run did not pass the module-tree config"
+rg -q -F 'rgam5terra.config' "$CHILD_ARGS" && fail "installed run passed a relative config name"
+
+: >"$CHILD_ARGS"
+expect_rc 0 'ok uname found=9.9.9-rg expected=*-rg' \
+  env PATH="$tmpdir/bin:$PATH" RGAM5TERRA_HELPER_DIR=$tmpdir/bin \
+  "$checker" --live \
+  --cmdline "$tmpdir/cmdline" \
+  --proc-root "$tmpdir/proc" \
+  --sys-root "$tmpdir/sys" \
+  --uname-release 9.9.9-rg
+rg -q -F -- '--config' "$CHILD_ARGS" && fail "live run passed --config without being asked"
+: >"$CHILD_ARGS"
+expect_rc 0 'ok uname found=9.9.9-rg expected=*-rg' \
+  live --config "$repo/rgam5terra.config"
+rg -q -F -- "--config $repo/rgam5terra.config" "$CHILD_ARGS" \
+  || fail "an explicit live config was dropped"
+
+if [[ ! -r /etc/mkinitcpio-linux-rg.conf && ! -r /etc/mkinitcpio.conf ]]; then
+  expect_rc 1 'FAIL mkinitcpio-nvme found=missing expected=/etc/mkinitcpio.conf' \
+    env PATH="$tmpdir/bin:$PATH" RGAM5TERRA_HELPER_DIR=$tmpdir/bin \
+    "$checker" --installed \
+    --boot-kernel "$tmpdir/vmlinuz" \
+    --boot-initramfs "$tmpdir/initramfs" \
+    --modules-root "$tmpdir/modules" \
+    --preset "$tmpdir/no-such-preset"
+fi
+
+cat >"$tmpdir/bin/ping" <<'SH'
+#!/usr/bin/env bash
+printf 'Operation not permitted\n' >&2
+exit 1
+SH
+chmod +x "$tmpdir/bin/ping"
+expect_rc 0 'ok loopback' live
+printf 'down\n' >"$tmpdir/sys/class/net/lo/operstate"
+cat >"$tmpdir/bin/ping" <<'SH'
+#!/usr/bin/env bash
+printf 'Network is unreachable\n' >&2
+exit 1
+SH
+chmod +x "$tmpdir/bin/ping"
+expect_rc 1 'FAIL loopback' live
+rm -f "$tmpdir/bin/ping"
+mkdir -p "$tmpdir/nobin"
+ln -sf /usr/bin/bash "$tmpdir/nobin/bash"
+expect_rc 2 'SKIP loopback found=ping-missing expected=present' \
+  env PATH="$tmpdir/bin:$tmpdir/nobin" RGAM5TERRA_HELPER_DIR=$tmpdir/bin \
+  "$checker" --live \
+  --config "$repo/rgam5terra.config" \
+  --cmdline "$tmpdir/cmdline" \
+  --proc-root "$tmpdir/proc" \
+  --sys-root "$tmpdir/sys" \
+  --uname-release 9.9.9-rg
+printf 'unknown\n' >"$tmpdir/sys/class/net/lo/operstate"
 
 printf 'ok\n'
