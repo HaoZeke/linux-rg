@@ -20,9 +20,26 @@ reason for each patch.
 - The cost: the median frame takes 2 to 8% longer. On machines where most runs
   did not stall, the slowest 1% of the frames take 10 to 61% longer.
 
+### Package
+
+- `PKGBUILD` builds `linux-rg-fence` and `linux-rg-sandbox` against the
+  kernel tree and `vmlinux`, and installs both programs. `clang` is the
+  extra build dependency. The loaders take `CPPFLAGS`, `CFLAGS`, and
+  `LDFLAGS`. The package depends on `libelf` and `zlib`. The units
+  `linux-rg-fence.service` and `linux-rg-sandbox.service` are installed
+  and left disabled. `/etc/linux-rg/fence.conf` and
+  `/etc/linux-rg/sandbox.conf` supply `FENCE_OPTIONS` and `SANDBOX_OPTIONS`
+  when those files exist.
+
 ### Tools
 
 - The boot test checks that fence.
+- `linux-rg-ctl` is the runtime control for the fences, the TCP timestamp
+  slope, the network-domain upcall, and the regulatory domain. `profile
+  apply` loads or unloads the radio and sensor fences. `profile persist`
+  writes the two configuration files and prints the `systemctl` commands
+  without running them. `audit` and `hardened` enable the units and reload
+  them. `fence egress status` exits 1 when that pin is not fenced.
 
 ## 7.4-1
 

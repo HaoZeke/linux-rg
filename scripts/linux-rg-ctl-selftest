@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# linux-rg-ctl parses commands, prints JSON, and does not touch the host.
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ctl=$repo/scripts/linux-rg-ctl
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+mkdir -p "$tmp/bin" "$tmp/state" "$tmp/root/proc/sys/net/ipv4" \
+  "$tmp/root/proc/sys/kernel/keys" "$tmp/root/proc/sys/net/cfg80211" \
+  "$tmp/root/sys/kernel/security" "$tmp/conf"
+
+cat >"$tmp/bin/linux-rg-fence" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "${LINUX_RG_LOG:?}"
+case ${1:-} in
+  status)
+    if [[ -f ${LINUX_RG_STATE:?}/fence-error ]]; then
+      cat "$LINUX_RG_STATE/fence-error" >&2
+      exit 1
+    fi
+    if [[ -f ${LINUX_RG_STATE:?}/fence-status ]]; then
+      cat "$LINUX_RG_STATE/fence-status"
+      if grep -q 'NOT FENCED' "$LINUX_RG_STATE/fence-status"; then
+        exit 1
+      fi
+      exit 0
+    fi
+    printf '%s\n' 'no fence is loaded' >&2
+    exit 1
+    ;;
+  unload)
+    printf '%s\n' "there is no fence ${2:-}" >&2
+    exit 1
+    ;;
+esac
+exit 0
+EOF
+cat >"$tmp/bin/linux-rg-sandbox" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >> "${LINUX_RG_LOG:?}"
+case ${1:-} in
+  status)
+    if [[ -f ${LINUX_RG_STATE:?}/sensor-status ]]; then
+      cat "$LINUX_RG_STATE/sensor-status"
+      exit 0
+    fi
+    printf '%s\n' 'no sandbox is loaded' >&2
+    exit 1
+    ;;
+  unload)
+    printf '%s\n' 'no sandbox is loaded' >&2
+    exit 1
+    ;;
+esac
+exit 0
+EOF
+cat >"$tmp/bin/linux-rg-location-audit" <<'EOF'
+#!/bin/bash
+printf 'audit %s\n' "$*" >> "${LINUX_RG_LOG:?}"
+exit 0
+EOF
+cat >"$tmp/bin/systemctl" <<'EOF'
+#!/bin/bash
+printf 'systemctl %s\n' "$*" >> "${LINUX_RG_LOG:?}"
+exit 0
+EOF
+chmod 755 "$tmp/bin/"*
+
+export PATH="$tmp/bin:$PATH"
+export LINUX_RG_LOG=$tmp/log
+export LINUX_RG_STATE=$tmp/state
+export LINUX_RG_SYSROOT=$tmp/root
+export LINUX_RG_CONF_DIR=$tmp/conf
+: >"$LINUX_RG_LOG"
+
+printf 'landlock,bpf\n' >"$tmp/root/sys/kernel/security/lsm"
+printf 'dmi_profile=generic dmi_warp=0 quiet\n' >"$tmp/root/proc/cmdline"
+printf '5\n' >"$tmp/root/proc/sys/net/ipv4/tcp_ts_warp_ppm"
+printf '0\n' >"$tmp/root/proc/sys/kernel/keys/net_domain_upcall_init_net"
+printf '00\n' >"$tmp/root/proc/sys/net/cfg80211/regdom"
+
+refuse() {
+  local label=$1
+  shift
+  if "$@" >"$tmp/out" 2>"$tmp/err"; then
+    fail "$label was accepted"
+  fi
+}
+
+"$ctl" --help >"$tmp/help"
+grep -q 'status \[--json\]' "$tmp/help" || fail "help skipped status"
+grep -q 'profile apply' "$tmp/help" || fail "help skipped profile"
+grep -q -- '--dry-run' "$tmp/help" || fail "help skipped dry-run"
+refuse "no command" "$ctl"
+refuse "json on apply" "$ctl" --json profile apply hardened
+refuse "bad profile" "$ctl" profile apply other
+refuse "bad ppm" "$ctl" net ts-warp 100001
+refuse "bad ppm word" "$ctl" net ts-warp fast
+refuse "bad regdom" "$ctl" net regdom usa
+refuse "exempt root" "$ctl" --dry-run fence radio on --exempt-uid 0
+refuse "exempt max" "$ctl" --dry-run fence radio on --exempt-uid 4294967295
+refuse "egress without cgroup" "$ctl" --dry-run fence egress add --name app
+refuse "radio name" "$ctl" --dry-run fence egress add --name radio --cgroup /cg
+refuse "sensor ftm" "$ctl" --dry-run sandbox sensor on --allow-ftm-bin /bin/true
+refuse "run without command" "$ctl" sandbox run
+refuse "status option" "$ctl" status --pretty
+
+: >"$LINUX_RG_LOG"
+"$ctl" --dry-run profile apply hardened >"$tmp/out"
+grep -q 'linux-rg-fence radio' "$tmp/out" || fail "dry-run skipped the radio fence"
+grep -q 'linux-rg-sandbox sensor' "$tmp/out" || fail "dry-run skipped the sensor fence"
+[[ ! -s $LINUX_RG_LOG ]] || fail "dry-run ran a command"
+
+: >"$LINUX_RG_LOG"
+"$ctl" profile apply hardened >"$tmp/out"
+[[ $(sed -n '1p' "$LINUX_RG_LOG") == 'radio' ]] || fail "hardened did not load the radio"
+[[ $(sed -n '2p' "$LINUX_RG_LOG") == 'sensor' ]] || fail "hardened did not load the sensor"
+grep -q -- '--audit' "$LINUX_RG_LOG" && fail "hardened loaded audit mode" || true
+
+: >"$LINUX_RG_LOG"
+"$ctl" profile apply audit >"$tmp/out"
+grep -qx 'radio --audit' "$LINUX_RG_LOG" || fail "audit did not load the radio fence"
+grep -qx 'sensor --audit' "$LINUX_RG_LOG" || fail "audit did not load the sensor fence"
+
+: >"$LINUX_RG_LOG"
+"$ctl" profile apply minimal >"$tmp/out"
+grep -qx 'unload radio' "$LINUX_RG_LOG" || fail "minimal did not unload the radio"
+grep -qx 'unload' "$LINUX_RG_LOG" || fail "minimal did not unload the sensor"
+[[ $(cat "$tmp/root/proc/sys/net/ipv4/tcp_ts_warp_ppm") == 0 ]] ||
+  fail "minimal did not reset the timestamp slope"
+grep -q 'net.ipv4.tcp_ts_warp_ppm=0' "$tmp/out" || fail "minimal did not print the slope"
+
+: >"$LINUX_RG_LOG"
+"$ctl" profile persist audit >"$tmp/out"
+grep -qx 'FENCE_OPTIONS=--audit' "$tmp/conf/fence.conf" || fail "fence.conf is not audit"
+grep -qx 'SANDBOX_OPTIONS=--audit' "$tmp/conf/sandbox.conf" || fail "sandbox.conf is not audit"
+grep -qx 'systemctl enable linux-rg-fence.service linux-rg-sandbox.service' "$tmp/out" ||
+  fail "persist did not print the enable line"
+grep -qx 'systemctl reload-or-restart linux-rg-fence.service linux-rg-sandbox.service' "$tmp/out" ||
+  fail "persist did not print the reload line"
+grep -q 'enable --now' "$tmp/out" && fail "persist still uses enable --now" || true
+[[ ! -s $LINUX_RG_LOG ]] || fail "persist enabled the units"
+
+"$ctl" profile persist hardened --enable >"$tmp/out"
+grep -qx 'FENCE_OPTIONS=' "$tmp/conf/fence.conf" || fail "hardened fence.conf has options"
+grep -qx 'SANDBOX_OPTIONS=' "$tmp/conf/sandbox.conf" || fail "hardened sandbox.conf has options"
+grep -qx 'systemctl enable linux-rg-fence.service linux-rg-sandbox.service' "$LINUX_RG_LOG" ||
+  fail "enable did not enable the units"
+grep -qx 'systemctl reload-or-restart linux-rg-fence.service linux-rg-sandbox.service' "$LINUX_RG_LOG" ||
+  fail "enable did not reload the units"
+grep -q 'enable --now' "$LINUX_RG_LOG" && fail "enable --now leaves an active unit unchanged" || true
+
+: >"$LINUX_RG_LOG"
+"$ctl" profile persist audit --enable >"$tmp/out"
+grep -qx 'systemctl reload-or-restart linux-rg-fence.service linux-rg-sandbox.service' "$LINUX_RG_LOG" ||
+  fail "promoting audit did not reload the units"
+
+: >"$LINUX_RG_LOG"
+"$ctl" profile persist minimal >"$tmp/out"
+grep -q 'Leave the unit disabled' "$tmp/conf/fence.conf" || fail "minimal fence.conf has no note"
+grep -qx 'systemctl disable --now linux-rg-fence.service linux-rg-sandbox.service' "$tmp/out" ||
+  fail "minimal did not print the disable line"
+[[ ! -s $LINUX_RG_LOG ]] || fail "minimal persist ran systemctl"
+"$ctl" profile persist --enable minimal >"$tmp/out"
+grep -qx 'systemctl disable --now linux-rg-fence.service linux-rg-sandbox.service' "$LINUX_RG_LOG" ||
+  fail "minimal --enable did not disable the units"
+
+rm -f "$tmp/conf/fence.conf" "$tmp/conf/sandbox.conf"
+: >"$LINUX_RG_LOG"
+"$ctl" --dry-run profile persist audit >"$tmp/out"
+[[ ! -e $tmp/conf/fence.conf ]] || fail "dry-run persist wrote fence.conf"
+grep -q 'FENCE_OPTIONS=--audit' "$tmp/out" || fail "dry-run persist hid the fence options"
+grep -q 'systemctl enable linux-rg-fence.service' "$tmp/out" || fail "dry-run persist hid systemctl"
+grep -q 'reload-or-restart' "$tmp/out" || fail "dry-run persist hid the reload"
+
+printf 'radio: enforce\napp: audit\n  allow 1\nother: enforce\n' >"$tmp/state/fence-status"
+printf 'sensor: audit\niio 1\n' >"$tmp/state/sensor-status"
+"$ctl" status --json >"$tmp/status.json"
+python3 - "$tmp/status.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["lsm"] == ["landlock", "bpf"]
+assert data["radio"] == {"active": True, "mode": "enforce"}
+assert data["egress"] == [{"name": "app", "active": True, "mode": "audit"},
+                          {"name": "other", "active": True, "mode": "enforce"}]
+assert data["sensor"] == {"active": True, "mode": "audit"}
+assert data["dmi_profile"] == "generic"
+assert data["dmi_warp"] == "0"
+assert data["tcp_ts_warp_ppm"] == "0"
+assert data["net_domain_upcall_init_net"] == "0"
+assert data["regdom"] == "00"
+PY
+
+"$ctl" status >"$tmp/human"
+grep -qx 'radio: enforce' "$tmp/human" || fail "human status hid the radio"
+grep -qx 'sensor: audit' "$tmp/human" || fail "human status hid the sensor"
+grep -qx 'dmi_profile: generic' "$tmp/human" || fail "human status hid dmi_profile"
+
+"$ctl" fence egress status --name app >"$tmp/out"
+grep -qx 'app: audit' "$tmp/out" || fail "egress status hid app"
+grep -q 'other:' "$tmp/out" && fail "egress status showed another pin" || true
+
+printf 'app: enforce\n  egress_connect does not act\napp: NOT FENCED\n' >"$tmp/state/fence-status"
+if "$ctl" fence egress status --name app >"$tmp/out"; then
+  fail "egress status accepted a pin that is not fenced"
+fi
+grep -qx 'app: enforce' "$tmp/out" || fail "egress status hid the unfenced pin"
+grep -qx 'app: NOT FENCED' "$tmp/out" || fail "egress status hid NOT FENCED"
+grep -qx 'app: inactive' "$tmp/out" && fail "egress status renamed NOT FENCED" || true
+
+printf 'the kernel runs without the BPF LSM\n' >"$tmp/state/fence-error"
+if "$ctl" fence egress status --name app >"$tmp/out" 2>"$tmp/err"; then
+  fail "egress status accepted a loader error"
+fi
+[[ ! -s $tmp/out ]] || fail "egress status called a loader error inactive"
+grep -q 'BPF LSM' "$tmp/err" || fail "egress status hid the loader error"
+rm -f "$tmp/state/fence-error" "$tmp/state/fence-status"
+
+rm -f "$tmp/state/fence-status" "$tmp/state/sensor-status"
+"$ctl" status --json >"$tmp/off.json"
+python3 - "$tmp/off.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["radio"] == {"active": False, "mode": "inactive"}
+assert data["egress"] == []
+assert data["sensor"] == {"active": False, "mode": "inactive"}
+PY
+refuse "radio status while unloaded" "$ctl" fence radio status
+
+: >"$LINUX_RG_LOG"
+"$ctl" fence radio on --exempt-uid 1000 --allow-ftm-bin /bin/true
+grep -qx 'radio --exempt-uid 1000 --allow-ftm-bin /bin/true' "$LINUX_RG_LOG" ||
+  fail "radio on dropped an option"
+"$ctl" --dry-run fence egress add --name app --cgroup /sys/fs/cgroup/app \
+  --allow wg0 --bind wg0 --audit >"$tmp/out"
+grep -q -- '--name app' "$tmp/out" || fail "egress add dropped the name"
+grep -q -- '--cgroup /sys/fs/cgroup/app' "$tmp/out" || fail "egress add dropped the cgroup"
+grep -q -- '--allow wg0' "$tmp/out" || fail "egress add dropped the allow"
+grep -q -- '--bind wg0' "$tmp/out" || fail "egress add dropped the bind"
+grep -q -- '--audit' "$tmp/out" || fail "egress add dropped audit"
+"$ctl" --dry-run fence egress remove --name app >"$tmp/out"
+grep -q 'unload app' "$tmp/out" || fail "egress remove did not unload"
+
+"$ctl" net ts-warp 1000 >"$tmp/out"
+[[ $(cat "$tmp/root/proc/sys/net/ipv4/tcp_ts_warp_ppm") == 1000 ]] || fail "ts-warp did not write"
+grep -qx 'net.ipv4.tcp_ts_warp_ppm=1000' "$tmp/out" || fail "ts-warp did not report"
+"$ctl" net ts-warp -1000 >/dev/null
+[[ $(cat "$tmp/root/proc/sys/net/ipv4/tcp_ts_warp_ppm") == -1000 ]] || fail "negative ppm"
+"$ctl" net ts-warp off >/dev/null
+[[ $(cat "$tmp/root/proc/sys/net/ipv4/tcp_ts_warp_ppm") == 0 ]] || fail "ts-warp off"
+"$ctl" net dns-upcall host >/dev/null
+[[ $(cat "$tmp/root/proc/sys/kernel/keys/net_domain_upcall_init_net") == 1 ]] ||
+  fail "dns-upcall host"
+"$ctl" net dns-upcall block >/dev/null
+[[ $(cat "$tmp/root/proc/sys/kernel/keys/net_domain_upcall_init_net") == 0 ]] ||
+  fail "dns-upcall block"
+"$ctl" net regdom is >/dev/null
+[[ $(cat "$tmp/root/proc/sys/net/cfg80211/regdom") == IS ]] || fail "regdom did not upper-case"
+"$ctl" net regdom 00 >/dev/null
+[[ $(cat "$tmp/root/proc/sys/net/cfg80211/regdom") == 00 ]] || fail "regdom 00"
+"$ctl" --dry-run net regdom IS --netns lab >"$tmp/out"
+grep -q 'nsenter --net=/run/netns/lab' "$tmp/out" || fail "regdom netns skipped nsenter"
+
+"$ctl" --dry-run sandbox run --uid 5 -- /bin/true >"$tmp/out"
+grep -q 'enter --uid 5 -- /bin/true' "$tmp/out" || fail "sandbox run dropped the command"
+"$ctl" --dry-run sandbox sensor audit --exempt-uid 1000 >"$tmp/out"
+grep -q 'sensor --audit --exempt-uid 1000' "$tmp/out" || fail "sensor audit dropped the uid"
+: >"$LINUX_RG_LOG"
+"$ctl" --dry-run audit --json >"$tmp/out"
+grep -q 'linux-rg-location-audit --json' "$tmp/out" || fail "audit was not delegated"
+[[ ! -s $LINUX_RG_LOG ]] || fail "dry-run audit ran"
+
+printf 'ok\n'

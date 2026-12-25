@@ -15,6 +15,7 @@ license=(GPL-2.0-only)
 makedepends=(
   bc
   binutils
+  clang
   cpio
   gettext
   glibc
@@ -182,6 +183,10 @@ build() {
   gcc $CPPFLAGS $CFLAGS -Wall -Wextra $LDFLAGS \
     -o "$srcdir/linux-rg-location-clock" "$startdir/ci/linux-rg-location-clock.c"
   make -C "$startdir/warp" CC="${CC:-gcc}" OUT="$srcdir/warp-out"
+  # The loaders take BTF from the vmlinux this function just built, and
+  # bpftool and libbpf from this tree. clang compiles the BPF programs.
+  "$startdir/net-fence/build" "$srcdir/fence-out" "$PWD" "$PWD/vmlinux"
+  "$startdir/sandbox/build" "$srcdir/sandbox-out" "$PWD" "$PWD/vmlinux"
 }
 
 _package() {
@@ -189,7 +194,9 @@ _package() {
     coreutils
     initramfs
     kmod
+    libelf
     linux-firmware
+    zlib
   )
   optdepends=(
     "$pkgbase-headers: headers and scripts for building modules"
@@ -266,7 +273,8 @@ _package() {
     "$startdir/scripts/linux-rg-location-audit" \
     "$srcdir/linux-rg-location-clock" \
     "$startdir/scripts/linux-rg-location-profile" \
-    "$startdir/scripts/linux-rg-gnss-sim"
+    "$startdir/scripts/linux-rg-gnss-sim" \
+    "$startdir/scripts/linux-rg-ctl"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m644 \
     "$startdir/scripts/linux-rg-location-lib" \
     "$startdir/scripts/linux-rg-location.awk"
@@ -278,6 +286,14 @@ _package() {
     "$pkgdir/usr/lib/networkd-dispatcher/routable.d/50-linux-rg-tailscale-gro"
   install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
     "$pkgdir/usr/lib/NetworkManager/dispatcher.d/50-linux-rg-tailscale-gro"
+  install -Dm755 "$srcdir/fence-out/linux-rg-fence" "$pkgdir/usr/bin/linux-rg-fence"
+  install -Dm755 "$srcdir/sandbox-out/linux-rg-sandbox" "$pkgdir/usr/bin/linux-rg-sandbox"
+  # The units are installed and not enabled. Options come from
+  # /etc/linux-rg/*.conf, which the units read only when the files exist.
+  install -Dm644 "$startdir/net-fence/linux-rg-fence.service" \
+    "$pkgdir/usr/lib/systemd/system/linux-rg-fence.service"
+  install -Dm644 "$startdir/sandbox/linux-rg-sandbox.service" \
+    "$pkgdir/usr/lib/systemd/system/linux-rg-sandbox.service"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/asa-router.service" "$startdir/asa-router-power.service" \

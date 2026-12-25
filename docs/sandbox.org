@@ -6,7 +6,7 @@ can still submit every =io_uring= opcode. =sandbox/= holds =linux-rg-sandbox=,
 which loads one BPF program against the first and registers an allow list
 against the second. The kernel needs no patch.
 
-The packages do not hold these files yet. Nothing is on until the program runs.
+Nothing is on until a program loads the fence.
 
 * Build
 
@@ -18,6 +18,32 @@ The kernel has to have =CONFIG_BPF_LSM=y=, BTF, and =bpf= in =CONFIG_LSM= or
 =lsm==. =config.x86_64= has all of them. The loader fails when =bpf= is not in
 =/sys/kernel/security/lsm=, because the program would attach and never run.
 =enter= needs =CONFIG_IO_URING=y=, which is the default.
+
+* Package
+
+=PKGBUILD= runs =sandbox/build= from =build()= on the kernel tree and its
+=vmlinux=, then installs =/usr/bin/linux-rg-sandbox=. The unit
+=/usr/lib/systemd/system/linux-rg-sandbox.service= is installed and is not
+enabled. No other unit requires it. =clang= is the extra build dependency.
+The package depends on =libelf= and =zlib=, which the loader links. They
+are also build dependencies of the kernel. The loader build takes
+=CPPFLAGS=, =CFLAGS=, and =LDFLAGS=.
+
+Options are =SANDBOX_OPTIONS= in =/etc/linux-rg/sandbox.conf=. The unit reads
+that file with =EnvironmentFile== and does not require the file to exist.
+=linux-rg-ctl profile persist= writes it and prints the =systemctl=
+commands. =--enable= runs them. =audit= and =hardened= enable the units and
+reload them, so a unit that is already active takes the new options.
+
+#+begin_src conf
+SANDBOX_OPTIONS=--exempt-uid 1000
+#+end_src
+
+=linux-rg-ctl sandbox sensor= takes =on=, =off=, =audit=, and =status=.
+=linux-rg-ctl sandbox run= is =enter=. =profile apply hardened= loads this
+fence and the radio fence in enforce mode. =profile apply audit= loads both
+in audit mode. =profile apply minimal= unloads both. =status --json= prints
+the live state. =docs/net-fence.org= describes the radio half.
 
 * The sensor fence
 
@@ -63,7 +89,8 @@ is in the =hits= map: =iio=, =thermal= and =freq=.
 
 =sandbox/linux-rg-sandbox.service= is a oneshot with no =ExecStop=. The pinned
 link stays when the unit stops. No other unit requires it, and the package
-does not enable it. Options go in a drop-in:
+does not enable it. Put options in =/etc/linux-rg/sandbox.conf= so the unit
+under =/usr/lib= stays untouched. A drop-in can still set the same variable:
 
 #+begin_src conf
 [Service]

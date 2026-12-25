@@ -1,0 +1,48 @@
+#!/bin/sh
+# First process of the guest that has the packaged programs. It loads both
+# fences, reads the JSON report, then unloads them.
+export PATH=/usr/bin:/bin
+failed=0
+
+printf '=== the guest ===\n'
+mkdir -p /sys/fs/bpf /sys/kernel/security /tmp /proc /sys
+mount -t proc proc /proc || failed=$((failed + 1))
+mount -t sysfs sysfs /sys || failed=$((failed + 1))
+mount -t tmpfs tmpfs /tmp || failed=$((failed + 1))
+mount -t bpf -o mode=0755 bpf /sys/fs/bpf || failed=$((failed + 1))
+mount -t securityfs securityfs /sys/kernel/security || failed=$((failed + 1))
+printf 'lsm: '
+cat /sys/kernel/security/lsm 2>/dev/null || printf 'missing\n'
+
+run() {
+  printf '$'
+  for arg in "$@"; do
+    printf ' %s' "$arg"
+  done
+  printf '\n'
+  # Reprint the whole result in one write so a kernel line cannot split it.
+  out=$("$@" 2>&1)
+  rc=$?
+  printf '%s\n' "$out"
+  printf 'exit=%s\n' "$rc"
+  if [ "$rc" -ne 0 ]; then
+    failed=$((failed + 1))
+  fi
+  return 0
+}
+
+run linux-rg-ctl profile apply hardened
+printf '=== status after hardened ===\n'
+run linux-rg-ctl status --json
+printf '=== apply minimal ===\n'
+run linux-rg-ctl profile apply minimal
+printf '=== status after minimal ===\n'
+run linux-rg-ctl status --json
+printf '=== ts-warp ===\n'
+run linux-rg-ctl net ts-warp 1000
+run linux-rg-ctl net ts-warp off
+printf '=== sandbox run ===\n'
+run linux-rg-ctl sandbox run -- /bin/true
+printf '=== guest done ===\n'
+printf 'ctl test: %s checks failed\n' "$failed"
+poweroff -f

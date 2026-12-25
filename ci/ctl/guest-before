@@ -1,0 +1,37 @@
+#!/bin/sh
+# First process of the base guest. The package on v7.4-1 does not install
+# linux-rg-ctl, linux-rg-fence, or linux-rg-sandbox.
+export PATH=/usr/bin:/bin
+failed=0
+
+printf '=== the guest ===\n'
+mkdir -p /sys/fs/bpf /sys/kernel/security /tmp /proc /sys
+mount -t proc proc /proc || failed=$((failed + 1))
+mount -t sysfs sysfs /sys || failed=$((failed + 1))
+mount -t tmpfs tmpfs /tmp || failed=$((failed + 1))
+mount -t bpf -o mode=0755 bpf /sys/fs/bpf || failed=$((failed + 1))
+mount -t securityfs securityfs /sys/kernel/security || failed=$((failed + 1))
+printf 'lsm: '
+cat /sys/kernel/security/lsm 2>/dev/null || printf 'missing\n'
+
+try_missing() {
+  printf '$'
+  for arg in "$@"; do
+    printf ' %s' "$arg"
+  done
+  printf '\n'
+  if "$@"; then
+    printf 'FAIL present\n'
+    failed=$((failed + 1))
+  else
+    printf 'exit=%s\n' "$?"
+    printf '%s: not found\n' "$1"
+  fi
+}
+
+try_missing linux-rg-ctl profile apply hardened
+try_missing linux-rg-fence radio
+try_missing linux-rg-sandbox sensor
+printf '=== guest done ===\n'
+printf 'ctl test: %s checks failed\n' "$failed"
+poweroff -f

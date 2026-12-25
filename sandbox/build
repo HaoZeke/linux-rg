@@ -19,18 +19,44 @@ tree=$(cd -- "${2:?$usage}" && pwd)
 vmlinux=$(realpath -- "${3:?$usage}")
 warnings=(-Wall -Wextra -Werror)
 
+# Arch makepkg exports CPPFLAGS, CFLAGS, and LDFLAGS (Full RELRO, and
+# file-prefix maps for $srcdir). Honor them. The defaults apply when they
+# are unset. -g is not a default: options=(!debug !strip) would keep the
+# build path in the unstripped binary. libbpf's makefile adds -g unless
+# EXTRA_CFLAGS is set, so the loader would still carry the kernel tree.
+# Map onto "." rather than an empty replacement. An empty map leaves the
+# compilation directory in DWARF 5, which is the kernel tree under $srcdir.
+prefix=(
+  -ffile-prefix-map="$here"=.
+  -ffile-prefix-map="$out"=.
+  -ffile-prefix-map="$tree"=.
+  -fdebug-prefix-map="$here"=.
+  -fdebug-prefix-map="$out"=.
+  -fdebug-prefix-map="$tree"=.
+)
+# shellcheck disable=SC2206
+cc_flags=(${CPPFLAGS-} ${CFLAGS--O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2} -fPIE "${prefix[@]}")
+# shellcheck disable=SC2206
+ld_flags=(${LDFLAGS--Wl,-z,relro,-z,now} -pie)
+libbpf_cflags=(-O2 "${prefix[@]}")
+case " ${CFLAGS-} " in
+  *" -g "* | *" -g3 "* | *" -ggdb "*) libbpf_cflags+=(-g) ;;
+esac
+
 mkdir -p "$out"/{bpftool,libbpf,skel}
 make -s -C "$tree/tools/bpf/bpftool" OUTPUT="$out/bpftool/" VMLINUX_BTF= VMLINUX_H= bootstrap
 make -s -C "$tree/tools/lib/bpf" OUTPUT="$out/libbpf/" DESTDIR="$out/libbpf/" prefix= \
+  EXTRA_CFLAGS="${libbpf_cflags[*]}" \
   "$out/libbpf/libbpf.a" install_headers
 bpftool=$out/bpftool/bootstrap/bpftool
 
 "$bpftool" btf dump file "$vmlinux" format c >"$out/skel/vmlinux.h"
 clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 "${warnings[@]}" \
-  -Wno-unused-parameter -Wno-missing-declarations \
+  -Wno-unused-parameter -Wno-missing-declarations "${prefix[@]}" \
   -I"$here" -I"$out/skel" -isystem "$out/libbpf/include" \
   -c "$here/sensor.bpf.c" -o "$out/skel/sensor.bpf.o"
 "$bpftool" gen skeleton "$out/skel/sensor.bpf.o" name sensor_bpf >"$out/skel/sensor.skel.h"
-gcc -O2 -g -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -pie "${warnings[@]}" \
+gcc "${cc_flags[@]}" "${warnings[@]}" \
   -I"$here" -I"$out/skel" -isystem "$out/libbpf/include" \
-  -o "$out/linux-rg-sandbox" "$here/linux-rg-sandbox.c" "$out/libbpf/libbpf.a" -lelf -lz
+  -o "$out/linux-rg-sandbox" "$here/linux-rg-sandbox.c" \
+  "${ld_flags[@]}" "$out/libbpf/libbpf.a" -lelf -lz

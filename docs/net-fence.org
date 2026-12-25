@@ -7,8 +7,6 @@ tunnel. =net-fence/= holds BPF programs against both and =linux-rg-fence=, which
 loads them. The kernel needs no patch, and =CONFIG_CFG80211_WEXT=y= stays: root
 and =iwconfig= work as before.
 
-The packages do not hold these files yet.
-
 * Build
 
 =net-fence/build OUT TREE VMLINUX= takes a kernel tree and its =vmlinux= with
@@ -19,6 +17,35 @@ The kernel has to have =CONFIG_BPF_LSM=y=, =CONFIG_CGROUP_BPF=y=, BTF, and =bpf=
 in =CONFIG_LSM= or =lsm==. =config.x86_64= has all of them. The loader fails when
 =bpf= is not in =/sys/kernel/security/lsm=, because the programs would attach
 there and never run.
+
+* Package
+
+=PKGBUILD= runs =net-fence/build= from =build()= on the kernel tree and its
+=vmlinux=, then installs =/usr/bin/linux-rg-fence=. The unit
+=/usr/lib/systemd/system/linux-rg-fence.service= is installed and is not
+enabled. =clang= is the extra build dependency. The package depends on
+=libelf= and =zlib=, which the loader links. They are also build
+dependencies of the kernel. The loader build takes =CPPFLAGS=, =CFLAGS=,
+and =LDFLAGS=.
+
+Options are =FENCE_OPTIONS= in =/etc/linux-rg/fence.conf=. The unit reads
+that file with =EnvironmentFile== and does not require the file to exist.
+=linux-rg-ctl profile persist= writes it and prints the =systemctl=
+commands. =--enable= runs them. =audit= and =hardened= enable the units and
+reload them, so a unit that is already active takes the new options. For
+=minimal=, the command disables the units, because enabling them loads the
+fences.
+
+#+begin_src conf
+FENCE_OPTIONS=--exempt-uid 1000
+#+end_src
+
+=linux-rg-ctl fence radio= takes =on=, =off=, =audit=, and =status=.
+=profile apply hardened= loads this fence and the sensor fence in enforce
+mode. =profile apply audit= loads both in audit mode. =profile apply minimal=
+unloads both and sets =net.ipv4.tcp_ts_warp_ppm= to 0. =status --json= prints
+the live state as one JSON object. =docs/sandbox.org= describes the sensor
+half and =sandbox run=.
 
 * The radio fence
 
@@ -65,11 +92,14 @@ frames. Those are not this command.
 nl80211 gets another family number each time cfg80211 loads. A program on
 =genl_register_family= follows that, so the fence holds after a reload.
 
-=net-fence/linux-rg-fence.service= loads it at boot. The radio daemons require
+=net-fence/linux-rg-fence.service= is installed and left disabled. Enable it
+to load the fence at boot. After it is enabled, the radio daemons require
 the unit: they do not start when it fails. Use
 =systemctl reload linux-rg-fence= for new options, and again after a package
 upgrade of =wpa_supplicant= or =iwd=, because the new binary has a new inode.
-A restart also restarts the daemons. Options go in a drop-in:
+A restart also restarts the daemons. Put options in =/etc/linux-rg/fence.conf=
+so the unit under =/usr/lib= stays untouched. A drop-in can still set the
+same variable:
 
 #+begin_src conf
 [Service]

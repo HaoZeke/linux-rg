@@ -1,0 +1,85 @@
+name: ctl
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - scripts/linux-rg-ctl
+      - scripts/linux-rg-ctl-selftest
+      - net-fence/**
+      - sandbox/**
+      - PKGBUILD
+      - .SRCINFO
+      - ci/ctl/**
+      - .github/workflows/ctl.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kvm:
+    name: kvm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Base v7.4-1
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 2dac377817fc6c52fb59749782f586bd9763d40b
+          path: base
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ctl-${{ hashFiles('*.patch', 'ci/ctl/guest.config') }}
+          restore-keys: ctl-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev zlib1g-dev \
+            dwarves zstd cpio kmod clang llvm busybox-static qemu-system-x86 ccache \
+            libcap-dev python3
+          if [ ! -e /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Swap
+        run: |
+          sudo fallocate -l 8G /swap
+          sudo chmod 600 /swap
+          sudo mkswap /swap
+          sudo swapon /swap
+      - name: Build and boot
+        env:
+          MEMORY: 2G
+          TIMEOUT: 180
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/ctl/run.sh \
+            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/base" \
+            "$HOME/ctl-work" "$HOME/linux-rg-srcdest"
+      - name: Keep the compiled objects
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ctl-serial
+          path: |
+            /home/runner/ctl-work/before.log
+            /home/runner/ctl-work/after.log
+          if-no-files-found: warn

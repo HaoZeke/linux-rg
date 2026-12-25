@@ -202,6 +202,27 @@ from network geolocation, and they do not answer a scan of the air.
 `--setup-hwsim` does not start an access point and does not send beacons.
 After the radio moves, its interface is down.
 
+## Runtime control
+
+`linux-rg-ctl` reads the booted machine and changes the fences the package
+installs. `status` prints the active LSMs, the radio fence, the egress pins,
+the sensor fence, the boot `dmi_profile` and `dmi_warp` arguments, the TCP
+timestamp slope, the network-domain upcall switch, and the regulatory domain.
+`status --json` prints that report as one JSON object.
+
+`profile apply audit` loads the radio and sensor fences in audit mode.
+`profile apply hardened` loads them in enforce mode. `profile apply minimal`
+unloads both and sets `net.ipv4.tcp_ts_warp_ppm` to 0. The package installs
+`linux-rg-fence.service` and `linux-rg-sandbox.service` and does not enable
+them. `profile persist` writes `/etc/linux-rg/fence.conf` and
+`/etc/linux-rg/sandbox.conf` and prints the `systemctl` commands. `--enable`
+runs them. `audit` and `hardened` enable the units and reload them, so a unit
+that is already active takes the new options. `minimal` disables the units,
+because enabling them loads the fences.
+
+`docs/net-fence.org` and `docs/sandbox.org` describe the programs the command
+calls.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
@@ -214,5 +235,6 @@ After the radio moves, its interface is down.
 - `.github/workflows/boot.yml` -- the series in a virtual machine
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine
+- `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
