@@ -219,7 +219,9 @@ static unsigned long parse_u(const char *text)
 	return value;
 }
 
-/* Inside uid 0 is outside `outside`. outside 65534 keeps that kuid. */
+/* Inside uid 0 is outside `outside`. The child takes that uid after the
+ * map is written. Until then the kernel credential is still the caller's.
+ */
 static void userns_open(const char *path, unsigned long outside)
 {
 	int go[2], done[2], status;
@@ -240,6 +242,8 @@ static void userns_open(const char *path, unsigned long outside)
 			_exit(3);
 		if (read(done[0], &token, 1) != 1)
 			_exit(4);
+		if (setresgid(0, 0, 0) || setresuid(0, 0, 0))
+			_exit(5);
 		do_open(path);
 		_exit(0);
 	}
