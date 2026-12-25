@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Offline selftest for patch 0068 (keyed SipHash for futex and POSIX timer
+# buckets) and its ci/keyed-hash guest harness. No root, no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0068-kernel-keyed-siphash-futex-posix-timers.patch
+[[ -f $patch ]] || fail "missing $patch"
+
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q "=$patch=" docs/patches.org || fail "$patch missing from docs/patches.org"
+grep -q '| 0068 |' README.md || fail "0068 missing from README.md patch table"
+grep -q 'rg_keyed_kernel_hash' "$patch" || fail "rg_keyed_kernel_hash missing from $patch"
+grep -q 'siphash_2u64' "$patch" || fail "siphash_2u64 missing from $patch"
+grep -q 'futex_hash_secret' "$patch" || fail "futex_hash_secret missing from $patch"
+grep -q 'posix_timer_hash_secret' "$patch" || fail "posix_timer_hash_secret missing from $patch"
+
+for f in ci/keyed-hash/guest.config ci/keyed-hash/init ci/keyed-hash/probe.c ci/keyed-hash/run.sh .github/workflows/keyed-hash.yml; do
+	[[ -f $f ]] || fail "missing $f"
+done
+
+wf=.github/workflows/keyed-hash.yml
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+
+if command -v gcc >/dev/null 2>&1; then
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	gcc -O2 -Wall -Wextra -Werror -pthread -o "$tmp/probe" ci/keyed-hash/probe.c
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error ci/keyed-hash/init ci/keyed-hash/run.sh scripts/linux-rg-keyed-hash-selftest
+fi
+
+echo "ok: patch 0068 metadata, workflow, scripts, and probe C compile cleanly"

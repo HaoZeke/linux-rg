@@ -5,6 +5,16 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0068` replaces unkeyed `jhash2` in global and private futex bucket hashing
+  (`kernel/futex/core.c`) with per-boot `__ro_after_init` keyed SipHash-2-4
+  (HalfSipHash on 32-bit), and replaces raw `struct signal_struct *` hashing
+  in POSIX timer buckets (`kernel/time/posix-timers.c`) with pointer-free keyed
+  `siphash_2u64` over the TGID pidfs inode number and timer ID. Controlled at
+  boot via `rg_keyed_kernel_hash=` (default `1`; `0` restores upstream
+  `jhash2`) and exposed as the read-only sysctl `kernel.rg_keyed_kernel_hash`.
+
 ## 7.4-6 - 2026-12-25
 
 ### Kernel

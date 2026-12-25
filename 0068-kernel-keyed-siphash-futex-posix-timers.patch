@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] kernel: keyed SipHash for futex and pointer-free POSIX timer buckets
+
+Unkeyed jhash2 over futex keys (including raw mm_struct pointers in global
+private futex keys) and raw signal_struct pointers in POSIX timer hash
+buckets allows unprivileged bucket-collision timing probes (NDSS 2025
+KernelSnitch) to leak kernel heap addresses and build cross-process covert
+channels.
+
+Add a boot-time control rg_keyed_kernel_hash= (default 1, reflected in the
+read-only sysctl kernel.rg_keyed_kernel_hash) and __ro_after_init per-boot
+SipHash keys initialized via get_random_bytes() during core_initcall:
+
+- kernel/futex/core.c: hash global and private futex keys with SipHash-2-4
+  (HalfSipHash on 32-bit) keyed by futex_hash_secret instead of jhash2.
+- kernel/time/posix-timers.c: hash the TGID pidfs inode number
+  (sig->pids[PIDTYPE_TGID]->ino) and timer ID with siphash_2u64() keyed by
+  posix_timer_hash_secret instead of jhash2 over the raw signal_struct
+  pointer.
+
+Setting rg_keyed_kernel_hash=0 on the kernel command line restores upstream
+unkeyed jhash2 hashing.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index c088285..39e0a3f 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -6757,6 +6757,13 @@ Kernel parameters
+ 		2	The "airplane mode" button toggles between everything
+ 			blocked and everything unblocked.
+ 
++	rg_keyed_kernel_hash=
++			[KNL] Control boot-keyed SipHash for futex and POSIX
++			timer hash tables (mitigates KernelSnitch bucket
++			collision side channels).
++			Format: <bool>
++			Default: 1 (enabled). Set 0 to restore unkeyed jhash2.
++
+ 	ring3mwait=disable
+ 			[KNL] Disable ring 3 MONITOR/MWAIT feature on supported
+ 			CPUs.
+diff --git a/Documentation/admin-guide/sysctl/kernel.rst b/Documentation/admin-guide/sysctl/kernel.rst
+index 608055d..3292234 100644
+--- a/Documentation/admin-guide/sysctl/kernel.rst
++++ b/Documentation/admin-guide/sysctl/kernel.rst
+@@ -1248,6 +1248,20 @@ ROM/Flash boot loader. Maybe to tell it what to do after
+ rebooting. ???
+ 
+ 
++rg_keyed_kernel_hash
++====================
++
++Read-only status of boot-keyed SipHash hashing for futex hash buckets
++and pointer-free POSIX timer hash buckets. Controlled at boot via the
++``rg_keyed_kernel_hash=`` kernel command-line parameter (default ``1``).
++
++- ``0``: Upstream unkeyed ``jhash2`` over futex keys and raw
++  ``struct signal_struct *`` pointers.
++- ``1``: Boot-time random SipHash keys (``__ro_after_init``) for global
++  and private futex buckets, and pointer-free keyed SipHash over the
++  TGID ``pid->ino`` and timer ID for POSIX timer buckets.
++
++
+ sched_energy_aware
+ ==================
+ 
+diff --git a/include/linux/siphash.h b/include/linux/siphash.h
+index 00c58bb..ecf0f22 100644
+--- a/include/linux/siphash.h
++++ b/include/linux/siphash.h
+@@ -169,4 +169,6 @@ static inline u32 hsiphash(const void *data, size_t len,
+ #define HSIPHASH_CONST_2 0x6c796765U
+ #define HSIPHASH_CONST_3 0x74656462U
+ 
++extern int rg_keyed_kernel_hash;
++
+ #endif /* _LINUX_SIPHASH_H */
+diff --git a/kernel/futex/core.c b/kernel/futex/core.c
+index a240638..3673d59 100644
+--- a/kernel/futex/core.c
++++ b/kernel/futex/core.c
+@@ -42,7 +42,9 @@
+ #include <linux/pagemap.h>
+ #include <linux/plist.h>
+ #include <linux/prctl.h>
++#include <linux/random.h>
+ #include <linux/rseq.h>
++#include <linux/siphash.h>
+ #include <linux/slab.h>
+ #include <linux/vmalloc.h>
+ #include <linux/kmemleak.h>
+@@ -59,6 +61,41 @@ static u32 __futex_mask __ro_after_init;
+ static u32 __futex_shift __ro_after_init;
+ static struct futex_hash_bucket **__futex_queues __ro_after_init;
+ 
++#ifdef CONFIG_64BIT
++static siphash_key_t futex_hash_secret __ro_after_init;
++
++static inline u32 futex_siphash_global(const union futex_key *key)
++{
++	return (u32)siphash_3u64(key->both.ptr, (u64)key->both.word,
++				 (u64)key->both.offset, &futex_hash_secret);
++}
++
++#ifdef CONFIG_FUTEX_PRIVATE_HASH
++static inline u32 futex_siphash_private(const union futex_key *key)
++{
++	return (u32)siphash_2u64((u64)key->private.address,
++				 (u64)key->both.offset, &futex_hash_secret);
++}
++#endif
++#else
++static hsiphash_key_t futex_hash_secret __ro_after_init;
++
++static inline u32 futex_siphash_global(const union futex_key *key)
++{
++	return hsiphash_4u32((u32)key->both.ptr, (u32)(key->both.ptr >> 32),
++			     key->both.word, key->both.offset,
++			     &futex_hash_secret);
++}
++
++#ifdef CONFIG_FUTEX_PRIVATE_HASH
++static inline u32 futex_siphash_private(const union futex_key *key)
++{
++	return hsiphash_2u32(key->private.address, key->both.offset,
++			     &futex_hash_secret);
++}
++#endif
++#endif
++
+ static __always_inline struct futex_hash_bucket **futex_queues(void)
+ {
+ 	return runtime_const_ptr(__futex_queues);
+@@ -156,8 +193,12 @@ __futex_hash_private(union futex_key *key, struct futex_private_hash *fph)
+ {
+ 	u32 hash;
+ 
+-	hash = jhash2((void *)&key->private.address, sizeof(key->private.address) / 4,
+-		      key->both.offset);
++	if (rg_keyed_kernel_hash)
++		hash = futex_siphash_private(key);
++	else
++		hash = jhash2((void *)&key->private.address,
++			      sizeof(key->private.address) / 4,
++			      key->both.offset);
+ 
+ 	return &fph->queues[hash & fph->hash_mask];
+ }
+@@ -388,8 +429,12 @@ __futex_hash(union futex_key *key, struct futex_private_hash *fph, struct futex_
+ 	}
+ #endif
+ 
+-	hash = jhash2((u32 *)key, offsetof(typeof(*key), both.offset) / sizeof(u32),
+-		      key->both.offset);
++	if (rg_keyed_kernel_hash)
++		hash = futex_siphash_global(key);
++	else
++		hash = jhash2((u32 *)key,
++			      offsetof(typeof(*key), both.offset) / sizeof(u32),
++			      key->both.offset);
+ 
+ 	if (node == FUTEX_NO_NODE) {
+ 		/*
+@@ -2113,6 +2158,9 @@ static int __init futex_init(void)
+ 	__futex_queues = kzalloc_objs(*__futex_queues, nr_node_ids);
+ 	kmemleak_not_leak(__futex_queues);
+ 
++	if (rg_keyed_kernel_hash)
++		get_random_bytes(&futex_hash_secret, sizeof(futex_hash_secret));
++
+ 	runtime_const_init(shift, __futex_shift);
+ 	runtime_const_init(mask,  __futex_mask);
+ 	runtime_const_init(ptr,   __futex_queues);
+diff --git a/kernel/sysctl.c b/kernel/sysctl.c
+index f5145b3..23a2fbc 100644
+--- a/kernel/sysctl.c
++++ b/kernel/sysctl.c
+@@ -14,6 +14,7 @@
+ #include <linux/writeback.h>
+ #include <linux/initrd.h>
+ #include <linux/limits.h>
++#include <linux/siphash.h>
+ #include <linux/syscalls.h>
+ #include <linux/capability.h>
+ 
+@@ -29,6 +30,20 @@ EXPORT_SYMBOL(sysctl_vals);
+ const unsigned long sysctl_long_vals[] = { 0, 1, LONG_MAX };
+ EXPORT_SYMBOL_GPL(sysctl_long_vals);
+ 
++int rg_keyed_kernel_hash __ro_after_init = 1;
++
++static int __init setup_rg_keyed_kernel_hash(char *str)
++{
++	bool val;
++
++	if (!str || kstrtobool(str, &val))
++		return 0;
++
++	rg_keyed_kernel_hash = val ? 1 : 0;
++	return 1;
++}
++__setup("rg_keyed_kernel_hash=", setup_rg_keyed_kernel_hash);
++
+ #ifdef CONFIG_SYSCTL
+ 
+ /* Constants used for minimum and maximum */
+@@ -1386,6 +1401,13 @@ static const struct ctl_table sysctl_subsys_table[] = {
+ 		.mode		= 0444,
+ 		.proc_handler	= proc_dointvec,
+ 	},
++	{
++		.procname	= "rg_keyed_kernel_hash",
++		.data		= &rg_keyed_kernel_hash,
++		.maxlen		= sizeof(int),
++		.mode		= 0444,
++		.proc_handler	= proc_dointvec,
++	},
+ #ifdef CONFIG_SYSCTL_ARCH_UNALIGN_ALLOW
+ 	{
+ 		.procname	= "unaligned-trap",
+diff --git a/kernel/time/posix-timers.c b/kernel/time/posix-timers.c
+index 1a3c6ff..94d80d0 100644
+--- a/kernel/time/posix-timers.c
++++ b/kernel/time/posix-timers.c
+@@ -20,7 +20,9 @@
+ #include <linux/posix-clock.h>
+ #include <linux/posix-timers.h>
+ #include <linux/prctl.h>
++#include <linux/random.h>
+ #include <linux/sched/task.h>
++#include <linux/siphash.h>
+ #include <linux/slab.h>
+ #include <linux/syscalls.h>
+ #include <linux/time.h>
+@@ -81,9 +83,22 @@ static inline void unlock_timer(struct k_itimer *timr)
+ DEFINE_CLASS(lock_timer, struct k_itimer *, unlock_timer(_T), lock_timer(id), timer_t id);
+ DEFINE_CLASS_IS_COND_GUARD(lock_timer);
+ 
++static siphash_key_t posix_timer_hash_secret __ro_after_init;
++
+ static struct timer_hash_bucket *hash_bucket(struct signal_struct *sig, unsigned int nr)
+ {
+-	return &timer_buckets[jhash2((u32 *)&sig, sizeof(sig) / sizeof(u32), nr) & timer_hashmask];
++	u32 hash;
++
++	if (rg_keyed_kernel_hash) {
++		struct pid *tgid = sig->pids[PIDTYPE_TGID];
++		u64 tag = tgid ? tgid->ino : 0;
++
++		hash = (u32)siphash_2u64(tag, (u64)nr, &posix_timer_hash_secret);
++	} else {
++		hash = jhash2((u32 *)&sig, sizeof(sig) / sizeof(u32), nr);
++	}
++
++	return &timer_buckets[hash & timer_hashmask];
+ }
+ 
+ static struct k_itimer *posix_timer_by_id(timer_t id)
+@@ -1577,6 +1592,10 @@ static int __init posixtimer_init(void)
+ 	size = 1UL << shift;
+ 	timer_hashmask = size - 1;
+ 
++	if (rg_keyed_kernel_hash)
++		get_random_bytes(&posix_timer_hash_secret,
++				 sizeof(posix_timer_hash_secret));
++
+ 	for (i = 0; i < size; i++) {
+ 		spin_lock_init(&timer_buckets[i].lock);
+ 		INIT_HLIST_HEAD(&timer_buckets[i].head);
