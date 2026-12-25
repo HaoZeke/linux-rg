@@ -114,6 +114,13 @@ reason for each patch.
   reach its parsers. `partx -a` still adds partitions. Do not set it on the
   command line when the root file system is on a partition.
 
+- `0080` adds `CONFIG_SLAB_CANARY`, off by default. It puts a random word
+  behind every slab object and stops with a BUG when an overflow, a second
+  free or a free to the wrong cache changed it or left it in the wrong state.
+  It comes from linux-hardened, with the fixes of GrapheneOS for
+  `kfree_rcu()`, NUMA, KASAN and bulk allocation. The objects of power-of-two
+  kmalloc caches take twice the memory with it.
+
 ### Tools
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets

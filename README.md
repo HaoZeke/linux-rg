@@ -125,6 +125,7 @@ block does not match.
 | 0077 | fs: hide the times and events of devices from other users | linux-rg <linux-rg@local>: Based on "restrict device timing side channels" in linux-hardened. stat() takes no permission on a device, so every user can see when a tty was last read and written. |
 | 0078 | hardening: sub-page brk/argv ASLR, stack entropy, and __ro_after_init metadata | linux-rg <linux-rg@local>: Harden userspace ASLR and move init-only kernel metadata and sysctl bounds into read-only kernel memory. |
 | 0079 | Input, block: free evdev clients after RCU, and add block.no_part_scan | linux-rg <linux-rg@local>: Two small changes, after "Input: evdev - use call_rcu when detaching client" by Kenny Levinsen in the zen tree and "block: add no_part_scan module parameter" by Rusty Bird in the Qubes OS kernel. |
+| 0080 | mm/slub: check a random canary behind every slab object | linux-rg <linux-rg@local>: Put a word behind every slab object with CONFIG_SLAB_CANARY, which is off by default, and stop with a BUG when it changed. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
 <!-- linux-rg-patch-table:end -->
 
@@ -384,3 +385,4 @@ drop-ins.
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `ps` and `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
+- `.github/workflows/slab-canary.yml` -- overflows, double frees and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it

@@ -1,0 +1,53 @@
+#!/bin/sh
+# First process of the guest: load the module and run the cases that the
+# kernel command line names, each from a shell of its own.
+export PATH=/bin
+trap 'poweroff -f' EXIT
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+exec >/dev/console 2>&1
+
+# Through the log of the kernel, so that the lines are in order with its own.
+say() {
+	echo "<5>guest: $*" >/dev/kmsg
+}
+
+say "version $(cat /proc/version)"
+say "command line $(cat /proc/cmdline)"
+
+# Page allocations of a task that asks for it fail.
+cd /sys/kernel/debug/fail_page_alloc || exit 1
+echo Y >task-filter
+echo 0 >min-order
+echo N >ignore-gfp-wait
+echo -1 >./times
+echo 0 >verbose
+echo 100 >probability
+cd /
+
+insmod /slab-canary-test.ko || exit 1
+say "canary_test_a has objects of" \
+	"$(cat /sys/kernel/slab/canary_test_a/object_size) bytes," \
+	"$(cat /sys/kernel/slab/canary_test_a/slab_size) with what the allocator adds"
+say "kmalloc-64 has $(cat /sys/kernel/slab/kmalloc-64/slab_size) bytes for each object"
+grep -q ' kasan_report$' /proc/kallsyms && say "KASAN is on"
+say "$(grep '^Slab:' /proc/meminfo)"
+
+# Forks and maps use the sheaves of the maple tree and the task caches.
+i=0
+while [ $i -lt 100 ]; do
+	cat /proc/self/maps >/dev/null
+	i=$((i + 1))
+done
+
+for name in $(echo "${cases:?}" | tr , ' '); do
+	say "case $name"
+	# On one CPU, so that a freed object goes to a sheaf of its own node.
+	# shellcheck disable=SC2016
+	taskset 1 sh -c 'echo "$1" >/sys/kernel/debug/slab-canary-test' sh "$name"
+	say "case $name ended with status $?"
+done
+say "done"
