@@ -1,0 +1,72 @@
+name: location-surfaces
+
+# Sensors, IPv6 addresses and Wi-Fi scans as a user without privilege, in a KVM
+# guest with the patched kernel.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.patch'
+      - PKGBUILD
+      - 'ci/location-surfaces/**'
+      - ci/sandbox/Kbuild
+      - ci/sandbox/rg-sandbox-fixture.c
+      - .github/workflows/location-surfaces.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: location-surfaces-${{ hashFiles('*.patch', 'ci/location-surfaces/guest.config') }}
+          restore-keys: location-surfaces-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache iproute2 iw wireless-tools
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run the guest
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/location-surfaces/run.sh \
+            ~/replay/linux-* ~/location-work
+      - name: The touched objects have no warning with W=1
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          objects='drivers/iio/industrialio-core.o net/ipv6/addrconf.o
+            net/wireless/nl80211.o net/wireless/scan.o'
+          for object in $objects; do touch "$tree/${object%.o}.c"; done
+          # shellcheck disable=SC2086
+          make -C "$tree" O="$HOME/location-work/build" ARCH=x86 W=1 \
+            $objects 2>&1 | tee ~/w1.log
+          for object in $objects; do grep -q "CC .*$object" ~/w1.log; done
+          ! grep -i 'warning:' ~/w1.log
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: location-surfaces
+          path: |
+            ~/location-work/serial.log
+            ~/w1.log

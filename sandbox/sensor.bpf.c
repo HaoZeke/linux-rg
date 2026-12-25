@@ -5,10 +5,9 @@
  * namespace. A child namespace keeps the same kuid and is refused.
  *
  * chmod on these files does stick: kernfs stores the new mode. It does not
- * last. IIO registers a write method beside the read, so a channel attribute
- * is born 0644 and comes back as 0644. A thermal, hwmon or cpufreq attribute
- * is born 0444. This program refuses the open while the file is still
- * world-readable.
+ * last: a driver that binds again creates the file with its first mode. That
+ * is 0600 for the IIO channels named here and 0444 for a thermal, hwmon or
+ * cpufreq attribute. This program refuses the open whatever the mode is.
  *
  * The names are the dentries after symlink resolution. /sys/bus/iio/devices
  * and /sys/class/thermal are symlinks, and cpuN/cpufreq is a symlink to

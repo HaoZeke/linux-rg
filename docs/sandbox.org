@@ -82,12 +82,11 @@ by number. The same uid in a child user namespace is refused. A value of
 4294967295 is rejected, because =setresuid= treats it as "leave the uid alone".
 
 =chmod= on these files does stick until the attribute is created again. kernfs
-stores the mode, and the permission check uses it. IIO registers a write
-method beside the read (=drivers/iio/industrialio-core.c=), so a channel
-attribute is born =0644= and comes back as =0644=. It is still world-readable.
-A thermal, hwmon or cpufreq attribute is born =0444=. A mode set by udev does
-not survive that, so the fence is the guard. It refuses the open while the
-file is still world-readable. An open from before the load stays usable.
+stores the mode, and the permission check uses it. Patch =0056= creates the
+IIO files of this table as =0600=, so without the fence only root reads them,
+until a =chmod= opens one. A thermal, hwmon or cpufreq attribute is born
+=0444=. A mode set by udev does not survive that, so the fence is the guard.
+It refuses the open also when the mode allows it. An open from before the load stays usable.
 
 =--audit= counts and allows every open. The default is to enforce. The count
 is in the =hits= map: =iio=, =thermal= and =freq=.
@@ -206,8 +205,9 @@ nothing is loaded or the link is gone.
 the guest in =ci/sandbox/guest=. The guest loads =ci/sandbox/rg-sandbox-fixture=,
 which makes an IIO device (plain and indexed channels, including light), a
 thermal zone with its hwmon mirror and, when the guest has no cpufreq driver,
-=scaling_cur_freq=. It chmods an IIO attribute, recreates it, and checks that
-the mode is =0644= again. Unprivileged opens then succeed. After
+=scaling_cur_freq=. It checks that an IIO sensor is =0600=, chmods it,
+recreates it, and checks that the mode is =0600= again. It then sets the sensors
+to =0644=, and unprivileged opens succeed. After
 =linux-rg-sandbox sensor= the same opens, now from =enter --uid 65534 --=,
 are =EACCES= while the file is still world-readable. That includes a bind
 mount and a symlink. Root still reads. Root in a new user namespace does not. An exempt
