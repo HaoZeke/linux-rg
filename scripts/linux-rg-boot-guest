@@ -268,6 +268,11 @@ ticks() {
 	awk '{ print $14 + $15 }' "/proc/$1/stat"
 }
 
+# The penalty of a process as the scheduler uses it.
+score() {
+	awk '$1 == "bore.score" { print $3 }' "/proc/$1/sched"
+}
+
 # BORE works in fork and exit, so its switches change while processes start.
 check_bore() {
 	sysctl=/proc/sys/kernel
@@ -318,6 +323,61 @@ check_bore() {
 	rmdir $groups/first $groups/second
 	echo "two loops with groups of the same weight ran for $first and $second ticks"
 	[ $((first * 4)) -ge "$second" ] || fail "the penalty takes the CPU from a group"
+
+	# A loop that has run for four seconds gets a neighbour that starts without
+	# a penalty. It must not stay behind it.
+	echo 0 >$sysctl/sched_burst_inherit_type
+	mkdir $groups/first
+	touch /tmp/load
+	taskset -c 0 sh -c 'while [ -e /tmp/load ]; do :; done' &
+	first=$!
+	echo "$first" >$groups/first/cgroup.procs
+	sleep 4
+	alone=$(score "$first")
+	taskset -c 0 sh -c 'while [ -e /tmp/load ]; do :; done' &
+	second=$!
+	pids="$first $second"
+	echo "$second" >$groups/first/cgroup.procs
+	sleep 1
+	# The older loop is read first, because the penalty of the other one grows.
+	first=$(score "$first")
+	second=$(score "$second")
+	end_load
+	rmdir $groups/first
+	echo "a loop has penalty $alone alone and $first beside a loop with $second"
+	[ "$alone" -gt "$second" ] || fail "the loops do not differ"
+	[ "$first" -le "$second" ] || fail "the penalty exceeds that of the neighbour"
+
+	# A SCHED_IDLE task has a short burst behind it and gets almost none of the CPU
+	# beside a loop, so its burst hardly grows. It must not limit the loop.
+	taskset -c 0 guest-helper starve 30 >/tmp/starve &
+	idle=$!
+	sleep 4
+	read -r loop </tmp/starve || fail "no loop beside the SCHED_IDLE task"
+	first=$(score "$loop")
+	second=$(score "$idle")
+	kill "$idle" "$loop"
+	wait "$idle" || :
+	echo "a loop has penalty $first beside a SCHED_IDLE task with $second"
+	echo 2 >$sysctl/sched_burst_inherit_type
+	[ "$first" -gt "$second" ] || fail "a SCHED_IDLE task limits the penalty"
+
+	# The counts of the penalties in a queue follow each task that enters it or
+	# leaves it. The kernel warns when a count is off as its queue empties. One
+	# group is also throttled.
+	mkdir $groups/first $groups/second
+	echo '30000 100000' >$groups/second/cpu.max
+	guest-helper churn 10 $groups $groups/first $groups/second &
+	pids=$!
+	for on in 0 1 0 1 0 1 0 1; do
+		echo "$on" >$sysctl/sched_bore
+		sleep 1
+	done
+	wait "$pids" || fail "a process failed while the tasks moved"
+	throttled=$(awk '$1 == "nr_throttled" { print $2 }' $groups/second/cpu.stat)
+	echo "the kernel throttled a group $throttled times while the tasks moved"
+	[ "$throttled" -gt 0 ] || fail "the kernel throttled no group"
+	rmdir $groups/first $groups/second
 }
 
 # The scheduler of a disk changes under four writers that read back what they

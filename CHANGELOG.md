@@ -11,6 +11,14 @@ reason for each patch.
   namespace. A list or counter request from another namespace returns
   `EPERM`, error events are sent only in the initial namespace, and joining
   `error-report` requires `CAP_NET_ADMIN`. `CONFIG_DRM_RAS` stays enabled.
+- `0004` limits the penalty of BORE to the least that a neighbour earned. A
+  program that is late with its frames beside a build in the same cgroup stalls
+  far less often. Runs with a frame of more than 0.5 s went from 98 to 9 of 320,
+  and with heavier frames from 128 to 42 of 160.
+- Some of those stalls remain, up to 5.2 s. With BORE off no run had one, so
+  `sysctl kernel.sched_bore=0` avoids them.
+- The cost: the median frame takes 2 to 8% longer. On machines where most runs
+  did not stall, the slowest 1% of the frames take 10 to 61% longer.
 
 ### Tools
 

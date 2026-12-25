@@ -47,6 +47,14 @@
  *   guest-helper tcp-ts-sniff IFACE PORT MIN_PACKETS TIMEOUT_MS READY_PATH
  *	Capture live TCP packets destined to PORT on IFACE via AF_PACKET,
  *	verify non-decreasing TSval, and report measured TSval rate in ppm.
+ *   guest-helper churn SECONDS GROUP...
+ *	Sixteen processes compute, sleep, yield and fork while they change
+ *	their CPU, scheduling policy, nice level and cgroup at random. Exit 1
+ *	when a process fails.
+ *   guest-helper starve MS
+ *	Compute for MS milliseconds with the policy SCHED_IDLE and go on, while a
+ *	child with the policy SCHED_OTHER computes as well. Print the pid of the
+ *	child. Neither ends by itself.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -60,6 +68,7 @@
 #include <linux/if_packet.h>
 #include <linux/net_tstamp.h>
 #include <linux/rtc.h>
+#include <linux/sched/types.h>
 #include <linux/sockios.h>
 #include <linux/stat.h>
 #include <net/if.h>
@@ -1976,8 +1985,161 @@ static int tcp_ts_sniff(const char *iface, int port, int min_packets,
 	return 0;
 }
 
+static double seconds(clockid_t clock)
+{
+	struct timespec t;
+
+	clock_gettime(clock, &t);
+	return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+static int join_group(const char *group)
+{
+	char path[256];
+	int fd, failed;
+
+	snprintf(path, sizeof(path), "%s/cgroup.procs", group);
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return 1;
+	failed = write(fd, "0", 1) != 1;
+	close(fd);
+	return failed;
+}
+
+/* A burst costs a penalty from about 8 ms on, so some are longer than that. */
+static void burn(int ms)
+{
+	double end = seconds(CLOCK_PROCESS_CPUTIME_ID) + ms / 1e3;
+
+	while (seconds(CLOCK_PROCESS_CPUTIME_ID) < end)
+		;
+}
+
+static int set_policy(int policy)
+{
+	struct sched_param param = { .sched_priority = policy == SCHED_FIFO };
+
+	return sched_setscheduler(0, policy, &param);
+}
+
+/*
+ * Compute with the policy SCHED_DEADLINE. The kernel takes no such task that is
+ * bound to some of the CPUs. A tenth of a CPU for each process is below what it
+ * admits.
+ */
+static int burn_deadline(int ms, long cpus)
+{
+	struct sched_attr attr = {
+		.size = sizeof(attr),
+		.sched_policy = SCHED_DEADLINE,
+		.sched_runtime = 10 * 1000 * 1000,
+		.sched_deadline = 100 * 1000 * 1000,
+		.sched_period = 100 * 1000 * 1000,
+	};
+	cpu_set_t set;
+	long cpu;
+
+	CPU_ZERO(&set);
+	for (cpu = 0; cpu < cpus; cpu++)
+		CPU_SET(cpu, &set);
+	if (sched_setaffinity(0, sizeof(set), &set) || syscall(SYS_sched_setattr, 0, &attr, 0))
+		return 1;
+	burn(ms);
+	return set_policy(SCHED_OTHER);
+}
+
+static int starve(int ms)
+{
+	pid_t child;
+
+	if (set_policy(SCHED_IDLE))
+		return 1;
+	burn(ms);
+	child = fork();
+	if (child < 0 || (!child && set_policy(SCHED_OTHER)))
+		return 1;
+	if (child) {
+		printf("%d\n", child);
+		fflush(stdout);
+	}
+	for (;;)
+		;
+}
+
+static int churn_one(double end, int groups, char **group)
+{
+	static const int policies[] = { SCHED_OTHER, SCHED_BATCH, SCHED_IDLE, SCHED_FIFO };
+	long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+	int failed = 0, status;
+	cpu_set_t set;
+	pid_t child;
+
+	srandom(getpid());
+	while (!failed && seconds(CLOCK_MONOTONIC) < end) {
+		burn(random() % 40);
+		switch (random() % 8) {
+		case 0:
+			usleep(random() % 5000);
+			break;
+		case 1:
+			sched_yield();
+			break;
+		case 2:
+			CPU_ZERO(&set);
+			CPU_SET(random() % cpus, &set);
+			failed = sched_setaffinity(0, sizeof(set), &set);
+			break;
+		case 3:
+			failed = set_policy(policies[random() % 4]);
+			break;
+		case 4:
+			failed = setpriority(PRIO_PROCESS, 0, random() % 40 - 20);
+			break;
+		case 5:
+			failed = join_group(group[random() % groups]);
+			break;
+		case 6:
+			child = fork();
+			if (!child) {
+				burn(random() % 20);
+				_exit(0);
+			}
+			failed = child < 0 || waitpid(child, &status, 0) != child || status;
+			break;
+		case 7:
+			failed = burn_deadline(random() % 20, cpus);
+			break;
+		}
+	}
+	return failed;
+}
+
+static int churn(int duration, int groups, char **group)
+{
+	double end = seconds(CLOCK_MONOTONIC) + duration;
+	int i, status, failed = 0;
+
+	for (i = 0; i < 16; i++) {
+		switch (fork()) {
+		case -1:
+			failed = 1;
+			break;
+		case 0:
+			_exit(churn_one(end, groups, group));
+		}
+	}
+	while (wait(&status) > 0)
+		failed |= !!status;
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc >= 4 && !strcmp(argv[1], "churn"))
+		return churn(atoi(argv[2]), argc - 3, argv + 3);
+	if (argc == 3 && !strcmp(argv[1], "starve"))
+		return starve(atoi(argv[2]));
 	if (argc == 4 && !strcmp(argv[1], "waitfor"))
 		return waitfor(argv[2], atoi(argv[3]));
 	if (argc == 3 && !strcmp(argv[1], "memhog"))

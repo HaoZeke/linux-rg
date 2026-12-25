@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] sched/bore: limit the penalty to that of the neighbours
+
+BORE lowers the weight of a task for as long as its burst lasts, and only a
+sleep or a yield ends a burst. A task with a deadline for each piece of work,
+such as one that draws frames, does not sleep once it is late, because its
+next work is already due. Its penalty then grows, its share of the CPU falls
+below what it needs, and it gets later still. It recovers when the tasks
+beside it happen to leave.
+
+Here the penalty of the current burst is at most the least that another task
+in the same queue earned, so a late task falls back towards an equal share.
+Tasks that earned nothing do not count, so a task that sleeps in time keeps its
+lead over those that compute without a pause.
+
+A penalty acts in 40 steps, the scores. Each queue counts its tasks at the
+score that they earned, before any limit, and a bitmap has the scores that are
+in use. The least score of the others is then the first bit of the bitmap,
+after the bit of the task itself if no other task has its score. This costs
+the same for any number of tasks. A count changes under the lock of the
+runqueue, in three places: when the fair class enqueues a task, when it
+dequeues one, and when the score of a queued task changes. A move to another
+CPU, cgroup or scheduling class, a throttled group and an exit all go through
+the first two. The counts take 168 bytes in each queue, which is one for each
+CPU in each cgroup.
+
+A SCHED_IDLE task does not count either, because its burst could hold down the
+penalty of the others for minutes. A task whose penalty is below one score does count, and
+limits the others to score zero. Leaving it out gave more long frames: 82
+instead of 52 of 736 runs had one of more than 0.1 s (Linux 7.3.11, eight
+machines, p = 0.008), and neither the median nor the 99th percentile got
+shorter. With heavier frames the two forms did not differ (p > 0.1).
+
+Measured on Linux 7.4 in virtual machines with four CPUs, 40 runs of 20 s for
+each value, both kernels by turns. Three threads draw 60 frames a second beside
+eight compilers in the same cgroup. A frame alone takes 3.7 to 5.6 ms of the
+16.7 ms, and 5.2 to 5.4 ms on the machines h1 to h4, which draw heavier ones.
+The 99th percentile of a frame in ms (median of the runs), the longest frame of
+all runs in s, and the runs with a frame of more than 0.5 s. "off" is BORE off:
+
+              99th percentile, ms         longest frame, s         runs above 0.5 s
+  machine      off  before  after       off  before  after       off  before  after
+  1           15.0    13.1   14.4      0.04    0.04   0.03         0       0      0
+  2           15.0    13.1   14.4      0.05    0.03   0.03         0       0      0
+  3           34.1    16.3   19.4      0.08    10.2   0.15         0       4      0
+  4           68.8    7286   68.4      0.16    11.6    2.8         0      32      5
+  5           15.1    13.0   14.3      0.08    0.03   0.03         0       0      0
+  6           55.0    5044   42.4      0.14    11.3   0.42         0      27      0
+  7           39.5    16.7   25.1      0.09    11.0   0.28         0       4      0
+  8           62.9    5717   91.5      0.24    11.6    1.4         0      31      4
+  h1           109    9402    641      0.31    11.8    5.2         0      40     21
+  h2          72.7    9465   71.4      0.16    11.7    2.3         0      37      6
+  h3           103    8887    206      0.49    11.9    3.6         0      38     15
+  h4          50.6    18.4   29.7      0.10     9.7   0.16         0      13      0
+
+The limit does not end all stalls. 98 of 320 runs had a frame of more than 0.5 s
+before and 9 after, and with the heavier frames 128 and 42 of 160. With BORE off
+no run had one. More than 0.1 s: 100, 49 and with BORE off 25 of 320 runs, and
+131, 94 and 83 of 160 with the heavier frames. The cause of the stalls that
+remain is not known. The sysctl kernel.sched_bore=0 turns BORE off and avoids
+those of more than 0.5 s.
+
+The cost is in the runs that do not stall. The median frame takes 2 to 8%
+longer. On the machines where most runs did not stall before, the 99th
+percentile rises by 10 to 50%, and by 61% on h4. It is above that of BORE off
+on h1 and h3, and not clearly different on 4, 8 and h2. The compilers finish up
+to 7% fewer files where the frames stalled before, about as many as with BORE
+off. For short frames the 99th percentile rises by 6%, and for frames that are
+skipped when they are late by 5%. Beside busy loops, in a cgroup of its own and
+with no load, the median and the 99th percentile of a frame change by at most
+1.2%.
+
+---
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 92defc6..7d8c577 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -853,6 +853,7 @@ struct bore_ctx {
+ 	u16				prev_penalty;
+ 	u16				curr_penalty;
+ 	u16				penalty;
++	u8				earned;
+ 	bool			stop_update;
+ 	bool			futex_waiting;
+ 	struct bore_bc	subtree;
+diff --git a/include/linux/sched/bore.h b/include/linux/sched/bore.h
+index 754a869..bfc0d92 100644
+--- a/include/linux/sched/bore.h
++++ b/include/linux/sched/bore.h
+@@ -36,6 +36,7 @@ static inline u8 bore_score(struct task_struct *p)
+ 
+ extern u8   effective_prio_bore(struct task_struct *p);
+ extern void update_taken_bore(struct task_struct *p);
++extern void update_earned_bore(struct task_struct *p);
+ extern void update_curr_bore(struct task_struct *p, u64 delta_exec);
+ extern void restart_burst_bore(struct task_struct *p);
+ extern void restart_burst_rescale_deadline_bore(struct task_struct *p);
+diff --git a/kernel/sched/bore.c b/kernel/sched/bore.c
+index 6591b79..84a48cb 100644
+--- a/kernel/sched/bore.c
++++ b/kernel/sched/bore.c
+@@ -25,7 +25,8 @@ static int __maybe_unused maxval_12_bits = 4095;
+ static int __maybe_unused maxval_16_bits = 65535;
+ static int __maybe_unused maxval_1_million = 1000000;
+ 
+-#define MAX_BURST_PENALTY ((40U << 8) - 1)
++#define MAX_BURST_PENALTY (((u32)BORE_NR_SCORES << 8) - 1)
++static_assert(BORE_NR_SCORES <= BITS_PER_TYPE(u64));
+ #define BURST_CACHE_SAMPLE_LIMIT 63
+ #define BURST_CACHE_SCAN_LIMIT (BURST_CACHE_SAMPLE_LIMIT * 2)
+ #define BURST_CACHE_THREAD_LIMIT 126
+@@ -185,15 +186,75 @@ static void update_penalty(struct task_struct *p) {
+ 		reweight_task_by_prio(p);
+ }
+ 
++/*
++ * Record the score that the bursts of @p earned, before any limit. With limited
++ * scores in the counts, two tasks could hold each other down for good. The
++ * penalty does not apply to a kernel thread or a SCHED_IDLE task, so neither
++ * counts. The latter also gets so little of the CPU that its burst, and with it
++ * a low limit for its neighbours, could last for minutes.
++ * The rq lock is held if @p is queued.
++ */
++static void update_earned(struct task_struct *p, u32 burst_penalty)
++{
++	struct bore_ctx *ctx = &p->bore;
++	u32 penalty = max_t(u32, burst_penalty, ctx->prev_penalty);
++	u8 earned = 0;
++
++	if (penalty && !(p->flags & PF_KTHREAD) && !task_has_idle_policy(p))
++		earned = (penalty >> 8) + 1;
++	if (earned == ctx->earned)
++		return;
++
++	if (p->se.on_rq) {
++		struct cfs_rq *cfs_rq = cfs_rq_of(&p->se);
++
++		lockdep_assert_rq_held(rq_of(cfs_rq));
++		bore_earned_sub(cfs_rq, ctx->earned);
++		bore_earned_add(cfs_rq, earned);
++	}
++	ctx->earned = earned;
++}
++
++/* The policy of @p may have changed. The rq lock is held if @p is queued. */
++void update_earned_bore(struct task_struct *p)
++{
++	update_earned(p, calc_burst_penalty(p->bore.burst_time));
++}
++
++/*
++ * The most that the current burst may cost @p: the least score that another task
++ * in its queue earned. A task that falls behind stops sleeping, because its next
++ * work is already due, and only a sleep ends a burst. Without a limit it loses
++ * its share faster than it catches up. Tasks that earned nothing are left out,
++ * so one that sleeps in time keeps its lead over those that do not.
++ *
++ * A task that earned a penalty below one score does count, and limits the others
++ * to score zero. Without it, more runs had a frame of over 100 ms.
++ */
++static u32 burst_penalty_limit(struct task_struct *p)
++{
++	struct cfs_rq *cfs_rq = cfs_rq_of(&p->se);
++	u64 others = cfs_rq->bore_earned;
++	u8 earned = p->bore.earned;
++
++	if (p->se.on_rq && earned && cfs_rq->bore_nr_earned[earned - 1] == 1)
++		others &= ~BIT_ULL(earned - 1);
++	return others ? __ffs64(others) << 8 | 0xff : MAX_BURST_PENALTY;
++}
++
+ void update_curr_bore(struct task_struct *p, u64 delta_exec) {
+ 	struct bore_ctx *ctx = &p->bore;
+ 	if (ctx->stop_update) return;
+ 
+ 	ctx->burst_time += delta_exec;
+-	u32 curr_penalty = ctx->curr_penalty = calc_burst_penalty(ctx->burst_time);
++	u32 burst_penalty = calc_burst_penalty(ctx->burst_time);
+ 
+-	if (curr_penalty <= ctx->prev_penalty) return;
+-	update_penalty(p);
++	update_earned(p, burst_penalty);
++	ctx->curr_penalty = min(burst_penalty, burst_penalty_limit(p));
++
++	/* The limit moves with the other tasks, so the penalty can also fall. */
++	if (max(ctx->curr_penalty, ctx->prev_penalty) != ctx->penalty)
++		update_penalty(p);
+ }
+ 
+ void restart_burst_bore(struct task_struct *p) {
+@@ -202,6 +263,7 @@ void restart_burst_bore(struct task_struct *p) {
+ 	ctx->prev_penalty = new_penalty;
+ 	ctx->curr_penalty = 0;
+ 	ctx->burst_time = 0;
++	update_earned(p, 0);
+ 	update_penalty(p);
+ }
+ 
+@@ -382,6 +444,7 @@ void task_fork_bore(struct task_struct *p,
+ 	ctx->futex_waiting = false;
+ 	ctx->subtree.value = 0;
+ 	ctx->group.value   = 0;
++	update_earned(p, 0);
+ 	update_penalty(p);
+ 	rcu_read_unlock();
+ }
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index d6e6ae4..187ce46 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -1580,6 +1580,7 @@ void set_load_weight(struct task_struct *p, bool update_load)
+ 	}
+ #ifdef CONFIG_SCHED_BORE
+ 	update_taken_bore(p);
++	update_earned_bore(p);
+ #endif /* CONFIG_SCHED_BORE */
+ 
+ 	/*
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index e91ac0b..0772b11 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -4769,6 +4769,7 @@ account_entity_enqueue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 		list_add(&se->group_node, &rq->cfs_tasks);
+ #ifdef CONFIG_SCHED_BORE
+ 		cfs_rq->bore_taken += p->bore.taken;
++		bore_earned_add(cfs_rq, p->bore.earned);
+ #endif /* CONFIG_SCHED_BORE */
+ 	}
+ 	cfs_rq->nr_queued++;
+@@ -4788,11 +4789,13 @@ account_entity_dequeue(struct cfs_rq *cfs_rq, struct sched_entity *se)
+ 		list_del_init(&se->group_node);
+ #ifdef CONFIG_SCHED_BORE
+ 		cfs_rq->bore_taken -= p->bore.taken;
++		bore_earned_sub(cfs_rq, p->bore.earned);
+ #endif /* CONFIG_SCHED_BORE */
+ 	}
+ 	cfs_rq->nr_queued--;
+ #ifdef CONFIG_SCHED_BORE
+-	WARN_ON_ONCE(!cfs_rq->nr_queued && cfs_rq->bore_taken);
++	WARN_ON_ONCE(!cfs_rq->nr_queued &&
++		     (cfs_rq->bore_taken || cfs_rq->bore_earned));
+ #endif /* CONFIG_SCHED_BORE */
+ }
+ 
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index b6664c7..e300967 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -684,11 +684,16 @@ struct balance_callback {
+ 	void (*func)(struct rq *rq);
+ };
+ 
++#ifdef CONFIG_SCHED_BORE
++#define BORE_NR_SCORES		40
++#endif /* CONFIG_SCHED_BORE */
++
+ /* Fair scheduling SCHED_{NORMAL,BATCH,IDLE} related fields in a runqueue: */
+ struct cfs_rq {
+ 	struct load_weight	load;
+ #ifdef CONFIG_SCHED_BORE
+ 	unsigned long		bore_taken;		/* sum of the queued tasks */
++	u64			bore_earned;		/* a bit for each score in use */
+ #endif /* CONFIG_SCHED_BORE */
+ 	unsigned int		nr_queued;
+ 	unsigned int		h_nr_queued;		/* SCHED_{NORMAL,BATCH,IDLE} */
+@@ -785,8 +790,36 @@ struct cfs_rq {
+ 	struct list_head        throttled_limbo_list;
+ # endif /* CONFIG_CFS_BANDWIDTH */
+ #endif /* CONFIG_FAIR_GROUP_SCHED */
++
++#ifdef CONFIG_SCHED_BORE
++	/* The queued tasks that earned each score. */
++	unsigned int		bore_nr_earned[BORE_NR_SCORES];
++#endif /* CONFIG_SCHED_BORE */
+ };
+ 
++#ifdef CONFIG_SCHED_BORE
++/*
++ * Count a task in @cfs_rq at what its bursts earned: @earned is the score plus
++ * one, or zero for a task that earned nothing and is not counted. The bitmap has
++ * the scores with a count, so that the least of them is one instruction away.
++ * The rq lock is held. ->bore.earned of a queued task changes in
++ * update_earned() only, which moves the count along.
++ */
++static inline void bore_earned_add(struct cfs_rq *cfs_rq, u8 earned)
++{
++	if (earned && !cfs_rq->bore_nr_earned[earned - 1]++)
++		cfs_rq->bore_earned |= BIT_ULL(earned - 1);
++}
++
++static inline void bore_earned_sub(struct cfs_rq *cfs_rq, u8 earned)
++{
++	if (!earned || WARN_ON_ONCE(!cfs_rq->bore_nr_earned[earned - 1]))
++		return;
++	if (!--cfs_rq->bore_nr_earned[earned - 1])
++		cfs_rq->bore_earned &= ~BIT_ULL(earned - 1);
++}
++#endif /* CONFIG_SCHED_BORE */
++
+ #ifdef CONFIG_SCHED_CLASS_EXT
+ /* scx_rq->flags, protected by the rq lock */
+ enum scx_rq_flags {

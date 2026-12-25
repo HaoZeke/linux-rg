@@ -44,6 +44,7 @@ _patches=(
   0001-bore-cachy.patch
   0002-bore-group-weight.patch
   0003-bbr3-zen.patch
+  0004-bore-penalty-cap.patch
   0005-v4l2loopback-pf.patch
   0006-ddcci-driver.patch
   0007-block-cachy.patch

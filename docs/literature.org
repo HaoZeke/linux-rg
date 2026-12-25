@@ -468,12 +468,82 @@ In the third row a thread fell up to 6.7 s behind in 12 of 20 runs with =0001=
 alone, and in none with =0002=. In a shared cgroup the median gain of BORE
 stays: 57.0, 17.1, and 16.5 ms (BORE off, =0001=, =0002=) beside eight
 compilers, and 15.2, 8.3, and 10.2 ms beside eight busy loops. =0002= does not
-end the multi-second stalls inside one cgroup: beside eight compilers in a
-shared cgroup, a frame thread fell behind by 6.0 to 9.8 s in 5 of 20 runs with
-=0002= and up to 10.9 s in 6 of 20 with =0001= (0 of 20 with BORE off, max
-97 ms), and on a second machine by 0.8 to 9.8 s in 8 of 20 runs with =0002= and
-up to 11.3 s in 8 of 20 with =0001= (0 of 20 with BORE off). Two cgroups of
+end the multi-second stalls inside one cgroup, which =0004= below is for:
+beside eight compilers in a shared cgroup, a frame thread fell behind by 6.0 to
+9.8 s in 5 of 20 runs with =0002= and up to 10.9 s in 6 of 20 with =0001= (0 of
+20 with BORE off, max 97 ms), and on a second machine by 0.8 to 9.8 s in 8 of 20
+runs with =0002= and up to 11.3 s in 8 of 20 with =0001= (0 of 20 with BORE off). Two cgroups of
 weights 100 and 5 still get 3.81 and 0.19 of four CPUs.
+
+=0004-bore-penalty-cap.patch= limits the penalty of a burst to the least that
+another task in the queue earned. A late frame thread never sleeps, so nothing
+else ends its burst. Measured on 7.4, frames beside eight compilers in a shared
+cgroup, 40 runs of 20 s for each value, both kernels booted by turns on the same
+machine. The 99th percentile is in ms (median of the runs), the longest frame in
+s. On h1 to h4 a frame is heavier, 5.2 to 5.4 ms alone; on the others it takes
+3.7 to 5.6 ms:
+
+| Machine | p99, BORE off | =0002= | With =0004= | Longest, BORE off | =0002= | With =0004= | Above 0.5 s, BORE off | =0002= | With =0004= |
+|---------+---------------+--------+-------------+-------------------+--------+-------------+-----------------------+--------+-------------|
+| 1       |          15.0 |   13.1 |        14.4 |              0.04 |   0.04 |        0.03 |                     0 |      0 |           0 |
+| 2       |          15.0 |   13.1 |        14.4 |              0.05 |   0.03 |        0.03 |                     0 |      0 |           0 |
+| 3       |          34.1 |   16.3 |        19.4 |              0.08 |   10.2 |        0.15 |                     0 |      4 |           0 |
+| 4       |          68.8 |   7286 |        68.4 |              0.16 |   11.6 |         2.8 |                     0 |     32 |           5 |
+| 5       |          15.1 |   13.0 |        14.3 |              0.08 |   0.03 |        0.03 |                     0 |      0 |           0 |
+| 6       |          55.0 |   5044 |        42.4 |              0.14 |   11.3 |        0.42 |                     0 |     27 |           0 |
+| 7       |          39.5 |   16.7 |        25.1 |              0.09 |   11.0 |        0.28 |                     0 |      4 |           0 |
+| 8       |          62.9 |   5717 |        91.5 |              0.24 |   11.6 |         1.4 |                     0 |     31 |           4 |
+| h1      |           109 |   9402 |         641 |              0.31 |   11.8 |         5.2 |                     0 |     40 |          21 |
+| h2      |          72.7 |   9465 |        71.4 |              0.16 |   11.7 |         2.3 |                     0 |     37 |           6 |
+| h3      |           103 |   8887 |         206 |              0.49 |   11.9 |         3.6 |                     0 |     38 |          15 |
+| h4      |          50.6 |   18.4 |        29.7 |              0.10 |    9.7 |        0.16 |                     0 |     13 |           0 |
+
+Runs above 0.5 s went from 98 to 9 of 320 (p = 3e-23), and with the heavier
+frames from 128 to 42 of 160 (p = 1e-22). With BORE off there was none, which is
+fewer than with =0004= (p = 0.004, and 2e-14 with the heavier frames). Runs above
+0.1 s: 100 with =0002=, 49 with =0004= and 25 with BORE off of 320, and 131, 94 and
+83 of 160. So =0004= does not end all stalls, and the cause of the rest is not
+known. =sysctl kernel.sched_bore=0= avoids those above 0.5 s.
+
+The cost is in the runs that do not stall. The median frame takes 2 to 8% longer
+on all twelve machines. The 99th percentile rises by 10 to 50% on 1, 2, 3, 5 and
+7, and by 61% on h4 (p = 0.3), where most runs did not stall before. With =0004= it is below
+that of BORE off on 1, 2, 3, 5, 6, 7 and h4 (p < 0.001), above it on h1 and h3
+(p < 0.001), and not clearly different on 4, 8 and h2 (p > 0.05). Where frames
+stalled before, the compilers finish up to 7% fewer files, about as many as with
+BORE off.
+
+One machine for each of the other loads, median and 99th percentile in ms with
+=0002= and with =0004=:
+
+| Load beside long frames, unless stated | Median         | 99th percentile | p (median, 99th) |
+|----------------------------------------+----------------+-----------------+------------------|
+| short frames, compilers, shared        | 6.58 to 7.09   | 11.1 to 11.8    | 2e-23, 2e-11     |
+| late frames skipped, compilers, shared | 11.07 to 11.74 | 17.3 to 18.2    | 5e-15, 1e-4      |
+| compilers, own cgroup                  | 11.77 to 11.80 | 18.3 to 18.1    | 0.23, 0.91       |
+| eight busy loops, shared               | 5.38 to 5.38   | 8.6 to 8.6      | 0.81, 0.77       |
+| eight busy loops, own cgroup           | 11.33 to 11.31 | 16.7 to 16.7    | 0.04, 0.54       |
+| four busy loops, shared                | 4.63 to 4.63   | 6.0 to 6.0      | 0.94, 0.24       |
+| nothing                                | 5.05 to 5.05   | 5.2 to 5.2      | 0.64, 0.92       |
+
+An earlier campaign on 7.3.11 with a first form of =0004= had one machine where
+the median beside eight busy loops in the shared cgroup rose from 7.9 to 10.7 ms.
+Two later ones, one of them the table above, did not show that. The first two
+campaigns had no run above 0.5 s with =0004= in 240 runs each. A third, with 736,
+had 14, 13 of them on one machine, so the machine decides much of the count.
+
+A task whose penalty is below one score counts, and limits the others to score
+zero. Without such tasks 82 instead of 52 of 736 runs had a frame above 0.1 s
+(7.3.11, eight machines, p = 0.008), and the pooled median (9.1 ms) and 99th
+percentile (14.9 against 14.8 ms) did not get shorter. With heavier frames there
+was no clear difference (223 of 288 against 207 of 287 runs above 0.1 s, p = 0.15,
+and 76 against 92 above 0.5 s, p = 0.14). A =SCHED_IDLE= task does not count: it
+gets so little of the CPU that its burst could hold down the penalty of its
+neighbours for minutes.
+
+A limit at the mean of the others instead of the least also ended most of the
+long stalls, but 3 of 40 runs in a direct comparison on 7.3.11 still had a frame
+of 501 to 577 ms.
 
 A migration cost of 400 instead of 500 us shows no difference in 184
 comparisons of frame time, late frames, wakeup and throughput, with BORE on
@@ -481,11 +551,12 @@ and off. Lazy instead of full preemption shortens the frames by 10 to 22%
 beside messages in the shared cgroup, with up to 12% more messages. Beside
 the other loads the frames take equally long.
 
-For this package: BORE (=0001=) with cgroup-local penalty (=0002=) is on, and
+For this package: BORE (=0001=) with a penalty inside of the cgroup (=0002=)
+that the neighbours limit (=0004=) is on, and
 =sysctl kernel.sched_bore=0= turns it off at run time. =linux-rg-bench ab=
 compares both on a real machine, and =.github/workflows/schedulers.yml=
 (=ci/schedulers/=) repeats the 8-run long-frame guest comparisons beside busy
-loops and compilers (with =0002= applied; short frames, messages, and
+loops and compilers (with the whole series applied; short frames, messages, and
 =0001=-alone runs are outside that workflow). PDS, BMQ, and MUQSS are not
 carried. =0013= is not applied, so the migration-cost default stays 500 us.
 =CONFIG_SCHED_CACHE=y= enables the base kernel's cache-aware placement; the old
