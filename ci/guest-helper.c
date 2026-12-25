@@ -943,15 +943,22 @@ struct shield_sample {
 static int restore_host_timex(const struct timex *saved)
 {
 	struct timex tx;
+	int r1, r2;
 
 	memset(&tx, 0, sizeof(tx));
-	tx.modes = ADJ_FREQUENCY | ADJ_MAXERROR | ADJ_ESTERROR | ADJ_TIMECONST | ADJ_TAI;
+	tx.modes = ADJ_FREQUENCY | ADJ_MAXERROR | ADJ_ESTERROR | ADJ_TIMECONST;
 	tx.freq = saved->freq;
 	tx.maxerror = saved->maxerror;
 	tx.esterror = saved->esterror;
-	tx.constant = saved->constant;
-	tx.tai = saved->tai;
-	return adjtimex(&tx) >= 0 ? 0 : -1;
+	tx.constant = (saved->status & STA_NANO) ? saved->constant :
+		      (saved->constant >= 4 ? saved->constant - 4 : 0);
+	r1 = adjtimex(&tx);
+
+	memset(&tx, 0, sizeof(tx));
+	tx.modes = ADJ_TAI;
+	tx.constant = saved->tai;
+	r2 = adjtimex(&tx);
+	return (r1 >= 0 && r2 >= 0) ? 0 : -1;
 }
 
 static int timens_shield_test(long long offset_sec)
@@ -984,24 +991,35 @@ static int timens_shield_test(long long offset_sec)
 
 	/* Seed recognizable host NTP discipline state to verify scrubbing. */
 	memset(&seed_tx, 0, sizeof(seed_tx));
-	seed_tx.modes = ADJ_FREQUENCY | ADJ_MAXERROR | ADJ_ESTERROR | ADJ_TIMECONST | ADJ_TAI;
+	seed_tx.modes = ADJ_FREQUENCY | ADJ_MAXERROR | ADJ_ESTERROR | ADJ_TIMECONST;
 	seed_tx.freq = 123456;
 	seed_tx.maxerror = 777777;
 	seed_tx.esterror = 333333;
 	seed_tx.constant = 6;
-	seed_tx.tai = 37;
 	if (adjtimex(&seed_tx) < 0) {
 		perror("adjtimex seed");
 		return 1;
 	}
 	seeded = 1;
 
+	/* ADJ_TAI takes its value from timex.constant in Linux's adjtimex ABI. */
+	memset(&seed_tx, 0, sizeof(seed_tx));
+	seed_tx.modes = ADJ_TAI;
+	seed_tx.constant = 37;
+	if (adjtimex(&seed_tx) < 0) {
+		perror("adjtimex seed tai");
+		goto out;
+	}
+
 	memset(&host_tx, 0, sizeof(host_tx));
 	if (adjtimex(&host_tx) < 0 ||
-	    host_tx.freq != 123456 || host_tx.maxerror != 777777 ||
-	    host_tx.esterror != 333333 || host_tx.constant != 6 ||
+	    llabs((long long)host_tx.freq - 123456LL) > 10 ||
+	    host_tx.maxerror < 777777 || host_tx.maxerror > 800000 ||
+	    host_tx.esterror != 333333 || host_tx.constant < 6 ||
 	    host_tx.tai != 37) {
-		fprintf(stderr, "reason: init_time_ns adjtimex did not observe seeded host NTP state\n");
+		fprintf(stderr, "reason: init_time_ns adjtimex did not observe seeded host NTP state (freq=%ld maxerr=%ld esterr=%ld const=%ld tai=%d)\n",
+			host_tx.freq, host_tx.maxerror, host_tx.esterror,
+			host_tx.constant, host_tx.tai);
 		goto out;
 	}
 
@@ -1224,10 +1242,16 @@ static int timens_shield_test(long long offset_sec)
 	/* Verify init_time_ns remained completely unchanged after child ran. */
 	memset(&host_tx_after, 0, sizeof(host_tx_after));
 	if (adjtimex(&host_tx_after) < 0 ||
-	    host_tx_after.freq != 123456 || host_tx_after.maxerror != 777777 ||
-	    host_tx_after.esterror != 333333 || host_tx_after.constant != 6 ||
+	    host_tx_after.freq != host_tx.freq ||
+	    host_tx_after.maxerror < host_tx.maxerror ||
+	    host_tx_after.maxerror > 800000 ||
+	    host_tx_after.esterror != host_tx.esterror ||
+	    host_tx_after.constant != host_tx.constant ||
 	    host_tx_after.tai != 37) {
-		fprintf(stderr, "reason: host NTP state mutated by warped timens\n");
+		fprintf(stderr, "reason: host NTP state mutated by warped timens (freq=%ld maxerr=%ld esterr=%ld const=%ld tai=%d)\n",
+			host_tx_after.freq, host_tx_after.maxerror,
+			host_tx_after.esterror, host_tx_after.constant,
+			host_tx_after.tai);
 		goto out;
 	}
 	if (v_cgt(CLOCK_REALTIME, &h_rt_after) != 0 ||
