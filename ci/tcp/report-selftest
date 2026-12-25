@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Self-test for ci/tcp/report.py: made-up records of all lines, with and
+# without harm to the cubic flow on the short queue.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+# records FOLDER RATE: beside bbrrg+2 the cubic flow of a gated line keeps RATE
+# Mbit/s, and 100 beside bbrrg.
+records() {
+	python3 - "$repo/ci/tcp/lines.json" "$1" "$2" <<'PY'
+import json, pathlib, sys
+
+lines, folder, rate = sys.argv[1], pathlib.Path(sys.argv[2]), float(sys.argv[3])
+
+
+def flow(mbit):
+    return {
+        "end": {
+            "sum_received": {"bits_per_second": mbit * 1e6},
+            "sum_sent": {"retransmits": 10},
+            "streams": [{"sender": {"mean_rtt": 20000}}],
+        }
+    }
+
+
+for line in json.load(open(lines)):
+    probe = {"kind": "probe", "ping_ms": line["rtt"], "flow": flow(0.9 * line["rate"])}
+    out = [probe]
+    for turn in range(3 * line.get("repeat", 1)):
+        arms = [("bbrrg", 0), ("bbrrg", 1), ("bbrrg", 2)]
+        if turn < 3:
+            arms += [("cubic", 0), ("bbr", 0), ("bbr3", 0)]
+        for control, bundles in arms:
+            kept = rate if bundles == 2 and "gate" in line else 100
+            out.append({
+                "kind": "run",
+                "control": control,
+                "loss_bundles": bundles,
+                "before": [0, 0],
+                "after": [100000 - 1000 * line["loss"], 1000 * line["loss"]],
+                "flow": flow(80 + 10 * bundles + turn / 10),
+                "beside": flow(kept + turn / 10) if "beside" in line else None,
+            })
+    out.append({"kind": "end"})
+    (folder / line["id"]).mkdir(parents=True)
+    with open(folder / line["id"] / "records.jsonl", "w") as records:
+        records.writelines(json.dumps(record) + "\n" for record in out)
+PY
+}
+
+records "$tmp/fair" 96
+out=$(python3 "$repo/ci/tcp/report.py" "$tmp/fair" 3)
+grep -q '| bbrrg+2 | 36 | 97\.8 | 96\.7 | pass |' <<<"$out"
+grep -q '+12\.5% | 0\.1 | +25\.0% | 0\.1' <<<"$out"
+
+records "$tmp/unfair" 94
+if out=$(python3 "$repo/ci/tcp/report.py" "$tmp/unfair" 3); then
+	echo "FAIL: a cubic flow below the gate passed" >&2
+	exit 1
+fi
+grep -q '| bbrrg+1 | 36 | 101\.8 | 96\.7 | pass |' <<<"$out"
+grep -q '| bbrrg+2 | 36 | 95\.8 | 96\.7 | FAIL |' <<<"$out"
+
+# Without the gated line there is no verdict.
+rm -r "$tmp/fair/beside-01"
+if out=$(python3 "$repo/ci/tcp/report.py" "$tmp/fair" 3); then
+	echo "FAIL: a campaign without the short queue passed" >&2
+	exit 1
+fi
+grep -q 'no result' <<<"$out"
+
+# The p values against those of a direct count.
+python3 - "$repo/ci/tcp" <<'PY'
+import itertools, random, sys
+
+sys.path.insert(0, sys.argv[1])
+sys.dont_write_bytecode = True
+from report import rank_sum_p
+
+random.seed(1)
+for _ in range(50):
+    a, b = ([random.randrange(8) for _ in range(n)] for n in (5, 6))
+    pool = sorted(a + b)
+    ranks = [pool.index(x) + (pool.count(x) + 1) / 2 for x in a + b]
+    middle = len(a) * (len(pool) + 1) / 2
+    seen = abs(sum(ranks[:5]) - middle)
+    sums = [abs(sum(c) - middle) for c in itertools.combinations(ranks, 5)]
+    assert abs(rank_sum_p(a, b) - sum(s >= seen for s in sums) / len(sums)) < 1e-12
+PY
+
+printf 'ok\n'
