@@ -116,6 +116,7 @@ block does not match.
 | 0064 | sched/bore: scale the burst penalty per cgroup | linux-rg <linux-rg@local>: BORE gives a penalty to each thread that computes without a pause. |
 | 0066 | HID: check report descriptors in Rust, lock out new keyboards | linux-rg <linux-rg@local>: A device that is plugged in sends the HID core a program of up to 4 KiB, the report descriptor, and a C parser in the kernel runs it. |
 | 0071 | drm: hide the serial number of a monitor from unprivileged reads | linux-rg <linux-rg@local>: Every program can read the EDID of a connected monitor at /sys/class/drm/card*-*/edid. |
+| 0073 | fuse: allow to refuse mounts from user namespaces | Christian Brauner <brauner@kernel.org>: Backport of the three patches of https://lore.kernel.org/r/20261207-work-fuse-userns_sysctl-v1-0-80c8613af5f9@kernel.org to Linux 7.4 on top of the read-only passthrough. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
 <!-- linux-rg-patch-table:end -->
 

@@ -30,6 +30,13 @@ reason for each patch.
     `DRM_IOCTL_MODE_GETPROPBLOB`.
   - A `LINUX_RG_LLVM=1` build that turns Rust off does not scrub, and has no
     such parameter.
+- `0073` adds `fs.fuse.userns_mounts_disabled`, from Christian Brauner's
+  series of 7 December 2026. At 1 a FUSE mount and an open of `/dev/cuse` from
+  a user namespace other than the initial one get `EPERM`. At 2 the value also
+  stays until reboot. The default is 0, which allows both as before, because
+  rootless containers that mount FUSE need it. `generic.config` pins
+  `CONFIG_FUSE_USERNS_MOUNTS_DEFAULT_OFF` off. Mounts from the initial user
+  namespace, with `fusermount3` among them, work in every state.
 
 ### Tools
 

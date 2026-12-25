@@ -80,6 +80,7 @@ _patches=(
   0064-sched-bore-cgroup-burst-scale.patch
   0066-rust-hid-report-guard.patch
   0071-drm-rust-edid-privacy-scrubber.patch
+  0073-fuse-userns-mounts-disabled-sysctl.patch
   0082-yama-relational-ptrace-mode-read.patch
 )
 
