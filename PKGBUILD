@@ -57,6 +57,7 @@ _patches=(
   0040-cfg80211-netns-regdom.patch
   0041-timens-realtime-tcp-ts-warp.patch
   0042-netns-request-key-bt-vhci.patch
+  0043-warp-lsm-underlay-allowlist.patch
 
 )
 
