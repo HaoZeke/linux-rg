@@ -34,7 +34,7 @@ expect_rc 0 'ok config-CONFIG_DEFAULT_TCP_CONG found=CONFIG_DEFAULT_TCP_CONG="bb
   "$checker" --config "$repo/rgSURFLat.config"
 rg -q -F 'ok net-lowat found=net.ipv4.tcp_notsent_lowat = 131072 expected=net.ipv4.tcp_notsent_lowat = 131072' "$tmpdir/last.out"
 rg -q -F 'ok net-cong found=unset expected=unset' "$tmpdir/last.out"
-rg -q -F 'ok net-qdisc found=unset expected=unset' "$tmpdir/last.out"
+rg -q -F 'ok net-qdisc found=net.core.default_qdisc = fq expected=net.core.default_qdisc = fq' "$tmpdir/last.out"
 rg -q -F 'ok config-CONFIG_INTEL_ISH_HID found=CONFIG_INTEL_ISH_HID=m expected=CONFIG_INTEL_ISH_HID=m' "$tmpdir/last.out"
 rg -q -F 'ok config-CONFIG_BLK_DEV_NVME found=CONFIG_BLK_DEV_NVME=m expected=CONFIG_BLK_DEV_NVME=m' "$tmpdir/last.out"
 
@@ -64,6 +64,7 @@ printf '131072\n' >"$proc/sys/net/ipv4/tcp_notsent_lowat"
 printf '0\n' >"$proc/sys/net/ipv4/tcp_slow_start_after_idle"
 printf '300\n' >"$proc/sys/net/core/netdev_budget"
 printf '2000\n' >"$proc/sys/net/core/netdev_budget_usecs"
+printf 'fq\n' >"$proc/sys/net/core/default_qdisc"
 printf 'bbr3\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
 cat >"$proc/cpuinfo" <<'EOF'
 processor	: 0
@@ -85,6 +86,7 @@ rg -q -F 'ok pci-8086:51fc found=intel_ish_ipc expected=intel_ish_ipc' "$tmpdir/
 rg -q -F 'ok pci-1e0f:000d found=nvme expected=nvme' "$tmpdir/last.out"
 rg -q -F 'ok pci-8086:461d found=int3400_thermal expected=bound' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_congestion_control found=bbr3 expected=bbr3' "$tmpdir/last.out"
+rg -q -F 'ok proc-net.core.default_qdisc found=fq expected=fq' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_notsent_lowat found=131072 expected=131072' "$tmpdir/last.out"
 
 ln -sf ../drivers/snd_hda_intel "$pci/0000:00:1f.3/driver"
@@ -118,5 +120,18 @@ expect_rc 0 'ok net-cong found=unset expected=unset' \
 printf 'net.ipv4.tcp_congestion_control=cubic\n' >>"$tmpdir/comment-net.conf"
 expect_rc 1 'FAIL net-cong found=set expected=unset' \
   "$checker" --config "$repo/rgSURFLat.config" --net-file "$tmpdir/comment-net.conf"
+
+sed '/^net.core.default_qdisc/d' "$repo/51-linux-rg-net-rgSURFLat.conf" >"$tmpdir/no-qdisc.conf"
+expect_rc 1 'FAIL net-qdisc found=missing expected=net.core.default_qdisc = fq' \
+  "$checker" --config "$repo/rgSURFLat.config" --net-file "$tmpdir/no-qdisc.conf"
+cat >"$proc/cpuinfo" <<'EOF'
+processor	: 0
+vendor_id	: GenuineIntel
+cpu family	: 6
+model		: 154
+model name	: 12th Gen Intel(R) Core(TM) i7-1255U
+EOF
+printf 'fq_codel\n' >"$proc/sys/net/core/default_qdisc"
+expect_rc 1 'FAIL proc-net.core.default_qdisc found=fq_codel expected=fq' live
 
 printf 'ok\n'
