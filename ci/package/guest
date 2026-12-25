@@ -1,0 +1,119 @@
+#!/bin/bash
+# Six checks of the installed package. One line each: ok or FAIL.
+# sched_ext state is enabling, enabled, disabling or disabled.
+# enabled means a scheduler is loaded. disabled is the kernel's own.
+set -u
+log=/var/tmp/linux-rg-package-proof.log
+: >"$log"
+line() { printf '%s\n' "$1" | tee -a "$log"; }
+trap 'trap - EXIT TERM; sync; systemctl --no-block poweroff || true' EXIT TERM
+rel=$(cat /etc/linux-rg-release)
+got=$(uname -r)
+sys=missing
+for _ in $(seq 1 90); do
+	sys=$(systemctl is-system-running 2>/dev/null || true)
+	[[ $sys == running || $sys == degraded ]] && break
+	sleep 1
+done
+if [[ $got == "$rel" && $sys == running ]]; then
+	line "ok 1 uname $got system $sys"
+else
+	bad=$(systemctl --failed --no-legend --plain 2>/dev/null | cut -d' ' -f1 | paste -sd, -)
+	line "FAIL 1 uname $got want $rel system $sys failed ${bad:-none}"
+fi
+
+b=$(sysctl -n kernel.sched_bore 2>/dev/null || echo missing)
+c=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo missing)
+q=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo missing)
+# generic.config does not pin a queue. Arch's configuration is fq_codel,
+# and systemd's 50-default.conf sets the same value at boot. BBRv3 paces
+# itself, so this profile does not require fq.
+if [[ $b == 1 && $c == bbr3 && $q == fq_codel ]]; then
+	line "ok 2 sched_bore=$b tcp=$c qdisc=$q"
+else
+	line "FAIL 2 sched_bore=$b tcp=$c qdisc=$q"
+fi
+err=/tmp/mod.err
+: >"$err"
+bad=
+for m in ddcci_backlight ddcci v4l2loopback tcp_bbrrg adios; do
+	modprobe "$m" 2>>"$err" && modprobe -r "$m" 2>>"$err" || bad="$bad $m"
+done
+dev=/dev/vda
+while read -r d mnt _; do [[ $mnt == / ]] && dev=$d && break; done </proc/mounts
+base=${dev##*/}
+base=${base%%[0-9]*}
+sf=/sys/block/$base/queue/scheduler
+cur=$(cat "$sf" 2>>"$err" || echo missing)
+old=${cur#*[}
+old=${old%%]*}
+modprobe adios 2>>"$err" && echo adios >"$sf" 2>>"$err" || bad="$bad adios"
+[[ $(cat "$sf" 2>/dev/null) == *"[adios]"* ]] || bad="$bad adios-not-set"
+dd if=/dev/zero of=/adios-proof bs=1M count=32 conv=fsync status=none 2>>"$err" || bad="$bad io"
+rm -f /adios-proof
+echo "$old" >"$sf" 2>>"$err" || bad="$bad restore"
+[[ $(cat "$sf" 2>/dev/null) == *"[$old]"* ]] || bad="$bad not-restored"
+modprobe -r adios 2>>"$err" || bad="$bad unload"
+if [[ -z $bad ]]; then
+	line "ok 3 modules and disk $base"
+else
+	line "FAIL 3${bad} $(head -n 1 "$err" | tr -d '\n')"
+fi
+
+mkdir -p /sys/fs/cgroup/user.slice/pkg-load 2>/dev/null || true
+systemctl start asa-router.service || true
+en=missing
+for _ in $(seq 1 15); do
+	en=$(cat /sys/kernel/sched_ext/asa/enabled 2>/dev/null || echo missing)
+	[[ $en == 1 ]] && break
+	sleep 1
+done
+touch /tmp/asa-load
+pids=
+for _ in 1 2 3 4; do
+	( while [[ -e /tmp/asa-load ]]; do :; done ) &
+	pids="$pids $!"
+	echo $! >/sys/fs/cgroup/user.slice/pkg-load/cgroup.procs 2>/dev/null || true
+done
+st=missing
+for _ in $(seq 1 90); do
+	st=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo missing)
+	[[ $st == enabled ]] && break
+	sleep 1
+done
+rm -f /tmp/asa-load
+# shellcheck disable=SC2086
+kill $pids 2>/dev/null || true
+wait 2>/dev/null || true
+systemctl stop asa-router.service || true
+sleep 3
+st2=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo missing)
+en2=$(cat /sys/kernel/sched_ext/asa/enabled 2>/dev/null || echo missing)
+if [[ $en == 1 && $st == enabled && $st2 == disabled ]]; then
+	line "ok 4 enabled=$en state=$st then $st2"
+else
+	note=$(journalctl -u asa-router -n 1 --no-pager -o cat 2>/dev/null | tr '\n' ' ')
+	line "FAIL 4 enabled=$en/$en2 state=$st/$st2 ${note:-none}"
+fi
+
+name=$(basename /usr/src/acpi_call-*)
+ver=${name#acpi_call-}
+k=$(uname -r)
+modprobe -r acpi_call 2>/dev/null || true
+# remove deletes the built module, so install compiles it again.
+if dkms remove -m acpi_call -v "$ver" -k "$k" >/tmp/dkms.out 2>&1 \
+	&& dkms install -m acpi_call -v "$ver" -k "$k" >>/tmp/dkms.out 2>&1 \
+	&& grep -q 'Building module' /tmp/dkms.out && modprobe acpi_call; then
+	line "ok 5 dkms acpi_call/$ver for $k"
+else
+	line "FAIL 5 dkms acpi_call/$ver for $k $(tail -n 3 /tmp/dkms.out | tr '\n' ' ')"
+fi
+
+# Same pattern as scripts/linux-rg-boot-test.
+pat='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
+hit=$(dmesg | grep -E "$pat" | head -n 1 || true)
+if [[ -n $hit ]]; then
+	line "FAIL 6 $hit"
+else
+	line "ok 6 no kernel fault"
+fi

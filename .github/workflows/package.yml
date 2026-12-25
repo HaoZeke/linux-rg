@@ -1,0 +1,277 @@
+name: package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      seconds: ${{ steps.info.outputs.seconds }}
+      modules: ${{ steps.info.outputs.modules }}
+      nproc: ${{ steps.info.outputs.nproc }}
+      main: ${{ steps.info.outputs.main }}
+      headers: ${{ steps.info.outputs.headers }}
+      sum_main: ${{ steps.info.outputs.sum_main }}
+      sum_headers: ${{ steps.info.outputs.sum_headers }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Disk
+        run: |
+          set -euo pipefail
+          df -h
+          sudo mkdir -p /mnt/linux-rg/srcdest /mnt/linux-rg/build \
+            /mnt/linux-rg/ccache /mnt/linux-rg/pkg
+          sudo chown -R "$USER:$USER" /mnt/linux-rg
+          # The vmlinux link, with its debug info, can pass the RAM here.
+          sudo fallocate -l 8G /mnt/linux-rg/swap
+          sudo chmod 600 /mnt/linux-rg/swap
+          sudo mkswap /mnt/linux-rg/swap
+          sudo swapon /mnt/linux-rg/swap
+          df -h / /mnt
+      - name: Version
+        id: ver
+        run: |
+          set -euo pipefail
+          pkgver=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          pkgrel=$(sed -n 's/^pkgrel=//p' PKGBUILD)
+          echo "pkgver=${pkgver}" >> "$GITHUB_OUTPUT"
+          echo "version=${pkgver}-${pkgrel}" >> "$GITHUB_OUTPUT"
+      - name: Kernel sources
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /mnt/linux-rg/srcdest
+          key: srcdest-${{ steps.ver.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /mnt/linux-rg/ccache
+          key: package-ccache-${{ hashFiles('PKGBUILD', 'generic.config', 'config.x86_64', '*.patch') }}-${{ github.run_id }}
+          restore-keys: |
+            package-ccache-${{ hashFiles('PKGBUILD', 'generic.config', 'config.x86_64', '*.patch') }}-
+            package-ccache-
+      - name: Build
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -v /mnt/linux-rg/srcdest:/srcdest \
+            -v /mnt/linux-rg/build:/build \
+            -v /mnt/linux-rg/ccache:/ccache \
+            -v /mnt/linux-rg/pkg:/out \
+            -e BUILDDIR=/build \
+            -e SRCDEST=/srcdest \
+            -e CCACHE_DIR=/ccache \
+            -e HOST_UID="$(id -u)" \
+            archlinux:base \
+            bash /src/ci/package/build /src /out
+      - name: Build record
+        id: info
+        if: always()
+        run: |
+          set -euo pipefail
+          info=/mnt/linux-rg/pkg/BUILD-INFO
+          sums=/mnt/linux-rg/pkg/SHA256SUMS
+          seconds= modules= nproc= main= headers= sum_main= sum_headers=
+          if [[ -f $info ]]; then
+            seconds=$(sed -n 's/^seconds //p' "$info")
+            modules=$(sed -n 's/^modules //p' "$info")
+            nproc=$(sed -n 's/^nproc //p' "$info")
+            main=$(grep -E '^linux-rg-.*\.pkg\.tar\.zst ' "$info" | grep -v '^linux-rg-headers-' || true)
+            headers=$(grep '^linux-rg-headers-' "$info" || true)
+          fi
+          if [[ -f $sums ]]; then
+            sum_main=$(grep -v 'linux-rg-headers-' "$sums" || true)
+            sum_headers=$(grep 'linux-rg-headers-' "$sums" || true)
+          fi
+          {
+            echo "seconds=${seconds}"
+            echo "modules=${modules}"
+            echo "nproc=${nproc}"
+            echo "main=${main}"
+            echo "headers=${headers}"
+            echo "sum_main=${sum_main}"
+            echo "sum_headers=${sum_headers}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Stage the artifact
+        if: success()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/linux-rg
+          cp /mnt/linux-rg/pkg/linux-rg-*.pkg.tar.zst \
+            /mnt/linux-rg/pkg/SHA256SUMS artifacts/linux-rg/
+      - name: Packages
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-rg-${{ steps.ver.outputs.version }}
+          path: |
+            artifacts/linux-rg/*.pkg.tar.zst
+            artifacts/linux-rg/SHA256SUMS
+          if-no-files-found: error
+      - name: Keep the compiled objects
+        # Also after a failure or a timeout, so the next run continues.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /mnt/linux-rg/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Summary
+        if: always()
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -u
+          info=/mnt/linux-rg/pkg/BUILD-INFO
+          sums=/mnt/linux-rg/pkg/SHA256SUMS
+          seconds= modules= nproc= main= headers=
+          if [[ -f $info ]]; then
+            seconds=$(sed -n 's/^seconds //p' "$info")
+            modules=$(sed -n 's/^modules //p' "$info")
+            nproc=$(sed -n 's/^nproc //p' "$info")
+            main=$(grep -E '^linux-rg-.*\.pkg\.tar\.zst ' "$info" | grep -v '^linux-rg-headers-' || true)
+            headers=$(grep '^linux-rg-headers-' "$info" || true)
+          fi
+          {
+            echo "## linux-rg ${VERSION}"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| processors | ${nproc} |"
+            echo "| modules | ${modules} |"
+            echo "| build seconds | ${seconds} |"
+            echo "| ${main%% *} | ${main##* } |"
+            echo "| ${headers%% *} | ${headers##* } |"
+            echo
+            echo '```'
+            [[ -f $sums ]] && cat "$sums"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  proof:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Disk
+        run: |
+          set -euo pipefail
+          df -h
+          sudo mkdir -p /mnt/linux-rg/pkg /mnt/linux-rg/work
+          sudo chown -R "$USER:$USER" /mnt/linux-rg
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: linux-rg-${{ needs.build.outputs.version }}
+          path: /mnt/linux-rg/pkg
+      - name: QEMU
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86
+          if [[ ! -e /dev/kvm ]]; then
+            echo "this job needs /dev/kvm" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Disk image
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:/src:ro" \
+            -v /mnt/linux-rg/pkg:/pkgs:ro \
+            -v /mnt/linux-rg/work:/work \
+            archlinux:base \
+            bash /src/ci/package/image /pkgs /work/disk.img
+      - name: Boot
+        run: |
+          set -uo pipefail
+          work=/mnt/linux-rg/work
+          timeout 1800 qemu-system-x86_64 \
+            -machine q35,accel=kvm \
+            -cpu host \
+            -m 4096 \
+            -smp 4 \
+            -kernel "$work/disk.img.vmlinuz" \
+            -initrd "$work/disk.img.initramfs" \
+            -append "root=/dev/vda rw rootwait console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 panic=1" \
+            -drive "file=$work/disk.img,format=raw,if=virtio" \
+            -nic user,model=virtio-net-pci \
+            -serial "file:$work/serial.log" \
+            -display none \
+            -no-reboot || echo "qemu exit $?"
+          mnt=$work/mnt
+          mkdir -p "$mnt"
+          sudo mount -o loop "$work/disk.img" "$mnt" || true
+          if [[ -f $mnt/var/tmp/linux-rg-package-proof.log ]]; then
+            sudo cp "$mnt/var/tmp/linux-rg-package-proof.log" "$work/proof.log"
+            sudo chown "$USER:$USER" "$work/proof.log"
+          fi
+          if mountpoint -q "$mnt"; then
+            sudo umount "$mnt" || sudo umount -l "$mnt" || true
+          fi
+          log=$work/proof.log
+          [[ -f $log ]] || log=$work/serial.log
+          [[ -f $log ]] || log=/dev/null
+          echo "----- proof -----"
+          grep -E '^(ok|FAIL) ' "$log" || true
+          echo "----- serial -----"
+          tail -n 40 "$work/serial.log" 2>/dev/null || true
+          fault='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
+          if [[ -f $work/serial.log ]] && grep -qE "$fault" "$work/serial.log"; then
+            grep -nE -m 1 -A 20 "$fault" "$work/serial.log" || true
+            echo fault >"$work/fault"
+          fi
+          n_ok=$(grep -c '^ok ' "$log" || true)
+          n_fail=$(grep -c '^FAIL ' "$log" || true)
+          [[ ${n_fail:-1} -eq 0 && ${n_ok:-0} -eq 6 && ! -f $work/fault ]]
+      - name: Summary
+        if: always()
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          NPROC: ${{ needs.build.outputs.nproc }}
+          MODULES: ${{ needs.build.outputs.modules }}
+          SECONDS: ${{ needs.build.outputs.seconds }}
+          MAIN: ${{ needs.build.outputs.main }}
+          HEADERS: ${{ needs.build.outputs.headers }}
+          SUM_MAIN: ${{ needs.build.outputs.sum_main }}
+          SUM_HEADERS: ${{ needs.build.outputs.sum_headers }}
+        run: |
+          set -u
+          {
+            echo "## linux-rg ${VERSION}"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| processors | ${NPROC} |"
+            echo "| modules | ${MODULES} |"
+            echo "| build seconds | ${SECONDS} |"
+            echo "| ${MAIN%% *} | ${MAIN##* } |"
+            echo "| ${HEADERS%% *} | ${HEADERS##* } |"
+            echo
+            echo '```'
+            printf '%s\n' "$SUM_MAIN" "$SUM_HEADERS"
+            echo '```'
+            echo
+            echo '```'
+            if [[ -f /mnt/linux-rg/work/proof.log ]]; then
+              grep -E '^(ok|FAIL) ' /mnt/linux-rg/work/proof.log || true
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
