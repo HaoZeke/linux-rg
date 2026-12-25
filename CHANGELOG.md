@@ -7,6 +7,11 @@ reason for each patch.
 
 ### Tools
 
+- `linux-rg-location-audit` reads the booted guest for a location leak. The
+  boot part turns off router advertisements on the virtio NIC and the
+  simulated radios, and those interfaces do not use an EUI-64 address.
+- `linux-rg-warp-vm` builds and boots the virtio-only `warp-guest` profile.
+  The build cleans the source tree before the out-of-tree compile.
 - `linux-rg-location-profile` names one position, a regulatory country, a time
   zone, and a virtual access point. `linux-rg-gnss-sim` prints that position
   as NMEA 0183. The boot guest moves a mac80211_hwsim radio into its own
