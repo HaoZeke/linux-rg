@@ -112,6 +112,7 @@ block does not match.
 | 0056 | privacy: restrict sensor and Wi-Fi scan reads, drop EUI-64 by default | linux-rg <linux-rg@local>: A program without privilege can find out where a machine is from three places that 7.4 leaves open. |
 | 0057 | net: hold sockets to the device or the VRF they are bound to | linux-rg <linux-rg@local>: A program without privilege can leave the device or the VRF that its socket is bound to in four ways. |
 | 0063 | mm/madvise: allow remote cold and pageout hints to a ptrace-capable caller | linux-rg <linux-rg@local>: process_madvise() on another process needs CAP_SYS_NICE for every hint. |
+| 0066 | HID: check report descriptors in Rust, lock out new keyboards | linux-rg <linux-rg@local>: A device that is plugged in sends the HID core a program of up to 4 KiB, the report descriptor, and a C parser in the kernel runs it. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

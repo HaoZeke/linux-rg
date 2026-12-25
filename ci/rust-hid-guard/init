@@ -1,0 +1,89 @@
+#!/bin/sh
+# The first process of the guest of ci/rust-hid-guard/run.sh. What it prints
+# between "=== begin" and "=== end" is the record.
+export PATH=/bin
+params=/sys/module/hid/parameters
+
+title() { printf '\n--- %s\n' "$*"; }
+
+probe() {
+	uhid-probe "$@" 2>&1 || echo "FAIL  uhid-probe $*"
+}
+
+# set PARAMETER VALUE
+set_param() {
+	if [ -e "$params/$1" ]; then
+		echo "$2" >"$params/$1"
+		echo "$1 = $(cat "$params/$1")"
+	else
+		echo "$1: no such parameter"
+	fi
+}
+
+counters() {
+	for name in rg_hid_descriptors_validated rg_hid_malformed_rejected rg_hid_keyboards_blocked; do
+		if [ -e "$params/$name" ]; then
+			echo "$name = $(cat "$params/$name")"
+		else
+			echo "$name: no such parameter"
+		fi
+	done
+}
+
+# COMMAND of uhid-probe: take the device from its driver and give it back, as
+# the core does when a special driver is loaded.
+cat >/bin/rebind <<'EOF'
+#!/bin/sh
+cd /sys/bus/hid/drivers/hid-generic && echo "$HID_DEVICE" >unbind && echo "$HID_DEVICE" >bind
+EOF
+cat >/bin/lock <<'EOF'
+#!/bin/sh
+p=/sys/module/hid/parameters/rg_hid_lock_new_keyboards
+[ ! -e $p ] || echo "$1" >$p
+EOF
+chmod 755 /bin/rebind /bin/lock
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+# The messages follow at the end, so that none lands inside a line of the record.
+dmesg -n 1
+
+echo '=== begin'
+echo "Linux $(uname -r), $(dmesg | grep -m 1 -o 'Hypervisor detected: .*' || echo 'no hypervisor')"
+echo "command line: $(cat /proc/cmdline)"
+dmesg | grep -oE '(not )?ok [0-9]+ rg_hid_guard$' | sed 's/ [0-9]* / /; s/^/unit tests: /' |
+	grep . || echo 'unit tests: none'
+
+title 'devices with the parameters of a normal boot'
+for name in rg_hid_lock_new_keyboards rg_hid_reject_malformed; do
+	[ -e $params/$name ] && echo "$name = $(cat $params/$name)"
+done
+for name in mouse keyboard joystick keys-in-mouse; do probe $name; done
+
+title 'malformed descriptors'
+for name in short-item long-item extra-end missing-end deep-nesting extra-pop \
+	missing-pop size-overflow; do
+	probe $name
+done
+counters
+
+title 'rg_hid_lock_new_keyboards=1'
+probe -x 'lock 1 && rebind' keyboard
+set_param rg_hid_lock_new_keyboards 1
+for name in keyboard keys-in-mouse mouse joystick missing-pop; do probe $name; done
+probe -x 'lock 0' keyboard
+counters
+
+title 'rg_hid_reject_malformed=0'
+set_param rg_hid_reject_malformed 0
+for name in missing-pop extra-end; do probe $name; done
+set_param rg_hid_lock_new_keyboards 1
+probe missing-pop
+
+title 'messages of the kernel'
+dmesg | sed 's/^\[[^]]*\] //' | grep 1209:0066 | grep -v '^input: \|: input,'
+echo '=== end'
+dmesg
+poweroff -f

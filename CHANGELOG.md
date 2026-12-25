@@ -27,6 +27,20 @@ reason for each patch.
 - udev reads the modalias of the profile and so does not load a module that
   has only a DMI alias on such a boot. `dell-laptop` and `dell-pc` need an
   entry in `modules-load.d`.
+- `0066` checks the report descriptor of each HID device in safe Rust before
+  the C parser reads it (`CONFIG_RG_RUST_HID_GUARD`).
+  - Malformed descriptors are refused with `-EINVAL`. Linux 7.4 refuses most of
+    them by itself. New are a Push without a Pop and collections nested deeper
+    than 16. `hid.rg_hid_reject_malformed=0` lets a device with one of these
+    attach again.
+  - `echo 1 > /sys/module/hid/parameters/rg_hid_lock_new_keyboards` refuses
+    every newly attached HID device that can type. Keyboards that are attached
+    already keep working, and mice, touchpads and game controllers still
+    attach. It is off by default. A receiver for a mouse and a keyboard counts
+    as a keyboard.
+  - `rg_hid_descriptors_validated`, `rg_hid_malformed_rejected` and
+    `rg_hid_keyboards_blocked` in the same directory count the results.
+  - A `LINUX_RG_LLVM=1` build that turns Rust off does not have the check.
 
 ### Machines
 
