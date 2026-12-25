@@ -7,6 +7,13 @@ reason for each patch.
 
 ### Kernel
 
+- `0061` adds `net.ipv4.icmp_timestamp_ignore_all`, per network namespace and
+  0 by default. While it is 1 an ICMP Timestamp request gets no reply, so it
+  does not tell the wall clock of the host. An IP timestamp option is still
+  answered.
+- `0061` also gives each network namespace its own key for TCP sequence
+  numbers, TCP timestamp offsets and the ephemeral port search. Two namespaces
+  with the same addresses and ports had the same timestamp offset.
 - `0059` adds `kernel.irq_restrict`, default 1. For a user that is neither
   root nor has `CAP_SYS_ADMIN`, `/proc/interrupts`, `/proc/irq/IRQ/spurious`,
   `/proc/schedstat` and `/sys/kernel/irq/IRQ/per_cpu_count` return `EACCES`,
@@ -37,6 +44,14 @@ reason for each patch.
     `DRM_IOCTL_MODE_GETPROPBLOB`.
   - A `LINUX_RG_LLVM=1` build that turns Rust off does not scrub, and has no
     such parameter.
+
+### Machines
+
+- The files `51-linux-rg-net-*.conf` set `net.ipv4.icmp_timestamp_ignore_all`
+  to 1 and `net.ipv4.ip_local_port_step_width` to 100. The kernel default of
+  both is 0. The step is random, up to that width, and applies when the search
+  for an ephemeral port passes a port in use. `net.ipv4.tcp_timestamps` stays
+  1. `generic` has no such file and keeps the defaults.
 
 ### Tools
 

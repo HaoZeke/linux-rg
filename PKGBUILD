@@ -76,6 +76,7 @@ _patches=(
   0056-privacy-location-surfaces.patch
   0057-net-l3scope-vrf-parity.patch
   0059-privacy-timing-pmu-boundary.patch
+  0061-net-icmp-timestamp-and-netns-secret.patch
   0063-mm-process-madvise-same-uid.patch
   0064-sched-bore-cgroup-burst-scale.patch
   0066-rust-hid-report-guard.patch
