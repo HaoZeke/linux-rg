@@ -4,8 +4,8 @@
  * around the machine, the current link, and the Bluetooth devices nearby.
  *
  * The privileged are those with CAP_NET_ADMIN in the initial user namespace,
- * and the users in exempt_uids. A user can have every capability in a user
- * namespace of its own, so those do not count.
+ * and those whose effective user is in exempt_uids. A user can have every
+ * capability in a user namespace of its own, so those do not count.
  *
  * The kernel answers these reads for everyone, by nl80211 and by the wireless
  * extensions. Both also send events, so a filter on requests is not enough.
@@ -61,7 +61,7 @@ struct {
 
 static __always_inline bool privileged(const struct cred *cred, __u64 caps)
 {
-	__u32 uid = BPF_CORE_READ(cred, uid.val), i;
+	__u32 uid = BPF_CORE_READ(cred, euid.val), i;
 
 	if (!BPF_CORE_READ(cred, user_ns, level) &&
 	    (BPF_CORE_READ(cred, cap_effective.val) & caps))
