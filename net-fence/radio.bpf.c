@@ -103,6 +103,15 @@ static __always_inline bool is_nl80211(__u32 type)
 	return known && *known;
 }
 
+/* NL80211_CMD_PEER_MEASUREMENT_START and the responder-stats read.
+ * Both are fine timing. An exempt uid is not a supplicant.
+ */
+static __always_inline bool peer_measurement(__u8 cmd)
+{
+	return cmd == FENCE_NL80211_PMSR_START ||
+	       cmd == FENCE_NL80211_GET_FTM_RESPONDER_STATS;
+}
+
 /* Where a walk through a buffer of netlink messages stands. */
 struct walk {
 	const unsigned char *data;
@@ -162,8 +171,11 @@ static long walk_step(__u64 i, struct walk *w)
 			if (bpf_probe_read_kernel(&cmd, sizeof(cmd),
 						  w->data + w->message + sizeof(h)))
 				return 1;
-			if (cmd == FENCE_NL80211_PMSR_START ||
-			    cmd == FENCE_NL80211_GET_FTM_RESPONDER_STATS) {
+			/* NL80211_CMD_PEER_MEASUREMENT_START carries 802.11az
+			 * ranging, and the answer can include an LCI civic
+			 * location. A scan privilege does not allow it.
+			 */
+			if (peer_measurement(cmd)) {
 				w->ftm = true;
 				return 1;
 			}

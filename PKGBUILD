@@ -343,6 +343,16 @@ _package() {
     "$pkgdir/usr/lib/linux-rg/linux-rg-kvm-wallclock"
   install -Dm644 "$startdir/80-linux-rg-kvm-wallclock.rules" \
     "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-kvm-wallclock.rules"
+  # The sensor modes are opt-in with the privacy preset. The unit links
+  # the rules into /run. They are not in the default udev directory.
+  install -Dm755 "$startdir/linux-rg-privacy-sysfs" \
+    "$pkgdir/usr/lib/linux-rg/linux-rg-privacy-sysfs"
+  install -Dm644 "$startdir/80-linux-rg-privacy.rules" \
+    "$pkgdir/usr/lib/linux-rg/80-linux-rg-privacy.rules"
+  install -Dm644 "$startdir/80-linux-rg-privacy.rules" \
+    "$pkgdir/usr/share/linux-rg/examples/80-linux-rg-privacy.rules"
+  install -Dm644 "$startdir/linux-rg-privacy-sysfs.service" \
+    "$pkgdir/usr/lib/systemd/system/linux-rg-privacy-sysfs.service"
   install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
   install -d "$pkgdir/usr/share/linux-rg/profiles"
   "$startdir/scripts/linux-rg-configure" --print "$profile" \

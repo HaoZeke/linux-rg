@@ -11,6 +11,7 @@
 #include <limits.h>
 #include <sched.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -413,6 +414,112 @@ static void do_reg(const char *kind)
 		say("ok");
 }
 
+static int fd_of(const char *text)
+{
+	char *end;
+	unsigned long value;
+
+	if (*text < '0' || *text > '9')
+		return -1;
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (*end || errno || value > (unsigned long)INT_MAX)
+		return -1;
+	return (int)value;
+}
+
+struct probe_dirent {
+	unsigned long long d_ino;
+	long long d_off;
+	unsigned short d_reclen;
+	unsigned char d_type;
+	char d_name[];
+};
+
+#ifndef SYS_getdents64
+#define SYS_getdents64 217
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+
+static void do_fds(void)
+{
+	int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	char buf[1024];
+	int extra = 0;
+
+	if (dir < 0)
+		die("fd");
+	for (;;) {
+		long n = syscall(SYS_getdents64, dir, buf, sizeof(buf));
+		size_t off = 0;
+
+		if (n < 0)
+			die("fd");
+		if (n == 0)
+			break;
+		while (off < (size_t)n) {
+			struct probe_dirent *ent = (struct probe_dirent *)(buf + off);
+			int fd;
+
+			if (ent->d_reclen < offsetof(struct probe_dirent, d_name) + 1 ||
+			    off + ent->d_reclen > (size_t)n)
+				die("fd");
+			fd = fd_of(ent->d_name);
+			if (fd >= 3 && fd != dir)
+				extra = 1;
+			off += ent->d_reclen;
+		}
+	}
+	close(dir);
+	say(extra ? "extra" : "stdio-only");
+}
+
+static void do_rw(const char *path)
+{
+	char buf[8];
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		die(path);
+	if (lseek(fd, 0, SEEK_SET) < 0 || write(fd, "ab", 2) != 2)
+		die("write");
+	if (lseek(fd, 0, SEEK_SET) < 0)
+		die("seek");
+	n = read(fd, buf, sizeof(buf));
+	if (n < 1)
+		die("read");
+	close(fd);
+	say("ok");
+}
+
+/* Open a plain descriptor and a close-on-exec one, then exec COMMAND. */
+static void do_leak_exec(char **argv)
+{
+	int plain, clo;
+
+	if (syscall(SYS_close_range, 3U, ~0U, 0))
+		die("close");
+	plain = open("/tmp/linux-rg-leak", O_RDWR | O_CREAT | O_TRUNC, 0600);
+	if (plain < 0 || dup2(plain, 7) < 0)
+		die("leak");
+	if (plain != 7)
+		close(plain);
+	if (fcntl(7, F_SETFD, 0))
+		die("leak");
+	clo = open("/tmp/linux-rg-leak", O_RDWR | O_CLOEXEC);
+	if (clo < 0 || dup2(clo, 8) < 0)
+		die("leak");
+	if (clo != 8)
+		close(clo);
+	if (fcntl(8, F_SETFD, FD_CLOEXEC))
+		die("leak");
+	execvp(argv[0], argv);
+	die("exec");
+}
+
 static void do_uring(const char *kind, const char *path);
 
 /* do_exec replaces the child with /bin/probe. Otherwise the child submits. */
@@ -558,6 +665,18 @@ static int run(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "uring") && argc >= 3 && argc <= 4) {
 		do_uring(argv[2], argc == 4 ? argv[3] : NULL);
+		return 0;
+	}
+	if (!strcmp(argv[1], "fds") && argc == 2) {
+		do_fds();
+		return 0;
+	}
+	if (!strcmp(argv[1], "rw") && argc == 3) {
+		do_rw(argv[2]);
+		return 0;
+	}
+	if (!strcmp(argv[1], "leak-exec") && argc >= 3) {
+		do_leak_exec(argv + 2);
 		return 0;
 	}
 	die("usage");

@@ -7,7 +7,7 @@
 #   linux-rg-ctl fence egress add|remove|status --name NAME [--cgroup DIR]
 #                 [--allow IFACE]... [--bind IFACE] [--audit]
 #   linux-rg-ctl sandbox sensor on|off|audit|status [--exempt-uid UID]...
-#   linux-rg-ctl sandbox run [--uid UID] [--] COMMAND...
+#   linux-rg-ctl sandbox run [--allow-io-uring] [--uid UID] [--] COMMAND...
 #   linux-rg-ctl net ts-warp PPM|off
 #   linux-rg-ctl net dns-upcall host|block
 #   linux-rg-ctl net regdom CC|00 [--netns NAME]
@@ -57,7 +57,7 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
   fence egress add|remove|status --name NAME --cgroup DIR
       [--allow IFACE]... [--bind IFACE] [--audit]
   sandbox sensor on|off|audit|status [--exempt-uid UID]...
-  sandbox run [--uid UID] [--] COMMAND...
+  sandbox run [--allow-io-uring] [--uid UID] [--] COMMAND...
   net ts-warp PPM|off
   net dns-upcall host|block
   net regdom CC|00 [--netns NAME]
@@ -803,10 +803,14 @@ cmd_sandbox_sensor() {
 }
 
 cmd_sandbox_run() {
-  local uid= have_uid=0 bin
+  local uid= have_uid=0 allow_uring=0 bin
   local -a args
   while [[ $# -gt 0 ]]; do
     case $1 in
+      --allow-io-uring)
+        allow_uring=1
+        shift
+        ;;
       --uid)
         require_value "$@"
         check_uid "$2" 0 4294967294
@@ -825,6 +829,9 @@ cmd_sandbox_run() {
   [[ $# -gt 0 ]] || die "sandbox run needs a command"
   bin=$(need_tool linux-rg-sandbox)
   args=(enter)
+  if (( allow_uring )); then
+    args+=(--allow-io-uring)
+  fi
   if (( have_uid )); then
     args+=(--uid "$uid")
   fi

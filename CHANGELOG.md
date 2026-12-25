@@ -25,6 +25,24 @@ reason for each patch.
   hardened` enables and starts `linux-rg-kvm-wallclock.service`.
   `profile persist minimal` disables that unit. `profile persist audit`
   leaves it alone.
+- `linux-rg-sandbox enter` returns `EPERM` for `io_uring_setup`,
+  `io_uring_enter` and `io_uring_register` unless `--allow-io-uring` is
+  given. That flag keeps the opcode allow list: `READ` and `WRITE` stay,
+  and `IORING_OP_MSG_RING` and `IORING_OP_FUTEX_WAIT` stay refused. Before
+  exec, `enter` closes inherited descriptors at 3 and above. Linux 7.4
+  `CLOSE_RANGE_CLOEXEC_ONLY` and `CLOSE_RANGE_EXCEPT` are tried first, then
+  `close_range(3, ~0U, 0)`, then `/proc/self/fd`. `read` and `write` stay
+  allowed. `linux-rg-ctl sandbox run` forwards `--allow-io-uring`.
+- The privacy preset enables `linux-rg-privacy-sysfs.service`. That unit
+  links udev rules which set mode `0600` on
+  `/sys/class/thermal/thermal_zone*/temp` and on IIO `in_accel_*`,
+  `in_anglvel_*`, `in_magn_*` and `in_pressure_*`, including an indexed
+  name such as `in_accel0_x_raw`. The rules are not in
+  the default udev directory. Root, including thermald, can still read
+  them.
+- The radio fence names `NL80211_CMD_PEER_MEASUREMENT_START`. A scan
+  privilege still cannot start 802.11az ranging or read an LCI civic
+  location. The supplicant allowlist is unchanged.
 
 ### Package
 

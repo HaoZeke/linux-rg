@@ -3,8 +3,9 @@
 
 A program without privilege can read a local sensor, and a sandboxed program
 can still submit every =io_uring= opcode. =sandbox/= holds =linux-rg-sandbox=,
-which loads one BPF program against the first and registers an allow list
-against the second. The kernel needs no patch.
+which loads one BPF program against the first. =enter= refuses the three
+=io_uring= system calls unless =--allow-io-uring= is given, and that flag
+registers an allow list. The kernel needs no patch.
 
 Nothing is on until a program loads the fence.
 
@@ -40,7 +41,8 @@ SANDBOX_OPTIONS=--exempt-uid 1000
 #+end_src
 
 =linux-rg-ctl sandbox sensor= takes =on=, =off=, =audit=, and =status=.
-=linux-rg-ctl sandbox run= is =enter=. =profile apply hardened= loads this
+=linux-rg-ctl sandbox run= is =enter=, and =--allow-io-uring= is the same
+flag. =profile apply hardened= loads this
 fence and the radio fence in enforce mode. =profile apply audit= loads both
 in audit mode. =profile apply minimal= unloads both and clears =kvm.hide_host_wallclock=
 when that parameter exists. Hardened sets it. An absent parameter does
@@ -102,11 +104,22 @@ Environment="SANDBOX_OPTIONS=--exempt-uid 1000"
 
 * The io_uring sandbox
 
-=linux-rg-sandbox enter [--uid UID] [--] COMMAND...=
+=linux-rg-sandbox enter [--allow-io-uring] [--uid UID] [--] COMMAND...=
 
-It sets =no_new_privs=, then =io_uring_register= with a blind file descriptor
-and =IORING_REGISTER_RESTRICTIONS=. The allow list is the whole set of opcodes
-a ring of this task may submit:
+Before it execs, =enter= closes every inherited descriptor at 3 or above.
+On Linux 7.4 it tries =close_range= with =CLOSE_RANGE_CLOEXEC_ONLY= and then
+=CLOSE_RANGE_EXCEPT= so descriptors 0, 1 and 2 stay. A kernel that rejects
+those flags gets =close_range(3, ~0U, 0)=, and a kernel without =close_range=
+walks =/proc/self/fd=. A close that fails stops =enter=. Standard input,
+output and error stay open. =read= and =write= stay allowed.
+
+By default =enter= then installs a seccomp filter that returns =EPERM= for
+=io_uring_setup=, =io_uring_enter= and =io_uring_register=. Every other
+system call is allowed. A ring created before =enter=, or passed in later,
+cannot be entered. =--allow-io-uring= skips that filter and registers the
+allow list below. A kernel that refuses the registration does not exec.
+
+The allow list is the whole set of opcodes a ring of this task may submit:
 
 | Opcode | Number |
 |--------+--------|
@@ -131,11 +144,12 @@ stand in for =MSG_RING=, and a ring created with =IORING_SETUP_R_DISABLED=
 cannot replace the list before it is enabled. Any other register opcode is
 refused the same way.
 
-With =--uid=, the process drops to that user after the list is registered,
-then execs =COMMAND=. A ring =COMMAND= creates inherits the list, and so does
-a child after =fork= or =exec=. The list can be registered once. A second
-=enter= is refused. A ring that was created before =enter=, or passed in
-afterwards, keeps the rules it was created with.
+With =--uid=, the process drops to that user after the filter or the list,
+then execs =COMMAND=. On the allow path, a ring =COMMAND= creates inherits
+the list, and so does a child after =fork= or =exec=. The list can be
+registered once. A second =enter --allow-io-uring= is refused. A ring that
+was created before that path, or passed in afterwards, keeps the rules it
+was created with. The default path still refuses =io_uring_enter= on it.
 
 =linux-rg-sandbox policy= prints both allow lists and the named refusals.
 It does not register anything.
@@ -162,11 +176,12 @@ nothing is loaded or the link is gone.
 - The thermal zone's =type= and trip points stay world-readable, and so does
   an hwmon file that is not =temp*_input=. =cpufreq= statistics
   (=time_in_state=) and =/proc/cpuinfo= stay world-readable.
-- A ring descriptor opened before =enter=, or received later, is not covered
-  by the allow list. The list applies to rings created afterwards.
+- On =--allow-io-uring=, a ring descriptor opened before =enter=, or received
+  later, is not covered by the allow list. The list applies to rings created
+  afterwards. The default path refuses =io_uring_enter= on that descriptor.
 - =energy_uj= and =perf_event_paranoid= are not touched.
-- =enter= does not confine =read=, =write= or =open=. It confines =io_uring=
-  opcodes. A program that does not use =io_uring= is unchanged.
+- =enter= does not confine =read=, =write= or =open=. It confines =io_uring=.
+  A program that does not use =io_uring= is unchanged.
 - The cost of the hook is not measured.
 
 * Test
@@ -185,11 +200,13 @@ uid reads in the initial namespace and does not in a child namespace.
 counts an open and allows it. A uid of 4294967295 is refused.
 
 =probe as-user uring= submits =IORING_OP_MSG_RING=, =IORING_OP_FUTEX_WAIT= and
-=IORING_OP_FUTEX_WAITV= without the allow list, and =enter= submits them with
-it. The first result is not =EACCES=. The second is. The same split covers a
-blind =IORING_REGISTER_SEND_MSG_RING=, a try to widen an
+=IORING_OP_FUTEX_WAITV= without the allow list. =enter= returns =EPERM= for
+those opcodes and for =READ= and =WRITE= on a ring. =enter --allow-io-uring=
+submits them under the list: the three waits are =EACCES=, and =READ= and
+=WRITE= return a byte count. The same split covers a blind
+=IORING_REGISTER_SEND_MSG_RING=, a try to widen an
 =IORING_SETUP_R_DISABLED= ring, and a child after =fork= and after =exec=.
-=READ= and =WRITE= return a byte count both times.
+=enter= also closes a non-stdio descriptor the parent left open.
 
 =.github/workflows/sandbox.yml= runs this on =ubuntu-24.04= with KVM, and
 again with KASAN. =sandbox/policy-selftest= checks the allow list and =enter=

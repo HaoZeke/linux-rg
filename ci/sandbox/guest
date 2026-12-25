@@ -1,7 +1,8 @@
 #!/bin/sh
 # First process of the sandbox guest. Sensors are world-readable until the
-# fence is loaded. io_uring opcodes are unrestricted until enter registers
-# the allow list. Each line that is not what it has to be is one failure.
+# fence is loaded. enter refuses io_uring unless --allow-io-uring is set,
+# and that path registers the allow list. Each line that is not what it has
+# to be is one failure.
 export PATH=/bin HOME=/tmp
 failed=0
 
@@ -328,22 +329,32 @@ run ok "off read" probe as-user uring read /tmp/rw
 run ok "off write" probe as-user uring write /tmp/rw
 run ok "off disabled read" probe as-user uring disabled-read /tmp/rw
 
-title "io_uring after the sandbox"
-run EACCES "on msg_ring" linux-rg-sandbox enter --uid 65534 -- probe uring msg_ring
-run EACCES "on futex_wait" linux-rg-sandbox enter --uid 65534 -- probe uring futex_wait
-run EACCES "on futex_waitv" linux-rg-sandbox enter --uid 65534 -- probe uring futex_waitv
-run EACCES "on send" linux-rg-sandbox enter --uid 65534 -- probe reg send
-run EACCES "on personality" linux-rg-sandbox enter --uid 65534 -- probe reg personality
-run EBADFD "on enable" linux-rg-sandbox enter --uid 65534 -- probe reg enable
-run EACCES "on widen" linux-rg-sandbox enter --uid 65534 -- probe uring widen
-run EACCES "on disabled msg" linux-rg-sandbox enter --uid 65534 -- probe uring disabled-msg
-run EACCES "on child fork" linux-rg-sandbox enter --uid 65534 -- probe child-fork msg_ring
-run EACCES "on child exec" linux-rg-sandbox enter --uid 65534 -- probe child-exec msg_ring
+title "io_uring denied unless asked for"
+run stdio-only "inherited fds" probe leak-exec linux-rg-sandbox enter -- probe fds
+run EPERM "default msg_ring" linux-rg-sandbox enter --uid 65534 -- probe uring msg_ring
+run EPERM "default futex_wait" linux-rg-sandbox enter --uid 65534 -- probe uring futex_wait
+run EPERM "default futex_waitv" linux-rg-sandbox enter --uid 65534 -- probe uring futex_waitv
+run EPERM "default read ring" linux-rg-sandbox enter --uid 65534 -- probe uring read /tmp/rw
+run ok "default read write" linux-rg-sandbox enter --uid 65534 -- probe rw /tmp/rw
+run 65534 "default uid" linux-rg-sandbox enter --uid 65534 -- probe id
+
+title "io_uring when the sandbox allows a ring"
+run EACCES "on msg_ring" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring msg_ring
+run EACCES "on futex_wait" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring futex_wait
+run EACCES "on futex_waitv" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring futex_waitv
+run EACCES "on send" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe reg send
+run EACCES "on personality" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe reg personality
+run EBADFD "on enable" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe reg enable
+run EACCES "on widen" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring widen
+run EACCES "on disabled msg" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring disabled-msg
+run EACCES "on child fork" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe child-fork msg_ring
+run EACCES "on child exec" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe child-exec msg_ring
 holds "cannot register restrictions" "nested enter" \
-	linux-rg-sandbox enter --uid 65534 -- linux-rg-sandbox enter --uid 65534 -- probe id
-run ok "on read" linux-rg-sandbox enter --uid 65534 -- probe uring read /tmp/rw
-run ok "on write" linux-rg-sandbox enter --uid 65534 -- probe uring write /tmp/rw
-run ok "on disabled read" linux-rg-sandbox enter --uid 65534 -- probe uring disabled-read /tmp/rw
+	linux-rg-sandbox enter --allow-io-uring --uid 65534 -- \
+	linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe id
+run ok "on read" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring read /tmp/rw
+run ok "on write" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring write /tmp/rw
+run ok "on disabled read" linux-rg-sandbox enter --allow-io-uring --uid 65534 -- probe uring disabled-read /tmp/rw
 
 title "what stays closed on its own"
 if [ -f /proc/sys/kernel/perf_event_paranoid ]; then

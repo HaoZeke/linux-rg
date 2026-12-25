@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Root-only mode for thermal zone temperature and motion-sensor attributes.
+# Root, including thermald, can still read them. A user cannot.
+#
+#   linux-rg-privacy-sysfs dev SYSFS_DEVICE
+#   linux-rg-privacy-sysfs apply [SYSROOT]
+#   linux-rg-privacy-sysfs install
+#   linux-rg-privacy-sysfs remove
+#
+# dev is what the udev rule runs for one device. apply walks devices that
+# are already present. install links the rule into /run/udev/rules.d and
+# applies it. The package does not put the rule in /usr/lib/udev/rules.d.
+set -euo pipefail
+export LC_ALL=C
+
+rules_src=/usr/lib/linux-rg/80-linux-rg-privacy.rules
+rules_run=/run/udev/rules.d/80-linux-rg-privacy.rules
+
+die() {
+  printf 'linux-rg-privacy-sysfs: %s\n' "$*" >&2
+  exit 1
+}
+
+chmod_attr() {
+  local file=$1
+  [[ -f $file && ! -L $file ]] || return 0
+  chmod 0600 -- "$file"
+}
+
+tighten_thermal() {
+  local dev=$1 base
+  base=$(basename -- "$dev")
+  [[ $base == thermal_zone* ]] || return 0
+  chmod_attr "$dev/temp"
+}
+
+tighten_iio() {
+  local dev=$1 base file
+  base=$(basename -- "$dev")
+  [[ $base == iio:device* ]] || return 0
+  # in_accel_x_raw and the indexed in_accel0_x_raw. The number has no underscore.
+  for file in \
+    "$dev"/in_accel_* "$dev"/in_accel[0-9]* \
+    "$dev"/in_anglvel_* "$dev"/in_anglvel[0-9]* \
+    "$dev"/in_magn_* "$dev"/in_magn[0-9]* \
+    "$dev"/in_pressure_* "$dev"/in_pressure[0-9]*
+  do
+    chmod_attr "$file"
+  done
+}
+
+cmd_dev() {
+  local dev=${1:-} base
+  [[ -n $dev && -d $dev ]] || die "dev needs a sysfs device"
+  base=$(basename -- "$dev")
+  shopt -s nullglob
+  case $base in
+    thermal_zone*) tighten_thermal "$dev" ;;
+    iio:device*) tighten_iio "$dev" ;;
+    *) die "not a thermal zone or an iio device" ;;
+  esac
+  shopt -u nullglob
+}
+
+cmd_apply() {
+  local root=${1:-/sys} dev
+  [[ -d $root ]] || die "there is no $root"
+  shopt -s nullglob
+  for dev in "$root"/class/thermal/thermal_zone*; do
+    [[ -d $dev ]] || continue
+    tighten_thermal "$dev"
+  done
+  for dev in "$root"/bus/iio/devices/iio:device*; do
+    [[ -d $dev ]] || continue
+    tighten_iio "$dev"
+  done
+  shopt -u nullglob
+}
+
+cmd_install() {
+  [[ -f $rules_src ]] || die "the privacy rules are not installed"
+  mkdir -p -- /run/udev/rules.d
+  ln -sfn "$rules_src" "$rules_run"
+  if command -v udevadm >/dev/null; then
+    udevadm control --reload || true
+    udevadm trigger --subsystem-match=thermal --action=change || true
+    udevadm trigger --subsystem-match=iio --action=change || true
+  fi
+  cmd_apply /sys
+}
+
+cmd_remove() {
+  rm -f -- "$rules_run"
+  if command -v udevadm >/dev/null; then
+    udevadm control --reload || true
+  fi
+}
+
+case ${1:-} in
+  dev)
+    shift
+    cmd_dev "${1:-}"
+    ;;
+  apply)
+    shift
+    cmd_apply "${1:-/sys}"
+    ;;
+  install) cmd_install ;;
+  remove) cmd_remove ;;
+  *) die "usage: linux-rg-privacy-sysfs dev|apply|install|remove" ;;
+esac

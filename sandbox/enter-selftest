@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# enter refuses io_uring unless asked, closes inherited descriptors, and
+# still lets read and write through. No root and no kernel build. A kernel
+# without task io_uring restrictions must refuse --allow-io-uring instead
+# of execing with every opcode open.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -Wconversion -DSANDBOX_POLICY_ONLY \
+  -I"$here" -o "$tmp/linux-rg-sandbox" "$here/linux-rg-sandbox.c"
+gcc -O2 -Wall -Wextra -Werror -Wconversion -I"$here" \
+  -o "$tmp/probe" "$repo/ci/sandbox/probe.c"
+
+printf 'abcdef' >"$tmp/data"
+fds=$("$tmp/probe" leak-exec "$tmp/linux-rg-sandbox" enter -- "$tmp/probe" fds)
+[[ $fds == stdio-only ]] || fail "inherited descriptors stayed open: $fds"
+uring=$("$tmp/linux-rg-sandbox" enter -- "$tmp/probe" uring msg_ring)
+[[ $uring == EPERM ]] || fail "msg_ring was not refused: $uring"
+wait=$("$tmp/linux-rg-sandbox" enter -- "$tmp/probe" uring futex_wait)
+[[ $wait == EPERM ]] || fail "futex_wait was not refused: $wait"
+waitv=$("$tmp/linux-rg-sandbox" enter -- "$tmp/probe" uring futex_waitv)
+[[ $waitv == EPERM ]] || fail "futex_waitv was not refused: $waitv"
+ringread=$("$tmp/linux-rg-sandbox" enter -- "$tmp/probe" uring read "$tmp/data")
+[[ $ringread == EPERM ]] || fail "a ring read was not refused: $ringread"
+rw=$("$tmp/linux-rg-sandbox" enter -- "$tmp/probe" rw "$tmp/data")
+[[ $rw == ok ]] || fail "read and write failed: $rw"
+
+status=0
+"$tmp/linux-rg-sandbox" enter --allow-io-uring -- "$tmp/probe" uring msg_ring \
+  >"$tmp/out" 2>"$tmp/err" || status=$?
+if [[ $status -eq 0 ]]; then
+  [[ $(cat "$tmp/out") == EACCES ]] || fail "allowed ring did not refuse msg_ring: $(cat "$tmp/out")"
+  allowed=$("$tmp/linux-rg-sandbox" enter --allow-io-uring -- "$tmp/probe" uring read "$tmp/data")
+  [[ $allowed == ok ]] || fail "allowed ring read: $allowed"
+  wrote=$("$tmp/linux-rg-sandbox" enter --allow-io-uring -- "$tmp/probe" uring write "$tmp/data")
+  [[ $wrote == ok ]] || fail "allowed ring write: $wrote"
+else
+  grep -q 'cannot register restrictions' "$tmp/err" || fail "allow path: $(cat "$tmp/err")"
+  [[ ! -s $tmp/out ]] || fail "allow path ran the command: $(cat "$tmp/out")"
+fi
+
+echo 'sandbox enter selftest: pass'
