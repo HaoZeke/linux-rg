@@ -1,0 +1,266 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It asks the kernel for
+# sockets and for programs in a memfd, first with the empty policy of the boot
+# and then with rules in /sys/kernel/security/rg_rust_lsm/policy. Each line that
+# is not what it has to be is a FAIL. The kernel argument rust_lsm_test=absent
+# is for a boot whose lsm= leaves the module out.
+export PATH=/bin HOME=/tmp
+failed=0
+dir=/sys/kernel/security/rg_rust_lsm
+policy=$dir/policy
+status=$dir/status
+# "integrity" of CONFIG_LSM is no module without IMA and EVM.
+order=landlock,lockdown,yama,bpf,warp
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $3"
+	else
+		echo "FAIL  $3"
+		echo "      wanted: $1"
+		echo "      got:    $2"
+		failed=$((failed + 1))
+	fi
+}
+
+# expect WHO WANTED COMMAND: runs it as the user, shows it, and compares what it
+# prints
+expect() {
+	echo "$1 \$ $3"
+	out=$(su -s /bin/sh "$1" -c "$3" 2>&1)
+	echo "$out"
+	check "$2" "$out" "$1 gets: $2"
+}
+
+# has PATTERN: whether the output of the last command has the line
+has() {
+	got=missing
+	echo "$out" | grep -qx -- "$1" && got=found
+	check found "$got" "the output has: $1"
+}
+
+# show WHO COMMAND
+show() {
+	echo "$1 \$ $2"
+	out=$(su -s /bin/sh "$1" -c "$2" 2>&1)
+	echo "$out"
+}
+
+# The calls that the policy is about. AF_CAN is 29, AF_BLUETOOTH is 31, AF_VSOCK
+# is 40, AF_PACKET is 17, and AF_INET is 2.
+can='probe socket 29 3 1'
+bluetooth='probe socket 31 3 1'
+vsock='probe socket 40 1 0'
+packet='probe socket 17 3 0'
+memfd='probe memfd /bin/busybox echo ran from a memfd'
+memfd_ran='ran from a memfd'
+
+# What works with every policy
+normal() {
+	expect nobody 'exit status 0' '/bin/true; echo exit status $?'
+	expect nobody ok 'probe socket 2 1 0'
+	expect nobody ok 'probe socket 2 2 0'
+	expect nobody ok 'probe socket 1 1 0'
+	expect nobody 'ran from a tmpfs' \
+		'probe tmpfile /bin/busybox echo ran from a tmpfs'
+}
+
+# The calls without a rule against them
+permissive() {
+	expect nobody "$memfd_ran" "$memfd"
+	expect root "$memfd_ran" "$memfd"
+	expect nobody "$memfd_ran" \
+		'probe memfd-path /bin/busybox echo ran from a memfd'
+	expect nobody 'ran a script' 'probe memfd-script'
+	expect nobody 'ran as the interpreter of /tmp/interpreted' \
+		'probe memfd-interpreter'
+	rm -f /tmp/interpreted
+	expect nobody 'ran from huge pages' 'probe memfd-huge'
+	expect nobody ok "$can"
+	expect nobody ok "$bluetooth"
+	expect nobody ok "$vsock"
+}
+
+finish() {
+	echo
+	echo "rust-lsm test: $failed checks failed"
+	poweroff -f
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+# The interpreter opens a script without a path there.
+ln -s /proc/self/fd /dev/fd
+mount -t securityfs securityfs /sys/kernel/security
+chmod 1777 /tmp
+echo 8 >/proc/sys/vm/nr_hugepages
+echo 'root:x:0:0::/tmp:/bin/sh
+nobody:x:65534:65534::/tmp:/bin/sh' >/etc/passwd
+
+echo '=== the guest'
+cat /proc/version
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+grep -o 'lsm=[^ ]*' /proc/cmdline
+
+if grep -q rust_lsm_test=absent /proc/cmdline; then
+	title 'a boot without rg_rust_lsm in lsm='
+	expect root "capability,$order" \
+		'cat /sys/kernel/security/lsm; echo'
+	expect root absent "test -e $dir && echo present || echo absent"
+	permissive
+	normal
+	finish
+fi
+
+title 'the module is in the list and the others kept their places'
+expect root "capability,$order,rg_rust_lsm" 'cat /sys/kernel/security/lsm; echo'
+show root 'probe lsm-ids'
+check 115 "${out##* }" 'the last module has the number LSM_ID_RG_RUST_LSM'
+dmesg | grep -iE 'landlock|yama|bpf lsm|warp|rg_rust_lsm|LSM:'
+show root "ls -l $dir"
+expect root '600 0 0' "stat -c '%a %u %g' $policy"
+expect root '444 0 0' "stat -c '%a %u %g' $status"
+
+title 'BEFORE: the policy of the boot is empty'
+expect root 'deny_memfd_exec 0' "cat $policy"
+empty='locked 0
+deny_memfd_exec 0
+denied_socket_families
+socket_denials 0
+memfd_exec_denials 0'
+expect nobody "$empty" "cat $status"
+permissive
+expect root ok "$packet"
+expect nobody 'socket: EPERM' "$packet"
+normal
+expect nobody "$empty" "cat $status"
+
+title 'AFTER: deny_memfd_exec 1 and deny_socket_family 29'
+expect root ok "probe write $policy 'deny_memfd_exec 1\n'"
+expect root ok "probe write $policy 'deny_socket_family 29\n'"
+expect root 'deny_socket_family 29
+deny_memfd_exec 1' "cat $policy"
+expect nobody 'fexecve: EPERM' "$memfd"
+expect nobody 'execve: EPERM' \
+	'probe memfd-path /bin/busybox echo ran from a memfd'
+expect nobody 'fexecve: EPERM' 'probe memfd-script'
+expect nobody 'execve: EPERM' 'probe memfd-interpreter'
+rm -f /tmp/interpreted
+expect nobody 'fexecve: EPERM' 'probe memfd-huge'
+expect root 'fexecve: EPERM' "$memfd"
+expect nobody 'socket: EPERM' "$can"
+expect nobody 'socket: EPERM' "unshare -Ur $can"
+expect root 'socket: EPERM' "probe drop 12 $can"
+expect root ok "$can"
+expect nobody ok "$bluetooth"
+expect nobody ok "$vsock"
+normal
+expect nobody 'locked 0
+deny_memfd_exec 1
+denied_socket_families 29
+socket_denials 3
+memfd_exec_denials 6' "cat $status"
+
+title 'the other families, in one write'
+expect root ok \
+	"probe write $policy 'deny_socket_family 31\n\n# AF_VSOCK\ndeny_socket_family 40'"
+expect nobody 'socket: EPERM' "$bluetooth"
+expect nobody 'socket: EPERM' "$vsock"
+expect root ok "$bluetooth"
+expect root ok "$vsock"
+expect root ok "probe write $policy 'allow_socket_family 29\nallow_socket_family 31\nallow_socket_family 40\ndeny_memfd_exec 0\n'"
+expect root 'deny_memfd_exec 0' "cat $policy"
+permissive
+
+title 'only root with CAP_MAC_ADMIN writes'
+expect nobody 'open: EACCES' "probe write $policy 'deny_memfd_exec 1'"
+expect nobody 'open: EACCES' "unshare -Ur probe write $policy 'deny_memfd_exec 1'"
+expect nobody 'open: EACCES' "probe write $status 'lock 1'"
+expect root 'write: EPERM' "probe drop 33 probe write $policy 'deny_memfd_exec 1'"
+expect root 'deny_memfd_exec 0' "cat $policy"
+
+title 'malformed input leaves the policy as it is'
+expect root ok "probe write $policy 'deny_socket_family 29\ndeny_memfd_exec 1\n'"
+before=$(cat $policy)
+while IFS= read -r text; do
+	expect root 'write: EINVAL' "probe write $policy '$text'"
+	check "$before" "$(cat $policy)" 'the policy is as before'
+done <<'END'
+garbage
+\x00\xff\xfe\x80\x01
+deny_memfd_exec 0\0
+deny_memfd_exec
+deny_memfd_exec 2
+deny_memfd_exec 0 0
+deny_memfd_exec 0\r\n
+deny_memfd_exec 0;lock 1
+DENY_MEMFD_EXEC 0
+deny_socket_family
+deny_socket_family 0
+deny_socket_family 46
+deny_socket_family 64
+deny_socket_family -1
+deny_socket_family +31
+deny_socket_family 031
+deny_socket_family 0x1f
+deny_socket_family 31x
+deny_socket_family AF_CAN
+deny_socket_family 4294967327
+deny_socket_family 18446744073709551647
+deny_socket_family 99999999999999999999999999999999999999999999
+allow_socket_family 46
+unlock 1
+lock
+lock 0
+lock 2
+lock 1 1
+allow_socket_family 29\ndeny_memfd_exec 0\nlock 1\ngarbage\n
+garbage\nallow_socket_family 29\n
+END
+expect root 'write: EINVAL' "probe write-size $policy 4096"
+expect root 'write: EINVAL' "probe write-size $policy 1048576"
+expect root 'write: EFAULT' "probe write-fault $policy"
+expect root ok "probe write-size $policy 4095"
+expect root "$before" "cat $policy"
+expect root ok "probe write $policy 'allow_socket_family 29\ndeny_memfd_exec 0\n'"
+
+title 'random writes against a model of the policy'
+show root "probe fuzz $policy 200000 74"
+case $out in
+*' no difference from the model') got=same ;;
+*) got=different ;;
+esac
+check same $got 'the module and the model agree'
+everything='deny_memfd_exec 0'
+for family in $(seq 45); do
+	everything="$everything\\nallow_socket_family $family"
+done
+expect root ok "probe write $policy '$everything'"
+expect root 'deny_memfd_exec 0' "cat $policy"
+
+title 'lock 1 is final'
+expect root ok \
+	"probe write $policy 'deny_socket_family 29\ndeny_memfd_exec 1\nlock 1\n'"
+locked='deny_socket_family 29
+deny_memfd_exec 1
+lock 1'
+expect root "$locked" "cat $policy"
+for text in 'deny_memfd_exec 0' 'allow_socket_family 29' 'deny_memfd_exec 1' \
+	'lock 1' 'lock 0' garbage ''; do
+	expect root 'write: EPERM' "probe write $policy '$text\n'"
+done
+expect root "$locked" "cat $policy"
+show nobody "cat $status"
+has 'locked 1'
+expect nobody 'fexecve: EPERM' "$memfd"
+expect nobody 'socket: EPERM' "$can"
+normal
+
+title 'messages of the module'
+dmesg | grep rg_rust_lsm
+finish

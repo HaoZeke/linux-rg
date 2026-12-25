@@ -5,6 +5,27 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0067` lets a security module be written in Rust, and adds the module
+  `rg_rust_lsm` (`CONFIG_SECURITY_RG_RUST_LSM`), last in `CONFIG_LSM`. It
+  denies nothing until root writes to
+  `/sys/kernel/security/rg_rust_lsm/policy`.
+  - `deny_socket_family N` refuses sockets of an address family to a task
+    without `CAP_NET_ADMIN`, and `allow_socket_family N` takes that back.
+  - `deny_memfd_exec 1` refuses to run a program from `memfd_create()`, for
+    root as well. A container runtime that runs itself from a memfd needs it
+    off.
+  - `lock 1` keeps the policy as it is until the machine restarts.
+  - A build with `CONFIG_RUST` off, such as `LINUX_RG_LLVM=1` with a Clang
+    that accepts `-fsanitize-kcfi-arity`, has no such module.
+
+### Tools
+
+- `ci/rust-lsm` checks `rg_rust_lsm` in a KVM guest, with the oldest `rustc`
+  and `bindgen` that Linux 7.4 accepts and with those of `config.x86_64`, and
+  builds the kernel without Rust.
+
 ## 7.4-6 - 2026-12-25
 
 ### Kernel

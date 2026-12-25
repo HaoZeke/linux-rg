@@ -75,6 +75,7 @@ _patches=(
   0055-hid-i2c-hid-elan-runtime-pm-s2idle.patch
   0056-privacy-location-surfaces.patch
   0057-net-l3scope-vrf-parity.patch
+  0067-rust-lsm-bindings-and-module.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
