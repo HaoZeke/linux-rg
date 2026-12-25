@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# The Ethernet fq rule skips Wi-Fi, loopback, and virtual devices, and
+# rgam5terra.config pins the host vsock modules. No root and no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+rule=$repo/80-linux-rg-ethernet-fq.rules
+configure=$repo/scripts/linux-rg-configure
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+[[ -f $rule ]] || fail "missing $rule"
+for text in \
+	'ACTION=="add"' \
+	'SUBSYSTEM=="net"' \
+	'KERNEL!="lo"' \
+	'ENV{DEVTYPE}!="wlan"' \
+	'DEVPATH!="/devices/virtual/net/*"' \
+	'ATTR{type}=="1"' \
+	'RUN+="/usr/bin/tc qdisc replace dev %k root fq"'
+do
+	grep -qF -- "$text" "$rule" || fail "rule is missing $text"
+done
+if grep -q 'tcp_congestion_control' "$rule"; then
+	fail "the rule changes the congestion control"
+fi
+grep -q '80-linux-rg-ethernet-fq.rules' "$repo/PKGBUILD" ||
+	fail "PKGBUILD does not install the rule"
+
+grep -qx 'net.ipv4.tcp_congestion_control = cubic' \
+	"$repo/51-linux-rg-net-rglat5340.conf" ||
+	fail "rglat5340 is not on cubic"
+if grep -q '^net\.core\.default_qdisc' "$repo/51-linux-rg-net-rglat5340.conf"; then
+	fail "rglat5340 pins the default queue"
+fi
+
+grep -qx 'CONFIG_VHOST_VSOCK=m' "$repo/rgam5terra.config" ||
+	fail "rgam5terra.config does not set CONFIG_VHOST_VSOCK=m"
+grep -qx 'CONFIG_VSOCKETS=m' "$repo/rgam5terra.config" ||
+	fail "rgam5terra.config does not set CONFIG_VSOCKETS=m"
+if grep -q '^CONFIG_VIRTIO_VSOCKETS=' "$repo/rgam5terra.config"; then
+	fail "rgam5terra.config repeats the virtio transport"
+fi
+
+kept() {
+	grep -qxF -- "$1" <<<"$2"
+}
+
+terra=$("$configure" --print rgam5terra)
+kept 'CONFIG_VHOST_VSOCK=m' "$terra" || fail "print rgam5terra lost CONFIG_VHOST_VSOCK=m"
+kept 'CONFIG_VSOCKETS=m' "$terra" || fail "print rgam5terra lost CONFIG_VSOCKETS=m"
+kept 'CONFIG_VIRTIO_VSOCKETS=m' "$terra" || fail "print rgam5terra lost CONFIG_VIRTIO_VSOCKETS=m"
+
+x1=$("$configure" --print rgx1gen11)
+kept 'CONFIG_VHOST_VSOCK=m' "$x1" || fail "print rgx1gen11 lost CONFIG_VHOST_VSOCK=m"
+kept 'CONFIG_VSOCKETS=m' "$x1" || fail "print rgx1gen11 lost CONFIG_VSOCKETS=m"
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+make_dev() {
+	local rel=$1 name=$2 type=$3 uevent=$4
+	mkdir -p "$tmp/sys/devices/$rel"
+	printf '%s\n' "$type" >"$tmp/sys/devices/$rel/type"
+	printf '%s\n' "$uevent" >"$tmp/sys/devices/$rel/uevent"
+	mkdir -p "$tmp/sys/class/net"
+	ln -s "../../devices/$rel" "$tmp/sys/class/net/$name"
+}
+
+make_dev 'pci0000:00/0000:00:03.0/net/eth0' eth0 1 $'INTERFACE=eth0\nIFINDEX=2'
+make_dev 'pci0000:00/0000:00:14.3/net/wlan1' wlan1 1 $'INTERFACE=wlan1\nDEVTYPE=wlan'
+make_dev 'virtual/mac80211_hwsim/hwsim0/net/wlan0' wlan0 1 $'INTERFACE=wlan0\nDEVTYPE=wlan'
+make_dev 'virtual/net/dummy0' dummy0 1 $'INTERFACE=dummy0\nIFINDEX=3'
+make_dev 'virtual/net/lo' lo 772 $'INTERFACE=lo\nIFINDEX=1'
+
+cat >"$tmp/tc" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$tmp/tc.log"
+EOF
+chmod 755 "$tmp/tc"
+
+out=$(
+	LINUX_RG_FQ_RULE=$rule \
+		LINUX_RG_SYS_CLASS_NET=$tmp/sys/class/net \
+		LINUX_RG_TC=$tmp/tc \
+		"$repo/scripts/linux-rg-ethernet-fq" --all
+)
+printf '%s\n' "$out" >"$tmp/out"
+grep -qx 'ethernet-fq: eth0 fq' "$tmp/out" || fail "eth0 was not fq: $out"
+grep -qx 'ethernet-fq: wlan0 skip-devtype' "$tmp/out" || fail "wlan0 was not skipped: $out"
+grep -qx 'ethernet-fq: wlan1 skip-devtype' "$tmp/out" || fail "wlan1 was not skipped: $out"
+grep -qx 'ethernet-fq: dummy0 skip-virtual' "$tmp/out" || fail "dummy0 was not skipped: $out"
+grep -qx 'ethernet-fq: lo skip-name' "$tmp/out" || fail "lo was not skipped: $out"
+[[ $(grep -c . "$tmp/tc.log") -eq 1 ]] || fail "tc ran more than once"
+grep -qx 'qdisc replace dev eth0 root fq' "$tmp/tc.log" || fail "tc command was $(cat "$tmp/tc.log")"
+
+if command -v udevadm >/dev/null 2>&1; then
+	udevadm verify --no-summary "$rule" || fail "udevadm verify"
+fi
+
+printf 'ok\n'

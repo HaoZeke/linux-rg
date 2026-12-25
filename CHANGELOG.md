@@ -31,6 +31,12 @@ reason for each patch.
 
 ### Machines
 
+- `80-linux-rg-ethernet-fq.rules` sets the root queue of an Ethernet
+  device, including a USB-C dock, to `fq`. A Wi-Fi interface stays
+  `noqueue`. Loopback and other virtual devices are left alone.
+  `rglat5340` stays on cubic.
+- `rgam5terra.config` builds `vhost_vsock` and `vsock` as modules, the
+  same host side of virtio-vsock as the laptops.
 - `rglat5340-elan-autosuspend.rules` no longer pins PCI `0000:00:15.0` and
   `0000:00:15.1` with `power/control=on`. The pin was lost when the driver of
   the controller loaded after the udev event. It did not keep the controllers
@@ -42,6 +48,9 @@ reason for each patch.
 
 ### Tools
 
+- `linux-rg-net-fq-vsock-test` boots a KVM guest built with
+  `rgam5terra.config`. udev applies the Ethernet rule, and
+  `vhost_vsock` creates `/dev/vhost-vsock`.
 - `linux-rg-vm-pins-selftest` checks those pins and the guest exclusions.
 - `linux-rg-vm-guest-test` boots the `rgx1gen11` profile under KVM and
   checks that virtio-net attaches, and that macvtap, vfio-pci, 9p, and

@@ -319,6 +319,8 @@ _package() {
     "$startdir/asa-router-sleep.service"
   install -Dm644 "$startdir/80-linux-rg-asa.rules" \
     "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-asa.rules"
+  install -Dm644 "$startdir/80-linux-rg-ethernet-fq.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-ethernet-fq.rules"
   install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"
   # Every profile: the multi-gen LRU keeps the last second of the working
   # set. The hook refreshes the radio fence after a supplicant inode

@@ -1,0 +1,121 @@
+#!/bin/sh
+# Show the Ethernet udev rule and the vhost_vsock device, then power off.
+set -u
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+echo "net-fq: init"
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /run/udev /dev /tmp
+
+i=0
+while [ "$i" -lt 15 ]; do
+	if [ -d /sys/class/net/eth0 ] && ls -d /sys/class/net/wlan* >/dev/null 2>&1; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 1
+done
+
+if [ ! -d /sys/class/net/dummy0 ]; then
+	ip link add name dummy0 type dummy 2>/dev/null || echo "net-fq: dummy not created"
+fi
+
+qdisc_name() {
+	tc qdisc show dev "$1" 2>/dev/null | awk 'NR == 1 { print $2; exit }'
+}
+
+kind_of() {
+	dev=$1
+	if [ "$dev" = lo ]; then
+		printf '%s' loopback
+		return 0
+	fi
+	devtype=$(sed -n 's/^DEVTYPE=//p' "/sys/class/net/$dev/uevent" 2>/dev/null || true)
+	if [ "$devtype" = wlan ]; then
+		printf '%s' wireless
+		return 0
+	fi
+	path=$(readlink -f "/sys/class/net/$dev")
+	case $path in
+	*/devices/virtual/net/*)
+		printf '%s' virtual
+		return 0
+		;;
+	esac
+	type=$(cat "/sys/class/net/$dev/type")
+	if [ "$type" = 1 ]; then
+		printf '%s' wired
+		return 0
+	fi
+	printf '%s' other
+}
+
+report() {
+	when=$1
+	for sys in /sys/class/net/*; do
+		[ -e "$sys" ] || continue
+		dev=${sys##*/}
+		devtype=$(sed -n 's/^DEVTYPE=//p' "$sys/uevent" 2>/dev/null || true)
+		[ -n "$devtype" ] || devtype=-
+		type=$(cat "$sys/type")
+		path=$(readlink -f "$sys")
+		qdisc=$(qdisc_name "$dev")
+		[ -n "$qdisc" ] || qdisc=-
+		kind=$(kind_of "$dev")
+		echo "net-fq: $when $kind $dev qdisc=$qdisc devtype=$devtype type=$type path=$path"
+		tc qdisc show dev "$dev" 2>/dev/null | sed "s/^/net-fq: tc $dev /"
+	done
+}
+
+echo "net-fq: before-udev"
+report before
+
+if /usr/lib/systemd/systemd-udevd --daemon --resolve-names=never; then
+	echo "net-fq: udevd started"
+else
+	echo "net-fq: udevd failed"
+fi
+udevadm settle || echo "net-fq: settle before trigger failed"
+if udevadm trigger --action=add --subsystem-match=net; then
+	echo "net-fq: udev trigger"
+else
+	echo "net-fq: udev trigger failed"
+fi
+udevadm settle || echo "net-fq: settle after trigger failed"
+
+echo "net-fq: after-udev"
+report after
+
+echo "net-fq: modprobe vhost_vsock"
+if modprobe vhost_vsock; then
+	echo "net-fq: modprobe vhost_vsock ok"
+else
+	echo "net-fq: modprobe vhost_vsock fail"
+	ls -l /lib/modules 2>/dev/null || true
+	uname -r || true
+fi
+
+if [ -c /dev/vhost-vsock ]; then
+	echo "net-fq: /dev/vhost-vsock present"
+	ls -l /dev/vhost-vsock
+else
+	echo "net-fq: /dev/vhost-vsock missing"
+	ls -l /dev/vhost* 2>/dev/null || true
+fi
+
+if [ -f /proc/config.gz ]; then
+	gzip -dc /proc/config.gz | grep -E '^(CONFIG_VHOST_VSOCK|CONFIG_VSOCKETS)=' |
+		while IFS= read -r line; do
+			echo "net-fq: config $line"
+		done
+else
+	echo "net-fq: config missing"
+fi
+
+echo "net-fq: result done"
+poweroff -f

@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# Boot a KVM guest whose configuration includes rgam5terra.config.
+#
+#   scripts/linux-rg-net-fq-vsock-test TREE WORKDIR
+#
+# TREE is a patched kernel tree. The guest configuration is defconfig,
+# kvm_guest.config, ci/net-fq-vsock/guest.config, then rgam5terra.config.
+# udev in the guest runs 80-linux-rg-ethernet-fq.rules. The wired virtio
+# NIC must end on fq. A simulated wireless NIC must not. modprobe
+# vhost_vsock must create /dev/vhost-vsock.
+#
+# /dev/kvm must be writable. There is no software fallback.
+# LINUX_RG_QEMU_ACCEL=tcg is only for a local dry run and is not used
+# by the workflow. TIMEOUT bounds QEMU, 180 seconds by default.
+# The guest console is WORKDIR/serial.log.
+set -euo pipefail
+
+usage='usage: linux-rg-net-fq-vsock-test TREE WORKDIR'
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tree=$(cd -- "${1:?$usage}" && pwd)
+mkdir -p -- "${2:?$usage}"
+work=$(cd -- "$2" && pwd)
+
+die() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+accel=${LINUX_RG_QEMU_ACCEL:-kvm}
+if [[ $accel == kvm ]]; then
+	[[ -e /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is missing or not writable"
+else
+	[[ $accel == tcg ]] || die "LINUX_RG_QEMU_ACCEL must be kvm or tcg"
+fi
+command -v busybox >/dev/null || die "missing busybox"
+command -v qemu-system-x86_64 >/dev/null || die "missing qemu-system-x86_64"
+command -v tc >/dev/null || die "missing tc"
+command -v udevadm >/dev/null || die "missing udevadm"
+command -v depmod >/dev/null || die "missing depmod"
+[[ -x /usr/lib/systemd/systemd-udevd ]] || die "missing systemd-udevd"
+[[ -f $repo/rgam5terra.config ]] || die "missing rgam5terra.config"
+[[ -f $repo/80-linux-rg-ethernet-fq.rules ]] || die "missing ethernet fq rule"
+grep -qx 'CONFIG_VHOST_VSOCK=m' "$repo/rgam5terra.config" ||
+	die "rgam5terra.config does not set CONFIG_VHOST_VSOCK=m"
+grep -qx 'CONFIG_VSOCKETS=m' "$repo/rgam5terra.config" ||
+	die "rgam5terra.config does not set CONFIG_VSOCKETS=m"
+
+kmake() {
+	make -C "$tree" O="$work/build" ARCH=x86 -j"$(nproc)" "$@"
+}
+
+copy_bin() {
+	local src dest lib stage=$1
+	src=$(readlink -f -- "$2")
+	dest=$3
+	[[ -f $src ]] || die "missing $2"
+	install -D "$src" "$stage$dest"
+	while IFS= read -r lib; do
+		[[ -n $lib && -f $lib ]] || continue
+		install -D "$lib" "$stage$lib"
+	done < <(ldd "$src" | awk '/=> \// { print $3 } $1 ~ /^\// { print $1 }')
+}
+
+configure() {
+	local config=$work/build/.config key line
+	kmake defconfig kvm_guest.config
+	cat -- "$repo/ci/net-fq-vsock/guest.config" "$repo/rgam5terra.config" >>"$config"
+	# After the fragment, so a disable in that file cannot drop the NIC,
+	# the radio, or the module loader. It does not mention vhost_vsock.
+	cat >>"$config" <<'EOF'
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+CONFIG_EVENTFD=y
+CONFIG_VHOST_MENU=y
+CONFIG_NET_SCHED=y
+CONFIG_NET_SCH_DEFAULT=y
+CONFIG_NET_SCH_FQ=y
+CONFIG_DEFAULT_PFIFO_FAST=y
+# CONFIG_DEFAULT_FQ is not set
+# CONFIG_DEFAULT_FQ_CODEL is not set
+# CONFIG_DEFAULT_FQ_PIE is not set
+# CONFIG_DEFAULT_CODEL is not set
+# CONFIG_DEFAULT_SFQ is not set
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_NET=y
+CONFIG_DUMMY=y
+CONFIG_WLAN=y
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_MAC80211_HWSIM=y
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+EOF
+	kmake olddefconfig
+	# Keep modules named by the fragment, and let olddefconfig bring back
+	# the modules those options select. Drop the rest of defconfig.
+	local -A keep=()
+	while IFS= read -r line; do
+		key=${line%%=*}
+		keep[$key]=1
+	done < <(grep -E '^CONFIG_[A-Za-z0-9_]+=m$' "$repo/rgam5terra.config" || true)
+	local tmp
+	tmp=$(mktemp)
+	while IFS= read -r line || [[ -n $line ]]; do
+		if [[ $line == CONFIG_*=m ]]; then
+			key=${line%%=*}
+			if [[ -n ${keep[$key]:-} ]]; then
+				printf '%s\n' "$line"
+			else
+				printf '# %s is not set\n' "$key"
+			fi
+		else
+			printf '%s\n' "$line"
+		fi
+	done <"$config" >"$tmp"
+	mv -- "$tmp" "$config"
+	kmake olddefconfig
+
+	local need=(
+		CONFIG_VHOST_VSOCK=m
+		CONFIG_VSOCKETS=m
+		CONFIG_VIRTIO_NET=y
+		CONFIG_NET_SCH_FQ=y
+		CONFIG_NET_SCH_DEFAULT=y
+		CONFIG_DEFAULT_PFIFO_FAST=y
+		CONFIG_MAC80211_HWSIM=y
+		CONFIG_MODULES=y
+		CONFIG_IKCONFIG_PROC=y
+	)
+	for line in "${need[@]}"; do
+		grep -qxF -- "$line" "$config" || die "configuration lost $line"
+	done
+	if grep -qxF 'CONFIG_DEFAULT_FQ=y' "$config"; then
+		die "the kernel default queue is fq, so the rule would not be visible"
+	fi
+	local count
+	count=$(grep -c '=m$' "$config" || true)
+	echo "modules: $count"
+	grep '=m$' "$config" | sort
+	if ((count > 80)); then
+		die "too many modules ($count) for this guest"
+	fi
+}
+
+pack() {
+	local stage=$work/stage kmod ip tcbin
+	rm -rf -- "$stage"
+	mkdir -p "$stage"/{bin,dev,proc,run,sys,tmp,usr/bin,usr/lib/udev/rules.d,etc/udev/rules.d,lib/modules}
+	for name in $(busybox --list); do
+		ln -sf busybox "$stage/bin/$name"
+	done
+	install "$(command -v busybox)" "$stage/bin/busybox"
+	tcbin=$(command -v tc)
+	copy_bin "$stage" "$tcbin" /usr/bin/tc
+	ip=$(command -v ip)
+	copy_bin "$stage" "$ip" /usr/bin/ip
+	copy_bin "$stage" /usr/bin/udevadm /usr/bin/udevadm
+	copy_bin "$stage" /usr/lib/systemd/systemd-udevd /usr/lib/systemd/systemd-udevd
+	kmod=$(readlink -f /usr/bin/kmod)
+	[[ -f $kmod ]] || kmod=$(readlink -f "$(command -v kmod)")
+	copy_bin "$stage" "$kmod" /usr/bin/kmod
+	ln -sf kmod "$stage/usr/bin/modprobe"
+	ln -sf ../bin/kmod "$stage/usr/sbin/modprobe" 2>/dev/null || {
+		mkdir -p "$stage/usr/sbin"
+		ln -sf ../bin/kmod "$stage/usr/sbin/modprobe"
+	}
+	install -m644 "$repo/80-linux-rg-ethernet-fq.rules" \
+		"$stage/usr/lib/udev/rules.d/80-linux-rg-ethernet-fq.rules"
+	install -m644 "$repo/80-linux-rg-ethernet-fq.rules" \
+		"$stage/etc/udev/rules.d/80-linux-rg-ethernet-fq.rules"
+	install -m755 "$repo/ci/net-fq-vsock/init" "$stage/init"
+	kmake INSTALL_MOD_PATH="$stage" modules_install
+	local kver
+	kver=$(kmake -s kernelrelease)
+	rm -f "$stage/lib/modules/$kver/build" "$stage/lib/modules/$kver/source"
+	depmod -b "$stage" "$kver"
+	[[ -f $stage/lib/modules/$kver/modules.dep ]] || die "depmod wrote no modules.dep"
+	grep -q vhost_vsock "$stage/lib/modules/$kver/modules.dep" ||
+		die "modules.dep has no vhost_vsock"
+	(cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$work/initramfs.gz"
+}
+
+boot() {
+	local raw=$work/serial.raw log=$work/serial.log status=0
+	local -a qemu=()
+	qemu+=(qemu-system-x86_64)
+	qemu+=(-display none)
+	qemu+=(-monitor none)
+	qemu+=(-no-reboot)
+	qemu+=(-serial "file:$raw")
+	qemu+=(-kernel "$work/build/arch/x86/boot/bzImage")
+	qemu+=(-initrd "$work/initramfs.gz")
+	qemu+=(-append "console=ttyS0,115200 panic=1 oops=panic loglevel=7 mac80211_hwsim.radios=1")
+	qemu+=(-m 1024)
+	qemu+=(-smp 2)
+	qemu+=(-netdev "user,id=n0")
+	qemu+=(-device "virtio-net-pci,netdev=n0,mq=off")
+	if [[ $accel == kvm ]]; then
+		qemu+=(-accel kvm -cpu host)
+	else
+		qemu+=(-accel tcg -cpu max)
+	fi
+	: >"$raw"
+	timeout --kill-after=15 "${TIMEOUT:-180}" "${qemu[@]}" >"$work/qemu.err" 2>&1 || status=$?
+	tr -d '\r' <"$raw" >"$log"
+	printf 'qemu-status: %s\n' "$status"
+	grep '^net-fq:' "$log" || true
+	if grep -qE 'Kernel panic|Oops:|BUG:|KASAN:|UBSAN:' "$log"; then
+		die "the guest reported a fault, see $log"
+	fi
+	grep -qx 'net-fq: result done' "$log" || die "the guest did not finish, see $log"
+	grep -qx 'net-fq: udevd started' "$log" || die "udev did not start"
+	grep -qx 'net-fq: udev trigger' "$log" || die "udev did not trigger"
+	local before after
+	before=$(grep '^net-fq: before wired ' "$log" || true)
+	after=$(grep '^net-fq: after wired ' "$log" || true)
+	[[ -n $before && -n $after ]] || die "no wired device in the guest"
+	printf '%s\n' "$before" | grep -q 'qdisc=fq ' &&
+		die "the wired device was already fq before udev"
+	printf '%s\n' "$after" | grep -q 'qdisc=fq ' || die "udev did not set fq on the wired device"
+	grep '^net-fq: after wireless ' "$log" | grep -q 'qdisc=fq ' &&
+		die "udev set fq on a wireless device"
+	grep -q '^net-fq: after wireless ' "$log" || die "no wireless device in the guest"
+	if grep -q '^net-fq: after virtual ' "$log"; then
+		grep '^net-fq: after virtual ' "$log" | grep -q 'qdisc=fq ' &&
+			die "udev set fq on a virtual device"
+	fi
+	grep -qx 'net-fq: modprobe vhost_vsock ok' "$log" || die "modprobe vhost_vsock failed"
+	grep -qx 'net-fq: /dev/vhost-vsock present' "$log" || die "/dev/vhost-vsock is missing"
+	grep -qx 'net-fq: config CONFIG_VHOST_VSOCK=m' "$log" ||
+		die "the booted kernel does not set CONFIG_VHOST_VSOCK=m"
+	grep -qx 'net-fq: config CONFIG_VSOCKETS=m' "$log" ||
+		die "the booted kernel does not set CONFIG_VSOCKETS=m"
+	printf 'net-fq-vsock: ok\n'
+}
+
+configure
+kmake bzImage modules
+pack
+boot
