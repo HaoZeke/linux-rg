@@ -5,7 +5,8 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-export LINUX_RG_EESSI_ROOT=$tmp/eessi PATH=$tmp/bin:$PATH
+mkdir -p "$tmp/proc"
+export LINUX_RG_EESSI_ROOT=$tmp/eessi PATH=$tmp/bin:$PATH LINUX_RG_PROC_ROOT=$tmp/proc
 
 # What the stand-ins answer. SERVER is the only server that is reachable.
 export CLIENT=2.14.2 LOAD=loaded ACTIVE=active SERVER=none
@@ -59,8 +60,20 @@ for version in eessi/versions/{1,2} other/versions/1; do
   echo text >"$tmp/${version%%/*}/README.eessi"
 done
 mkdir -p "$tmp/eessi/versions/"{1/software/linux/x86_64/old,2/software/linux/x86_64/{old,new}}
-expect 0 'ok    client 2.14.2' 'from two, cache 2 of 10000 MB, 97.5 %' \
+expect 0 'ok    client 2.14.2' \
+  'passthrough knob absent, client sets fs.fuse.passthrough_unpriv_ro=1' \
+  'from two, cache 2 of 10000 MB, 97.5 %' \
   "built for x86_64/old: source $tmp/eessi/versions/1/init/lmod/bash" \
   "built for x86_64/new: source $tmp/eessi/versions/2/init/lmod/bash"
 LINUX_RG_EESSI_ROOT=$tmp/other expect 1 'no version has programs' 'x86_64/new x86_64/old'
+
+node=$tmp/proc/sys/fs/fuse/passthrough_unpriv_ro
+mkdir -p "${node%/*}"
+printf '0\n' >"$node"
+expect 1 'fs.fuse.passthrough_unpriv_ro is 0' 'sudo sysctl --system'
+printf '1\n' >"$node"
+expect 0 'ok    fs.fuse.passthrough_unpriv_ro=1' 'ok    client 2.14.2'
+printf 'fs.fuse.passthrough_unpriv_ro = 0\n' >"$tmp/bad.conf"
+LINUX_RG_EESSI_SYSCTL=$tmp/bad.conf expect 1 'does not set 1'
+LINUX_RG_EESSI_SYSCTL=$tmp/missing.conf expect 1 'passthrough sysctl file is missing'
 echo ok
