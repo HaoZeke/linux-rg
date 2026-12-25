@@ -23,6 +23,22 @@ reason for each patch.
 - `0054` adds `session_seal` on the Warp seal node. One process tree can
   enter a Warp plane without `warp_global_sealed`. Tasks outside that
   plane stay unrestricted. The plane is released when its tasks exit.
+- `0055` keeps the I2C controllers of the Latitude 5340 active while `i2c_hid`
+  is bound to its ELAN touchscreen and touchpad. They freeze when a controller
+  is runtime suspended. The match is the ELAN vendor ID and the DMI name, and
+  the order in which the drivers load does not matter. A controller whose
+  device is unbound can suspend.
+
+### Machines
+
+- `rglat5340-elan-autosuspend.rules` no longer pins PCI `0000:00:15.0` and
+  `0000:00:15.1` with `power/control=on`. The pin was lost when the driver of
+  the controller loaded after the udev event. It did not keep the controllers
+  out of D3 in suspend-to-idle, so removing it is no gain in S0ix. A fallback
+  kernel without `0055` no longer has the pin, and the devices can freeze
+  there.
+- `rglat5340-machine-check` fails when the rule pins a controller. With
+  `--live` it wants both controllers active with `power/control=auto`.
 
 ### Tools
 
@@ -36,6 +52,9 @@ reason for each patch.
 - The boot guest checks the read boundary and the session plane.
 - The boot test starts an io_uring worker and a small KVM guest from a thread
   with the full penalty, and checks what BORE gives them.
+- `ci/i2c-hid-elan` boots the kernel and the rule in a KVM guest. It checks
+  that the controllers stay active with an ELAN device, suspend without one
+  and on another machine, and reach D3hot in suspend-to-idle.
 
 ### Docs
 

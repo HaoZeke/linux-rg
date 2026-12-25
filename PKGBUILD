@@ -70,6 +70,7 @@ _patches=(
   0050-bore-user-worker-and-vcpu-awareness.patch
   0053-privacy-dmi-and-wireless-read-boundary.patch
   0054-warp-reversible-session-plane.patch
+  0055-hid-i2c-hid-elan-runtime-pm-s2idle.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

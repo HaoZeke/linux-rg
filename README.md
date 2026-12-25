@@ -95,6 +95,7 @@ block does not match.
 | 0050 | sched/bore: exempt user workers and bound the penalty of vCPUs | linux-rg <linux-rg@local>: BORE gives a penalty to each thread that computes without a pause, also to the kernel threads that serve a program and to those that run a guest. |
 | 0053 | firmware: dmi: restrict unprivileged identifying reads | linux-rg <linux-rg@local>: Hide product_uuid, product_serial, board_serial, chassis_serial and chassis_asset_tag, and /proc/net/wireless, from a task that lacks CAP_SYS_ADMIN in the initial user namespace. kernel.dmi_restrict defaults to 1. dmi_match() and the firmware strings in-kernel quirks read are unchanged. |
 | 0054 | security: warp: add a reversible session plane | linux-rg <linux-rg@local>: session_seal on /sys/kernel/security/warp/seal puts the caller and the children it forks or execs into a Warp plane without setting warp_global_sealed. |
+| 0055 | HID: i2c-hid: keep the bus of ELAN devices active on the Latitude 5340 | linux-rg <linux-rg@local>: The touchscreen ELAN900C and the touchpad 04F3:328E of the Dell Latitude 5340 freeze when the LPSS I2C controller above them is runtime suspended. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -280,4 +281,5 @@ calls.
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
+- `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload

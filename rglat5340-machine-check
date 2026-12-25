@@ -51,13 +51,13 @@ usage: rglat5340-machine-check [options]
 Validate the Latitude 5340 kernel pins and, with --live, the probed
 hardware: i5-1345U, Iris Xe 8086:a7a1 on i915, AX211 8086:51f1 on
 iwlwifi, Bluetooth 8087:0033 on btusb, a KIOXIA NVMe, s2idle only, and
-the ELAN controllers left awake.
+the ELAN controllers active without a pin on power/control.
 
 Options:
   --config PATH        Kconfig file (default: rglat5340.config)
   --modprobe-file PATH iwlwifi drop-in
   --net-file PATH      Network sysctl drop-in
-  --udev-file PATH     ELAN autosuspend rule
+  --udev-file PATH     Rule for the ELAN controllers
   --sys-root PATH      sysfs root (default: /sys)
   --proc-root PATH     procfs root (default: /proc)
   --live               Read proc and sysfs as well as the files
@@ -195,16 +195,22 @@ want_net_file() {
 want_udev() {
   local need
   if [[ ! -r $udev_file ]]; then
-    result FAIL elan-udev "missing" "power/control=on"
+    result FAIL elan-udev "missing" "power/control=auto"
     return
   fi
-  for need in 'KERNEL=="0000:00:15.0"' 'KERNEL=="0000:00:15.1"' 'ATTR{power/control}="on"'; do
+  for need in 'KERNEL=="0000:00:15.0"' 'KERNEL=="0000:00:15.1"' 'ATTR{power/control}="auto"'; do
     if grep -qF -- "$need" "$udev_file"; then
       result ok "elan-${need}" "present" "$need"
     else
       result FAIL "elan-${need}" "missing" "$need"
     fi
   done
+  # The kernel holds the controllers. A comment may name the old pin.
+  if grep -Eq '^[^#]*ATTR\{power/control\}="on"' "$udev_file"; then
+    result FAIL elan-pin "on" "none"
+  else
+    result ok elan-pin "none" "none"
+  fi
 }
 
 want_proc_sysctl() {
@@ -358,21 +364,27 @@ want_mem_sleep() {
   fi
 }
 
+# i2c-hid holds a runtime PM reference, so the controllers are active although
+# power/control lets them suspend.
 want_elan_power() {
-  local addr path got
+  local addr attr want path got
   [[ $live -eq 1 ]] || return 0
   for addr in 0000:00:15.0 0000:00:15.1; do
-    path=$sys_root/bus/pci/devices/$addr/power/control
-    if [[ ! -r $path ]]; then
-      result FAIL "elan-${addr}" "missing" "on"
-      continue
-    fi
-    got=$(read_trimmed "$path")
-    if [[ $got == on ]]; then
-      result ok "elan-${addr}" "$got" "on"
-    else
-      result FAIL "elan-${addr}" "${got:-empty}" "on"
-    fi
+    for attr in control=auto runtime_status=active; do
+      want=${attr#*=}
+      attr=${attr%%=*}
+      path=$sys_root/bus/pci/devices/$addr/power/$attr
+      if [[ ! -r $path ]]; then
+        result FAIL "elan-${addr}-${attr}" "missing" "$want"
+        continue
+      fi
+      got=$(read_trimmed "$path")
+      if [[ $got == "$want" ]]; then
+        result ok "elan-${addr}-${attr}" "$got" "$want"
+      else
+        result FAIL "elan-${addr}-${attr}" "${got:-empty}" "$want"
+      fi
+    done
   done
 }
 

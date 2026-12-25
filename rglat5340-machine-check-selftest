@@ -37,6 +37,17 @@ rg -q -F 'ok net-cong found=net.ipv4.tcp_congestion_control = cubic expected=net
 rg -q -F 'ok net-qdisc found=unset expected=unset' "$tmpdir/last.out"
 rg -q -F 'ok modprobe-bt_coex_active found=bt_coex_active=1 expected=bt_coex_active=1' "$tmpdir/last.out"
 rg -q -F 'ok elan-KERNEL=="0000:00:15.0" found=present expected=KERNEL=="0000:00:15.0"' "$tmpdir/last.out"
+rg -q -F 'ok elan-ATTR{power/control}="auto" found=present expected=ATTR{power/control}="auto"' "$tmpdir/last.out"
+rg -q -F 'ok elan-pin found=none expected=none' "$tmpdir/last.out"
+
+# A pin of the controllers fails, and a comment about it does not.
+printf '# not ATTR{power/control}="on"\n' >"$tmpdir/comment.rules"
+cat "$repo/rglat5340-elan-autosuspend.rules" >>"$tmpdir/comment.rules"
+expect_rc 0 'ok elan-pin found=none expected=none' \
+  "$checker" --config "$repo/rglat5340.config" --udev-file "$tmpdir/comment.rules"
+sed '$ s/"auto"/"on"/' "$repo/rglat5340-elan-autosuspend.rules" >"$tmpdir/pin.rules"
+expect_rc 1 'FAIL elan-pin found=on expected=none' \
+  "$checker" --config "$repo/rglat5340.config" --udev-file "$tmpdir/pin.rules"
 
 "$repo/scripts/linux-rg-configure" --print rglat5340 | sed '/^CONFIG_BTRFS_FS=/d' >"$tmpdir/bad.config"
 expect_rc 1 'FAIL config-CONFIG_BTRFS_FS found=missing expected=CONFIG_BTRFS_FS=y' \
@@ -62,8 +73,10 @@ ln -s ../drivers/usb "$usb/1-4/driver"
 ln -s ../drivers/btusb "$usb/1-4:1.0/driver"
 printf 'KIOXIA BG5\n' >"$sys/class/nvme/nvme0/model"
 printf '[s2idle]\n' >"$sys/power/mem_sleep"
-printf 'on\n' >"$pci/0000:00:15.0/power/control"
-printf 'on\n' >"$pci/0000:00:15.1/power/control"
+printf 'auto\n' >"$pci/0000:00:15.0/power/control"
+printf 'active\n' >"$pci/0000:00:15.0/power/runtime_status"
+printf 'active\n' >"$pci/0000:00:15.1/power/runtime_status"
+printf 'auto\n' >"$pci/0000:00:15.1/power/control"
 printf '131072\n' >"$proc/sys/net/ipv4/tcp_notsent_lowat"
 printf '0\n' >"$proc/sys/net/ipv4/tcp_slow_start_after_idle"
 printf '300\n' >"$proc/sys/net/core/netdev_budget"
@@ -87,7 +100,10 @@ rg -q -F 'ok pci-8086:51f1 found=iwlwifi expected=iwlwifi' "$tmpdir/last.out"
 rg -q -F 'ok usb-8087:0033 found=btusb expected=btusb' "$tmpdir/last.out"
 rg -q -F 'ok nvme-model found=KIOXIA BG5 expected=KIOXIA' "$tmpdir/last.out"
 rg -q -F 'ok mem-sleep found=[s2idle] expected=s2idle-only' "$tmpdir/last.out"
-rg -q -F 'ok elan-0000:00:15.0 found=on expected=on' "$tmpdir/last.out"
+for addr in 0000:00:15.0 0000:00:15.1; do
+  rg -q -F "ok elan-$addr-control found=auto expected=auto" "$tmpdir/last.out"
+  rg -q -F "ok elan-$addr-runtime_status found=active expected=active" "$tmpdir/last.out"
+done
 rg -q -F 'ok proc-net.ipv4.tcp_congestion_control found=cubic expected=cubic' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_notsent_lowat found=131072 expected=131072' "$tmpdir/last.out"
 
@@ -99,9 +115,12 @@ printf 's2idle [deep]\n' >"$sys/power/mem_sleep"
 expect_rc 1 'FAIL mem-sleep found=s2idle [deep] expected=s2idle-only' live
 printf '[s2idle]\n' >"$sys/power/mem_sleep"
 
-printf 'auto\n' >"$pci/0000:00:15.1/power/control"
-expect_rc 1 'FAIL elan-0000:00:15.1 found=auto expected=on' live
 printf 'on\n' >"$pci/0000:00:15.1/power/control"
+expect_rc 1 'FAIL elan-0000:00:15.1-control found=on expected=auto' live
+printf 'auto\n' >"$pci/0000:00:15.1/power/control"
+printf 'suspended\n' >"$pci/0000:00:15.1/power/runtime_status"
+expect_rc 1 'FAIL elan-0000:00:15.1-runtime_status found=suspended expected=active' live
+printf 'active\n' >"$pci/0000:00:15.1/power/runtime_status"
 
 printf 'bbr3\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
 expect_rc 1 'FAIL proc-net.ipv4.tcp_congestion_control found=bbr3 expected=cubic' live

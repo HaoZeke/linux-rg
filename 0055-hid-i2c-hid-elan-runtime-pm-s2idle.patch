@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] HID: i2c-hid: keep the bus of ELAN devices active on the Latitude 5340
+
+The touchscreen ELAN900C and the touchpad 04F3:328E of the Dell Latitude 5340
+freeze when the LPSS I2C controller above them is runtime suspended. The
+adapter ignores its children, so a bound i2c-hid device does not keep the
+controller active, and the controller suspends 1 s after a transfer.
+
+Take a runtime PM reference on the adapter while the driver is bound. The
+I2C core does the same for a client that needs Host Notify. The reference
+reaches the DesignWare device and the LPSS PCI function through their child
+counts, so power/control of the PCI function stays "auto".
+
+System sleep does not look at that reference. In suspend-to-idle the PCI
+core still puts the controllers into D3. The cost is the same as with
+power/control=on: the controllers stay in D0 while the machine is awake.
+
+The match is the vendor ID and the DMI name of the machine, because the
+fault belongs to the pair of them. Other machines with ELAN devices keep
+runtime PM of their controllers.
+---
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+index 896ce29..638d8df 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -24,8 +24,10 @@
+ #include <linux/input.h>
+ #include <linux/irq.h>
+ #include <linux/delay.h>
++#include <linux/dmi.h>
+ #include <linux/slab.h>
+ #include <linux/pm.h>
++#include <linux/pm_runtime.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/device.h>
+ #include <linux/wait.h>
+@@ -52,6 +54,7 @@
+ #define I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND	BIT(5)
+ #define I2C_HID_QUIRK_DELAY_WAKEUP_AFTER_RESUME BIT(6)
+ #define I2C_HID_QUIRK_RE_POWER_ON		BIT(7)
++#define I2C_HID_QUIRK_KEEP_BUS_ACTIVE		BIT(8)
+ 
+ /* Command opcodes */
+ #define I2C_HID_OPCODE_RESET			0x01
+@@ -158,6 +161,20 @@ static const struct i2c_hid_quirks {
+ 	{ 0, 0 }
+ };
+ 
++/*
++ * ELAN devices on these machines stop reporting input once the I2C controller
++ * they are connected to has been runtime suspended.
++ */
++static const struct dmi_system_id i2c_hid_elan_bus_active_dmi[] = {
++	{
++		.matches = {
++			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
++			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "Latitude 5340"),
++		},
++	},
++	{ }
++};
++
+ /*
+  * i2c_hid_lookup_quirk: return any quirks associated with a I2C HID device
+  * @idVendor: the 16-bit vendor ID
+@@ -176,9 +193,37 @@ static u32 i2c_hid_lookup_quirk(const u16 idVendor, const u16 idProduct)
+ 		     i2c_hid_quirks[n].idProduct == idProduct))
+ 			quirks = i2c_hid_quirks[n].quirks;
+ 
++	if (idVendor == USB_VENDOR_ID_ELAN &&
++	    dmi_check_system(i2c_hid_elan_bus_active_dmi))
++		quirks |= I2C_HID_QUIRK_KEEP_BUS_ACTIVE;
++
+ 	return quirks;
+ }
+ 
++static void i2c_hid_put_bus(void *adapter_dev)
++{
++	pm_runtime_put(adapter_dev);
++}
++
++/*
++ * Hold a runtime PM reference on the adapter, and so on the controller above
++ * it, while the driver is bound. System sleep does not look at the reference:
++ * the controller still gets its low-power state there.
++ */
++static int i2c_hid_keep_bus_active(struct i2c_hid *ihid)
++{
++	struct device *dev = &ihid->client->dev;
++	struct device *adapter_dev = &ihid->client->adapter->dev;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(adapter_dev);
++	if (ret < 0)
++		return ret;
++
++	dev_info(dev, "keeping the I2C controller out of runtime suspend\n");
++	return devm_add_action_or_reset(dev, i2c_hid_put_bus, adapter_dev);
++}
++
+ static int i2c_hid_probe_address(struct i2c_hid *ihid)
+ {
+ 	int ret;
+@@ -1296,6 +1341,12 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
+ 		ret = __i2c_hid_core_probe(ihid);
+ 		if (ret < 0)
+ 			goto err_power_down;
++
++		if (ihid->quirks & I2C_HID_QUIRK_KEEP_BUS_ACTIVE) {
++			ret = i2c_hid_keep_bus_active(ihid);
++			if (ret < 0)
++				goto err_power_down;
++		}
+ 	}
+ 
+ 	ret = i2c_hid_init_irq(client);

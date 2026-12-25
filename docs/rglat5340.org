@@ -74,16 +74,40 @@ boot. This profile does not pin the queue, because cubic does not pace with
 init, left pacing at 0, and a path that had been about 2.6 MB/s fell to about
 40 KB/s.
 
-Autosuspend of the two ELAN controllers freezes the touchscreen and the
-touchpad. =rglat5340-elan-autosuspend.rules= sets =power/control= to =on=
-for PCI =0000:00:15.0= and =0000:00:15.1=, and the package installs that
-file in =/usr/lib/udev/rules.d/=.
+Runtime suspend of the two LPSS I2C controllers freezes the touchscreen and
+the touchpad. =0055= keeps a controller active while =i2c_hid= is bound to an
+ELAN device behind it on this machine. It matches the ELAN vendor ID, because
+the product ID of the touchscreen was not recorded, and the DMI names
+=Dell Inc.= and =Latitude 5340=. A boot with =dmi_profile== replaces those names
+and so turns the match off.
+
+=rglat5340-elan-autosuspend.rules= in =/usr/lib/udev/rules.d/= no longer sets
+=power/control= to =on= for PCI =0000:00:15.0= and =0000:00:15.1=. It sets
+=auto=. A fallback kernel without =0055=, such as the distribution's =linux=,
+therefore has no protection from the freeze when it boots this machine. Write
+=on= to =power/control= of both functions there, after the driver has loaded.
+
+=ci/i2c-hid-elan= checks =0055= and the rule in a KVM guest whose two PCI
+functions stand in for the controllers. The same guest with the kernel and the
+rule of 7.4-1 showed what the pin did:
+
+- The pin was lost when the controller's driver loaded after the udev event,
+  because the driver allows runtime PM. Both controllers then suspended. With
+  =0055= they stay active from the probe of =i2c_hid= on.
+- In suspend-to-idle both functions reached D3hot with the pin and with =0055=.
+  The PCI core ignores =power/control= there, so the pin did not block D3, and
+  removing it is no gain in S0ix by itself.
+- While the machine is awake both ways keep the controllers in D0. Only a
+  controller whose ELAN device is unbound can now suspend.
+
+The guest has no LPSS hardware. The freeze and the =slp_s0= residency need a
+check on the laptop.
 
 =rglat5340-machine-check= reads this overlay, the Wi-Fi modprobe file, the
-ELAN rule, and the network sysctl. With =--live= it also reads the probed
-CPU, Iris Xe =8086:a7a1= on =i915=, AX211 =8086:51f1= on =iwlwifi=,
-Bluetooth =8087:0033= on =btusb=, a KIOXIA NVMe, and =s2idle= as the only
-sleep state. Another CPU is a skip.
+ELAN rule, and the network sysctl. With =--live= it also reads the state of the
+two I2C controllers, the probed CPU, Iris Xe =8086:a7a1= on =i915=, AX211
+=8086:51f1= on =iwlwifi=, Bluetooth =8087:0033= on =btusb=, a KIOXIA NVMe, and
+=s2idle= as the only sleep state. Another CPU is a skip.
 
 Shared laptop pins that this overlay keeps: PSI, MGLRU, zswap zstd on, DAMON
 with stat default off, BORE, sched_ext, ASA, =CONFIG_SCHED_CACHE=y=, BFQ,
