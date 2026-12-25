@@ -26,7 +26,7 @@ Options:
   --dry-run           Print actions without applying them (default)
   --epp VALUE         Override CPU energy_performance_preference
   --gpu-watts VALUE   Override NVIDIA power limit; use "none" to skip
-  --ppt-watts VALUE   Override PPT note; BIOS/ryzenadj still owns PPT
+  --ppt-watts VALUE   Package power limit in watts (65-120). --apply writes it
   --sys-root PATH     sysfs root (default: /sys)
   -h, --help          Show this help
 USAGE
@@ -165,14 +165,85 @@ apply_gpu_limit() {
   fi
 }
 
-print_ppt_note() {
-  say "PPT target: ${ppt_watts}W"
-  say "PPT is firmware/SMU policy: set it in BIOS or with a reviewed ryzenadj invocation."
+# The NH-L9a profiles sit in this range. A stock 9950X limit does not.
+ppt_min=65
+ppt_max=120
+
+validate_ppt() {
+  if [[ ! $ppt_watts =~ ^[0-9]+$ ]]; then
+    printf 'PPT watts must be an integer, got %s\n' "$ppt_watts" >&2
+    exit 2
+  fi
+  if ((10#$ppt_watts < ppt_min || 10#$ppt_watts > ppt_max)); then
+    printf 'PPT %sW is outside %s-%sW for this cooler\n' "$ppt_watts" "$ppt_min" "$ppt_max" >&2
+    exit 2
+  fi
 }
 
+# Package long_term limit. Core and DRAM zones are not this knob.
+find_ppt_limit() {
+  local zone name index cname
+  local -a zones=()
+  shopt -s nullglob
+  zones=("$sys_root"/class/powercap/* "$sys_root"/class/powercap/*/*)
+  shopt -u nullglob
+  for zone in "${zones[@]}"; do
+    [[ -d $zone && -f $zone/name ]] || continue
+    name=$(tr -d '[:space:]' <"$zone/name")
+    [[ $name == package || $name == package-* ]] || continue
+    for index in 0 1 2 3; do
+      [[ -f $zone/constraint_${index}_name ]] || continue
+      cname=$(tr -d '[:space:]' <"$zone/constraint_${index}_name")
+      if [[ $cname == long_term || $cname == ppt ]]; then
+        printf '%s\n' "$zone/constraint_${index}_power_limit_uw"
+        return 0
+      fi
+    done
+  done
+  return 1
+}
+
+apply_ppt() {
+  local path uw max_path max_uw wrote
+  validate_ppt
+  uw=$((10#$ppt_watts * 1000000))
+  say "PPT target: ${ppt_watts}W"
+  if ! path=$(find_ppt_limit); then
+    if [[ $dry_run -eq 1 ]]; then
+      say "warn: no package long_term powercap node under $sys_root/class/powercap"
+      return 0
+    fi
+    printf 'no package long_term powercap node under %s\n' "$sys_root/class/powercap" >&2
+    exit 1
+  fi
+  max_path=${path%_power_limit_uw}_max_power_uw
+  if [[ -r $max_path ]]; then
+    max_uw=$(tr -d '[:space:]' <"$max_path")
+    if [[ $max_uw =~ ^[0-9]+$ ]] && ((10#$uw > 10#$max_uw)); then
+      printf 'PPT %sW is above the package max of %s uW\n' "$ppt_watts" "$max_uw" >&2
+      exit 1
+    fi
+  fi
+  if [[ $dry_run -eq 0 && ! -w $path ]]; then
+    printf 'PPT node is not writable: %s\n' "$path" >&2
+    exit 1
+  fi
+  write_file "$path" "$uw"
+  if [[ $dry_run -eq 1 ]]; then
+    return 0
+  fi
+  wrote=$(tr -d '[:space:]' <"$path")
+  if [[ $wrote != "$uw" ]]; then
+    printf 'PPT read back %s, wanted %s\n' "${wrote:-empty}" "$uw" >&2
+    exit 1
+  fi
+  say "PPT limit: ${ppt_watts}W"
+}
+
+validate_ppt
 say "profile: $profile"
 say "CPU EPP: $cpu_epp"
 say "GPU power limit: $gpu_power_limit"
 apply_epp
 apply_gpu_limit
-print_ppt_note
+apply_ppt

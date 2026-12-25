@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tool=$repo/rg-terra-power
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$tool" || fail "missing executable rg-terra-power"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 25 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+zone=$tmpdir/sys/class/powercap/intel-rapl/intel-rapl:0
+dram=$tmpdir/sys/class/powercap/intel-rapl/intel-rapl:0:0
+epp=$tmpdir/sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference
+mkdir -p "$zone" "$dram" "$(dirname "$epp")"
+printf 'package-0\n' >"$zone/name"
+printf 'long_term\n' >"$zone/constraint_0_name"
+printf '230000000\n' >"$zone/constraint_0_power_limit_uw"
+printf '230000000\n' >"$zone/constraint_0_max_power_uw"
+printf 'short_term\n' >"$zone/constraint_1_name"
+printf 'dram\n' >"$dram/name"
+printf 'long_term\n' >"$dram/constraint_0_name"
+printf '100000000\n' >"$dram/constraint_0_power_limit_uw"
+printf 'performance\n' >"$epp"
+mkdir -p "$tmpdir/bin"
+cat >"$tmpdir/bin/nvidia-smi" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == -pl ]]; then
+  printf '%s\n' "$2" >"${GPU_LIMIT_FILE:?}"
+  exit 0
+fi
+exit 2
+SH
+chmod +x "$tmpdir/bin/nvidia-smi"
+export GPU_LIMIT_FILE=$tmpdir/gpu-limit PATH="$tmpdir/bin:$PATH"
+
+run() {
+  "$tool" --sys-root "$tmpdir/sys" "$@"
+}
+
+expect_rc 0 'PPT target: 95W' run --dry-run daily
+rg -q -F "95000000" "$tmpdir/last.out"
+rg -q -F "$zone/constraint_0_power_limit_uw" "$tmpdir/last.out"
+[[ $(tr -d '[:space:]' <"$zone/constraint_0_power_limit_uw") == 230000000 ]] \
+  || fail "dry-run wrote the power limit"
+[[ $(tr -d '[:space:]' <"$epp") == performance ]] || fail "dry-run wrote EPP"
+
+expect_rc 0 'PPT limit: 95W' run --apply daily
+[[ $(tr -d '[:space:]' <"$zone/constraint_0_power_limit_uw") == 95000000 ]] \
+  || fail "apply did not write 95W"
+[[ $(tr -d '[:space:]' <"$epp") == balance_performance ]] || fail "apply did not write EPP"
+[[ $(tr -d '[:space:]' <"$dram/constraint_0_power_limit_uw") == 100000000 ]] \
+  || fail "apply wrote the DRAM zone"
+[[ $(<"$tmpdir/gpu-limit") == 200 ]] || fail "apply did not set the GPU limit"
+
+expect_rc 0 'PPT limit: 120W' run --apply build
+[[ $(tr -d '[:space:]' <"$zone/constraint_0_power_limit_uw") == 120000000 ]] \
+  || fail "build profile did not write 120W"
+
+expect_rc 0 'PPT limit: 80W' run --apply --ppt-watts 80 quiet
+[[ $(tr -d '[:space:]' <"$zone/constraint_0_power_limit_uw") == 80000000 ]] \
+  || fail "--ppt-watts 80 did not win over the quiet profile"
+
+printf '70000000\n' >"$zone/constraint_0_max_power_uw"
+expect_rc 1 'above the package max' run --apply --ppt-watts 95
+[[ $(tr -d '[:space:]' <"$zone/constraint_0_power_limit_uw") == 80000000 ]] \
+  || fail "rejected PPT still wrote the node"
+printf '230000000\n' >"$zone/constraint_0_max_power_uw"
+
+expect_rc 2 'outside 65-120W' run --dry-run --ppt-watts 50
+expect_rc 2 'outside 65-120W' run --apply --ppt-watts 230
+expect_rc 2 'must be an integer' run --ppt-watts 95W
+
+rm -rf "$tmpdir/sys/class/powercap"
+expect_rc 0 'no package long_term powercap node' run --dry-run
+expect_rc 1 'no package long_term powercap node' run --apply
+
+mkdir -p "$zone"
+printf 'package-0\n' >"$zone/name"
+printf 'short_term\n' >"$zone/constraint_0_name"
+printf '230000000\n' >"$zone/constraint_0_power_limit_uw"
+expect_rc 1 'no package long_term powercap node' run --apply
+
+printf 'ok\n'
