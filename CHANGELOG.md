@@ -47,6 +47,9 @@ reason for each patch.
   packages do not hold it yet.
 - The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
   without privilege and fails when a frame reaches the other end of the link.
+- `linux-rg-location-profile` names one position, a regulatory country, a time
+  zone, and a virtual access point. `linux-rg-gnss-sim` prints that position
+  as NMEA 0183.
 
 ## 7.3.11.arch1-2
 

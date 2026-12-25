@@ -227,7 +227,11 @@ _package() {
   echo "Installing the programs..."
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
-    "$startdir/scripts/linux-rg-sysrq-check"
+    "$startdir/scripts/linux-rg-sysrq-check" \
+    "$startdir/scripts/linux-rg-location-profile" \
+    "$startdir/scripts/linux-rg-gnss-sim" \
+    "$startdir/scripts/linux-rg-location-lib"
+  install -Dt "$pkgdir/usr/bin" -m644 "$startdir/scripts/linux-rg-location.awk"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
   install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"

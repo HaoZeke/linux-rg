@@ -1,0 +1,226 @@
+#!/bin/bash
+# Checks the location profile, the NMEA feed, and the simulated-radio plan.
+set -euo pipefail
+
+here=$(unset CDPATH; cd -- "$(dirname -- "$0")" && pwd)
+profile=$here/linux-rg-location-profile
+gnss=$here/linux-rg-gnss-sim
+awkf=$here/linux-rg-location.awk
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+field() {
+  printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1
+}
+
+run_profile() {
+  "$profile" --time 1700000000 "$@" >"$tmp/out" 2>"$tmp/err"
+}
+
+expect_field() {
+  got=$(field "$(cat "$tmp/out")" "$1")
+  [ "$got" = "$2" ] || fail "$1 is $got, expected $2"
+}
+
+# Presets: country, zone, offset at 2023-11-14 22:13:20 UTC, channel, bssid.
+check_preset() {
+  name=$1
+  cc=$2
+  zone=$3
+  offset=$4
+  channel=$5
+  bssid=$6
+  run_profile --check "$name"
+  expect_field profile "$name"
+  expect_field country "$cc"
+  expect_field regdom "$cc"
+  expect_field timezone "$zone"
+  expect_field utc_offset "$offset"
+  expect_field channel "$channel"
+  expect_field bssid "$bssid"
+  grep -q '^ok profile$' "$tmp/out" || fail "$name did not validate"
+  c1=$(printf '%s' "$cc" | cut -c 1)
+  c2=$(printf '%s' "$cc" | cut -c 2)
+  want=$(printf '02:%02x:%02x:00:00:01' "'$c1" "'$c2")
+  [ "$bssid" = "$want" ] || fail "$name bssid does not match the country"
+}
+
+check_preset iceland IS Atlantic/Reykjavik +0000 13 02:49:53:00:00:01
+check_preset frankfurt DE Europe/Berlin +0100 12 02:44:45:00:00:01
+check_preset tokyo JP Asia/Tokyo +0900 13 02:4a:50:00:00:01
+check_preset utc-lab 00 UTC +0000 6 02:30:30:00:00:01
+
+# Daylight-saving boundaries for Europe/Berlin, against the zone database.
+check_offset() {
+  epoch=$(date -u -d "$1" +%s)
+  host=$(TZ=Europe/Berlin date -d "@$epoch" +%z)
+  "$profile" --time "$epoch" frankfurt >"$tmp/out"
+  expect_field utc_offset "$host"
+  [ "$host" = "$2" ] || fail "$1 offset is $host, expected $2"
+}
+check_offset '2026-01-15 12:00:00' +0100
+check_offset '2026-07-01 12:00:00' +0200
+check_offset '2026-03-29 00:30:00' +0100
+check_offset '2026-03-29 01:00:00' +0200
+check_offset '2026-10-25 00:30:00' +0200
+check_offset '2026-10-25 01:00:00' +0100
+
+# A custom profile takes the caller's coordinates and a zone from the database.
+"$profile" --time 1700000000 \
+  --lat 40.748400 --lon -73.985700 --alt 10 --country US --tz America/New_York \
+  --ssid lab-ap --channel 11 >"$tmp/out"
+expect_field country US
+expect_field regdom US
+expect_field timezone America/New_York
+expect_field utc_offset -0500
+expect_field channel 11
+expect_field ssid lab-ap
+
+# Exports are files a caller can install, not a mix of the two formats.
+"$profile" --time 1700000000 --export-env iceland >"$tmp/env"
+"$profile" --time 1700000000 --export-geoclue iceland >"$tmp/geo"
+"$profile" --time 1700000000 --export-systemd iceland >"$tmp/unit"
+grep -q '# BEGIN env' "$tmp/env" && grep -q '# END env' "$tmp/env"
+grep -q "LINUX_RG_REGDOM='IS'" "$tmp/env"
+grep -q "LINUX_RG_TIMEZONE='Atlantic/Reykjavik'" "$tmp/env"
+# shellcheck disable=SC1091
+. "$tmp/env"
+[ "$LINUX_RG_COUNTRY" = IS ] || fail "env country"
+[ "$LINUX_RG_BSSID" = 02:49:53:00:00:01 ] || fail "env bssid"
+grep -q '# BEGIN geoclue-conf' "$tmp/geo"
+grep -q '# BEGIN geolocation' "$tmp/geo"
+grep -q '\[static-source\]' "$tmp/geo"
+awk '
+  $0 == "[wifi]" { section = 1 }
+  section && $0 == "enable=false" { found = 1 }
+  $0 == "# END geoclue-conf" { section = 0 }
+  END { exit !found }
+' "$tmp/geo" || fail "wifi source was not disabled"
+geo=$(sed -n '/# BEGIN geolocation/,/# END geolocation/p' "$tmp/geo" | sed '1d;$d')
+[ "$geo" = "$(printf '64.146600\n-21.942600\n15\n500')" ] || fail "geolocation body"
+grep -q '# BEGIN systemd-drop-in' "$tmp/unit"
+grep -q 'Environment=TZ=Atlantic/Reykjavik' "$tmp/unit"
+grep -q '# BEGIN timezone' "$tmp/unit"
+
+# Reject a profile that does not describe one place.
+reject() {
+  if "$profile" --time 1700000000 "$@" >"$tmp/out" 2>"$tmp/err"; then
+    fail "accepted: $*"
+  fi
+}
+reject --channel 14 iceland
+reject --channel 12 utc-lab
+reject --country ZZ --tz UTC iceland
+reject --lat 10 --lon 10 iceland
+reject --bssid 00:11:22:33:44:55 iceland
+reject --bssid 01:00:00:00:00:01 iceland
+reject --ssid 'has space' iceland
+reject --ssid '' iceland
+reject --lat 0 --lon 0 --country IS --tz Atlantic/Reykjavik
+"$profile" --time 1700000000 --channel 14 \
+  --lat 35.676200 --lon 139.650300 --country JP --tz Asia/Tokyo >/dev/null
+
+# NMEA: checksum, coordinates, and a fixed clock.
+"$gnss" --seed 1 --jitter 0 --time 1700000000 --count 1 iceland >"$tmp/nmea"
+grep -q $'\r' "$tmp/nmea" || fail "NMEA has no CR"
+"$gnss" --check-nmea <"$tmp/nmea" >"$tmp/check"
+grep -q '^ok checksum$' "$tmp/check" || fail "checksum"
+grep -q '^latitude=64.146600$' "$tmp/check" || fail "latitude round trip"
+grep -q '^longitude=-21.942600$' "$tmp/check" || fail "longitude round trip"
+grep -q '^altitude_m=15.0$' "$tmp/check" || fail "altitude round trip"
+grep -q '^utc=221320.00$' "$tmp/check" || fail "utc"
+grep -q '^date=141123$' "$tmp/check" || fail "date"
+grep -q '^\$GPGGA,' "$tmp/nmea"
+grep -q '^\$GPRMC,' "$tmp/nmea"
+grep -q '^\$GPGSA,' "$tmp/nmea"
+grep -q '^\$GPGSV,' "$tmp/nmea"
+[ "$(grep -c '^\$GPGSV,' "$tmp/nmea")" -eq 2 ] || fail "GSV count"
+
+known='$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47'
+printf '%s\n' "$known" | "$gnss" --check-nmea >"$tmp/known"
+grep -q '^ok checksum$' "$tmp/known" || fail "known sentence"
+body=${known#\$}
+body=${body%\*47}
+crc=$(awk -f "$awkf" -v mode=crc -v body="$body")
+[ "$crc" = 47 ] || fail "known checksum is $crc"
+
+if printf '%s\n' "${known%47}00" | "$gnss" --check-nmea >"$tmp/bad" 2>"$tmp/bad.err"; then
+  fail "bad checksum was accepted"
+fi
+grep -q 'checksum' "$tmp/bad.err" || fail "bad checksum was not reported"
+
+gga=$(grep '^\$GPGGA,' "$tmp/nmea" | tr -d '\r')
+newbody='GPRMC,221320.00,A,0000.0000,N,02156.5560,W,0.0,0.0,141123,,,A'
+cs=$(awk -f "$awkf" -v mode=crc -v body="$newbody")
+if printf '%s\r\n' "$gga" "\$$newbody*$cs" | "$gnss" --check-nmea >"$tmp/bad" 2>"$tmp/bad.err"; then
+  fail "disagreeing positions were accepted"
+fi
+grep -q 'positions differ' "$tmp/bad.err" || fail "positions were not reported"
+
+"$gnss" --seed 7 --jitter 3 --time 1700000000 --count 1 tokyo >"$tmp/j1"
+"$gnss" --seed 7 --jitter 3 --time 1700000000 --count 1 tokyo >"$tmp/j1b"
+"$gnss" --seed 8 --jitter 3 --time 1700000000 --count 1 tokyo >"$tmp/j2"
+cmp -s "$tmp/j1" "$tmp/j1b" || fail "the same seed was not repeatable"
+if cmp -s "$tmp/j1" "$tmp/j2"; then
+  fail "two seeds produced the same fix"
+fi
+"$gnss" --check-nmea <"$tmp/j1" >"$tmp/jcheck"
+awk -v got="$(field "$(cat "$tmp/jcheck")" latitude)" '
+  BEGIN { d = got - 35.676200; if (d < 0) d = -d; exit !(d < 0.001) }
+' || fail "jitter moved the latitude by more than a small step"
+
+# The pseudo-terminal keeps the sentences until a reader takes them.
+link=$tmp/gps
+"$gnss" --pty-link "$link" --seed 1 --jitter 0 --time 1700000000 --count 1 iceland \
+  >"$tmp/pty-path" &
+pty_pid=$!
+ready=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if [ -L "$link" ]; then
+    ready=1
+    break
+  fi
+  sleep 0.05
+done
+[ "$ready" -eq 1 ] || fail "pty link was not created"
+# Closing the master makes the reader see an I/O error after the bytes.
+timeout 5 cat "$link" >"$tmp/pty-nmea" 2>"$tmp/pty.err" || true
+wait "$pty_pid"
+"$gnss" --check-nmea <"$tmp/pty-nmea" >/dev/null
+grep -q '^\$GPGGA,' "$tmp/pty-nmea" || fail "pty carried no fix"
+[ ! -L "$link" ] || fail "pty link was left behind"
+
+# A dry run decides the country hint from the radios it is shown.
+radio=$tmp/sys
+mkdir -p "$radio/class/ieee80211/phy0/device"
+printf '%s\n' 'DRIVER=mac80211_hwsim' >"$radio/class/ieee80211/phy0/device/uevent"
+"$profile" --setup-hwsim --netns synth --dry-run --sys-root "$radio" --time 1700000000 iceland \
+  >"$tmp/dry"
+grep -q '^ok hwsim dry-run$' "$tmp/dry" || fail "dry run"
+grep -q '^ok hwsim regdom-action apply$' "$tmp/dry" || fail "simulated radio should apply"
+printf '%s\n' 'DRIVER=iwlwifi' >"$radio/class/ieee80211/phy0/device/uevent"
+"$profile" --setup-hwsim --netns synth --dry-run --sys-root "$radio" --time 1700000000 iceland \
+  >"$tmp/dry"
+grep -q '^ok hwsim regdom-action skip$' "$tmp/dry" || fail "a physical radio must not be retuned"
+if [ "$(id -u)" -ne 0 ]; then
+  if "$profile" --setup-hwsim --netns synth iceland >"$tmp/out" 2>"$tmp/err"; then
+    fail "hwsim setup ran without root"
+  fi
+  grep -q 'needs to run as root' "$tmp/err" || fail "root was not required"
+fi
+
+# The same scripts under a small awk, which is what the boot guest has.
+bb=$tmp/bin
+mkdir -p "$bb"
+ln -s "$(command -v busybox)" "$bb/awk"
+PATH="$bb:$PATH" "$profile" --time 1700000000 --check iceland >"$tmp/bb.out"
+grep -q '^regdom=IS$' "$tmp/bb.out" || fail "busybox awk profile"
+PATH="$bb:$PATH" "$gnss" --seed 1 --jitter 0 --time 1700000000 --count 1 iceland >"$tmp/bb.nmea"
+cmp -s "$tmp/nmea" "$tmp/bb.nmea" || fail "busybox awk NMEA differed"
+
+printf '%s\n' 'ok location selftest'
