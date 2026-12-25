@@ -47,13 +47,12 @@ reason for each patch.
   A DIMM above 50 C fails. `rgam5terra-nvidia.conf` sets
   `nvidia_drm fbdev=1`. `rgam5terra-nvme.rules` sets `rq_affinity=2` on
   PCI `15b7:5030`.
-- `rgam5terra` installs `rgam5terra-nvme.conf` and
-  `60-linux-rg-nvme-rgam5terra.rules`. The modprobe file sets
-  `options nvme poll_queues=4`. The udev rule sets `queue/rq_affinity`
-  to 2 on NVMe namespaces, so completion stays on the CPU that submitted
-  the I/O. Other profiles do not install either file.
-  `rgam5terra-nvme-check` reads both files. With `--live` it also reads
-  `queue/rq_affinity` and `module/nvme/parameters/poll_queues`.
+- `rgam5terra` installs `rgam5terra-nvme.conf`, which sets
+  `options nvme poll_queues=4`. Other profiles do not install that file.
+  `rgam5terra-nvme-check` reads it. With `--live` it also reads
+  `module/nvme/parameters/poll_queues` and `queue/rq_affinity`.
+  When `rgam5terra-nvme.rules` is present, the checker requires the
+  PCI 15b7:5030 line that sets `rq_affinity` to 2.
 
 ### Tools
 

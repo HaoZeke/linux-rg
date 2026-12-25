@@ -58,8 +58,7 @@ do not install that file. `rgx1gen11`, `rgSURFLat`, and
 `rgam5terra` build BBRv3 in and select it. `rglat5340` builds BBRv3 as a
 module and selects cubic. `rgam5terra` leaves PCIe ASPM supersave off and
 turns the Intel iGPU and iwlwifi options off. That profile also installs
-`nvme.poll_queues=4` and a udev rule that sets `rq_affinity` to 2 on
-NVMe namespaces. The desktop GPU driver is the
+`nvme.poll_queues=4` in `rgam5terra-nvme.conf`. The desktop GPU driver is the
 out-of-tree open NVIDIA module, not a patch in this tree.
 
 Patch decisions: `docs/patches.org`. Measurements and papers:

@@ -57,6 +57,8 @@ printf '[none] mq-deadline bfq\n' >"$sys/block/nvme-testn1/queue/scheduler"
 printf '2\n' >"$sys/block/nvme-testn1/queue/rq_affinity"
 printf '4\n' >"$sys/module/nvme/parameters/poll_queues"
 printf 'root=/dev/nvme0n1p2 quiet\n' >"$tmpdir/cmdline"
+rules_line='ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTRS{vendor}=="0x15b7", ATTRS{device}=="0x5030", ATTR{queue/rq_affinity}="2"'
+printf '%s\n' '# WD Black SN850X (PCI 15b7:5030).' "$rules_line" >"$tmpdir/sn850x.rules"
 cat >"$tmpdir/bin/nvme" <<'SH'
 #!/usr/bin/env bash
 printf '%s\n' "${NVME_FEATURE_OUTPUT:?}"
@@ -69,7 +71,8 @@ live() {
   shift
   NVME_FEATURE_OUTPUT=$feature PATH="$tmpdir/bin:$PATH" \
     "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" --cmdline "$tmpdir/cmdline" \
-    --nvme nvme-test --block nvme-testn1 --feature-device /dev/fake --live "$@"
+    --nvme nvme-test --block nvme-testn1 --feature-device /dev/fake \
+    --rules "$tmpdir/sn850x.rules" --live "$@"
 }
 
 expect_rc 0 'ok nvme-model found=WD_BLACK SN850X 4000GB expected=WD_BLACK SN850X' \
@@ -78,8 +81,7 @@ rg -q -F 'ok nvme-scheduler found=[none] expected=[none]' "$tmpdir/last.out"
 rg -q -F 'ok cmdline-apst found=absent expected=absent' "$tmpdir/last.out"
 rg -q -F 'ok nvme-modprobe found=options nvme poll_queues=4 expected=options nvme poll_queues=4' \
   "$tmpdir/last.out"
-rg -q -F 'ok nvme-rules found=SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rq_affinity}="2" expected=SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rq_affinity}="2"' \
-  "$tmpdir/last.out"
+rg -q -F "ok nvme-rules found=$rules_line expected=$rules_line" "$tmpdir/last.out"
 rg -q -F 'ok nvme-rq-affinity found=2 expected=2' "$tmpdir/last.out"
 rg -q -F 'ok nvme-poll-queues found=4 expected=4' "$tmpdir/last.out"
 

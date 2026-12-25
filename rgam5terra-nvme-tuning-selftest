@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# The SN850X poll-queue and rq_affinity contract, including which package
-# receives the files.
+# The SN850X poll-queue contract, including which package receives the
+# modprobe file. rq_affinity=2 is checked in sysfs and, when named, in
+# rgam5terra-nvme.rules. This tree does not ship that rules file.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 checker=$repo/rgam5terra-nvme-check
 conf=$repo/rgam5terra-nvme.conf
-rules=$repo/60-linux-rg-nvme-rgam5terra.rules
 modprobe_line='options nvme poll_queues=4'
-rules_line='SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rq_affinity}="2"'
+rules_line='ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTRS{vendor}=="0x15b7", ATTRS{device}=="0x5030", ATTR{queue/rq_affinity}="2"'
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
@@ -17,7 +17,8 @@ fail() {
 
 test -x "$checker" || fail "missing executable rgam5terra NVMe checker"
 test -r "$conf" || fail "missing rgam5terra-nvme.conf"
-test -r "$rules" || fail "missing 60-linux-rg-nvme-rgam5terra.rules"
+test ! -e "$repo/60-linux-rg-nvme-rgam5terra.rules" \
+  || fail "duplicate rq_affinity rule is present"
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
@@ -39,22 +40,22 @@ expect_rc() {
 }
 
 grep -qxF -- "$modprobe_line" "$conf" || fail "modprobe file lacks poll_queues=4"
-grep -qxF -- "$rules_line" "$rules" || fail "udev rule lacks rq_affinity=2"
 
+printf '%s\n' '# WD Black SN850X (PCI 15b7:5030).' "$rules_line" >"$tmpdir/sn850x.rules"
 expect_rc 0 "ok nvme-modprobe found=$modprobe_line expected=$modprobe_line" \
-  "$checker" --config "$repo/rgam5terra.config"
+  "$checker" --config "$repo/rgam5terra.config" --rules "$tmpdir/sn850x.rules"
 rg -q -F "ok nvme-rules found=$rules_line expected=$rules_line" "$tmpdir/last.out"
 
 printf 'options nvme poll_queues=1\n' >"$tmpdir/bad.conf"
 printf 'options nvme_core poll_queues=4\n' >"$tmpdir/core.conf"
-printf '%s\n' 'SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rq_affinity}="1"' \
-  >"$tmpdir/bad.rules"
+printf '%s\n' 'SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rq_affinity}="2"' \
+  >"$tmpdir/broad.rules"
 expect_rc 1 "FAIL nvme-modprobe found=missing expected=$modprobe_line" \
   "$checker" --config "$repo/rgam5terra.config" --modprobe "$tmpdir/bad.conf"
 expect_rc 1 "FAIL nvme-modprobe found=missing expected=$modprobe_line" \
   "$checker" --config "$repo/rgam5terra.config" --modprobe "$tmpdir/core.conf"
 expect_rc 1 "FAIL nvme-rules found=missing expected=$rules_line" \
-  "$checker" --config "$repo/rgam5terra.config" --rules "$tmpdir/bad.rules"
+  "$checker" --config "$repo/rgam5terra.config" --rules "$tmpdir/broad.rules"
 
 sys=$tmpdir/sys
 mkdir -p "$sys/class/nvme/nvme0" "$sys/block/nvme0n1/queue" "$sys/module/nvme/parameters"
@@ -66,7 +67,7 @@ printf 'root=/dev/nvme0n1p2 quiet\n' >"$tmpdir/cmdline"
 
 live() {
   "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" \
-    --cmdline "$tmpdir/cmdline" --live
+    --cmdline "$tmpdir/cmdline" --rules "$tmpdir/sn850x.rules" --live
 }
 
 expect_rc 0 'ok nvme-rq-affinity found=2 expected=2' live
@@ -130,11 +131,12 @@ package_files() (
 terra=$(package_files rgam5terra)
 grep -qxF '644 usr/lib/modprobe.d/rgam5terra-nvme.conf' <<<"$terra" \
   || fail "rgam5terra package lacks the modprobe file"
-grep -qxF '644 usr/lib/udev/rules.d/60-linux-rg-nvme-rgam5terra.rules' <<<"$terra" \
-  || fail "rgam5terra package lacks the udev rule"
+if grep -q '60-linux-rg-nvme-rgam5terra.rules' <<<"$terra"; then
+  fail "rgam5terra packages a second rq_affinity rule"
+fi
 generic=$(package_files generic)
 if grep -E 'rgam5terra-nvme\.conf|60-linux-rg-nvme-rgam5terra\.rules' <<<"$generic"; then
-  fail "generic installs the terra nvme tuning"
+  fail "generic installs the terra nvme poll queue file"
 fi
 
 printf 'ok\n'
