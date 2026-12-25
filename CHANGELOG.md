@@ -55,6 +55,12 @@ reason for each patch.
 - `ci/i2c-hid-elan` boots the kernel and the rule in a KVM guest. It checks
   that the controllers stay active with an ELAN device, suspend without one
   and on another machine, and reach D3hot in suspend-to-idle.
+- `linux-rg-dmcrypt-ab` measures a LUKS `aes-xts-plain64` volume on btrfs.
+  It alternates the default write workqueue with `no_write_workqueue`.
+  Beside two buffered 1 MiB writers, one thread writes 16 KiB and calls
+  `fsync` every 50 ms, and another reads 4 KiB directly. The report gives
+  the median and the 99th of those saves, the 99th of the reads, how many
+  saves finished, and the bulk rate. `--smoke` is the short run used in KVM.
 
 ### Docs
 
