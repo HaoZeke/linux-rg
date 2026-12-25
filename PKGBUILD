@@ -313,6 +313,8 @@ _package() {
   # /etc/linux-rg/*.conf, which the units read only when the files exist.
   install -Dm644 "$startdir/net-fence/linux-rg-fence.service" \
     "$pkgdir/usr/lib/systemd/system/linux-rg-fence.service"
+  install -Dm644 "$startdir/net-fence/linux-rg-fence-bluetooth.service" \
+    "$pkgdir/usr/lib/systemd/system/linux-rg-fence-bluetooth.service"
   install -Dm644 "$startdir/sandbox/linux-rg-sandbox.service" \
     "$pkgdir/usr/lib/systemd/system/linux-rg-sandbox.service"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Bluetooth fence ABI, allowlist layout, loader wiring, and systemd unit.
+# No kernel and no privileges.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+unit=$here/linux-rg-fence-bluetooth.service
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+values() { sed -n "s/^$1=//p" "$unit"; }
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/bt-abi" "$here/bt-selftest.c"
+"$tmp/bt-abi"
+
+grep -q 'SEC("lsm/socket_create")' "$here/bluetooth.bpf.c" || fail "missing lsm/socket_create hook"
+grep -q 'FENCE_AF_BLUETOOTH' "$here/bluetooth.bpf.c" || fail "does not check AF_BLUETOOTH"
+grep -q 'bt_bins' "$here/bluetooth.bpf.c" || fail "missing bt_bins allowlist map"
+grep -q 'exe_file' "$here/bluetooth.bpf.c" || fail "does not read executable inode"
+grep -q 'fence_encode_dev' "$here/bluetooth.bpf.c" || fail "does not encode s_dev"
+grep -q 'user_ns' "$here/bluetooth.bpf.c" || fail "does not check initial user namespace"
+grep -q 'WAY_BT_SOCKET' "$here/bluetooth.bpf.c" || fail "does not count bluetooth denials"
+
+grep -q 'bluetooth-socket' "$here/linux-rg-fence.c" || fail "status misses bluetooth-socket"
+grep -q 'allow-bt-bin' "$here/linux-rg-fence.c" || fail "loader misses --allow-bt-bin"
+grep -q '/usr/lib/bluetooth/bluetoothd' "$here/linux-rg-fence.c" || fail "missing Arch bluetoothd default"
+grep -q '/usr/libexec/bluetooth/bluetoothd' "$here/linux-rg-fence.c" || fail "missing Debian bluetoothd default"
+grep -q 'bluetooth\.skel\.h' "$here/linux-rg-fence.c" || fail "loader does not include bluetooth skeleton"
+grep -q 'bluetooth' "$here/build" || fail "net-fence/build does not compile bluetooth.bpf.c"
+
+# systemd-analyze wants the program to exist.
+sed 's|/usr/bin/linux-rg-fence|/bin/true|' "$unit" >"$tmp/linux-rg-fence-bluetooth.service"
+said=$(systemd-analyze verify --man=no "$tmp/linux-rg-fence-bluetooth.service" 2>&1) || fail "$said"
+[[ $said != *linux-rg-fence-bluetooth.service* ]] || fail "$said"
+
+[[ $(values RequiredBy) == 'bluetooth.service' ]] || fail "bluetooth.service starts without the fence"
+values Before | grep -qxF 'bluetooth.service' || fail "bluetooth.service starts before the fence"
+[[ $(values RequiresMountsFor) == '/sys/fs/bpf /sys/kernel/security' ]] ||
+  fail "loader can start before bpffs or securityfs"
+[[ $(values RemainAfterExit) == yes ]] || fail "unit is not active after load"
+! grep -E '^(ExecStop|ExecStopPost|RuntimeMaxSec|Restart)=' "$unit" || fail "unit ends the fence"
+[[ $(values ExecStart) == "$(values ExecReload)" ]] || fail "reload loads something else"
+[[ $(values EnvironmentFile) == '-/etc/linux-rg/bluetooth-fence.conf' ]] ||
+  fail "options are not read from /etc/linux-rg/bluetooth-fence.conf"
+[[ $(values RestrictAddressFamilies) == 'AF_BLUETOOTH' ]] ||
+  fail "unit blocks AF_BLUETOOTH self-check"
+! grep -E 'unload|--audit' <(values 'Exec.*'; values Environment) || fail "unit does not enforce"
+
+if [[ -f /usr/include/bpf/libbpf.h ]]; then
+  gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/bt-live" "$here/bt-live.c" -lbpf -lelf -lz
+fi
+
+echo 'net-fence bluetooth selftest: pass'

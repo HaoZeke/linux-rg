@@ -18,10 +18,25 @@
 /* Executables allowed to start fine timing. The loader fills the map. */
 #define FENCE_FTM_BINS 16
 
+/* Executables allowed to create Bluetooth sockets. The loader fills the map. */
+#define FENCE_BT_BINS 16
+
+#define FENCE_AF_BLUETOOTH 31
+#define FENCE_BTPROTO_L2CAP 0
+#define FENCE_BTPROTO_HCI 1
+#define FENCE_BTPROTO_SCO 2
+#define FENCE_BTPROTO_RFCOMM 3
+
 /* dev is new_encode_dev(inode->i_sb->s_dev). The program encodes s_dev the
  * same way before it looks an inode up. On Btrfs, stat.st_dev is not s_dev.
  */
 struct ftm_bin {
+	__u32 dev;
+	__u32 pad;
+	__u64 ino;
+};
+
+struct bt_bin {
 	__u32 dev;
 	__u32 pad;
 	__u64 ino;
@@ -52,6 +67,7 @@ enum fence_way {
 	WAY_GROUP_JOIN,
 	WAY_SOCKET_FAMILY,
 	WAY_FTM_START,
+	WAY_BT_SOCKET,
 	WAY_COUNT,
 };
 

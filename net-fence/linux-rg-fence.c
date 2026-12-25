@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Loads the programs of radio.bpf.c and egress.bpf.c and pins their links.
+ * Loads the programs of radio.bpf.c, egress.bpf.c, and bluetooth.bpf.c and
+ * pins their links.
  *
  * A pinned link holds until root removes it. It has no lease and no owner: the
  * fences stay when this program ends, fails or is killed. A second load puts
@@ -40,12 +41,14 @@
 #include <unistd.h>
 #include "fence.h"
 #include "mountinfo.h"
+#include "bluetooth.skel.h"
 #include "egress.skel.h"
 #include "radio.skel.h"
 
 #define BPFFS "/sys/fs/bpf"
 #define ROOT BPFFS "/linux-rg-fence"
 #define RADIO "radio"
+#define BLUETOOTH "bluetooth"
 #define SIOCGIWNAME 0x8b01
 
 static const char *const ways[WAY_COUNT] = {
@@ -59,6 +62,7 @@ static const char *const ways[WAY_COUNT] = {
 	[WAY_GROUP_JOIN] = "group-join",
 	[WAY_SOCKET_FAMILY] = "socket-family",
 	[WAY_FTM_START] = "ftm-start",
+	[WAY_BT_SOCKET] = "bluetooth-socket",
 };
 
 static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *format, ...)
@@ -77,6 +81,7 @@ static void __attribute__((noreturn)) usage(int status)
 {
 	fputs("usage: linux-rg-fence radio [--audit] [--exempt-uid UID]...\n"
 	      "                             [--allow-ftm-bin PATH]...\n"
+	      "       linux-rg-fence bluetooth [--audit] [--allow-bt-bin PATH]...\n"
 	      "       linux-rg-fence egress --name NAME --cgroup DIR [--allow INTERFACE]...\n"
 	      "                             [--bind INTERFACE] [--audit]\n"
 	      "       linux-rg-fence status\n"
@@ -495,16 +500,13 @@ static int mountinfo_super_dev(unsigned long long mnt_id, __u32 *dev)
 	return found ? 0 : -1;
 }
 
-/* The installed supplicants, plus every --allow-ftm-bin. A missing default
- * is skipped. An explicit path has to exist. The device is the superblock
- * from mountinfo, not stat.st_dev: on a Btrfs subvolume those differ.
- * makedev(stx_dev_major, stx_dev_minor) is used only when that lookup fails.
+/* The device is the superblock from mountinfo, not stat.st_dev: on a Btrfs
+ * subvolume those differ. makedev(stx_dev_major, stx_dev_minor) is used only
+ * when that lookup fails. A missing optional path returns false.
  */
-static int allow_ftm_bin(struct bpf_map *map, const char *path, bool required, int noted)
+static bool bin_identity(const char *path, bool required, __u32 *dev_out, __u64 *ino_out)
 {
 	struct fence_statx stx;
-	struct ftm_bin key = {};
-	__u32 one = 1;
 	__u32 dev = 0;
 	unsigned long long encoded;
 	long rc;
@@ -513,32 +515,86 @@ static int allow_ftm_bin(struct bpf_map *map, const char *path, bool required, i
 	rc = syscall(__NR_statx, AT_FDCWD, path, 0, STATX_MNT_ID | STATX_INO | STATX_TYPE, &stx);
 	if (rc < 0) {
 		if (!required && errno == ENOENT)
-			return noted;
+			return false;
 		die("cannot stat %s: %s", path, strerror(errno));
 	}
 	if (!(stx.stx_mask & STATX_TYPE) || !S_ISREG(stx.stx_mode))
 		die("%s is not a regular file", path);
 	if (!(stx.stx_mask & STATX_INO) || !stx.stx_ino)
 		die("%s has no inode the fence can name", path);
-	if (noted == FENCE_FTM_BINS)
-		die("more than %d fine timing binaries", FENCE_FTM_BINS);
 	if ((stx.stx_mask & STATX_MNT_ID) && mountinfo_super_dev(stx.stx_mnt_id, &dev) == 0) {
-		key.dev = dev;
+		*dev_out = dev;
 	} else {
 		encoded = makedev(stx.stx_dev_major, stx.stx_dev_minor);
 		if (encoded > UINT32_MAX)
 			die("%s device does not fit the fence key", path);
-		key.dev = (__u32)encoded;
+		*dev_out = (__u32)encoded;
 		fprintf(stderr,
 			"noted: %s: mountinfo has no mount id %llu, using device %u:%u\n",
 			path, (unsigned long long)stx.stx_mnt_id, stx.stx_dev_major,
 			stx.stx_dev_minor);
 	}
-	key.ino = stx.stx_ino;
+	*ino_out = stx.stx_ino;
+	return true;
+}
+
+/* The installed supplicants, plus every --allow-ftm-bin. A missing default
+ * is skipped. An explicit path has to exist.
+ */
+static int allow_ftm_bin(struct bpf_map *map, const char *path, bool required, int noted)
+{
+	struct ftm_bin key = {};
+	__u32 one = 1;
+
+	if (!bin_identity(path, required, &key.dev, &key.ino))
+		return noted;
+	if (noted == FENCE_FTM_BINS)
+		die("more than %d fine timing binaries", FENCE_FTM_BINS);
 	if (bpf_map__update_elem(map, &key, sizeof(key), &one, sizeof(one), BPF_ANY))
 		die("cannot allow %s: %s", path, strerror(errno));
 	printf("ftm binary %s dev %u ino %llu\n", path, key.dev, (unsigned long long)key.ino);
 	return noted + 1;
+}
+
+/* The installed Bluetooth daemons, plus every --allow-bt-bin. Duplicate
+ * inodes (e.g. when /usr/libexec links to /usr/lib) are counted once.
+ */
+static int allow_bt_bin(struct bpf_map *map, const char *path, bool required, int noted)
+{
+	struct bt_bin key = {};
+	__u32 one = 1, existing = 0;
+
+	if (!bin_identity(path, required, &key.dev, &key.ino))
+		return noted;
+	if (bpf_map__lookup_elem(map, &key, sizeof(key), &existing, sizeof(existing), 0) == 0)
+		return noted;
+	if (noted == FENCE_BT_BINS)
+		die("more than %d bluetooth binaries", FENCE_BT_BINS);
+	if (bpf_map__update_elem(map, &key, sizeof(key), &one, sizeof(one), BPF_ANY))
+		die("cannot allow %s: %s", path, strerror(errno));
+	printf("bt binary %s dev %u ino %llu\n", path, key.dev, (unsigned long long)key.ino);
+	return noted + 1;
+}
+
+/* Attempts an AF_BLUETOOTH socket from this loader, as a check that the hook runs. */
+static bool bt_fence_works(int map, bool audit)
+{
+	__u64 before = hits(map, WAY_BT_SOCKET);
+	int status;
+	pid_t child = fork();
+
+	if (!child) {
+		int fd = socket(FENCE_AF_BLUETOOTH, SOCK_SEQPACKET | SOCK_CLOEXEC,
+				FENCE_BTPROTO_L2CAP);
+
+		if (fd >= 0) {
+			close(fd);
+			_exit(audit ? 0 : 1);
+		}
+		_exit((audit || errno == EPERM) ? 0 : 1);
+	}
+	return child > 0 && waitpid(child, &status, 0) == child && !status &&
+	       hits(map, WAY_BT_SOCKET) > before;
 }
 
 static int load_radio(int argc, char **argv)
@@ -621,6 +677,71 @@ static int load_radio(int argc, char **argv)
 	return !gone;
 }
 
+static int load_bluetooth(int argc, char **argv)
+{
+	static const struct option options[] = {
+		{ "audit", no_argument, NULL, 'a' },
+		{ "allow-bt-bin", required_argument, NULL, 'b' },
+		{},
+	};
+	const char *extra[FENCE_BT_BINS];
+	struct bluetooth_bpf *skel = bluetooth_bpf__open();
+	struct bt_bin self_key = {};
+	__u32 existing = 0;
+	char generation[16], *dir;
+	int option, extra_count = 0, noted = 0;
+	bool gone, self_allowed = false;
+
+	if (!skel)
+		die("cannot read the programs: %s", strerror(errno));
+	while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
+		if (option == 'a') {
+			skel->rodata->audit = true;
+		} else if (option == 'b') {
+			if (extra_count == FENCE_BT_BINS)
+				die("more than %d bluetooth binaries", FENCE_BT_BINS);
+			extra[extra_count++] = optarg;
+		} else {
+			usage(2);
+		}
+	}
+	if (optind != argc)
+		usage(2);
+	need_bpf_lsm();
+	open_root(LOCK_EX);
+	if (bluetooth_bpf__load(skel))
+		die("the kernel refuses the programs: %s", strerror(errno));
+	noted = allow_bt_bin(skel->maps.bt_bins, "/usr/lib/bluetooth/bluetoothd", false, noted);
+	noted = allow_bt_bin(skel->maps.bt_bins, "/usr/libexec/bluetooth/bluetoothd", false, noted);
+	for (option = 0; option < extra_count; option++)
+		noted = allow_bt_bin(skel->maps.bt_bins, extra[option], true, noted);
+	if (bin_identity("/proc/self/exe", false, &self_key.dev, &self_key.ino) &&
+	    bpf_map__lookup_elem(skel->maps.bt_bins, &self_key, sizeof(self_key),
+				 &existing, sizeof(existing), 0) == 0)
+		self_allowed = true;
+	{
+		int frozen = bpf_map_freeze(bpf_map__fd(skel->maps.bt_bins));
+
+		if (frozen) {
+			int err = errno ? errno : -frozen;
+
+			/* An older kernel has no BPF_MAP_FREEZE. The map stays writable. */
+			if (err != ENOTSUP && err != EOPNOTSUPP && err != EINVAL)
+				die("cannot freeze the bluetooth allowlist: %s", strerror(err));
+		}
+	}
+	dir = new_generation(BLUETOOTH, generation, sizeof(generation));
+	if (!pin_maps(skel->obj, dir) || !attach(skel->obj, dir, -1))
+		give_up(BLUETOOTH, dir, "cannot attach");
+	errno = 0;
+	if (!self_allowed && !bt_fence_works(bpf_map__fd(skel->maps.hits), skel->rodata->audit))
+		give_up(BLUETOOTH, dir, "the hooks do not run");
+	gone = drop_generations(BLUETOOTH, generation);
+	printf("bluetooth: %s, bt binaries %d\n",
+	       skel->rodata->audit ? "audit" : "enforce", noted);
+	return !gone;
+}
+
 static int load_egress(int argc, char **argv)
 {
 	static const struct option options[] = {
@@ -668,8 +789,8 @@ static int load_egress(int argc, char **argv)
 	if (optind != argc || !name || !cgroup)
 		usage(2);
 	need_name(name);
-	if (!strcmp(name, RADIO))
-		die("the name " RADIO " is taken");
+	if (!strcmp(name, RADIO) || !strcmp(name, BLUETOOTH))
+		die("the name %s is taken", name);
 	for (i = 0; bind_to && i < named && strcmp(allow[i], bind_to); i++)
 		;
 	if (bind_to && i == named)
@@ -802,11 +923,12 @@ static int status(void)
 {
 	struct radio_bpf *radio = radio_bpf__open();
 	struct egress_bpf *egress = egress_bpf__open();
+	struct bluetooth_bpf *bluetooth = bluetooth_bpf__open();
 	struct dirent **names, **list;
 	int n, i, k, generations;
 	bool good = true;
 
-	if (!radio || !egress)
+	if (!radio || !egress || !bluetooth)
 		die("cannot read the programs: %s", strerror(errno));
 	need_bpf_lsm();
 	open_root(LOCK_SH);
@@ -817,18 +939,31 @@ static int status(void)
 		die("no fence is loaded");
 	for (i = 0; i < n; i++) {
 		const char *name = names[i]->d_name;
-		bool is_radio = !strcmp(name, RADIO), acts = false, audit;
+		bool is_radio = !strcmp(name, RADIO);
+		bool is_bluetooth = !strcmp(name, BLUETOOTH);
+		bool acts = false, audit;
 
 		generations = scandir(path(ROOT "/%s", name), &list, visible, alphasort);
 		for (k = 0; k < generations; k++) {
 			char *dir = path(ROOT "/%s/%s", name, list[k]->d_name);
-			bool known = is_radio ?
-				read_config(dir, radio->maps.rodata, radio->rodata) :
-				read_config(dir, egress->maps.rodata, egress->rodata);
+			const struct bpf_object *obj;
+			bool known;
 
-			audit = is_radio ? radio->rodata->audit : egress->rodata->audit;
+			if (is_radio) {
+				known = read_config(dir, radio->maps.rodata, radio->rodata);
+				audit = radio->rodata->audit;
+				obj = radio->obj;
+			} else if (is_bluetooth) {
+				known = read_config(dir, bluetooth->maps.rodata, bluetooth->rodata);
+				audit = bluetooth->rodata->audit;
+				obj = bluetooth->obj;
+			} else {
+				known = read_config(dir, egress->maps.rodata, egress->rodata);
+				audit = egress->rodata->audit;
+				obj = egress->obj;
+			}
 			printf("%s: %s\n", name, !known ? "unknown" : audit ? "audit" : "enforce");
-			acts |= known & links_act(dir, is_radio ? radio->obj : egress->obj);
+			acts |= known & links_act(dir, obj);
 			print_hits(dir);
 		}
 		if (!acts)
@@ -848,6 +983,8 @@ int main(int argc, char **argv)
 		usage(0);
 	if (!strcmp(argv[1], "radio"))
 		return load_radio(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "bluetooth"))
+		return load_bluetooth(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "egress"))
 		return load_egress(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "status") && argc == 2)

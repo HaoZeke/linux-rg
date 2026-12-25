@@ -105,8 +105,8 @@ int main(void)
 		fprintf(stderr, "FAIL: command abi\n");
 		failures++;
 	}
-	if (WAY_FTM_START + 1 != WAY_COUNT) {
-		fprintf(stderr, "FAIL: ftm way is not the last counter\n");
+	if (WAY_FTM_START >= WAY_COUNT) {
+		fprintf(stderr, "FAIL: ftm way is out of range\n");
 		failures++;
 	}
 	return failures ? 1 : 0;

@@ -43,6 +43,17 @@ reason for each patch.
 - The radio fence names `NL80211_CMD_PEER_MEASUREMENT_START`. A scan
   privilege still cannot start 802.11az ranging or read an LCI civic
   location. The supplicant allowlist is unchanged.
+- `net-fence/bluetooth.bpf.c` adds an opt-in BPF LSM Bluetooth privacy fence
+  (`linux-rg-fence bluetooth [--audit] [--allow-bt-bin PATH]...` and
+  `linux-rg-ctl fence bluetooth`). It refuses `AF_BLUETOOTH` socket creation
+  (`BTPROTO_HCI`, `BTPROTO_L2CAP`, `BTPROTO_SCO`, `BTPROTO_RFCOMM`, and
+  other protocols) with `EPERM` unless the caller runs in the initial user
+  namespace from an allowlisted executable inode (`/usr/lib/bluetooth/bluetoothd`,
+  `/usr/libexec/bluetooth/bluetoothd`, or `--allow-bt-bin`). The allowlist
+  map is frozen after population. `linux-rg-fence-bluetooth.service` is
+  installed and left disabled; `80-linux-rg-privacy.preset` enables it, and
+  `90-linux-rg-fence-reload.hook` reloads it when active after `bluetoothd`
+  changes.
 
 ### Package
 

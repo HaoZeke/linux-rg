@@ -1,0 +1,49 @@
+[Unit]
+Description=Keep Bluetooth sockets from anyone but registered daemons
+DefaultDependencies=no
+# The loader pins below the first and reads the list of LSMs from the second.
+RequiresMountsFor=/sys/fs/bpf /sys/kernel/security
+# Before bluetoothd starts.
+Before=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Options such as --allow-bt-bin live in /etc/linux-rg/bluetooth-fence.conf.
+# The file is optional. A drop-in can still set BLUETOOTH_FENCE_OPTIONS.
+# /usr/lib/bluetooth/bluetoothd and /usr/libexec/bluetooth/bluetoothd are
+# allowed automatically when present.
+Environment=BLUETOOTH_FENCE_OPTIONS=
+EnvironmentFile=-/etc/linux-rg/bluetooth-fence.conf
+ExecStart=/usr/bin/linux-rg-fence bluetooth $BLUETOOTH_FENCE_OPTIONS
+# The new program attaches before the old one goes. A restart also restarts
+# bluetooth.service when RequiredBy is enabled.
+ExecReload=/usr/bin/linux-rg-fence bluetooth $BLUETOOTH_FENCE_OPTIONS
+# There is no ExecStop on purpose. The pinned link stays when the unit stops,
+# fails or is killed. Only "linux-rg-fence unload bluetooth" removes it.
+
+NoNewPrivileges=yes
+# strict leaves /sys writable. ProtectKernelTunables would not.
+ProtectSystem=strict
+ProtectKernelTunables=no
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_BLUETOOTH
+SystemCallArchitectures=native
+UMask=0077
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
+
+[Install]
+# bluetooth.service does not start when the fence cannot.
+RequiredBy=bluetooth.service

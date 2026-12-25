@@ -21,9 +21,10 @@ there and never run.
 * Package
 
 =PKGBUILD= runs =net-fence/build= from =build()= on the kernel tree and its
-=vmlinux=, then installs =/usr/bin/linux-rg-fence=. The unit
-=/usr/lib/systemd/system/linux-rg-fence.service= is installed and is not
-enabled. =clang= is the extra build dependency. The package depends on
+=vmlinux=, then installs =/usr/bin/linux-rg-fence=. The units
+=/usr/lib/systemd/system/linux-rg-fence.service= and
+=/usr/lib/systemd/system/linux-rg-fence-bluetooth.service= are installed
+and left disabled. =clang= is the extra build dependency. The package depends on
 =libelf= and =zlib=, which the loader links. They are also build
 dependencies of the kernel. The loader build takes =CPPFLAGS=, =CFLAGS=,
 and =LDFLAGS=.
@@ -41,6 +42,8 @@ FENCE_OPTIONS=--exempt-uid 1000
 #+end_src
 
 =linux-rg-ctl fence radio= takes =on=, =off=, =audit=, and =status=.
+=linux-rg-ctl fence bluetooth= takes =on=, =off=, =audit=, and =status=, with
+repeatable =--allow-bt-bin PATH= on =on= and =audit=.
 =profile apply hardened= loads this fence and the sensor fence in enforce
 mode. =profile apply audit= loads both in audit mode. =profile apply minimal=
 unloads both and sets =net.ipv4.tcp_ts_warp_ppm= to 0. Hardened also sets
@@ -107,6 +110,36 @@ same variable:
 [Service]
 Environment="FENCE_OPTIONS=--exempt-uid 1000"
 #+end_src
+
+* The Bluetooth fence
+
+=linux-rg-fence bluetooth [--audit] [--allow-bt-bin PATH]...=
+
+Opt-in fence for the whole machine, independent of =radio=. It attaches to
+=lsm/socket_create= and refuses every =AF_BLUETOOTH= (31) socket, including
+=BTPROTO_HCI=, =BTPROTO_L2CAP=, =BTPROTO_SCO=, and =BTPROTO_RFCOMM=, with
+=EPERM= unless the caller is in the initial user namespace and its executable
+inode is in the =bt_bins= allowlist map.
+
+Even a privileged process outside the allowlist is refused, so a helper with
+capabilities cannot silently scan BLE beacons. The process name is not
+consulted: =prctl= and a symlink to another binary do not pass, while a symlink
+to a registered binary resolves to that binary's inode. Callers inside a nested
+user namespace are always refused.
+
+The loader automatically registers =/usr/lib/bluetooth/bluetoothd= and
+=/usr/libexec/bluetooth/bluetoothd= when those files exist, plus every
+=--allow-bt-bin PATH=, using the superblock device from =/proc/self/mountinfo=
+and the file inode (Btrfs-safe). The allowlist map is frozen with
+=BPF_MAP_FREEZE= after population. =--audit= counts denials under
+=bluetooth-socket= and lets sockets through.
+
+=net-fence/linux-rg-fence-bluetooth.service= is installed and left disabled so
+standard Bluetooth users are unaffected. Enable it (or install the example
+privacy preset in =docs/privacy-preset.org=) to load the fence before
+=bluetooth.service=. Extra options live in =/etc/linux-rg/bluetooth-fence.conf=
+as =BLUETOOTH_FENCE_OPTIONS=. =90-linux-rg-fence-reload.hook= reloads the unit
+after =/usr/lib/bluetooth/bluetoothd= changes when the unit is active.
 
 * The egress pin
 
@@ -185,8 +218,10 @@ all the same, next to the old one.
 - What the kernel put into the queue of a netlink socket before the load can
   still be read after it. The rest of a dump that began before passes
   =socket_sock_rcv_skb= and does not arrive.
-- Bluetooth sockets that are not HCI still work. The radio fence does not hide
-  the files of Bluetooth in =/proc/net=.
+- Bluetooth sockets that are not HCI still work under =radio= alone; load
+  =linux-rg-fence bluetooth= (or enable =linux-rg-fence-bluetooth.service=) to
+  close every =AF_BLUETOOTH= protocol to non-allowlisted executables. Neither
+  fence hides the files of Bluetooth in =/proc/net=.
 - A socket belongs to the cgroup in which it was made. One from before the pin,
   or from a process outside, is not pinned.
 - ARP is not IP. The kernel still asks for and announces addresses on a link that
@@ -219,9 +254,10 @@ happens when the exit route is removed.
 
 * Package hook
 
-=90-linux-rg-fence-reload.hook= reloads =linux-rg-fence.service= after
-pacman installs, upgrades, or removes =/usr/bin/wpa_supplicant= or
-=/usr/lib/iwd/iwd=, and only when the unit is already active. The new
-binary has a new inode. The example preset that enables this unit and the
-sensor fence is =docs/privacy-preset.org=. The package does not enable
-either unit.
+=90-linux-rg-fence-reload.hook= reloads =linux-rg-fence.service= and
+=linux-rg-fence-bluetooth.service= after pacman installs, upgrades, or removes
+=/usr/bin/wpa_supplicant=, =/usr/lib/iwd/iwd=, or
+=/usr/lib/bluetooth/bluetoothd=, and only when the corresponding unit is
+already active. The new binary has a new inode. The example preset that enables
+these units and the sensor fence is =docs/privacy-preset.org=. The package does
+not enable any of them.
