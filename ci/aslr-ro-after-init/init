@@ -31,8 +31,13 @@ uname -r
 dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
 
 title 'userspace ASLR (32 consecutive launches, randomize_va_space=2)'
+rnd_bits=$(cat /proc/sys/vm/mmap_rnd_bits)
+rnd_compat_bits=$(cat /proc/sys/vm/mmap_rnd_compat_bits)
 echo "randomize_va_space=$(cat /proc/sys/kernel/randomize_va_space)"
-echo "mmap_rnd_bits=$(cat /proc/sys/vm/mmap_rnd_bits)"
+echo "mmap_rnd_bits=$rnd_bits"
+echo "mmap_rnd_compat_bits=$rnd_compat_bits"
+check 32 "$rnd_bits" 'default vm.mmap_rnd_bits is ARCH_MMAP_RND_BITS_MAX (32)'
+check 16 "$rnd_compat_bits" 'default vm.mmap_rnd_compat_bits is ARCH_MMAP_RND_COMPAT_BITS_MAX (16)'
 
 : >/tmp/probes.txt
 i=1
@@ -85,9 +90,47 @@ check yes "$got" 'argv[0] lower sub-page bits vary across launches (>=20 unique)
 uniq_stack=$(awk '{
 	for (i = 1; i <= NF; i++) if ($i ~ /^stack=/) print $i
 }' /tmp/probes.txt | sort -u | wc -l | tr -d ' ')
-echo "summary: stack_unique=${uniq_stack}/32"
+stack64_span=$(awk '{
+	for (i = 1; i <= NF; i++) if ($i ~ /^stack=/) print substr($i, 7)
+}' /tmp/probes.txt | /bin/probe --span)
+stack64_bytes=$(printf '%s\n' "$stack64_span" | sed -n 's/.*span_bytes=\([0-9]*\).*/\1/p')
+echo "summary: stack_unique=${uniq_stack}/32 stack64_${stack64_span}"
 if [ "$uniq_stack" -ge 20 ]; then got=yes; else got=no; fi
-check yes "$got" 'stack addresses vary across consecutive launches (>=20 unique)'
+check yes "$got" '64-bit stack addresses vary across consecutive launches (>=20 unique)'
+# Stock 7.4 64-bit STACK_RND_MASK is 22 bits (16 GiB max); 32-bit default gives 16 TiB.
+if [ "$stack64_bytes" -gt 68719476736 ]; then got=yes; else got=no; fi
+check yes "$got" '64-bit stack ASLR spread widens past stock 16 GiB ceiling (>64 GiB)'
+
+title '32-bit compat stack ASLR (64 consecutive launches, default & lowered sysctl)'
+: >/tmp/stack32_default.txt
+i=1
+while [ "$i" -le 64 ]; do
+	/bin/probe32 >>/tmp/stack32_default.txt || true
+	i=$((i + 1))
+done
+head -n 6 /tmp/stack32_default.txt
+stack32_def_span=$(/bin/probe --span </tmp/stack32_default.txt)
+stack32_def_bytes=$(printf '%s\n' "$stack32_def_span" | sed -n 's/.*span_bytes=\([0-9]*\).*/\1/p')
+echo "summary: stack32_default_${stack32_def_span}"
+# Stock 7.4 32-bit STACK_RND_MASK is 11 bits (8 MiB max); 16-bit default gives 256 MiB.
+if [ "$stack32_def_bytes" -gt 16777216 ]; then got=yes; else got=no; fi
+check yes "$got" '32-bit compat stack ASLR spread widens past stock 8 MiB ceiling (>16 MiB)'
+
+# Verify runtime lowering of mmap_rnd_compat_bits to 8 cannot regress below the 11-bit (8 MiB) floor.
+echo 8 >/proc/sys/vm/mmap_rnd_compat_bits
+: >/tmp/stack32_floor.txt
+i=1
+while [ "$i" -le 64 ]; do
+	/bin/probe32 >>/tmp/stack32_floor.txt || true
+	i=$((i + 1))
+done
+echo "$rnd_compat_bits" >/proc/sys/vm/mmap_rnd_compat_bits
+stack32_floor_span=$(/bin/probe --span </tmp/stack32_floor.txt)
+stack32_floor_bytes=$(printf '%s\n' "$stack32_floor_span" | sed -n 's/.*span_bytes=\([0-9]*\).*/\1/p')
+echo "summary: stack32_floor_sysctl8_${stack32_floor_span}"
+# Unfloored 8-bit mask caps span at 1 MiB (1048576 B); 11-bit floor keeps 8 MiB range.
+if [ "$stack32_floor_bytes" -gt 2097152 ]; then got=yes; else got=no; fi
+check yes "$got" '32-bit compat stack ASLR stays above 1 MiB (>2 MiB) when mmap_rnd_compat_bits=8'
 
 title 'ASLR disable toggle (randomize_va_space=0)'
 echo 0 >/proc/sys/kernel/randomize_va_space

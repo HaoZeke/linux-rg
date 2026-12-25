@@ -62,6 +62,9 @@ pack() {
   install "$(command -v busybox)" "$stage/bin/busybox"
   gcc -O2 -Wall -Wextra -Werror "$here/probe.c" -o "$work/probe"
   add "$work/probe"
+  as --32 "$here/probe32.S" -o "$work/probe32.o"
+  ld -m elf_i386 -s "$work/probe32.o" -o "$work/probe32"
+  install -D "$work/probe32" "$stage/bin/probe32"
   install "$here/init" "$stage/init"
   (cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1) >"$work/initramfs.gz"
 }

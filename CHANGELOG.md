@@ -8,12 +8,16 @@ reason for each patch.
 ### Kernel
 
 - `0078` hardens userspace ASLR and moves init-only kernel metadata and sysctl
-  bounds into read-only kernel memory. `arch_randomize_brk()` randomizes the
-  lower sub-page bits of `mm->brk` and guarantees at least one page of gap
-  after `.bss`, `SYSCALL_DEFINE1(brk)` treats an unaligned `min_brk` as an
-  empty heap, `create_init_stack_vma()` randomizes the lower sub-page bits of
-  the initial argument block, and x86 `STACK_RND_MASK` derives stack entropy
-  from `mmap_rnd_bits` / `mmap_rnd_compat_bits` while respecting
+  bounds into read-only kernel memory. `arch_randomize_brk()` adds sub-page
+  randomization to `mm->brk` while preserving the `>= PAGE_SIZE` gap after
+  `.bss` (stock 7.4 already inserts a page before unmoved randomized `brk`),
+  `SYSCALL_DEFINE1(brk)` treats an unaligned `min_brk` as an empty heap,
+  `bprm_mm_init()` in `fs/exec.c` randomizes the lower sub-page bits of the
+  initial argument block, `arch/Kconfig` defaults `ARCH_MMAP_RND_BITS` and
+  `ARCH_MMAP_RND_COMPAT_BITS` to their `_MAX` values (32 and 16 bits on
+  x86_64), and x86 `STACK_RND_MASK` derives stack entropy from
+  `mmap_rnd_bits` / `mmap_rnd_compat_bits` with 22-bit / 11-bit floors so
+  runtime sysctl lowering cannot regress below stock 7.4, while respecting
   `kernel.randomize_va_space` and `ADDR_NO_RANDOMIZE`. `softirq_vec` (with
   `open_softirq()` marked `__init`), `slab_state`, `kmem_cache`,
   `slab_nomerge`, `slub_debug`, `disable_higher_order_debug`,

@@ -9,10 +9,13 @@
  *   probe --check-sym NAME   Resolve NAME and kernel RO section bounds from
  *                            /proc/kallsyms and check its live hardware PTE in
  *                            /sys/kernel/debug/page_tables/kernel.
+ *   probe --span             Read hex addresses from stdin (one per line) and
+ *                            report 64-bit min, max, and span without overflow.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -200,6 +203,40 @@ static int check_sym(const char *name)
 	return 0;
 }
 
+static int compute_span(void)
+{
+	char line[128];
+	uint64_t min_v = UINT64_MAX;
+	uint64_t max_v = 0;
+	unsigned long count = 0;
+
+	while (fgets(line, sizeof(line), stdin)) {
+		char *endp = NULL;
+		unsigned long long v;
+
+		if (line[0] == '\n' || line[0] == '\0')
+			continue;
+		errno = 0;
+		v = strtoull(line, &endp, 16);
+		if (errno != 0 || endp == line)
+			continue;
+		if ((uint64_t)v < min_v)
+			min_v = (uint64_t)v;
+		if ((uint64_t)v > max_v)
+			max_v = (uint64_t)v;
+		count++;
+	}
+	if (count == 0) {
+		printf("count=0 min=0x0 max=0x0 span=0x0 span_bytes=0\n");
+		return 1;
+	}
+	printf("count=%lu min=0x%llx max=0x%llx span=0x%llx span_bytes=%llu\n",
+	       count, (unsigned long long)min_v, (unsigned long long)max_v,
+	       (unsigned long long)(max_v - min_v),
+	       (unsigned long long)(max_v - min_v));
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	volatile unsigned long stack_marker = 0;
@@ -209,6 +246,8 @@ int main(int argc, char **argv)
 
 	if (argc == 3 && strcmp(argv[1], "--check-sym") == 0)
 		return check_sym(argv[2]);
+	if (argc == 2 && strcmp(argv[1], "--span") == 0)
+		return compute_span();
 
 	/* Probe raw brk before any stdio or allocator activity. */
 	brk0 = raw_brk(0);
