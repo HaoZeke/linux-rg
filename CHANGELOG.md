@@ -16,6 +16,12 @@ reason for each patch.
 - `0059` also adds level 3 to `kernel.perf_event_paranoid`:
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
+- `0075` makes `memory.high` hold for memory that a kernel thread or a task of
+  another cgroup charges, for example khugepaged or `process_vm_writev()`. The
+  kernel worker `high_work` reclaims the charged cgroup, and the thread or the
+  caller does not wait. A write through a loop device from a cgroup over its
+  limit no longer sleeps for up to two seconds at a time. These are five
+  commits from the mm pull for 7.5.
 
 ### Tools
 

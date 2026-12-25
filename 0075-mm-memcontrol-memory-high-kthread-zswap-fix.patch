@@ -1,0 +1,263 @@
+From c9359f2b66a74a2287a3c8b3db75ca1ee2a58f11 Mon Sep 17 00:00:00 2001
+From: Shakeel Butt <shakeel.butt@linux.dev>
+Date: Fri, 30 Oct 2026 13:54:16 -0700
+Subject: [PATCH] memcg: clean up memory.high enforcement
+
+Five upstream commits of the mm pull for 7.5, the v2 series "memcg: clean
+up memory.high enforcement", as one patch.
+
+  5ad0dd725829 ("memcg: move memory.high enforcement out of try_charge_memcg()")
+  ff910193b2de ("memcg: force charges from reclaim before trying the limits")
+  10157c2282f2 ("memcg: use high_work for kernel threads")
+  e977424d7291 ("memcg: use high_work for remote charges")
+  c9359f2b66a7 ("memcg: simplify high limit handling after a charge")
+
+In 7.4 a task that charges a cgroup over memory.high reclaims and sleeps
+itself, during the charge or when it returns to userspace. The handler
+takes the cgroup from current->mm. That is the wrong one in two cases:
+
+- A kernel thread has no mm and never returns to userspace. khugepaged
+  charges the cgroup of the memory that it collapses, and nothing reclaims
+  that cgroup. A worker of a loop device sets the cgroup that it charges, so
+  the handler finds it, but then the worker sleeps for the cgroup.
+- A task can fault the memory of a task in another cgroup, for example with
+  process_vm_writev(). The handler checks the limits of the caller. It does
+  not reclaim the cgroup that was charged, and the caller sleeps if its own
+  cgroup is over its limit.
+
+Queue high_work of the charged cgroup in both cases. The worker is a kernel
+thread too, and it charges memory while it reclaims, because zswap charges
+what it stores. With this change alone it queues itself from its own
+reclaim. So charges from reclaim (PF_MEMALLOC) are now forced before the
+limits are tried, and skip memory.high. They still raise MEMCG_MAX. 7.4
+does not have that loop, because no kernel thread queues high_work there.
+
+This is best effort, as upstream. A fast allocator can keep usage above
+memory.high, and memory.max stays the hard limit. Kernel threads and remote
+charges skip the throttling of memory.swap.high. Workers of io_uring and
+vhost_task_create() are threads of their program and are throttled as
+before.
+
+high_work_func() already takes a reference on the cgroup in 7.4 (upstream
+dd94d8c7660a). Without it, queueing high_work more often would be unsafe.
+
+The later RFC that removes synchronous reclaim for memory.high is not part
+of this. Drop this patch when the base kernel has the five commits. They are
+one patch here, and the added and removed lines are the same as upstream.
+Only line numbers differ.
+
+Link: https://patch.msgid.link/20261030205418.341214-2-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261030205418.341214-3-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261030205418.341214-4-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261030205418.341214-5-shakeel.butt@linux.dev
+Link: https://patch.msgid.link/20261030205418.341214-6-shakeel.butt@linux.dev
+Signed-off-by: Shakeel Butt <shakeel.butt@linux.dev>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Acked-by: Michal Hocko <mhocko@suse.com>
+---
+ mm/memcontrol.c | 157 +++++++++++++++++++++++++++---------------------
+ 1 file changed, 87 insertions(+), 70 deletions(-)
+
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2611,9 +2611,8 @@ static unsigned long calculate_high_dela
+ }
+ 
+ /*
+- * Reclaims memory over the high limit. Called directly from
+- * try_charge() (context permitting), as well as from the userland
+- * return path where reclaim is always able to block.
++ * Handle pending high overage during a blocking charge or on return
++ * to userspace.
+  */
+ void __mem_cgroup_handle_over_high(gfp_t gfp_mask)
+ {
+@@ -2705,6 +2704,73 @@ out:
+ 	css_put(&memcg->css);
+ }
+ 
++/*
++ * Called after @nr_pages were charged to @memcg. If @memcg or one of its
++ * ancestors is over its high limit, either queue high_work to reclaim from
++ * that cgroup, or record the overage so the charging task reclaims later
++ * and sleeps if reclaim can't keep up. high_work only handles memory.high;
++ * memory.swap.high is only enforced on the charging task.
++ */
++static void memcg_enforce_high(struct mem_cgroup *memcg, unsigned int nr_pages,
++			       gfp_t gfp_mask)
++{
++	struct mem_cgroup *iter;
++	bool allow_spinning = gfpflags_allow_spinning(gfp_mask);
++	bool use_high_work = !in_task() || (current->flags & PF_KTHREAD) ||
++		!current->mm || !mm_match_cgroup(current->mm, memcg);
++
++	/*
++	 * Check the charged cgroup and its parents. Local charges normally defer
++	 * reclaim until return to userspace so it can use GFP_KERNEL. Large
++	 * pending overages may be handled synchronously below. The handler looks
++	 * up current->mm and rechecks the limits. If the task moved to another
++	 * cgroup in the meantime, the handler works on the new cgroup instead.
++	 * That is rare and costs little.
++	 */
++	for (iter = memcg; iter; iter = parent_mem_cgroup(iter)) {
++		bool mem_high, swap_high;
++
++		mem_high = page_counter_read(&iter->memory) >
++			READ_ONCE(iter->memory.high);
++		swap_high = !use_high_work &&
++			(page_counter_read(&iter->swap) > READ_ONCE(iter->swap.high));
++		if (mem_high || swap_high)
++			break;
++	}
++
++	/*
++	 * Use a worker for interrupts, kernel threads, and tasks whose mm
++	 * does not match the charged hierarchy.
++	 */
++	if (use_high_work) {
++		if (!iter)
++			return;
++		if (allow_spinning)
++			schedule_work(&iter->high_work);
++		else
++			irq_work_queue(&iter->high_irq_work);
++		return;
++	}
++
++	if (iter) {
++		/*
++		 * Count the full batch so reclaim work and delay penalties scale
++		 * with the pages charged by this task.
++		 */
++		current->memcg_nr_pages_over_high += nr_pages;
++		set_notify_resume(current);
++	}
++
++	/*
++	 * Earlier charges may have left high overage pending even if this charge
++	 * found no new overage. Handle it now if this charge can block, to limit
++	 * overrun while the task remains in the kernel.
++	 */
++	if (current->memcg_nr_pages_over_high > MEMCG_CHARGE_BATCH &&
++	    gfpflags_allow_blocking(gfp_mask))
++		__mem_cgroup_handle_over_high(gfp_mask);
++}
++
+ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 			    unsigned int nr_pages)
+ {
+@@ -2725,6 +2791,21 @@ retry:
+ 	if (consume_stock(memcg, nr_pages))
+ 		return ret;
+ 
++	/*
++	 * Reclaim may need memory to free memory. Let it go over the
++	 * limits for a while rather than fail or OOM kill. Doing this
++	 * before trying the limits also skips memory.high, so the
++	 * high_work worker can't queue itself from its own reclaim.
++	 */
++	if (unlikely(current->flags & PF_MEMALLOC)) {
++		/* Find the cgroup this charge puts over its limit, if any. */
++		for (mem_over_limit = memcg; mem_over_limit;
++		     mem_over_limit = parent_mem_cgroup(mem_over_limit))
++			if (mem_cgroup_margin(mem_over_limit) < nr_pages)
++				break;
++		goto force;
++	}
++
+ 	if (!allow_spinning)
+ 		/* Avoid the refill and flush of the older stock */
+ 		batch = nr_pages;
+@@ -2747,15 +2828,6 @@ retry:
+ 		goto retry;
+ 	}
+ 
+-	/*
+-	 * Prevent unbounded recursion when reclaim operations need to
+-	 * allocate memory. This might exceed the limits temporarily,
+-	 * but we prefer facilitating memory reclaim and getting back
+-	 * under the limit over triggering OOM kills in these cases.
+-	 */
+-	if (unlikely(current->flags & PF_MEMALLOC))
+-		goto force;
+-
+ 	if (unlikely(task_in_memcg_oom(current)))
+ 		goto nomem;
+ 
+@@ -2851,9 +2923,9 @@ force:
+ out:
+ 	/*
+ 	 * Don't forget to raise a MEMCG_MAX event for forced or rejected
+-	 * requests.
++	 * requests. mem_over_limit is NULL if a PF_MEMALLOC charge fits.
+ 	 */
+-	if (!raised_max_event)
++	if (!raised_max_event && mem_over_limit)
+ 		__memcg_memory_event(mem_over_limit, MEMCG_MAX, allow_spinning);
+ 
+ 	return ret;
+@@ -2862,62 +2934,7 @@ done_restock:
+ 	if (batch > nr_pages)
+ 		refill_stock(memcg, batch - nr_pages);
+ 
+-	/*
+-	 * If the hierarchy is above the normal consumption range, schedule
+-	 * reclaim on returning to userland.  We can perform reclaim here
+-	 * if __GFP_RECLAIM but let's always punt for simplicity and so that
+-	 * GFP_KERNEL can consistently be used during reclaim.  @memcg is
+-	 * not recorded as it most likely matches current's and won't
+-	 * change in the meantime.  As high limit is checked again before
+-	 * reclaim, the cost of mismatch is negligible.
+-	 */
+-	do {
+-		bool mem_high, swap_high;
+-
+-		mem_high = page_counter_read(&memcg->memory) >
+-			READ_ONCE(memcg->memory.high);
+-		swap_high = page_counter_read(&memcg->swap) >
+-			READ_ONCE(memcg->swap.high);
+-
+-		/* Don't bother a random interrupted task */
+-		if (!in_task()) {
+-			if (mem_high) {
+-				if (allow_spinning)
+-					schedule_work(&memcg->high_work);
+-				else
+-					irq_work_queue(&memcg->high_irq_work);
+-				break;
+-			}
+-			continue;
+-		}
+-
+-		if (mem_high || swap_high) {
+-			/*
+-			 * The allocating tasks in this cgroup will need to do
+-			 * reclaim or be throttled to prevent further growth
+-			 * of the memory or swap footprints.
+-			 *
+-			 * Target some best-effort fairness between the tasks,
+-			 * and distribute reclaim work and delay penalties
+-			 * based on how much each task is actually allocating.
+-			 */
+-			current->memcg_nr_pages_over_high += batch;
+-			set_notify_resume(current);
+-			break;
+-		}
+-	} while ((memcg = parent_mem_cgroup(memcg)));
+-
+-	/*
+-	 * Reclaim is set up above to be called from the userland
+-	 * return path. But also attempt synchronous reclaim to avoid
+-	 * excessive overrun while the task is still inside the
+-	 * kernel. If this is successful, the return path will see it
+-	 * when it rechecks the overage and simply bail out.
+-	 */
+-	if (current->memcg_nr_pages_over_high > MEMCG_CHARGE_BATCH &&
+-	    !(current->flags & PF_MEMALLOC) &&
+-	    gfpflags_allow_blocking(gfp_mask))
+-		__mem_cgroup_handle_over_high(gfp_mask);
++	memcg_enforce_high(memcg, batch, gfp_mask);
+ 	return ret;
+ }
+ 
