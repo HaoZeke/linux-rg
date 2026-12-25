@@ -1,0 +1,550 @@
+#!/usr/bin/env bash
+# Linux 7.4 mm/bpf_memcontrol.c is built when CONFIG_MEMCG and
+# CONFIG_BPF_SYSCALL are both on (mm/Makefile). CONFIG_DEBUG_INFO_BTF
+# puts the kfuncs into vmlinux BTF.
+#
+# bpf_proactive_reclaim(struct mem_cgroup *, unsigned long size, int swappiness)
+# returns long. It is KF_SLEEPABLE and registered for BPF_PROG_TYPE_SYSCALL
+# only. The other memcg kfuncs are registered for BPF_PROG_TYPE_UNSPEC.
+# This tree has no bpf_memcontrol_ops struct_ops.
+#
+#   scripts/linux-rg-bpf-memcontrol-check
+#   scripts/linux-rg-bpf-memcontrol-check --build TREE --compile-bpf TREE
+#   scripts/linux-rg-bpf-memcontrol-check --btf-dump FILE
+#   scripts/linux-rg-bpf-memcontrol-check --live
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/.." && pwd)
+lib=$repo/linux-rg-check-lib
+if [[ ! -r $lib ]]; then
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../linux-rg-check-lib
+source "$lib"
+
+build_profile=rgam5terra
+all_profiles=1
+config_file=
+makefile=
+build_tree=
+object=
+compile_tree=
+source_file=
+btf_dump=
+btf_file=
+live=0
+example=$repo/scripts/bpf/proactive-reclaim.bpf.c
+
+kfuncs=(
+  bpf_get_root_mem_cgroup
+  bpf_get_mem_cgroup
+  bpf_put_mem_cgroup
+  bpf_mem_cgroup_usage
+  bpf_mem_cgroup_page_state
+  bpf_mem_cgroup_vm_events
+  bpf_mem_cgroup_memory_events
+  bpf_mem_cgroup_flush_stats
+  bpf_proactive_reclaim
+)
+
+usage() {
+  cat <<'USAGE'
+usage: linux-rg-bpf-memcontrol-check [options]
+
+Check the linux-rg config that builds mm/bpf_memcontrol.o, the kfunc
+signature, and optionally the object, the BPF example, and vmlinux BTF.
+
+Options:
+  --profile NAME       Check one profile instead of every *.config
+  --config PATH        Check this merged config file instead of profiles
+  --makefile PATH      Confirm mm/Makefile builds bpf_memcontrol.o
+  --source PATH        Confirm mm/bpf_memcontrol.c exports the kfunc
+  --build TREE         Configure TREE and build mm/bpf_memcontrol.o
+  --object PATH        nm an existing mm/bpf_memcontrol.o
+  --compile-bpf TREE   clang -target bpf against TREE's libbpf headers
+  --btf-dump PATH      Parse a bpftool raw BTF dump
+  --btf PATH           bpftool btf dump of a BTF file
+  --live               Read /sys/kernel/btf/vmlinux
+  -h, --help           Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) build_profile=$2; all_profiles=0; shift 2 ;;
+    --config) config_file=$2; shift 2 ;;
+    --makefile) makefile=$2; shift 2 ;;
+    --source) source_file=$2; shift 2 ;;
+    --build) build_tree=$2; shift 2 ;;
+    --object) object=$2; shift 2 ;;
+    --compile-bpf) compile_tree=$2; shift 2 ;;
+    --btf-dump) btf_dump=$2; shift 2 ;;
+    --btf) btf_file=$2; shift 2 ;;
+    --live) live=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Same last-wins merge as scripts/linux-rg-configure.
+merge_configs() {
+  awk '
+    /^# CONFIG_[A-Za-z0-9_]+ is not set$/ { key = $2 }
+    /^CONFIG_[A-Za-z0-9_]+=/ { key = $0; sub(/=.*/, "", key) }
+    { line[NR] = $0 }
+    key in last { delete line[last[key]] }
+    key != "" { last[key] = NR; key = "" }
+    END { for (i = 1; i <= NR; i++) if (i in line) print line[i] }
+  ' "$@"
+}
+
+want_symbol() {
+  local label=$1 text=$2 symbol=$3 want=$4 got
+  got=$(grep -E "^(# )?${symbol}(=| is not set)" <<<"$text" | tail -n 1 || true)
+  if [[ $got == "$want" ]]; then
+    result ok "$label" "$got" "$want"
+  elif [[ -n $got ]]; then
+    result FAIL "$label" "$got" "$want"
+  else
+    result FAIL "$label" "missing" "$want"
+  fi
+}
+
+check_merged() {
+  local label=$1 text=$2
+  want_symbol "$label-CONFIG_MEMCG" "$text" CONFIG_MEMCG 'CONFIG_MEMCG=y'
+  want_symbol "$label-CONFIG_BPF_SYSCALL" "$text" CONFIG_BPF_SYSCALL 'CONFIG_BPF_SYSCALL=y'
+  want_symbol "$label-CONFIG_DEBUG_INFO_BTF" "$text" CONFIG_DEBUG_INFO_BTF 'CONFIG_DEBUG_INFO_BTF=y'
+}
+
+profile_text() {
+  local profile=$1 name
+  local -a files=()
+  files=("$repo/config.x86_64" "$repo/generic.config")
+  if [[ $profile != generic ]]; then
+    while IFS= read -r name; do
+      [[ -n $name ]] || continue
+      files+=("$repo/$name")
+    done < <(sed -n 's/^# include //p' "$repo/$profile.config")
+    files+=("$repo/$profile.config")
+  fi
+  merge_configs "${files[@]}"
+}
+
+check_profiles() {
+  local profile text
+  if [[ -n $config_file ]]; then
+    if [[ ! -r $config_file ]]; then
+      result FAIL config-file "missing" "$config_file"
+      return
+    fi
+    text=$(cat -- "$config_file")
+    check_merged config-file "$text"
+    return
+  fi
+  if [[ $all_profiles -eq 1 ]]; then
+    for profile in "$repo"/*.config; do
+      profile=$(basename -- "$profile" .config)
+      text=$(profile_text "$profile")
+      check_merged "config-$profile" "$text"
+    done
+  else
+    if [[ ! -f $repo/$build_profile.config ]]; then
+      result FAIL "config-$build_profile" "missing" "$build_profile.config"
+      return
+    fi
+    text=$(profile_text "$build_profile")
+    check_merged "config-$build_profile" "$text"
+  fi
+}
+
+collapse_file() {
+  tr '[:space:]' ' ' <"$1" | tr -s ' '
+}
+
+check_example() {
+  local text
+  if [[ ! -r $example ]]; then
+    result FAIL bpf-example "missing" "$example"
+    return
+  fi
+  text=$(collapse_file "$example")
+  if [[ $text == *'extern long bpf_proactive_reclaim(struct mem_cgroup *memcg, unsigned long size, int swappiness) __ksym;'* &&
+        $text == *'SEC("syscall")'* ]]; then
+    result ok bpf-example "syscall+bpf_proactive_reclaim" "syscall+bpf_proactive_reclaim"
+  else
+    result FAIL bpf-example "mismatch" "syscall+bpf_proactive_reclaim"
+  fi
+}
+
+check_makefile() {
+  local path=$1 found=0
+  if [[ ! -r $path ]]; then
+    result FAIL makefile-bpf_memcontrol "missing" "$path"
+    return
+  fi
+  if awk '
+    /^ifdef CONFIG_BPF_SYSCALL$/ { inside = 1; next }
+    inside && /^endif$/ { inside = 0; next }
+    inside && index($0, "bpf_memcontrol.o") && index($0, "CONFIG_MEMCG") { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$path"; then
+    found=1
+  fi
+  if [[ $found -eq 1 ]]; then
+    result ok makefile-bpf_memcontrol "CONFIG_MEMCG+CONFIG_BPF_SYSCALL" "CONFIG_MEMCG+CONFIG_BPF_SYSCALL"
+  else
+    result FAIL makefile-bpf_memcontrol "missing" "CONFIG_MEMCG+CONFIG_BPF_SYSCALL"
+  fi
+}
+
+check_source() {
+  local path=$1 text
+  if [[ ! -r $path ]]; then
+    result FAIL bpf-source "missing" "$path"
+    return
+  fi
+  text=$(collapse_file "$path")
+  if [[ $text == *'__bpf_kfunc long bpf_proactive_reclaim(struct mem_cgroup *memcg, unsigned long size, int swappiness)'* &&
+        $text == *'BTF_ID_FLAGS(func, bpf_proactive_reclaim, KF_SLEEPABLE)'* &&
+        $text == *'register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL, &bpf_memcontrol_reclaim_kfunc_set)'* ]]; then
+    result ok bpf-source "BPF_PROG_TYPE_SYSCALL+KF_SLEEPABLE" "BPF_PROG_TYPE_SYSCALL+KF_SLEEPABLE"
+  else
+    result FAIL bpf-source "mismatch" "BPF_PROG_TYPE_SYSCALL+KF_SLEEPABLE"
+  fi
+  if [[ $text == *'struct bpf_memcontrol_ops'* ]]; then
+    result FAIL bpf-struct-ops "present" "absent"
+  else
+    result ok bpf-struct-ops "absent" "absent"
+  fi
+}
+
+symbol_type() {
+  local dump=$1 name=$2
+  awk -v name="$name" '$NF == name { print $(NF-1); exit }' <<<"$dump"
+}
+
+check_object() {
+  local obj=$1 dump type name
+  if [[ ! -f $obj ]]; then
+    result FAIL bpf-object "missing" "$obj"
+    return
+  fi
+  if ! dump=$(nm -- "$obj"); then
+    result FAIL bpf-object "nm-failed" "bpf_proactive_reclaim"
+    return
+  fi
+  type=$(symbol_type "$dump" bpf_proactive_reclaim)
+  case $type in
+    T|t)
+      result ok bpf-object "$type bpf_proactive_reclaim" "T bpf_proactive_reclaim"
+      ;;
+    *)
+      result FAIL bpf-object "${type:-missing}" "T bpf_proactive_reclaim"
+      ;;
+  esac
+  for name in bpf_get_root_mem_cgroup bpf_get_mem_cgroup bpf_put_mem_cgroup; do
+    type=$(symbol_type "$dump" "$name")
+    case $type in
+      T|t) result ok "bpf-symbol-$name" "$type $name" "$name" ;;
+      *) result FAIL "bpf-symbol-$name" "${type:-missing}" "$name" ;;
+    esac
+  done
+}
+
+build_object() {
+  local tree=$1 jobs
+  jobs=$(nproc 2>/dev/null || printf '%s' 1)
+  if [[ ! -f $tree/Makefile ]]; then
+    result FAIL bpf-object "missing-tree" "$tree"
+    return
+  fi
+  if ! "$repo/scripts/linux-rg-configure" "$tree" "$build_profile"; then
+    result FAIL configure "$build_profile" "taken"
+    return
+  fi
+  if ! make -C "$tree" -j"$jobs" mm/bpf_memcontrol.o; then
+    result FAIL bpf-object "build-failed" "mm/bpf_memcontrol.o"
+    return
+  fi
+  check_object "$tree/mm/bpf_memcontrol.o"
+}
+
+compile_bpf() {
+  local tree=$1 gen out sections
+  if [[ ! -f $tree/scripts/bpf_doc.py || ! -f $tree/tools/lib/bpf/bpf_helpers.h ||
+        ! -f $tree/tools/include/uapi/linux/bpf.h ]]; then
+    result FAIL bpf-program "missing-tree" "$tree"
+    return
+  fi
+  if ! command -v clang >/dev/null 2>&1; then
+    result SKIP bpf-program "clang-missing" "clang -target bpf"
+    return
+  fi
+  gen=$(mktemp -d)
+  out=$gen/proactive-reclaim.bpf.o
+  if ! python3 "$tree/scripts/bpf_doc.py" --header \
+      --file "$tree/tools/include/uapi/linux/bpf.h" >"$gen/bpf_helper_defs.h"; then
+    result FAIL bpf-program "bpf_doc" "bpf_helper_defs.h"
+    rm -rf -- "$gen"
+    return
+  fi
+  if ! clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 -Wall -Werror \
+      -I"$gen" -I"$tree/tools/lib/bpf" \
+      -c "$example" -o "$out"; then
+    result FAIL bpf-program "compile-failed" "clang -target bpf"
+    rm -rf -- "$gen"
+    return
+  fi
+  if command -v readelf >/dev/null 2>&1; then
+    sections=$(readelf -S -- "$out")
+  elif command -v objdump >/dev/null 2>&1; then
+    sections=$(objdump -h -- "$out")
+  else
+    sections=$(llvm-objdump -h -- "$out")
+  fi
+  if grep -q 'syscall' <<<"$sections"; then
+    result ok bpf-program "syscall" "clang -target bpf"
+  else
+    result FAIL bpf-program "no-syscall-section" "clang -target bpf"
+  fi
+  rm -rf -- "$gen"
+}
+
+# bpftool btf dump format raw:
+#   [id] FUNC 'name' type_id=<proto> linkage=...
+#   [id] FUNC_PROTO '(anon)' ret_type_id=<ret> vlen=N
+#   	'arg' type_id=<id>
+# The prototype is not the next record. The return name is an INT
+# ('long' or 'long int'), reached through TYPEDEF, CONST, VOLATILE,
+# RESTRICT, and TYPE_TAG.
+parse_btf() {
+  awk '
+    BEGIN { q = sprintf("%c", 39) }
+    function quoted(s,    i, inner) {
+      i = index(s, q)
+      if (i == 0)
+        return ""
+      inner = substr(s, i + 1)
+      i = index(inner, q)
+      if (i == 0)
+        return ""
+      return substr(inner, 1, i - 1)
+    }
+    function after_quote(s,    i, inner) {
+      i = index(s, q)
+      if (i == 0)
+        return ""
+      inner = substr(s, i + 1)
+      i = index(inner, q)
+      if (i == 0)
+        return ""
+      return substr(inner, i + 1)
+    }
+    function field(tail, key,    n, i, pair, k, v) {
+      n = split(tail, pair, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (pair[i] == "")
+          continue
+        k = pair[i]
+        v = k
+        sub(/=.*/, "", k)
+        sub(/^[^=]*=/, "", v)
+        if (k == key)
+          return v
+      }
+      return ""
+    }
+    function resolve(id,    guard, k, n) {
+      guard = 0
+      while (id > 0 && guard < 32) {
+        k = kind[id]
+        if (k == "TYPEDEF" || k == "CONST" || k == "VOLATILE" ||
+            k == "RESTRICT" || k == "TYPE_TAG") {
+          id = ref[id]
+          guard++
+          continue
+        }
+        break
+      }
+      n = name[id]
+      if (n == "long" || n == "long int")
+        return "long"
+      if (n == "" || n == "(anon)")
+        return "-"
+      return n
+    }
+    /^[ \t]+/ {
+      if (cur != "" && kind[cur] == "FUNC_PROTO" && nparam[cur] < vlen[cur] &&
+          index($0, q) > 0) {
+        pname = quoted($0)
+        if (params[cur] == "")
+          params[cur] = pname
+        else
+          params[cur] = params[cur] " " pname
+        nparam[cur]++
+      }
+      next
+    }
+    /^\[[0-9]+\] / {
+      id = $0
+      sub(/^\[/, "", id)
+      sub(/\].*/, "", id)
+      rest = $0
+      sub(/^\[[0-9]+\] /, "", rest)
+      knd = rest
+      sub(/ .*/, "", knd)
+      kind[id] = knd
+      name[id] = quoted(rest)
+      tail = after_quote(rest)
+      if (knd == "FUNC" || knd == "TYPEDEF" || knd == "CONST" ||
+          knd == "VOLATILE" || knd == "RESTRICT" || knd == "TYPE_TAG" ||
+          knd == "PTR")
+        ref[id] = field(tail, "type_id") + 0
+      else if (knd == "FUNC_PROTO") {
+        ref[id] = field(tail, "ret_type_id") + 0
+        vlen[id] = field(tail, "vlen") + 0
+      }
+      if (knd == "STRUCT" && name[id] == "bpf_memcontrol_ops")
+        structops = 1
+      if (id + 0 > maxid)
+        maxid = id + 0
+      cur = id
+      next
+    }
+    END {
+      for (i = 1; i <= maxid; i++) {
+        if (kind[i] != "FUNC")
+          continue
+        proto = ref[i]
+        ret = "-"
+        p = ""
+        if (kind[proto] == "FUNC_PROTO") {
+          ret = resolve(ref[proto])
+          p = params[proto]
+        }
+        if (p == "")
+          printf "FUNC %s %s\n", name[i], ret
+        else
+          printf "FUNC %s %s %s\n", name[i], ret, p
+      }
+      if (structops)
+        print "STRUCT bpf_memcontrol_ops"
+    }
+  ' "$1"
+}
+
+check_btf_text() {
+  local path=$1 parsed line rest name ret params
+  local -A seen=()
+  if [[ ! -r $path ]]; then
+    result FAIL btf-dump "missing" "$path"
+    return
+  fi
+  parsed=$(parse_btf "$path")
+  while IFS= read -r line; do
+    [[ $line == FUNC\ * ]] || continue
+    rest=${line#FUNC }
+    name=${rest%% *}
+    rest=${rest#"$name"}
+    rest=${rest# }
+    ret=${rest%% *}
+    params=${rest#"$ret"}
+    params=${params# }
+    seen[$name]=1
+    if [[ $name == bpf_proactive_reclaim ]]; then
+      if [[ $ret == long && $params == "memcg size swappiness" ]]; then
+        result ok reclaim-signature "long memcg size swappiness" "long memcg size swappiness"
+      elif [[ $ret == "-" ]]; then
+        result SKIP reclaim-signature "name-only" "long memcg size swappiness"
+      else
+        result FAIL reclaim-signature "${ret} ${params}" "long memcg size swappiness"
+      fi
+    fi
+  done <<<"$parsed"
+  for name in "${kfuncs[@]}"; do
+    if [[ -n ${seen[$name]:-} ]]; then
+      result ok "kfunc-$name" "$name" "$name"
+    else
+      result FAIL "kfunc-$name" "missing" "$name"
+    fi
+  done
+  if [[ $parsed == *'STRUCT bpf_memcontrol_ops'* ]]; then
+    result FAIL bpf-struct-ops "present" "absent"
+  else
+    result ok bpf-struct-ops "absent" "absent"
+  fi
+}
+
+check_live() {
+  local btf=${LINUX_RG_BTF:-/sys/kernel/btf/vmlinux} tmp dump name
+  if [[ ! -r $btf ]]; then
+    result SKIP btf "missing" "$btf"
+    return
+  fi
+  tmp=$(mktemp)
+  if command -v bpftool >/dev/null 2>&1; then
+    if ! bpftool btf dump file "$btf" format raw >"$tmp"; then
+      result SKIP btf "bpftool-failed" "$btf"
+      rm -f -- "$tmp"
+      return
+    fi
+    check_btf_text "$tmp"
+  else
+    dump=$(strings -- "$btf" || true)
+    for name in "${kfuncs[@]}"; do
+      if grep -qxF -- "$name" <<<"$dump"; then
+        result ok "kfunc-$name" "$name" "$name"
+      else
+        result FAIL "kfunc-$name" "missing" "$name"
+      fi
+    done
+    result SKIP reclaim-signature "strings" "long memcg size swappiness"
+    result SKIP bpf-struct-ops "strings" "absent"
+  fi
+  rm -f -- "$tmp"
+}
+
+check_profiles
+check_example
+if [[ -n $makefile ]]; then
+  check_makefile "$makefile"
+fi
+if [[ -n $source_file ]]; then
+  check_source "$source_file"
+fi
+if [[ -n $build_tree ]]; then
+  build_object "$build_tree"
+fi
+if [[ -n $object ]]; then
+  check_object "$object"
+fi
+if [[ -n $compile_tree ]]; then
+  compile_bpf "$compile_tree"
+fi
+if [[ -n $btf_dump ]]; then
+  check_btf_text "$btf_dump"
+fi
+if [[ -n $btf_file ]]; then
+  if ! command -v bpftool >/dev/null 2>&1; then
+    result SKIP btf "bpftool-missing" "$btf_file"
+  else
+    tmp_btf=$(mktemp)
+    if bpftool btf dump file "$btf_file" format raw >"$tmp_btf"; then
+      check_btf_text "$tmp_btf"
+    else
+      result FAIL btf "bpftool-failed" "$btf_file"
+    fi
+    rm -f -- "$tmp_btf"
+  fi
+fi
+if [[ $live -eq 1 ]]; then
+  check_live
+fi
+finish

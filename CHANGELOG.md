@@ -78,6 +78,12 @@ reason for each patch.
   A DIMM above 50 C fails. `rgam5terra-nvidia.conf` sets
   `nvidia_drm fbdev=1`. `rgam5terra-nvme.rules` sets `rq_affinity=2` on
   PCI `15b7:5030`.
+- `rgam5terra` installs `rgam5terra-nvme.conf`, which sets
+  `options nvme poll_queues=4`. Other profiles do not install that file.
+  `rgam5terra-nvme-check` reads it. With `--live` it also reads
+  `module/nvme/parameters/poll_queues` and `queue/rq_affinity`.
+  When `rgam5terra-nvme.rules` is present, the checker requires the
+  PCI 15b7:5030 line that sets `rq_affinity` to 2.
 
 ### Tools
 
@@ -85,6 +91,17 @@ reason for each patch.
   a new interface in a KVM guest, as root and as a user without privilege.
 - The guests of the sensor fence and the radio fence expect the modes and the
   refusals of `0056`, and test the fences on what is still readable without them.
+- `linux-rg-bpf-memcontrol-check` reads each merged profile for
+  `CONFIG_MEMCG=y`, `CONFIG_BPF_SYSCALL=y`, and `CONFIG_DEBUG_INFO_BTF=y`.
+  Linux 7.4 compiles `mm/bpf_memcontrol.o` when the first two are on.
+  `bpf_proactive_reclaim` is a sleepable kfunc for `BPF_PROG_TYPE_SYSCALL`.
+  Its arguments are a memory cgroup, a size in bytes, and a swappiness.
+  There is no `bpf_memcontrol_ops` struct_ops. `--build` compiles the
+  object. `--compile-bpf` compiles `scripts/bpf/proactive-reclaim.bpf.c`
+  with `clang -target bpf` against that tree's libbpf headers. `--live`
+  and `--btf-dump` read `bpftool btf dump format raw`: a `FUNC`
+  `type_id` points at its `FUNC_PROTO`, and the return type is the
+  `INT` named `long` or `long int`, through a typedef or a const.
 
 ## 7.4-4 - 2026-12-25
 

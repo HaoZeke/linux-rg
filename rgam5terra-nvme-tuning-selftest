@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# The SN850X poll-queue contract, including which package receives the
+# modprobe file. rq_affinity=2 is checked in sysfs and, when named, in
+# rgam5terra-nvme.rules. This tree does not ship that rules file.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+checker=$repo/rgam5terra-nvme-check
+conf=$repo/rgam5terra-nvme.conf
+modprobe_line='options nvme poll_queues=4'
+rules_line='ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTRS{vendor}=="0x15b7", ATTRS{device}=="0x5030", ATTR{queue/rq_affinity}="2"'
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable rgam5terra NVMe checker"
+test -r "$conf" || fail "missing rgam5terra-nvme.conf"
+test ! -e "$repo/60-linux-rg-nvme-rgam5terra.rules" \
+  || fail "duplicate rq_affinity rule is present"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 20 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+grep -qxF -- "$modprobe_line" "$conf" || fail "modprobe file lacks poll_queues=4"
+
+printf '%s\n' '# WD Black SN850X (PCI 15b7:5030).' "$rules_line" >"$tmpdir/sn850x.rules"
+expect_rc 0 "ok nvme-modprobe found=$modprobe_line expected=$modprobe_line" \
+  "$checker" --config "$repo/rgam5terra.config" --rules "$tmpdir/sn850x.rules"
+rg -q -F "ok nvme-rules found=$rules_line expected=$rules_line" "$tmpdir/last.out"
+
+printf 'options nvme poll_queues=1\n' >"$tmpdir/bad.conf"
+printf 'options nvme_core poll_queues=4\n' >"$tmpdir/core.conf"
+printf '%s\n' 'SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTR{queue/rq_affinity}="2"' \
+  >"$tmpdir/broad.rules"
+expect_rc 1 "FAIL nvme-modprobe found=missing expected=$modprobe_line" \
+  "$checker" --config "$repo/rgam5terra.config" --modprobe "$tmpdir/bad.conf"
+expect_rc 1 "FAIL nvme-modprobe found=missing expected=$modprobe_line" \
+  "$checker" --config "$repo/rgam5terra.config" --modprobe "$tmpdir/core.conf"
+expect_rc 1 "FAIL nvme-rules found=missing expected=$rules_line" \
+  "$checker" --config "$repo/rgam5terra.config" --rules "$tmpdir/broad.rules"
+
+sys=$tmpdir/sys
+mkdir -p "$sys/class/nvme/nvme0" "$sys/block/nvme0n1/queue" "$sys/module/nvme/parameters"
+printf 'WD_BLACK SN850X 2000GB\n' >"$sys/class/nvme/nvme0/model"
+printf '[none] mq-deadline bfq\n' >"$sys/block/nvme0n1/queue/scheduler"
+printf '2\n' >"$sys/block/nvme0n1/queue/rq_affinity"
+printf '4\n' >"$sys/module/nvme/parameters/poll_queues"
+printf 'root=/dev/nvme0n1p2 quiet\n' >"$tmpdir/cmdline"
+
+live() {
+  "$checker" --config "$repo/rgam5terra.config" --sys-root "$sys" \
+    --cmdline "$tmpdir/cmdline" --rules "$tmpdir/sn850x.rules" --live
+}
+
+expect_rc 0 'ok nvme-rq-affinity found=2 expected=2' live
+rg -q -F 'ok nvme-poll-queues found=4 expected=4' "$tmpdir/last.out"
+
+printf '1\n' >"$sys/block/nvme0n1/queue/rq_affinity"
+expect_rc 1 'FAIL nvme-rq-affinity found=1 expected=2' live
+printf '2\n' >"$sys/block/nvme0n1/queue/rq_affinity"
+
+printf '0\n' >"$sys/module/nvme/parameters/poll_queues"
+expect_rc 1 'FAIL nvme-poll-queues found=0 expected=4' live
+rm -f "$sys/module/nvme/parameters/poll_queues"
+expect_rc 1 'FAIL nvme-poll-queues found=missing expected=4' live
+printf '4\n' >"$sys/module/nvme/parameters/poll_queues"
+
+# What _package() installs. The kernel image is made up, as in the
+# package selftest.
+mkdir "$tmpdir/bin"
+cat >"$tmpdir/bin/make" <<'MAKE'
+#!/bin/sh
+for arg; do
+  case $arg in
+    image_name) echo bzImage ;;
+    INSTALL_MOD_PATH=*)
+      dir=${arg#*=}/lib/modules/$(cat version)
+      mkdir -p "$dir/kernel"
+      : >"$dir/kernel/made-up.ko"
+      ln -s / "$dir/build"
+      ;;
+  esac
+done
+MAKE
+chmod +x "$tmpdir/bin/make"
+
+package_files() (
+  export PATH=$tmpdir/bin:$PATH LINUX_RG_PROFILE=$1
+  # Assigned for PKGBUILD. _package reads them after source.
+  # shellcheck disable=SC2034
+  startdir=$repo
+  srcdir=$(mktemp -d -p "$tmpdir")
+  pkgdir=$(mktemp -d -p "$tmpdir")
+  # shellcheck source=PKGBUILD
+  source "$repo/PKGBUILD"
+  cd "$srcdir"
+  # shellcheck disable=SC2154
+  mkdir "$_srcname"
+  printf '%s\n' 'CONFIG_BLK_DEV_NVME=m' >"$_srcname/.config"
+  echo 7.4-rg >"$_srcname/version"
+  touch "$_srcname/bzImage" linux-rg-frame linux-rg-location-clock
+  mkdir -p warp-out fence-out sandbox-out
+  touch warp-out/warpctl warp-out/warp-portal \
+    fence-out/linux-rg-fence sandbox-out/linux-rg-sandbox
+  # shellcheck disable=SC2034
+  backup=()
+  # shellcheck disable=SC2034
+  provides=()
+  _package >/dev/null
+  find "$pkgdir" ! -type d -printf '%m %P\n' | sort -k 2
+)
+
+terra=$(package_files rgam5terra)
+grep -qxF '644 usr/lib/modprobe.d/rgam5terra-nvme.conf' <<<"$terra" \
+  || fail "rgam5terra package lacks the modprobe file"
+if grep -q '60-linux-rg-nvme-rgam5terra.rules' <<<"$terra"; then
+  fail "rgam5terra packages a second rq_affinity rule"
+fi
+generic=$(package_files generic)
+if grep -E 'rgam5terra-nvme\.conf|60-linux-rg-nvme-rgam5terra\.rules' <<<"$generic"; then
+  fail "generic installs the terra nvme poll queue file"
+fi
+
+printf 'ok\n'

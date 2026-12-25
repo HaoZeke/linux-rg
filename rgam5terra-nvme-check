@@ -2,6 +2,10 @@
 # Prove the rgam5terra WD SN850X NVMe contract.
 # The queue this machine uses is none. BFQ stays built so a queue can
 # still select it.
+# The modprobe file sets nvme.poll_queues to 4.
+# rgam5terra-nvme.rules, when that file is present, sets
+# queue/rq_affinity to 2 on PCI 15b7:5030 so completions stay on the
+# submitting CPU.
 # Without --live, --config names the Kconfig file (default rgam5terra.config).
 # --live reads sysfs, the command line, and one APST feature result.
 # The running kernel config comes from /proc/config.gz unless --config was given.
@@ -31,11 +35,29 @@ nvme_name=nvme0
 block_name=nvme0n1
 expected_model="WD_BLACK SN850X"
 expected_scheduler=none
+expected_rq_affinity=2
+expected_poll_queues=4
+modprobe_line='options nvme poll_queues=4'
+rules_line='ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTRS{vendor}=="0x15b7", ATTRS{device}=="0x5030", ATTR{queue/rq_affinity}="2"'
 feature_device=/dev/nvme0
 live=0
 require_apst=0
 allow_apst_disabled=0
 running_tmp=
+
+if [[ -n ${RGAM5TERRA_NVME_CONF:-} ]]; then
+  modprobe_conf=$RGAM5TERRA_NVME_CONF
+elif [[ -f $here/rgam5terra-nvme.conf ]]; then
+  modprobe_conf=$here/rgam5terra-nvme.conf
+else
+  modprobe_conf=/usr/lib/modprobe.d/rgam5terra-nvme.conf
+fi
+rules_explicit=0
+rules_file=
+if [[ -n ${RGAM5TERRA_NVME_RULES:-} ]]; then
+  rules_file=$RGAM5TERRA_NVME_RULES
+  rules_explicit=1
+fi
 
 usage() {
   cat <<'USAGE'
@@ -45,9 +67,18 @@ Validate the rgam5terra WD SN850X NVMe kernel and live policy contract.
 Without --live this reads the Kconfig file named by --config.
 With --live, and without --config, it reads the running kernel config.
 APST state comes from one feature result. Enabled on a different line does not count.
+The modprobe file is read on every run. rgam5terra-nvme.rules is read
+when it sits beside this program, in /usr/lib/udev/rules.d, or --rules
+names it. With --live, queue/rq_affinity and
+module/nvme/parameters/poll_queues are read too.
 
 Options:
   --config PATH             Kconfig file to inspect (default: rgam5terra.config)
+  --modprobe PATH           Modprobe file (default: rgam5terra-nvme.conf beside
+                            this program, else /usr/lib/modprobe.d/)
+  --rules PATH              udev rules file (default: rgam5terra-nvme.rules
+                            beside this program, else /usr/lib/udev/rules.d/,
+                            and skipped when neither file is present)
   --sys-root PATH           sysfs root to inspect (default: /sys)
   --cmdline PATH            kernel command line path (default: /proc/cmdline)
   --proc-root PATH          procfs root for the running kernel config (default: /proc)
@@ -67,6 +98,8 @@ USAGE
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config) config_path=$2; config_explicit=1; shift 2 ;;
+    --modprobe) modprobe_conf=$2; shift 2 ;;
+    --rules) rules_file=$2; rules_explicit=1; shift 2 ;;
     --sys-root) sys_root=$2; shift 2 ;;
     --cmdline) cmdline_path=$2; shift 2 ;;
     --proc-root) proc_root=$2; shift 2 ;;
@@ -86,6 +119,16 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ $rules_explicit -eq 0 ]]; then
+  if [[ -f $here/rgam5terra-nvme.rules ]]; then
+    rules_file=$here/rgam5terra-nvme.rules
+    rules_explicit=1
+  elif [[ -f /usr/lib/udev/rules.d/rgam5terra-nvme.rules ]]; then
+    rules_file=/usr/lib/udev/rules.d/rgam5terra-nvme.rules
+    rules_explicit=1
+  fi
+fi
 
 cleanup() {
   if [[ -n $running_tmp ]]; then
@@ -117,6 +160,50 @@ else
   result ok config-source "$config_path" "given-file"
   check_symbols "$config_path"
 fi
+
+want_exact() {
+  local name=$1 path=$2 expected=$3 got
+  if [[ ! -e $path ]]; then
+    result FAIL "$name" "missing" "$expected"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP "$name" "unreadable" "$expected"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == "$expected" ]]; then
+    result ok "$name" "$got" "$expected"
+  else
+    result FAIL "$name" "${got:-empty}" "$expected"
+  fi
+}
+
+want_line() {
+  local name=$1 path=$2 expected=$3 line found=""
+  if [[ ! -e $path ]]; then
+    result FAIL "$name" "missing" "$expected"
+    return
+  fi
+  if [[ ! -r $path ]]; then
+    result SKIP "$name" "unreadable" "$expected"
+    return
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    line=$(trim "$line")
+    [[ -n $line ]] || continue
+    if [[ $line == "$expected" ]]; then
+      found=$line
+      break
+    fi
+  done <"$path"
+  if [[ -n $found ]]; then
+    result ok "$name" "$found" "$expected"
+  else
+    result FAIL "$name" "missing" "$expected"
+  fi
+}
 
 want_model() {
   local path=$sys_root/class/nvme/$nvme_name/model got
@@ -179,9 +266,19 @@ want_cmdline() {
   fi
 }
 
+want_line nvme-modprobe "$modprobe_conf" "$modprobe_line"
+if [[ $rules_explicit -eq 1 ]]; then
+  want_line nvme-rules "$rules_file" "$rules_line"
+fi
 want_model
 want_scheduler
 want_cmdline
+if [[ $live -eq 1 ]]; then
+  want_exact nvme-rq-affinity \
+    "$sys_root/block/$block_name/queue/rq_affinity" "$expected_rq_affinity"
+  want_exact nvme-poll-queues \
+    "$sys_root/module/nvme/parameters/poll_queues" "$expected_poll_queues"
+fi
 if [[ $require_apst -eq 1 ]]; then
   want_apst "$feature_device"
 fi
