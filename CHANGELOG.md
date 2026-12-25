@@ -19,6 +19,11 @@ reason for each patch.
   `sysctl kernel.sched_bore=0` avoids them.
 - The cost: the median frame takes 2 to 8% longer. On machines where most runs
   did not stall, the slowest 1% of the frames take 10 to 61% longer.
+- `0007`, `0008` and `0018` are no longer applied. BFQ and mq-deadline stay
+  as mainline ships them. No profile was selecting ADIOS. The ratio floors
+  made no difference on the multi-gen LRU, which every profile uses.
+- `50-linux-rg-mglru.conf` sets `min_ttl_ms` to 1000 at boot. `0047` and
+  `0048` are what keep that from a false OOM.
 
 ### Package
 
@@ -30,6 +35,15 @@ reason for each patch.
   and left disabled. `/etc/linux-rg/fence.conf` and
   `/etc/linux-rg/sandbox.conf` supply `FENCE_OPTIONS` and `SANDBOX_OPTIONS`
   when those files exist.
+- `80-linux-rg.preset` disables `asa-router.service` and
+  `asa-router-sleep.service`. The units stay installed.
+  `systemctl enable` is how a machine turns them on. `scx-scheds` 1.1.5
+  ignores `cpu.weight`, and the measurements stall more than the fair class.
+- `90-linux-rg-fence-reload.hook` reloads `linux-rg-fence.service` after
+  `wpa_supplicant` or `iwd` changes, and only when that unit is active.
+- `80-linux-rg-privacy.preset` is an example under
+  `/usr/share/linux-rg/examples/`. It is not installed as a system preset.
+  It enables `linux-rg-fence.service` and `linux-rg-sandbox.service`.
 
 ### Tools
 

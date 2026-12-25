@@ -6,7 +6,7 @@ pkgbase=linux-rg
 # takes 7.4.arch1 as newer than 7.4.
 pkgver=7.4
 pkgrel=1
-pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
+pkgdesc="Arch's kernel with BORE, BBRv3 and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
   x86_64
@@ -48,12 +48,9 @@ _patches=(
   0004-bore-penalty-cap.patch
   0005-v4l2loopback-pf.patch
   0006-ddcci-driver.patch
-  0007-block-cachy.patch
-  0008-adios-cachy.patch
   0009-asa-sched-router.patch
   0016-cpuidle-teo-default.patch
   0017-cpuidle-teo-keep-tick.patch
-  0018-cachy-mm-ratios.patch
   0035-tcp-bbrrg.patch
   0036-fuse-passthrough-unpriv-ro.patch
   0038-ipv4-onlink-fallback.patch
@@ -301,6 +298,18 @@ _package() {
   install -Dm644 "$startdir/80-linux-rg-asa.rules" \
     "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-asa.rules"
   install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"
+  # Every profile: the multi-gen LRU keeps the last second of the working
+  # set. The hook refreshes the radio fence after a supplicant inode
+  # changes, and does nothing when that unit is inactive. The privacy
+  # preset is an example, not a system preset.
+  install -Dm644 "$startdir/50-linux-rg-mglru.conf" \
+    "$pkgdir/usr/lib/tmpfiles.d/50-linux-rg-mglru.conf"
+  install -Dm644 "$startdir/90-linux-rg-fence-reload.hook" \
+    "$pkgdir/usr/share/libalpm/hooks/90-linux-rg-fence-reload.hook"
+  install -Dm755 "$startdir/linux-rg-fence-reload" \
+    "$pkgdir/usr/share/libalpm/scripts/linux-rg-fence-reload"
+  install -Dm644 "$startdir/80-linux-rg-privacy.preset" \
+    "$pkgdir/usr/share/linux-rg/examples/80-linux-rg-privacy.preset"
   install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
   install -d "$pkgdir/usr/share/linux-rg/profiles"
   "$startdir/scripts/linux-rg-configure" --print "$profile" \
@@ -309,8 +318,8 @@ _package() {
   # What the overlays with config.seat share.
   if grep -qx '# include config.seat' "$startdir/$profile.config"; then
     install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
-    # The preset enables asa-router. A headless build host does not:
-    # that unit loads a sched_ext scheduler and drops cgroup weights.
+    # The preset leaves asa-router off. A headless build host does not
+    # install a seat preset.
     if [[ $profile != rgam5terra ]]; then
       install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 "$startdir/80-linux-rg.preset"
     fi

@@ -35,8 +35,8 @@ When `<profile>.lsmod` exists, `localmodconfig` runs first
 the build if the module count exceeds 1500, unless `LINUX_RG_MODULE_BUDGET`
 is set higher. `rgam5terra` has no snapshot in the tree and no module cap.
 
-The machine overlays share PSI, MGLRU, zswap (zstd, on), DAMON, BORE,
-sched_ext, ASA, BFQ, modular ADIOS (not the default), and fq. `rgx1gen11`, `rgSURFLat`, and
+The machine overlays share PSI, MGLRU (`min_ttl_ms` 1000 at boot), zswap
+(zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. `rgx1gen11`, `rgSURFLat`, and
 `rgam5terra` build BBRv3 in and select it. `rglat5340` builds BBRv3 as a
 module and selects cubic. `rgam5terra` leaves PCIe ASPM supersave off and
 turns the Intel iGPU and iwlwifi options off. The desktop GPU driver is the
@@ -61,12 +61,9 @@ block does not match.
 | 0004 | sched/bore: limit the penalty to that of the neighbours | linux-rg <linux-rg@local>: BORE lowers the weight of a task for as long as its burst lasts, and only a sleep or a yield ends a burst. |
 | 0005 | media: add v4l2loopback 0.15.4 | IOhannes m zmoelnig <zmoelnig@iem.at>: The loopback video device of https://github.com/v4l2loopback/v4l2loopback at release 0.15.4, built as part of the media core. commit 0f9ee86760b7 |
 | 0006 | ddcci: add the DDC/CI bus and monitor backlight 0.4.5 | Christoph Grenz <christophg+gitorious@grenz-bonn.de>: The bus driver and the backlight driver of https://gitlab.com/ddcci-driver-linux/ddcci-driver-linux, built as part of the kernel: release 0.4.5 and the build fixes after it, up to the commit above. commit bbb7553373f8 |
-| 0007 | block: try the scheduler lock on a bio merge | Peter Jung <admin@ptr1337.dev>: BFQ and mq-deadline take the scheduler lock from the bio merge path after the plug merge has already run. commit 030fce5a46c2 |
-| 0008 | block: add the ADIOS I/O scheduler 3.3.0 | Masahito Suzuki <firelzrd@gmail.com>: Add the Adaptive Deadline I/O scheduler as a module option (the package does not select it as the default). commit 8117e935197f |
 | 0009 | sched: recommend a sched_ext scheduler from workload samples | linux-rg <linux-rg@local>: The router samples PSI, run-queue depth, context switches and interrupt time of the machine or of one cgroup, votes over a window of samples with Algorithm 1 of arXiv:2511.11628 and publishes the name of the sched_ext scheduler that fits. |
 | 0016 | cpuidle: Prefer teo over menu governor | Christian Loehle <christian.loehle@arm.com>: Since menu no longer has the interactivity boost teo works better overall, so make it the default. |
 | 0017 | cpuidle: teo: Keep the tick when intercepts predict a short idle period | Rafael J. Wysocki <rafael@kernel.org>: When early wakeups make TEO pick a shallow state, it no longer stops the tick. |
-| 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. |
 | 0035 | tcp_bbrrg: BBRv3 for lines with random loss | linux-rg <linux-rg@local>: A module made from tcp_bbr3.c of 0003 that does not take every lost packet for a full queue. |
 | 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
 | 0038 | ipv4: restrict on-link fallback to lookup misses | Liam Smith <liamsmith827@proton.me>: Backport of the upstream commits ebcfb8e24044 ("ipv4: add FIB_LOOKUP_REPORT_MISS") and 67de0b38f68a ("ipv4: restrict on-link fallback to lookup misses"). commit 67de0b38f68a |
@@ -229,6 +226,7 @@ calls.
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
+- `docs/privacy-preset.org` -- the opt-in radio and sensor preset, and the supplicant hook
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
 - `docs/sandbox.org` -- BPF fence for local sensors, and the io_uring sandbox
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
@@ -238,3 +236,4 @@ calls.
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
+- `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload

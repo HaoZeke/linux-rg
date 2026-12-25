@@ -1,0 +1,85 @@
+#!/bin/sh
+# First process of the 512 MiB multi-gen LRU guest.
+# Applies /usr/lib/tmpfiles.d the way systemd-tmpfiles does for type w,
+# then reads 176 cgroups of 4 MiB of clean ext4 cache. The first 72 age
+# past one second before the rest are read. Nothing here writes min_ttl_ms
+# except that tmpfiles file.
+export PATH=/bin
+set -eu
+trap 'poweroff -f' EXIT
+
+fail() {
+	echo "mglru-ttl: FAIL $*"
+	exit 1
+}
+
+# shellcheck disable=SC1091
+. /apply-tmpfiles.sh
+
+vmstat() {
+	awk -v name="$1" '$1 == name { print $2; found = 1 }
+		END { if (!found) print 0 }' /proc/vmstat
+}
+
+read_group() {
+	group=$1
+	skip=$(((group - 1) * 4))
+	mkdir -p "/sys/fs/cgroup/ttl/$group"
+	sh -c "echo \$\$ >/sys/fs/cgroup/ttl/$group/cgroup.procs && exec dd if=/mnt/blob of=/dev/null bs=1048576 count=4 skip=$skip" \
+		>/dev/null 2>&1
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /sys/fs/cgroup /mnt /usr/lib/tmpfiles.d
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+echo 0 >/proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || true
+echo -1000 >/proc/self/oom_score_adj 2>/dev/null || true
+
+apply_tmpfiles ""
+ttl=$(cat /sys/kernel/mm/lru_gen/min_ttl_ms)
+echo "mglru-ttl: min_ttl_ms=$ttl"
+
+i=0
+while [ ! -b /dev/vda ]; do
+	i=$((i + 1))
+	[ "$i" -le 20 ] || fail "no virtio disk"
+	sleep 1
+done
+mount -t ext4 -o ro /dev/vda /mnt || fail "the disk did not mount"
+[ -f /mnt/blob ] || fail "the disk has no blob"
+
+echo +memory >/sys/fs/cgroup/cgroup.subtree_control || fail "no memory controller"
+mkdir -p /sys/fs/cgroup/ttl
+
+oom0=$(vmstat oom_kill)
+kswapd0=$(vmstat pgsteal_kswapd)
+direct0=$(vmstat pgsteal_direct)
+done=0
+group=1
+while [ "$group" -le 72 ]; do
+	read_group "$group" || break
+	done=$group
+	group=$((group + 1))
+done
+if [ "$done" -eq 72 ]; then
+	sleep 2
+	group=73
+	while [ "$group" -le 176 ]; do
+		read_group "$group" || break
+		done=$group
+		group=$((group + 1))
+	done
+fi
+
+oom1=$(vmstat oom_kill)
+kswapd1=$(vmstat pgsteal_kswapd)
+direct1=$(vmstat pgsteal_direct)
+ttl=$(cat /sys/kernel/mm/lru_gen/min_ttl_ms)
+echo "mglru-ttl: groups=$done"
+echo "mglru-ttl: oom_kill=$((oom1 - oom0))"
+echo "mglru-ttl: pgsteal_kswapd=$((kswapd1 - kswapd0))"
+echo "mglru-ttl: pgsteal_direct=$((direct1 - direct0))"
+echo "mglru-ttl: min_ttl_ms=$ttl"
+exit 0

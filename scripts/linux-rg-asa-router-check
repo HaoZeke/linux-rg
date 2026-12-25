@@ -116,41 +116,43 @@ then
 	fail "$rules runs more than the power unit"
 fi
 # LINUX_RG_CHECK_ROOT prefixes installed paths so a test can stand in
-# for this machine. Empty is the real root.
+# for this machine. Empty is the real root. The shipped preset disables
+# the router: scx-scheds 1.1.5 ignores cpu.weight. A headless package
+# installs no preset, which leaves the units off. A preset that is
+# present has to say disable, and must not say enable.
 root=${LINUX_RG_CHECK_ROOT:-}
 preset_path=$root/usr/lib/systemd/system-preset/80-linux-rg.preset
 profile_dir=$root/usr/share/linux-rg/profiles
 preset=${2:-}
-if [[ -n ${2:-} ]]; then
-	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
-	grep -q 'enable asa-router.service' "$preset" \
-		|| fail "$preset must enable asa-router.service"
-	grep -q 'enable asa-router-sleep.service' "$preset" \
-		|| fail "$preset must enable asa-router-sleep.service"
-elif [[ -f $profile_dir/rgam5terra.config \
+headless=0
+if [[ -z ${2:-} \
+	&& -f $profile_dir/rgam5terra.config \
 	&& ! -f $profile_dir/rgx1gen11.config \
 	&& ! -f $profile_dir/rglat5340.config \
 	&& ! -f $profile_dir/rgSURFLat.config ]]; then
-	# This package is the headless build host. The preset must not
-	# enable asa-router: that unit loads a sched_ext scheduler and
-	# drops the cgroup weights of the build. No preset leaves the unit off.
-	if [[ -f $preset_path ]] && grep -q 'enable asa-router.service' "$preset_path"; then
-		fail "$preset_path must not enable asa-router.service"
-	fi
-	if [[ -f $preset_path ]] && grep -q 'enable asa-router-sleep.service' "$preset_path"; then
-		fail "$preset_path must not enable asa-router-sleep.service"
-	fi
+	headless=1
+fi
+if [[ -n ${2:-} ]]; then
+	preset=$2
+elif [[ -f $preset_path ]]; then
+	preset=$preset_path
+elif [[ $headless -eq 1 ]]; then
+	preset=
 else
-	if [[ -f $preset_path ]]; then
-		preset=$preset_path
-	else
-		preset=$repo/80-linux-rg.preset
-	fi
+	preset=$repo/80-linux-rg.preset
+fi
+if [[ -n $preset ]]; then
 	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
-	grep -q 'enable asa-router.service' "$preset" \
-		|| fail "$preset must enable asa-router.service"
-	grep -q 'enable asa-router-sleep.service' "$preset" \
-		|| fail "$preset must enable asa-router-sleep.service"
+	if grep -q 'enable asa-router.service' "$preset"; then
+		fail "$preset must not enable asa-router.service"
+	fi
+	if grep -q 'enable asa-router-sleep.service' "$preset"; then
+		fail "$preset must not enable asa-router-sleep.service"
+	fi
+	grep -q 'disable asa-router.service' "$preset" \
+		|| fail "$preset must disable asa-router.service"
+	grep -q 'disable asa-router-sleep.service' "$preset" \
+		|| fail "$preset must disable asa-router-sleep.service"
 fi
 
 router=/usr/bin/asa-router

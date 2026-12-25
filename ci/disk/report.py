@@ -12,7 +12,7 @@ DISKS = {
     "nvme": (4, 256, 80_000, 2851, 3_000_000_000, "NVMe"),
     "slow": (1, 4, 5_000_000, 151, 150_000_000, "slow card"),
 }
-SCHEDULERS = ["none", "mq-deadline", "kyber", "bfq", "adios"]
+SCHEDULERS = ["none", "mq-deadline", "kyber", "bfq"]
 CRYPT_ARMS = ["default", "no_write_workqueue"]
 FILESYSTEMS = ["btrfs", "ext4"]
 CRYPT_ROWS = [

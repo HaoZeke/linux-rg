@@ -226,7 +226,7 @@ ok=$(awk -v lat="$lat" -v nsec="$nsec" -v rate="$rate" -v bw="$bw" \
 		print (fit && time && nq + 0 == queues && nd + 0 == depth &&
 			sched == want) ? 1 : 0
 	}')
-for name in none mq-deadline kyber bfq adios; do
+for name in none mq-deadline kyber bfq; do
 	echo "$have" | grep -qw "$name" || ok=0
 done
 # crypt writes its own probe, after the default table is up. A failed disk
@@ -256,8 +256,8 @@ one() {
 }
 round=0
 while [ "$round" -lt "$runs" ]; do
-	order="none mq-deadline kyber bfq adios"
-	[ $((round % 2)) -eq 0 ] || order="adios bfq kyber mq-deadline none"
+	order="none mq-deadline kyber bfq"
+	[ $((round % 2)) -eq 0 ] || order="bfq kyber mq-deadline none"
 	for name in $order; do one "$name"; done
 	round=$((round + 1))
 done

@@ -10,34 +10,51 @@ trap 'rm -rf "$tmp"' EXIT
 printf '[Service]\nExecStart=/bin/false\n' >"$tmp/unit"
 "$check" "$tmp/unit" && fail "empty unit must fail" || true
 
+off=$tmp/off.preset
+printf 'disable asa-router.service\ndisable asa-router-sleep.service\n' >"$off"
+
 terra=$tmp/terra
 mkdir -p "$terra/usr/share/linux-rg/profiles"
 cp "$repo/rgam5terra.config" "$terra/usr/share/linux-rg/profiles/rgam5terra.config"
 LINUX_RG_CHECK_ROOT=$terra "$check" \
   || fail "headless package without the preset must pass"
 mkdir -p "$terra/usr/lib/systemd/system-preset"
-cp "$repo/80-linux-rg.preset" "$terra/usr/lib/systemd/system-preset/80-linux-rg.preset"
-out=$(LINUX_RG_CHECK_ROOT=$terra "$check" 2>&1) \
-  && fail "headless package must not enable asa-router" || true
+cp "$off" "$terra/usr/lib/systemd/system-preset/80-linux-rg.preset"
+LINUX_RG_CHECK_ROOT=$terra "$check" \
+  || fail "a preset that leaves the router off must pass"
+
+terra_on=$tmp/terra-on
+mkdir -p "$terra_on/usr/share/linux-rg/profiles" \
+  "$terra_on/usr/lib/systemd/system-preset"
+cp "$repo/rgam5terra.config" \
+  "$terra_on/usr/share/linux-rg/profiles/rgam5terra.config"
+printf 'enable asa-router.service\ndisable asa-router-sleep.service\n' \
+  >"$terra_on/usr/lib/systemd/system-preset/80-linux-rg.preset"
+out=$(LINUX_RG_CHECK_ROOT=$terra_on "$check" 2>&1) \
+  && fail "a preset must not enable asa-router" || true
 rg -q 'must not enable asa-router.service' <<<"$out" \
   || fail "wrong failure: $out"
+
 terra_sleep=$tmp/terra-sleep
 mkdir -p "$terra_sleep/usr/share/linux-rg/profiles" \
   "$terra_sleep/usr/lib/systemd/system-preset"
 cp "$repo/rgam5terra.config" \
   "$terra_sleep/usr/share/linux-rg/profiles/rgam5terra.config"
-printf 'enable asa-router-sleep.service\n' \
+printf 'disable asa-router.service\nenable asa-router-sleep.service\n' \
   >"$terra_sleep/usr/lib/systemd/system-preset/80-linux-rg.preset"
 out=$(LINUX_RG_CHECK_ROOT=$terra_sleep "$check" 2>&1) \
-  && fail "headless package must not enable the sleep unit" || true
+  && fail "a preset must not enable the sleep unit" || true
 rg -q 'must not enable asa-router-sleep.service' <<<"$out" \
   || fail "wrong sleep failure: $out"
 
 seat=$tmp/seat
 mkdir -p "$seat/usr/share/linux-rg/profiles" "$seat/usr/lib/systemd/system-preset"
 cp "$repo/rgx1gen11.config" "$seat/usr/share/linux-rg/profiles/rgx1gen11.config"
-printf 'disable asa-router.service\n' \
+printf 'enable asa-router.service\ndisable asa-router-sleep.service\n' \
   >"$seat/usr/lib/systemd/system-preset/80-linux-rg.preset"
 LINUX_RG_CHECK_ROOT=$seat "$check" \
-  && fail "seat preset must enable asa-router" || true
+  && fail "seat preset must not enable asa-router" || true
+cp "$off" "$seat/usr/lib/systemd/system-preset/80-linux-rg.preset"
+LINUX_RG_CHECK_ROOT=$seat "$check" \
+  || fail "seat preset that disables the router must pass"
 echo ok

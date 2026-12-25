@@ -1,0 +1,36 @@
+#!/bin/sh
+# The tmpfiles helper writes an existing sysfs node and leaves a missing one.
+set -eu
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# shellcheck disable=SC1091
+. "$repo/ci/mglru-ttl/apply-tmpfiles.sh"
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/sys/kernel/mm/lru_gen" "$tmp/usr/lib/tmpfiles.d"
+printf '0\n' >"$tmp/sys/kernel/mm/lru_gen/min_ttl_ms"
+apply_tmpfiles "$tmp"
+got=$(cat "$tmp/sys/kernel/mm/lru_gen/min_ttl_ms")
+[ "$got" = 0 ] || fail "an empty directory wrote $got"
+
+cp "$repo/50-linux-rg-mglru.conf" "$tmp/usr/lib/tmpfiles.d/50-linux-rg-mglru.conf"
+printf '# a comment\n\nw /sys/kernel/mm/lru_gen/missing - - - - 5\n' \
+	>>"$tmp/usr/lib/tmpfiles.d/50-linux-rg-mglru.conf"
+apply_tmpfiles "$tmp"
+got=$(cat "$tmp/sys/kernel/mm/lru_gen/min_ttl_ms")
+[ "$got" = 1000 ] || fail "min_ttl_ms is $got"
+[ ! -e "$tmp/sys/kernel/mm/lru_gen/missing" ] || fail "a missing node was created"
+
+bare=$(mktemp -d)
+mkdir -p "$bare/sys/kernel/mm/lru_gen"
+printf '0\n' >"$bare/sys/kernel/mm/lru_gen/min_ttl_ms"
+apply_tmpfiles "$bare"
+got=$(cat "$bare/sys/kernel/mm/lru_gen/min_ttl_ms")
+[ "$got" = 0 ] || fail "no tmpfiles directory wrote $got"
+rm -rf "$bare"
+
+printf 'ok\n'

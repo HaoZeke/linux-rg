@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# The supplicant hook reloads an active radio fence and leaves an
+# inactive one alone. The privacy preset is an example, not the seat preset.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+hook=$repo/90-linux-rg-fence-reload.hook
+script=$repo/linux-rg-fence-reload
+preset=$repo/80-linux-rg-privacy.preset
+seat=$repo/80-linux-rg.preset
+conf=$repo/50-linux-rg-mglru.conf
+
+grep -q 'usr/bin/wpa_supplicant' "$hook" || fail "hook misses wpa_supplicant"
+grep -q 'usr/lib/iwd/iwd' "$hook" || fail "hook misses iwd"
+grep -q 'linux-rg-fence-reload' "$hook" || fail "hook misses its script"
+grep -q 'PostTransaction' "$hook" || fail "hook is not post-transaction"
+grep -q '50-linux-rg-mglru.conf' "$repo/PKGBUILD" || fail "PKGBUILD misses the tmpfiles"
+grep -q '90-linux-rg-fence-reload.hook' "$repo/PKGBUILD" || fail "PKGBUILD misses the hook"
+grep -q 'linux-rg-fence-reload' "$repo/PKGBUILD" || fail "PKGBUILD misses the hook script"
+grep -q '80-linux-rg-privacy.preset' "$repo/PKGBUILD" || fail "PKGBUILD misses the example preset"
+grep -q 'usr/share/linux-rg/examples/80-linux-rg-privacy.preset' "$repo/PKGBUILD" \
+  || fail "the privacy preset is not an example"
+if grep -q 'system-preset/80-linux-rg-privacy.preset' "$repo/PKGBUILD"; then
+  fail "PKGBUILD installs the privacy preset as a system preset"
+fi
+
+grep -qx 'enable linux-rg-fence.service' "$preset" || fail "example does not enable the radio fence"
+grep -qx 'enable linux-rg-sandbox.service' "$preset" || fail "example does not enable the sensor fence"
+if grep -q 'asa-router' "$preset"; then
+  fail "the privacy example names asa-router"
+fi
+if grep -q 'enable asa-router' "$seat"; then
+  fail "the seat preset enables asa-router"
+fi
+grep -qx 'w /sys/kernel/mm/lru_gen/min_ttl_ms - - - - 1000' "$conf" \
+  || fail "tmpfiles does not write 1000"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/systemctl" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"$LOG"
+if [[ ${1-} == is-active ]]; then
+  [[ ${ACTIVE:-0} == 1 ]]
+  exit
+fi
+if [[ ${1-} == reload ]]; then
+  exit 0
+fi
+exit 1
+SH
+chmod +x "$tmp/bin/systemctl" "$script"
+
+inactive=$tmp/log
+active=$tmp/log2
+LOG=$inactive ACTIVE=0 PATH=$tmp/bin:$PATH "$script"
+if grep -q '^reload ' "$inactive"; then
+  fail "inactive fence was reloaded: $(cat "$inactive")"
+fi
+LOG=$active ACTIVE=1 PATH=$tmp/bin:$PATH "$script"
+grep -qx 'is-active --quiet linux-rg-fence.service' "$active" \
+  || fail "active check missing: $(cat "$active")"
+grep -qx 'reload linux-rg-fence.service' "$active" \
+  || fail "active fence was not reloaded: $(cat "$active")"
+mkdir -p "$tmp/empty"
+bash_bin=$(command -v bash)
+PATH=$tmp/empty "$bash_bin" "$script"
+
+printf 'ok\n'
