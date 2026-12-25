@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-6 - 2026-12-25
+
 ### Kernel
 
 - `generic.config` pins `CONFIG_NET_SCH_DUALPI2=m`, `CONFIG_FUSE_IO_URING=y`,
