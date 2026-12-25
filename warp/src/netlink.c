@@ -173,6 +173,7 @@ int genl_call(int fd, uint32_t family, uint8_t cmd, uint8_t version,
 	int want_done = (flags & NLM_F_DUMP) != 0;
 	int rc = 0;
 	int ack = 0;
+	int saw_done = 0;
 	unsigned char pkt[8192];
 
 	if (alen > SIZE_MAX - (NLMSG_HDRLEN + GENL_HDRLEN))
@@ -267,6 +268,7 @@ int genl_call(int fd, uint32_t family, uint8_t cmd, uint8_t version,
 					goto out;
 				}
 				want_done = 0;
+				saw_done = 1;
 			} else {
 				if (aligned > rxcap - got) {
 					rc = -ENOSPC;
@@ -280,7 +282,7 @@ int genl_call(int fd, uint32_t family, uint8_t cmd, uint8_t version,
 			}
 			off += aligned;
 		}
-		if (ack || (!want_ack && !want_done && got))
+		if (ack || saw_done || (!want_ack && !want_done && got))
 			break;
 	}
 	*rxlen = got;

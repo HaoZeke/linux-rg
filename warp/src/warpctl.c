@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/capability.h>
 #include <linux/securebits.h>
 #include <net/if.h>
 #include <sched.h>
@@ -17,6 +18,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,6 +32,12 @@
 #endif
 #ifndef PR_CAP_AMBIENT_CLEAR_ALL
 #define PR_CAP_AMBIENT_CLEAR_ALL 4
+#endif
+#ifndef PR_CAP_AMBIENT_IS_SET
+#define PR_CAP_AMBIENT_IS_SET 1
+#endif
+#ifndef PR_CAPBSET_READ
+#define PR_CAPBSET_READ 23
 #endif
 
 struct boot_cfg {
@@ -320,37 +328,34 @@ static void record_clock(void)
 
 static int status_caps_clear(void)
 {
-	FILE *fp;
-	char line[128];
-	int eff = 0, prm = 0;
+	struct {
+		uint32_t version;
+		int pid;
+	} hdr;
+	struct {
+		uint32_t effective;
+		uint32_t permitted;
+		uint32_t inheritable;
+	} data[2];
+	int cap;
 
-	fp = fopen("/proc/self/status", "re");
-	if (!fp)
+	memset(&hdr, 0, sizeof(hdr));
+	memset(data, 0, sizeof(data));
+	hdr.version = 0x20080522;
+	if (syscall(SYS_capget, &hdr, data) < 0)
 		return 0;
-	while (fgets(line, sizeof(line), fp)) {
-		char *end = NULL;
-		unsigned long long value;
+	if (data[0].effective | data[0].permitted | data[0].inheritable |
+	    data[1].effective | data[1].permitted | data[1].inheritable)
+		return 0;
+	for (cap = 0; cap <= CAP_LAST_CAP; cap++) {
+		int bound = prctl(PR_CAPBSET_READ, cap, 0, 0, 0);
+		int ambient = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET,
+				    cap, 0, 0);
 
-		if (strchr(line, '\n') == NULL) {
-			fclose(fp);
+		if (bound != 0 || ambient != 0)
 			return 0;
-		}
-		if (strncmp(line, "CapEff:\t", 8) != 0 &&
-		    strncmp(line, "CapPrm:\t", 8) != 0)
-			continue;
-		errno = 0;
-		value = strtoull(line + 8, &end, 16);
-		if (errno || end == line + 8 || !end || *end != '\n' || value != 0) {
-			fclose(fp);
-			return 0;
-		}
-		if (line[3] == 'E')
-			eff = 1;
-		else
-			prm = 1;
 	}
-	fclose(fp);
-	return eff && prm;
+	return 1;
 }
 
 static void capset_data(uint32_t low, uint32_t high)
@@ -628,11 +633,11 @@ static void close_except(const int *keep, int nkeep)
 		close_except_walk(keep, nkeep);
 }
 
-static void note_death(void)
+static void note_death(pid_t parent)
 {
 	if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
 		die("parent death signal: %s", strerror(errno));
-	if (getppid() == 1)
+	if (parent > 0 && getppid() != parent)
 		_exit(1);
 }
 
@@ -668,7 +673,7 @@ static void session_pid1(const struct boot_cfg *cfg, int rx, int tx)
 {
 	char line[16];
 
-	note_death();
+	note_death(0);
 	mount_session(cfg);
 	if (write_full(tx, "M\n", 2) < 0)
 		die("session pipe");
@@ -682,7 +687,8 @@ static void session_pid1(const struct boot_cfg *cfg, int rx, int tx)
 	_exit(127);
 }
 
-static void session_child(const struct boot_cfg *cfg, int rx, int tx)
+static void session_child(const struct boot_cfg *cfg, int rx, int tx,
+			   pid_t parent)
 {
 	char line[16];
 	pid_t pid;
@@ -690,7 +696,7 @@ static void session_child(const struct boot_cfg *cfg, int rx, int tx)
 	int rc;
 	int keep[3] = {0, 1, 2};
 
-	note_death();
+	note_death(parent);
 	if (unshare(CLONE_NEWNET) < 0)
 		die("unshare net: %s", strerror(errno));
 	if (write_full(tx, "N\n", 2) < 0)
@@ -762,15 +768,18 @@ static void start_portal(const char *origin, pid_t *pid, int *go_fd, int *st_fd)
 
 	if (pipe2(go, O_CLOEXEC) < 0 || pipe2(st, O_CLOEXEC) < 0)
 		die("pipe: %s", strerror(errno));
-	child = fork();
-	if (child < 0)
-		die("fork portal: %s", strerror(errno));
-	if (child == 0) {
+	{
+		pid_t parent = getpid();
+
+		child = fork();
+		if (child < 0)
+			die("fork portal: %s", strerror(errno));
+		if (child == 0) {
 		int in = go[0];
 		int out = st[1];
 		int keep[5] = {0, 1, 2, 3, 4};
 
-		note_death();
+		note_death(parent);
 		close(go[1]);
 		close(st[0]);
 		if (in == 3 || in == 4) {
@@ -821,6 +830,18 @@ static void start_portal(const char *origin, pid_t *pid, int *go_fd, int *st_fd)
 	watch_child(child);
 	*go_fd = go[1];
 	*st_fd = st[0];
+	}
+}
+
+static int ephemeral_key(const char *path)
+{
+	struct statfs st;
+	unsigned int type;
+
+	if (statfs(path, &st) < 0)
+		return 0;
+	type = (unsigned int)st.f_type;
+	return type == 0x01021994u || type == 0x858458f6u;
 }
 
 static int cmd_boot(struct boot_cfg *cfg)
@@ -860,7 +881,8 @@ static int cmd_boot(struct boot_cfg *cfg)
 	secret_wipe(peer, sizeof(peer));
 	if (rc < 0)
 		die("wireguard setup: %s", strerror(-rc));
-	if (unlink(cfg->private_key_file) < 0 && errno != ENOENT)
+	if (ephemeral_key(cfg->private_key_file) &&
+	    unlink(cfg->private_key_file) < 0 && errno != ENOENT)
 		die("unlink private key: %s", strerror(errno));
 	ip_cmd("addr", "add", cfg->wg_addr, "dev", cfg->wg, NULL);
 	ip_cmd("link", "set", cfg->wg, "mtu", "1420", NULL);
@@ -909,16 +931,20 @@ static int cmd_boot(struct boot_cfg *cfg)
 		die("portal did not take the underlay role");
 	if (pipe2(rx, O_CLOEXEC) < 0 || pipe2(tx, O_CLOEXEC) < 0)
 		die("pipe: %s", strerror(errno));
-	child = fork();
-	if (child < 0)
-		die("fork session: %s", strerror(errno));
-	if (child == 0) {
-		close(udp);
-		close(go_fd);
-		close(st_fd);
-		close(rx[1]);
-		close(tx[0]);
-		session_child(cfg, rx[0], tx[1]);
+	{
+		pid_t parent = getpid();
+
+		child = fork();
+		if (child < 0)
+			die("fork session: %s", strerror(errno));
+		if (child == 0) {
+			close(udp);
+			close(go_fd);
+			close(st_fd);
+			close(rx[1]);
+			close(tx[0]);
+			session_child(cfg, rx[0], tx[1], parent);
+		}
 	}
 	watch_child(child);
 	close(rx[0]);

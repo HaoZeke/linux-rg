@@ -618,7 +618,7 @@ static int cmd_probe(int argc, char **argv)
 	rc = clock_settime(CLOCK_REALTIME, &set);
 	expect_fail("deny clock_settime", rc, errno);
 
-	fd = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	fd = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		expect_fail("deny setns", -1, errno);
 	} else {
