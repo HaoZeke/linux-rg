@@ -23,7 +23,8 @@ reason for each patch.
 
 - `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
   `scx_rusty`. A path, a flag, or any other name is refused. On exit it
-  returns to the fair class, and the unit is sandboxed.
+  returns to the fair class and waits until sched_ext says disabled, and
+  the unit is sandboxed.
 
 ### Tools
 
