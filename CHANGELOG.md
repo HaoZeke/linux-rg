@@ -9,6 +9,9 @@ reason for each patch.
   `IP_PKTINFO` could name any other device, also for a program without
   privilege, and gets `EINVAL` now as in IPv6. The patch is written for mainline.
   `docs/patches.org` says which programs it can break.
+- `rgx1gen11-damon-reclaim` is the opt-in switch for DAMON reclaim on the
+  32 GiB X1. It stays off at boot. `ci/damon-reclaim` records reclaim
+  counters and active-set latency in a KVM guest with the switch off and on.
 
 ## 7.3.11.arch1-3
 

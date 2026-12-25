@@ -147,6 +147,14 @@ delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
 2026" of `docs/literature.org` has the commands for a laptop, and
 `ci/cpuidle/run.sh` runs the same program in a virtual machine.
 
+`rgx1gen11-damon-reclaim` turns on the X1 reclaim profile when asked.
+The profile stays off at boot. `enable`, `disable`, `status`, and
+`rollback` read `/sys/module/damon_reclaim/parameters/` and, when it is
+there, `/sys/kernel/mm/damon/admin`. `ci/damon-reclaim/run.sh` runs the
+same switch in a KVM guest: a cold anonymous buffer beside a small active
+set, once with reclaim off and once with it on. The guest records reclaim
+counters and active-set latency.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
@@ -158,3 +166,4 @@ delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
 - `.github/workflows/boot.yml` -- the series in a virtual machine
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
+- `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
