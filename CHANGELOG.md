@@ -44,6 +44,27 @@ reason for each patch.
   threads slept in `vfork()`, and `ps` and `top` of root waited for it in
   `/proc/PID/stat`. The call does not take that lock any more.
 
+- `0078` hardens userspace ASLR and moves init-only kernel metadata and sysctl
+  bounds into read-only kernel memory. `arch_randomize_brk()` adds sub-page
+  randomization to `mm->brk` while preserving the `>= PAGE_SIZE` gap after
+  `.bss` (stock 7.4 already inserts a page before unmoved randomized `brk`),
+  `SYSCALL_DEFINE1(brk)` treats an unaligned `min_brk` as an empty heap,
+  `bprm_mm_init()` in `fs/exec.c` randomizes the lower sub-page bits of the
+  initial argument block, `arch/Kconfig` defaults `ARCH_MMAP_RND_BITS` and
+  `ARCH_MMAP_RND_COMPAT_BITS` to their `_MAX` values (32 and 16 bits on
+  x86_64), and x86 `STACK_RND_MASK` derives stack entropy from
+  `mmap_rnd_bits` / `mmap_rnd_compat_bits` with 22-bit / 11-bit floors so
+  runtime sysctl lowering cannot regress below stock 7.4, while respecting
+  `kernel.randomize_va_space` and `ADDR_NO_RANDOMIZE`. `softirq_vec` (with
+  `open_softirq()` marked `__init`), `slab_state`, `kmem_cache`,
+  `slab_nomerge`, `slub_debug`, `disable_higher_order_debug`,
+  `slub_min_order`, `slub_max_order`, `slub_min_objects`,
+  `__supported_pte_mask`, `__default_kernel_pte_mask`, and `pid_max_min` move
+  to `__ro_after_init`, and `pid_max_max`, `ue_zero`, and `ue_int_max` become
+  `const` in `.rodata`. `vm.mmap_rnd_bits=28` restores gcc-13
+  ThreadSanitizer, and `vm.mmap_rnd_compat_bits=8` restores the full
+  32-bit contiguous address window while keeping the 8 MiB stack floor.
+
 ### Tools
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets

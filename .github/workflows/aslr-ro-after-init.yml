@@ -1,0 +1,76 @@
+name: aslr-ro-after-init
+
+# Userspace ASLR hardening (sub-page brk/argv randomization, >=1-page bss gap,
+# stack entropy) and __ro_after_init / .rodata kernel metadata verification in
+# a KVM guest with the patched kernel.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.patch'
+      - PKGBUILD
+      - 'ci/aslr-ro-after-init/**'
+      - .github/workflows/aslr-ro-after-init.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: aslr-ro-after-init-${{ hashFiles('*.patch', 'ci/aslr-ro-after-init/guest.config') }}
+          restore-keys: aslr-ro-after-init-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run the guest
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/aslr-ro-after-init/run.sh \
+            ~/replay/linux-* ~/aslr-ro-work
+      - name: The touched objects have no warning with W=1
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          objects='arch/x86/kernel/process.o arch/x86/mm/init_64.o
+            fs/exec.o kernel/pid.o kernel/softirq.o kernel/ucount.o
+            mm/mmap.o mm/slab_common.o mm/slub.o mm/util.o'
+          for object in $objects; do touch "$tree/${object%.o}.c"; done
+          # shellcheck disable=SC2086
+          make -C "$tree" O="$HOME/aslr-ro-work/build" ARCH=x86 W=1 \
+            $objects 2>&1 | tee ~/w1.log
+          for object in $objects; do grep -q "CC .*$object" ~/w1.log; done
+          ! grep -i 'warning:' ~/w1.log
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: aslr-ro-after-init
+          path: |
+            ~/aslr-ro-work/serial.log
+            ~/w1.log
