@@ -79,6 +79,7 @@ _patches=(
   0063-mm-process-madvise-same-uid.patch
   0064-sched-bore-cgroup-burst-scale.patch
   0066-rust-hid-report-guard.patch
+  0067-rust-lsm-bindings-and-module.patch
   0068-kernel-keyed-siphash-futex-posix-timers.patch
   0071-drm-rust-edid-privacy-scrubber.patch
   0074-landlock-tsync-drop-exec-update-lock.patch

@@ -1,0 +1,988 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] security: add LSM registration for Rust and the module rg_rust_lsm
+
+Let a built-in Linux Security Module be written in Rust, and add one that
+can deny socket families and programs in a memfd.
+
+rust/kernel/lsm.rs is the binding. A module implements the trait Lsm with
+the hooks that it wants, and define_lsm!() makes its struct lsm_id, its
+hook table and its struct lsm_info, as DEFINE_LSM() and LSM_HOOK_INIT() do
+in C. The order is LSM_ORDER_MUTABLE, so CONFIG_LSM or lsm= has to name the
+module. There are two hooks, socket_create and bprm_check_security, and
+files in securityfs. All unsafe code is in this file; rust/helpers/lsm.c
+has the two calls that bindgen cannot make. The binding needs CONFIG_RUST
+and CONFIG_SECURITY.
+
+security_add_hooks() is __init, and a function of the kernel crate is not.
+The macro therefore puts the init function into .init.text of the module's
+own object, and the wrapper around security_add_hooks() is always inlined
+into it.
+
+security/rg_rust_lsm is the module, with unsafe code forbidden. It denies
+nothing until root writes to /sys/kernel/security/rg_rust_lsm/policy:
+
+  deny_socket_family N, allow_socket_family N
+	socket() of the family N fails with EPERM for a task without
+	CAP_NET_ADMIN in the initial user namespace.
+  deny_memfd_exec 0|1
+	execve() and execveat() of a file from memfd_create() fail with
+	EPERM, for root as well. A script in a memfd and a script whose
+	interpreter is in a memfd count too.
+  lock 1
+	Each later write fails with EPERM until the machine restarts.
+
+A write needs CAP_MAC_ADMIN, takes at most 4095 bytes, and applies as a
+whole or fails with EINVAL and changes nothing. The policy is one 64-bit
+atomic, so the hooks take no lock. status shows the policy and the number
+of denials to every user.
+
+deny_memfd_exec does not cover mmap() with PROT_EXEC, which dlopen() uses,
+or the ELF interpreter that PT_INTERP names, because neither reaches
+bprm_check_security. A container runtime that runs itself from a memfd
+fails while it is on.
+
+COUNT_ARGS() counted to 15 and returned a wrong number above that. With
+this module there can be 16 LSMs, and MAX_LSM_COUNT comes from that macro.
+Count to 20, which is where UNROLL() ends. REMOTE_PRINTK_COUNT_ARGS() passes
+its own list of numbers to __COUNT_ARGS(), so give that list five more.
+---
+ include/linux/args.h                 |  10 +-
+ include/linux/lsm_count.h            |   9 +-
+ include/trace/define_remote_events.h |   2 +-
+ include/uapi/linux/lsm.h             |   1 +
+ rust/bindings/bindings_helper.h      |   2 +
+ rust/helpers/helpers.c               |   3 +
+ rust/helpers/lsm.c                   |  29 ++
+ rust/kernel/lib.rs                   |   2 +
+ rust/kernel/lsm.rs                   | 442 +++++++++++++++++++++++++++
+ security/Kconfig                     |   1 +
+ security/Makefile                    |   1 +
+ security/rg_rust_lsm/Kconfig         |  15 +
+ security/rg_rust_lsm/Makefile        |   2 +
+ security/rg_rust_lsm/rg_rust_lsm.rs  | 250 +++++++++++++++
+ 14 files changed, 762 insertions(+), 7 deletions(-)
+
+diff --git a/include/linux/args.h b/include/linux/args.h
+index 0562dc514..a85404bbc 100644
+--- a/include/linux/args.h
++++ b/include/linux/args.h
+@@ -6,9 +6,9 @@
+ /*
+  * How do these macros work?
+  *
+- * In __COUNT_ARGS() _0 to _15 are just placeholders from the start
++ * In __COUNT_ARGS() _0 to _20 are just placeholders from the start
+  * in order to make sure _n is positioned over the correct number
+- * from 15 to 0 (depending on X, which is a variadic argument list).
++ * from 20 to 0 (depending on X, which is a variadic argument list).
+  * They serve no purpose other than occupying a position. Since each
+  * macro parameter must have a distinct identifier, those identifiers
+  * are as good as any.
+@@ -17,9 +17,9 @@
+  * that as _n.
+  */
+ 
+-/* This counts to 15. Any more, it will return 16th argument. */
+-#define __COUNT_ARGS(_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _n, X...) _n
+-#define COUNT_ARGS(X...) __COUNT_ARGS(, ##X, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
++/* This counts to 20. Any more, it will return 21st argument. */
++#define __COUNT_ARGS(_0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, _17, _18, _19, _20, _n, X...) _n
++#define COUNT_ARGS(X...) __COUNT_ARGS(, ##X, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+ 
+ /* Concatenate two parameters, but allow them to be expanded beforehand. */
+ #define __CONCAT(a, b) a ## b
+diff --git a/include/linux/lsm_count.h b/include/linux/lsm_count.h
+index 60894a5d5..ba779aa18 100644
+--- a/include/linux/lsm_count.h
++++ b/include/linux/lsm_count.h
+@@ -108,6 +108,12 @@
+ #define WARP_ENABLED
+ #endif
+ 
++#if IS_ENABLED(CONFIG_SECURITY_RG_RUST_LSM)
++#define RG_RUST_LSM_ENABLED 1,
++#else
++#define RG_RUST_LSM_ENABLED
++#endif
++
+ /*
+  *  There is a trailing comma that we need to be accounted for. This is done by
+  *  using a skipped argument in __COUNT_LSMS
+@@ -131,7 +137,8 @@
+ 		IMA_ENABLED		\
+ 		EVM_ENABLED		\
+ 		IPE_ENABLED		\
+-		WARP_ENABLED)
++		WARP_ENABLED		\
++		RG_RUST_LSM_ENABLED)
+ 
+ #else
+ 
+diff --git a/include/trace/define_remote_events.h b/include/trace/define_remote_events.h
+index 78346ac77..b26ef0b38 100644
+--- a/include/trace/define_remote_events.h
++++ b/include/trace/define_remote_events.h
+@@ -14,7 +14,7 @@
+ #endif
+ 
+ #define REMOTE_PRINTK_COUNT_ARGS(__args...) \
+-	__COUNT_ARGS(, ##__args, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0)
++	__COUNT_ARGS(, ##__args, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0)
+ 
+ #define __remote_printk0()								\
+ 	trace_seq_putc(seq, '\n')
+diff --git a/include/uapi/linux/lsm.h b/include/uapi/linux/lsm.h
+index 9da4da6f4..624341947 100644
+--- a/include/uapi/linux/lsm.h
++++ b/include/uapi/linux/lsm.h
+@@ -66,6 +66,7 @@ struct lsm_ctx {
+ #define LSM_ID_EVM		112
+ #define LSM_ID_IPE		113
+ #define LSM_ID_WARP		114
++#define LSM_ID_RG_RUST_LSM	115
+ 
+ /*
+  * LSM_ATTR_XXX definitions identify different LSM attributes
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 3791af0aa..017b46124 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -39,6 +39,7 @@
+ #include <drm/drm_ioctl.h>
+ #include <kunit/test.h>
+ #include <linux/auxiliary_bus.h>
++#include <linux/binfmts.h>
+ #include <linux/bitmap.h>
+ #include <linux/blk-mq.h>
+ #include <linux/blk_types.h>
+@@ -70,6 +71,7 @@
+ #include <linux/iosys-map.h>
+ #include <linux/jiffies.h>
+ #include <linux/jump_label.h>
++#include <linux/lsm_hooks.h>
+ #include <linux/mdio.h>
+ #include <linux/mm.h>
+ #include <linux/miscdevice.h>
+diff --git a/rust/helpers/helpers.c b/rust/helpers/helpers.c
+index d62c7be1c..2e154a057 100644
+--- a/rust/helpers/helpers.c
++++ b/rust/helpers/helpers.c
+@@ -73,6 +73,9 @@
+ #include "jump_label.c"
+ #include "kunit.c"
+ #include "list.c"
++#ifdef CONFIG_SECURITY
++#include "lsm.c"
++#endif
+ #include "maple_tree.c"
+ #include "math.c"
+ #include "mm.c"
+diff --git a/rust/helpers/lsm.c b/rust/helpers/lsm.c
+new file mode 100644
+index 000000000..1dbd21532
+--- /dev/null
++++ b/rust/helpers/lsm.c
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/binfmts.h>
++#include <linux/capability.h>
++#include <linux/fs.h>
++#include <linux/hugetlb.h>
++#include <linux/shmem_fs.h>
++
++#ifndef CONFIG_MULTIUSER
++__rust_helper bool rust_helper_capable(int cap)
++{
++	return capable(cap);
++}
++#endif
++
++/*
++ * memfd_create() makes an inode without a link on the mount of shmem or of
++ * hugetlbfs that only the kernel has. The name of the file is not a sign of
++ * it: a program can give any name to a file on a tmpfs of its own. That tmpfs
++ * has no SB_KERNMOUNT. The inode is the same when the program opens the memfd
++ * again through /proc/PID/fd.
++ */
++__rust_helper bool rust_helper_bprm_file_is_memfd(const struct linux_binprm *bprm)
++{
++	const struct inode *inode = file_inode(bprm->file);
++
++	return (shmem_file(bprm->file) || is_file_hugepages(bprm->file)) &&
++	       (inode->i_sb->s_flags & SB_KERNMOUNT) && !inode->i_nlink;
++}
+diff --git a/rust/kernel/lib.rs b/rust/kernel/lib.rs
+index 1ab41129d..4ec508778 100644
+--- a/rust/kernel/lib.rs
++++ b/rust/kernel/lib.rs
+@@ -99,6 +99,8 @@
+ #[cfg(CONFIG_KUNIT)]
+ pub mod kunit;
+ pub mod list;
++#[cfg(CONFIG_SECURITY)]
++pub mod lsm;
+ pub mod maple_tree;
+ pub mod mem;
+ pub mod miscdevice;
+diff --git a/rust/kernel/lsm.rs b/rust/kernel/lsm.rs
+new file mode 100644
+index 000000000..5ad10031c
+--- /dev/null
++++ b/rust/kernel/lsm.rs
+@@ -0,0 +1,442 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Registration of a Linux Security Module (LSM) that is written in Rust.
++//!
++//! An LSM implements [`Lsm`] and names the type in [`define_lsm!`](crate::define_lsm). The macro
++//! makes the objects that `DEFINE_LSM()` and `LSM_HOOK_INIT()` make in C. As with a C module, the
++//! LSM is built in, `CONFIG_LSM` or `lsm=` has to name it, and it cannot be removed.
++//!
++//! The calls to C and the raw pointers stay in this file and in `rust/helpers/lsm.c`, so that the
++//! LSM itself needs no `unsafe`.
++//!
++//! To add a hook, add a method to [`Lsm`], a callback, and an entry in [`HookTable::new`].
++//!
++//! C header: [`include/linux/lsm_hooks.h`](srctree/include/linux/lsm_hooks.h)
++
++use crate::{
++    bindings,
++    error::from_result,
++    ffi::c_int,
++    prelude::*,
++    types::Opaque,
++    ModuleMetadata, //
++};
++use core::{
++    cell::UnsafeCell,
++    ptr, //
++};
++
++/// The number of address families. A family is less than this.
++pub const AF_MAX: u32 = bindings::AF_MAX;
++
++/// `LSM_ID_RG_RUST_LSM` of `include/uapi/linux/lsm.h`.
++pub const LSM_ID_RG_RUST_LSM: u64 = bindings::LSM_ID_RG_RUST_LSM as u64;
++
++/// A Linux Security Module.
++///
++/// A hook that the implementation leaves out is not registered and costs nothing. `Err` denies the
++/// operation with that error. Hooks run on many CPUs at once, in the context of the task that asks,
++/// and before the first process exists.
++#[vtable]
++pub trait Lsm: 'static {
++    /// The name in `CONFIG_LSM`, `lsm=` and `/sys/kernel/security/lsm`.
++    const NAME: &'static CStr;
++
++    /// The number of the LSM in `include/uapi/linux/lsm.h`.
++    const ID: u64;
++
++    /// Runs once as an `fs_initcall()`, if the LSM is enabled. securityfs is ready by then.
++    fn init_fs() -> Result {
++        Ok(())
++    }
++
++    /// Before a socket is made. `_kern` is set for a socket that the kernel makes for itself.
++    #[cfg(CONFIG_SECURITY_NETWORK)]
++    #[optional]
++    fn socket_create(_family: i32, _ty: i32, _protocol: i32, _kern: bool) -> Result;
++
++    /// Before a binary format handler loads the program. It runs again for the interpreter of a
++    /// script. It does not run for `AT_EXECVE_CHECK`.
++    #[optional]
++    fn bprm_check_security(_bprm: &Binprm) -> Result;
++}
++
++/// The program that `execve()` is about to run.
++///
++/// # Invariants
++///
++/// `self.0` is a valid `struct linux_binprm` and its `file` is an open file.
++#[repr(transparent)]
++pub struct Binprm(Opaque<bindings::linux_binprm>);
++
++impl Binprm {
++    /// Whether the program is a file of `memfd_create()`.
++    #[inline]
++    pub fn is_memfd(&self) -> bool {
++        // SAFETY: By the type invariants the pointer and its `file` are valid.
++        unsafe { bindings::bprm_file_is_memfd(self.0.get()) }
++    }
++}
++
++/// A capability that the kernel knows.
++#[derive(Clone, Copy)]
++pub struct Capability(c_int);
++
++impl Capability {
++    /// `CAP_NET_ADMIN`
++    pub const NET_ADMIN: Self = Self(bindings::CAP_NET_ADMIN as c_int);
++    /// `CAP_MAC_ADMIN`
++    pub const MAC_ADMIN: Self = Self(bindings::CAP_MAC_ADMIN as c_int);
++
++    /// Whether the current task has the capability in the initial user namespace. A task that has it
++    /// only in a user namespace of its own does not pass.
++    #[inline]
++    pub fn capable(self) -> bool {
++        // SAFETY: `capable()` works on the current task, and the number is one that it knows.
++        unsafe { bindings::capable(self.0) }
++    }
++}
++
++/// # Safety
++///
++/// Only for the LSM framework, which calls it as the hook `socket_create`.
++#[cfg(CONFIG_SECURITY_NETWORK)]
++unsafe extern "C" fn socket_create_callback<T: Lsm>(
++    family: c_int,
++    ty: c_int,
++    protocol: c_int,
++    kern: c_int,
++) -> c_int {
++    from_result(|| T::socket_create(family, ty, protocol, kern != 0).map(|()| 0))
++}
++
++/// # Safety
++///
++/// Only for the LSM framework, which calls it as the hook `bprm_check_security`. `bprm` is valid
++/// during the call and so is its `file`.
++unsafe extern "C" fn bprm_check_security_callback<T: Lsm>(
++    bprm: *mut bindings::linux_binprm,
++) -> c_int {
++    // SAFETY: The caller promises a valid `bprm` for the time of the call. `Binprm` is transparent.
++    // INVARIANT: The caller promises a valid `file`.
++    let bprm = unsafe { &*bprm.cast::<Binprm>() };
++    from_result(|| T::bprm_check_security(bprm).map(|()| 0))
++}
++
++/// The `struct lsm_id` of an LSM.
++#[doc(hidden)]
++#[repr(transparent)]
++pub struct Id(bindings::lsm_id);
++
++// SAFETY: Nothing writes to it, and its pointer is to a `'static` string.
++unsafe impl Sync for Id {}
++
++impl Id {
++    /// Makes the ID of `T`.
++    pub const fn new<T: Lsm>() -> Self {
++        Self(bindings::lsm_id {
++            name: crate::str::as_char_ptr_in_const_context(T::NAME),
++            id: T::ID,
++        })
++    }
++}
++
++/// How many hooks [`Lsm`] has.
++const MAX_HOOKS: usize = 2;
++
++/// The `struct security_hook_list` array of an LSM. The first `len` entries are in use.
++#[doc(hidden)]
++pub struct HookTable {
++    hooks: UnsafeCell<[bindings::security_hook_list; MAX_HOOKS]>,
++    len: usize,
++}
++
++// SAFETY: Only `security_add_hooks()` writes to it, once, while one CPU runs. See `register()`.
++unsafe impl Sync for HookTable {}
++
++impl HookTable {
++    /// Lists the hooks that `T` implements.
++    pub const fn new<T: Lsm>() -> Self {
++        let mut hooks: [bindings::security_hook_list; MAX_HOOKS] = pin_init::zeroed();
++        let mut len = 0;
++
++        #[cfg(CONFIG_SECURITY_NETWORK)]
++        if T::HAS_SOCKET_CREATE {
++            // SAFETY: This only takes the address of the table. Nothing reads or writes it.
++            let scalls = unsafe { &raw mut bindings::static_calls_table.socket_create };
++            hooks[len].scalls = scalls.cast();
++            hooks[len].hook = bindings::security_list_options {
++                socket_create: Some(socket_create_callback::<T>),
++            };
++            len += 1;
++        }
++
++        if T::HAS_BPRM_CHECK_SECURITY {
++            // SAFETY: As above.
++            let scalls = unsafe { &raw mut bindings::static_calls_table.bprm_check_security };
++            hooks[len].scalls = scalls.cast();
++            hooks[len].hook = bindings::security_list_options {
++                bprm_check_security: Some(bprm_check_security_callback::<T>),
++            };
++            len += 1;
++        }
++
++        Self {
++            hooks: UnsafeCell::new(hooks),
++            len,
++        }
++    }
++
++    /// Adds the hooks to the framework.
++    ///
++    /// # Safety
++    ///
++    /// Only from the `init` of a `struct lsm_info`, and only once for a table.
++    // `security_add_hooks()` is `__init`, so the caller has to be as well.
++    #[inline(always)]
++    pub unsafe fn register(&'static self, id: &'static Id) {
++        // CAST: `len` is at most `MAX_HOOKS`.
++        // SAFETY: The table and the ID are static, `len` entries are complete, and by the safety
++        // requirements the framework is initializing this LSM and has not seen the table.
++        unsafe {
++            bindings::security_add_hooks(
++                self.hooks.get().cast(),
++                self.len as c_int,
++                &raw const id.0,
++            )
++        };
++    }
++}
++
++/// The `struct lsm_info` of an LSM.
++#[doc(hidden)]
++#[repr(transparent)]
++pub struct Info(UnsafeCell<bindings::lsm_info>);
++
++// SAFETY: Only the LSM framework uses it, while one CPU runs or from an initcall.
++unsafe impl Sync for Info {}
++
++extern "C" fn init_fs_callback<T: Lsm>() -> c_int {
++    from_result(|| T::init_fs().map(|()| 0))
++}
++
++impl Info {
++    /// Describes `T` with the order `LSM_ORDER_MUTABLE` and without security blobs.
++    pub const fn new<T: Lsm>(id: &'static Id, init: extern "C" fn() -> c_int) -> Self {
++        Self(UnsafeCell::new(bindings::lsm_info {
++            id: &raw const id.0,
++            order: bindings::lsm_order_LSM_ORDER_MUTABLE,
++            init: Some(init),
++            initcall_fs: Some(init_fs_callback::<T>),
++            ..pin_init::zeroed()
++        }))
++    }
++}
++
++/// The module that a built-in LSM belongs to, which is none.
++#[doc(hidden)]
++pub struct BuiltIn;
++
++impl ModuleMetadata for BuiltIn {
++    const NAME: &'static CStr = c"lsm";
++
++    const THIS_MODULE: ThisModule = {
++        // SAFETY: `THIS_MODULE` is null in code that is built in.
++        unsafe { ThisModule::from_ptr(ptr::null_mut()) }
++    };
++}
++
++/// Defines the LSM that the type implements, as `DEFINE_LSM()` does in C.
++///
++/// It belongs at the top of the crate of the LSM, once. It takes the place of `module!`, so it also
++/// sets the prefix of the messages of that crate.
++///
++/// ```ignore
++/// struct MyLsm;
++///
++/// kernel::define_lsm!(MyLsm, "my_lsm");
++///
++/// #[vtable]
++/// impl Lsm for MyLsm {
++///     const NAME: &'static CStr = c"my_lsm";
++///     const ID: u64 = LSM_ID_MY_LSM;
++///
++///     fn bprm_check_security(bprm: &Binprm) -> Result {
++///         if bprm.is_memfd() { Err(EPERM) } else { Ok(()) }
++///     }
++/// }
++/// ```
++#[macro_export]
++macro_rules! define_lsm {
++    ($lsm:ty, $prefix:literal) => {
++        /// The prefix of the messages of this crate.
++        const __LOG_PREFIX: &[u8] = ::core::concat!($prefix, "\0").as_bytes();
++
++        #[allow(dead_code)]
++        type LocalModule = $crate::lsm::BuiltIn;
++
++        const _: () = {
++            static ID: $crate::lsm::Id = $crate::lsm::Id::new::<$lsm>();
++
++            #[link_section = ".data..ro_after_init"]
++            static HOOKS: $crate::lsm::HookTable = $crate::lsm::HookTable::new::<$lsm>();
++
++            #[link_section = ".init.text"]
++            extern "C" fn init() -> $crate::ffi::c_int {
++                // SAFETY: `INFO` is the only user of this function, and the framework calls the
++                // `init` of an LSM once.
++                unsafe { HOOKS.register(&ID) };
++                0
++            }
++
++            // The linker makes an array of this section, which the framework walks.
++            #[link_section = ".lsm_info.init"]
++            #[used(compiler)]
++            static INFO: $crate::lsm::Info = $crate::lsm::Info::new::<$lsm>(&ID, init);
++        };
++    };
++}
++
++/// Files in `/sys/kernel/security`.
++///
++/// C header: [`include/linux/security.h`](srctree/include/linux/security.h)
++#[cfg(CONFIG_SECURITYFS)]
++pub mod securityfs {
++    use super::*;
++    use crate::{
++        error::from_err_ptr,
++        ffi::{
++            c_char,
++            c_void, //
++        },
++        seq_file::SeqFile,
++        str::CStrExt as _,
++        uaccess::UserSlice, //
++    };
++
++    /// What a file does. The type has no value: the file shows and changes static data.
++    #[vtable]
++    pub trait Operations: 'static {
++        /// A longer write fails with `EINVAL` and does not reach [`Operations::store`].
++        const MAX_WRITE: usize = 0;
++
++        /// Prints the contents.
++        fn show(out: &SeqFile);
++
++        /// Takes one `write()`. `_data` is a copy that user space can no longer change. The write
++        /// succeeds as a whole or fails with the error. The file position has no meaning.
++        #[optional]
++        fn store(_data: &[u8]) -> Result;
++    }
++
++    /// A file for [`create_dir`].
++    pub struct File {
++        name: &'static CStr,
++        mode: bindings::umode_t,
++        fops: &'static bindings::file_operations,
++    }
++
++    impl File {
++        /// A file `name` with the permissions `mode`, which belongs to root.
++        pub const fn new<T: Operations>(name: &'static CStr, mode: u16) -> Self {
++            Self {
++                name,
++                mode,
++                fops: &<T as FileOperations>::FOPS,
++            }
++        }
++    }
++
++    // A constant that depends on `T` has to belong to a trait or a type.
++    trait FileOperations {
++        const FOPS: bindings::file_operations;
++    }
++
++    impl<T: Operations> FileOperations for T {
++        const FOPS: bindings::file_operations = bindings::file_operations {
++            open: Some(open_callback::<T>),
++            read: Some(bindings::seq_read),
++            write: if T::HAS_STORE {
++                Some(write_callback::<T>)
++            } else {
++                None
++            },
++            llseek: Some(bindings::seq_lseek),
++            release: Some(bindings::single_release),
++            ..pin_init::zeroed()
++        };
++    }
++
++    /// # Safety
++    ///
++    /// Only for the VFS, as `open` of a file of [`create_dir`]. `file` is valid and not yet open.
++    unsafe extern "C" fn open_callback<T: Operations>(
++        _inode: *mut bindings::inode,
++        file: *mut bindings::file,
++    ) -> c_int {
++        // SAFETY: The caller promises a valid `file`. `show_callback()` does not use the data.
++        unsafe { bindings::single_open(file, Some(show_callback::<T>), ptr::null_mut()) }
++    }
++
++    /// # Safety
++    ///
++    /// Only for `seq_read()`. No one else uses `seq` during the call.
++    unsafe extern "C" fn show_callback<T: Operations>(
++        seq: *mut bindings::seq_file,
++        _data: *mut c_void,
++    ) -> c_int {
++        // SAFETY: The caller promises a valid `seq` that no one else uses.
++        T::show(unsafe { SeqFile::from_raw(seq) });
++        0
++    }
++
++    /// # Safety
++    ///
++    /// Only for the VFS, as `write` of a file of [`create_dir`]. `buf` can be any address: the copy
++    /// from user space checks it.
++    unsafe extern "C" fn write_callback<T: Operations>(
++        _file: *mut bindings::file,
++        buf: *const c_char,
++        count: usize,
++        _pos: *mut bindings::loff_t,
++    ) -> isize {
++        from_result(|| {
++            if count > T::MAX_WRITE {
++                return Err(EINVAL);
++            }
++            let mut data = KVec::new();
++            UserSlice::new(UserPtr::from_ptr(buf.cast_mut().cast()), count)
++                .read_all(&mut data, GFP_KERNEL)?;
++            T::store(&data)?;
++            Ok(isize::try_from(count)?)
++        })
++    }
++
++    /// Makes the directory `name` with the files in it, or nothing at all. They stay until the
++    /// machine stops. [`Lsm::init_fs`] is the place to call it.
++    pub fn create_dir(name: &'static CStr, files: &[File]) -> Result {
++        // SAFETY: The name is a C string. A null parent is the root of securityfs.
++        let dir = from_err_ptr(unsafe {
++            bindings::securityfs_create_dir(name.as_char_ptr(), ptr::null_mut())
++        })?;
++
++        for file in files {
++            // SAFETY: The name and the operations are static, and `dir` is the directory from above.
++            let dentry = from_err_ptr(unsafe {
++                bindings::securityfs_create_file(
++                    file.name.as_char_ptr(),
++                    file.mode,
++                    dir,
++                    ptr::null_mut(),
++                    file.fops,
++                )
++            });
++            if let Err(e) = dentry {
++                // SAFETY: `dir` is the directory from above. This also removes the files in it.
++                unsafe { bindings::securityfs_remove(dir) };
++                return Err(e);
++            }
++        }
++        Ok(())
++    }
++}
+diff --git a/security/Kconfig b/security/Kconfig
+index a26852e96..4a9faa60d 100644
+--- a/security/Kconfig
++++ b/security/Kconfig
+@@ -229,6 +229,7 @@ source "security/lockdown/Kconfig"
+ source "security/landlock/Kconfig"
+ source "security/ipe/Kconfig"
+ source "security/warp/Kconfig"
++source "security/rg_rust_lsm/Kconfig"
+ 
+ source "security/integrity/Kconfig"
+ 
+diff --git a/security/Makefile b/security/Makefile
+index 6dae21a87..63994915c 100644
+--- a/security/Makefile
++++ b/security/Makefile
+@@ -27,6 +27,7 @@ obj-$(CONFIG_BPF_LSM)			+= bpf/
+ obj-$(CONFIG_SECURITY_LANDLOCK)		+= landlock/
+ obj-$(CONFIG_SECURITY_IPE)		+= ipe/
+ obj-$(CONFIG_SECURITY_WARP)		+= warp/
++obj-$(CONFIG_SECURITY_RG_RUST_LSM)	+= rg_rust_lsm/
+ 
+ # Object integrity file lists
+ obj-$(CONFIG_INTEGRITY)			+= integrity/
+diff --git a/security/rg_rust_lsm/Kconfig b/security/rg_rust_lsm/Kconfig
+new file mode 100644
+index 000000000..6d18aa7d7
+--- /dev/null
++++ b/security/rg_rust_lsm/Kconfig
+@@ -0,0 +1,15 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config SECURITY_RG_RUST_LSM
++	bool "Rust LSM for socket families and programs in a memfd"
++	depends on RUST && SECURITY && SECURITY_NETWORK && SECURITYFS
++	default y
++	help
++	  A small security module in Rust without unsafe code. It can deny the
++	  address families that a task without CAP_NET_ADMIN opens sockets
++	  of, and the execution of a program from memfd_create(). Root sets
++	  the policy in /sys/kernel/security/rg_rust_lsm/policy and can lock
++	  it until the machine restarts.
++
++	  CONFIG_LSM or lsm= has to name rg_rust_lsm. The policy is empty at
++	  boot, and then the module denies nothing.
+diff --git a/security/rg_rust_lsm/Makefile b/security/rg_rust_lsm/Makefile
+new file mode 100644
+index 000000000..9f486353a
+--- /dev/null
++++ b/security/rg_rust_lsm/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_SECURITY_RG_RUST_LSM) += rg_rust_lsm.o
+diff --git a/security/rg_rust_lsm/rg_rust_lsm.rs b/security/rg_rust_lsm/rg_rust_lsm.rs
+new file mode 100644
+index 000000000..e386af061
+--- /dev/null
++++ b/security/rg_rust_lsm/rg_rust_lsm.rs
+@@ -0,0 +1,250 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++//! A policy for socket families and for programs in a memfd.
++//!
++//! `/sys/kernel/security/rg_rust_lsm/policy` takes one directive in a line:
++//!
++//! - `deny_socket_family N` and `allow_socket_family N`: whether a task without `CAP_NET_ADMIN` in
++//!   the initial user namespace can make a socket of address family `N`. Sockets that exist, and
++//!   those that the kernel makes for itself, are not affected.
++//! - `deny_memfd_exec 0|1`: whether any task, also root, can execute a file of `memfd_create()`.
++//!   Mapping such a file as code, as a JIT compiler does, stays possible.
++//! - `lock 1`: refuses each later write until the machine restarts.
++//!
++//! Empty lines and lines that start with `#` have no effect. One `write()` is one transaction. If a
++//! line in it is wrong, the write fails with `EINVAL` and the policy stays as it was.
++//!
++//! The policy is one 64-bit word, so a hook reads it without a lock and never sees half of a write.
++
++#![forbid(unsafe_code)]
++
++use kernel::{
++    lsm::{
++        securityfs,
++        Binprm,
++        Capability,
++        Lsm,
++        AF_MAX,
++        LSM_ID_RG_RUST_LSM, //
++    },
++    prelude::*,
++    seq_file::SeqFile,
++    seq_print,
++    sync::atomic::{
++        Atomic,
++        Full,
++        Relaxed, //
++    }, //
++};
++
++/// The policy. Bit `N` below [`AF_MAX`] denies the address family `N`.
++static POLICY: Atomic<u64> = Atomic::new(0);
++
++/// The policy denies programs in a memfd.
++const DENY_MEMFD_EXEC: u64 = 1 << 62;
++/// The policy is final.
++const LOCKED: u64 = 1 << 63;
++
++static_assert!(AF_MAX <= 62);
++
++/// What the policy has denied since boot.
++static DENIED_SOCKETS: Atomic<u64> = Atomic::new(0);
++static DENIED_MEMFD_EXECS: Atomic<u64> = Atomic::new(0);
++
++/// The bit of an address family, or `None` if there is no such family.
++fn family_bit(family: u32) -> Option<u64> {
++    if family < AF_MAX {
++        1u64.checked_shl(family)
++    } else {
++        None
++    }
++}
++
++/// The families that `policy` denies.
++fn families(policy: u64) -> impl Iterator<Item = u32> {
++    (0..AF_MAX).filter(move |family| family_bit(*family).is_some_and(|bit| policy & bit != 0))
++}
++
++/// What the directives of one write change.
++#[derive(Clone, Copy, Default)]
++struct Update {
++    set: u64,
++    clear: u64,
++}
++
++impl Update {
++    /// Adds a directive. It wins over an earlier one for the same bit.
++    fn with(self, bit: u64, on: bool) -> Self {
++        if on {
++            Self {
++                set: self.set | bit,
++                clear: self.clear & !bit,
++            }
++        } else {
++            Self {
++                set: self.set & !bit,
++                clear: self.clear | bit,
++            }
++        }
++    }
++
++    /// Reads the directives in `data`. `None` means that a line is wrong.
++    fn parse(data: &[u8]) -> Option<Self> {
++        data.split(|byte| *byte == b'\n')
++            .try_fold(Self::default(), Self::parse_line)
++    }
++
++    fn parse_line(self, line: &[u8]) -> Option<Self> {
++        let mut words = line
++            .split(|byte| matches!(*byte, b' ' | b'\t'))
++            .filter(|word| !word.is_empty());
++
++        let directive = match words.next() {
++            None => return Some(self),
++            Some(word) if word.starts_with(b"#") => return Some(self),
++            Some(word) => word,
++        };
++        let value = parse_number(words.next()?)?;
++        if words.next().is_some() {
++            return None;
++        }
++
++        match (directive, value) {
++            // Family 0 is `AF_UNSPEC`, which no socket has.
++            (b"deny_socket_family", 1..) => Some(self.with(family_bit(value)?, true)),
++            (b"allow_socket_family", 1..) => Some(self.with(family_bit(value)?, false)),
++            (b"deny_memfd_exec", 0 | 1) => Some(self.with(DENY_MEMFD_EXEC, value == 1)),
++            (b"lock", 1) => Some(self.with(LOCKED, true)),
++            _ => None,
++        }
++    }
++
++    /// Changes the policy, unless it is locked.
++    fn apply(self) -> Result {
++        let mut old = POLICY.load(Relaxed);
++        loop {
++            if old & LOCKED != 0 {
++                return Err(EPERM);
++            }
++            match POLICY.cmpxchg(old, (old & !self.clear) | self.set, Full) {
++                Ok(_) => return Ok(()),
++                Err(now) => old = now,
++            }
++        }
++    }
++}
++
++/// Reads a decimal number without a sign and without leading zeros, which could mean octal.
++fn parse_number(word: &[u8]) -> Option<u32> {
++    if word.is_empty() || (word.len() > 1 && word.starts_with(b"0")) {
++        return None;
++    }
++    word.iter().try_fold(0u32, |number, byte| {
++        let digit = char::from(*byte).to_digit(10)?;
++        number.checked_mul(10)?.checked_add(digit)
++    })
++}
++
++/// `policy`: the directives in force, in the form that a write takes.
++struct PolicyFile;
++
++#[vtable]
++impl securityfs::Operations for PolicyFile {
++    // A program that writes a longer text through a buffer of 4096 bytes splits it anywhere, and
++    // `deny_socket_family 17` could end as `deny_socket_family 1`. This limit refuses the first
++    // part. All families take less than half of it.
++    const MAX_WRITE: usize = 4095;
++
++    fn show(out: &SeqFile) {
++        let policy = POLICY.load(Relaxed);
++        for family in families(policy) {
++            seq_print!(out, "deny_socket_family {family}\n");
++        }
++        seq_print!(
++            out,
++            "deny_memfd_exec {}\n",
++            u8::from(policy & DENY_MEMFD_EXEC != 0)
++        );
++        if policy & LOCKED != 0 {
++            seq_print!(out, "lock 1\n");
++        }
++    }
++
++    fn store(data: &[u8]) -> Result {
++        // The mode of the file asks for user 0, who can be in a container without this.
++        if !Capability::MAC_ADMIN.capable() {
++            return Err(EPERM);
++        }
++        // Also for a wrong line, a locked policy says that it is locked.
++        if POLICY.load(Relaxed) & LOCKED != 0 {
++            return Err(EPERM);
++        }
++        Update::parse(data).ok_or(EINVAL)?.apply()
++    }
++}
++
++/// `status`: the policy and what it has denied, for every user.
++struct StatusFile;
++
++#[vtable]
++impl securityfs::Operations for StatusFile {
++    fn show(out: &SeqFile) {
++        let policy = POLICY.load(Relaxed);
++        seq_print!(out, "locked {}\n", u8::from(policy & LOCKED != 0));
++        seq_print!(
++            out,
++            "deny_memfd_exec {}\n",
++            u8::from(policy & DENY_MEMFD_EXEC != 0)
++        );
++        seq_print!(out, "denied_socket_families");
++        for family in families(policy) {
++            seq_print!(out, " {family}");
++        }
++        seq_print!(out, "\nsocket_denials {}\n", DENIED_SOCKETS.load(Relaxed));
++        seq_print!(
++            out,
++            "memfd_exec_denials {}\n",
++            DENIED_MEMFD_EXECS.load(Relaxed)
++        );
++    }
++}
++
++struct RgRustLsm;
++
++kernel::define_lsm!(RgRustLsm, "rg_rust_lsm");
++
++#[vtable]
++impl Lsm for RgRustLsm {
++    const NAME: &'static CStr = c"rg_rust_lsm";
++    const ID: u64 = LSM_ID_RG_RUST_LSM;
++
++    fn init_fs() -> Result {
++        securityfs::create_dir(
++            Self::NAME,
++            &[
++                securityfs::File::new::<PolicyFile>(c"policy", 0o600),
++                securityfs::File::new::<StatusFile>(c"status", 0o444),
++            ],
++        )?;
++        pr_info!("ready, the policy is empty\n");
++        Ok(())
++    }
++
++    fn socket_create(family: i32, _ty: i32, _protocol: i32, kern: bool) -> Result {
++        let bit = u32::try_from(family).ok().and_then(family_bit).unwrap_or(0);
++
++        if kern || POLICY.load(Relaxed) & bit == 0 || Capability::NET_ADMIN.capable() {
++            return Ok(());
++        }
++        DENIED_SOCKETS.add(1, Relaxed);
++        Err(EPERM)
++    }
++
++    fn bprm_check_security(bprm: &Binprm) -> Result {
++        if POLICY.load(Relaxed) & DENY_MEMFD_EXEC == 0 || !bprm.is_memfd() {
++            return Ok(());
++        }
++        DENIED_MEMFD_EXECS.add(1, Relaxed);
++        Err(EPERM)
++    }
++}
+-- 
+2.43.0

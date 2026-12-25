@@ -16,6 +16,18 @@ reason for each patch.
 - `0059` also adds level 3 to `kernel.perf_event_paranoid`:
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
+- `0067` lets a security module be written in Rust, and adds the module
+  `rg_rust_lsm` (`CONFIG_SECURITY_RG_RUST_LSM`), last in `CONFIG_LSM`. It
+  denies nothing until root writes to
+  `/sys/kernel/security/rg_rust_lsm/policy`.
+  - `deny_socket_family N` refuses sockets of an address family to a task
+    without `CAP_NET_ADMIN`, and `allow_socket_family N` takes that back.
+  - `deny_memfd_exec 1` refuses to run a program from `memfd_create()`, for
+    root as well. A container runtime that runs itself from a memfd needs it
+    off.
+  - `lock 1` keeps the policy as it is until the machine restarts.
+  - A build with `CONFIG_RUST` off, such as `LINUX_RG_LLVM=1` with a Clang
+    that accepts `-fsanitize-kcfi-arity`, has no such module.
 - `0068` replaces unkeyed `jhash2` in global and private futex bucket hashing
   (`kernel/futex/core.c`) with per-boot `__ro_after_init` keyed SipHash-2-4
   (HalfSipHash on 32-bit), and replaces raw `struct signal_struct *` hashing
@@ -77,6 +89,10 @@ reason for each patch.
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
   `kernel.perf_event_paranoid` to 3 for a machine that copies it to
   `/etc/sysctl.d/`.
+
+- `ci/rust-lsm` checks `rg_rust_lsm` in a KVM guest, with the oldest `rustc`
+  and `bindgen` that Linux 7.4 accepts and with those of `config.x86_64`, and
+  builds the kernel without Rust.
 
 ## 7.4-7 - 2026-12-25
 
