@@ -17,6 +17,11 @@
 # LINUX_RG_AI_SLICE_ATTRS is the attribute table. Unset, the script
 # reads /usr/lib/linux-rg/ai-slices/attrs when that file exists. An
 # empty value selects the built-in burst and oom.group lines only.
+#
+# A dash in a slice name is a parent. linux-rg-agent.slice lives at
+# linux.slice/linux-rg.slice/linux-rg-agent.slice, not at the flat
+# name. systemctl show -p ControlGroup is asked first. The expanded
+# path is the fallback. The flat name is never used.
 set -euo pipefail
 export LC_ALL=C
 
@@ -59,6 +64,8 @@ systemd-run is invoked with --slice=, --same-dir, and
 --property=OOMPolicy=kill. A slice unit cannot set OOMPolicy.
 
 LINUX_RG_CGROUP_ROOT is the cgroup mount for --status and --tune.
+The slice directory is the ControlGroup from systemctl, or
+linux.slice/linux-rg.slice/<name> when that property is empty.
 LINUX_RG_AI_SLICE_ATTRS is the attribute table.
 EOF
   exit "${1:-0}"
@@ -137,21 +144,53 @@ cgroup_root() {
   fi
 }
 
-slice_dir() {
-  local root cg
-  root=$(cgroup_root)
-  if [[ -n ${LINUX_RG_CGROUP_ROOT:-} || $mode == system ]]; then
-    printf '%s/%s\n' "$root" "$1"
-    return
+# systemd.slice(5): linux-rg-agent.slice is
+# linux.slice/linux-rg.slice/linux-rg-agent.slice.
+slice_hierarchy() {
+  local unit=$1 stem prefix path part
+  local -a parts=()
+  [[ $unit == *.slice ]] || die "not a slice: $unit"
+  stem=${unit%.slice}
+  prefix=
+  path=
+  local IFS=-
+  read -r -a parts <<<"$stem"
+  if ((${#parts[@]} == 0)); then
+    die "not a slice: $unit"
   fi
+  for part in "${parts[@]}"; do
+    [[ -n $part ]] || die "empty slice component: $unit"
+    if [[ -n $prefix ]]; then
+      prefix=${prefix}-${part}
+    else
+      prefix=$part
+    fi
+    if [[ -n $path ]]; then
+      path=${path}/${prefix}.slice
+    else
+      path=${prefix}.slice
+    fi
+  done
+  printf '%s\n' "$path"
+}
+
+slice_dir() {
+  local root cg expanded
+  root=$(cgroup_root)
+  expanded=$(slice_hierarchy "$1")
   if command -v systemctl >/dev/null 2>&1; then
-    cg=$(systemctl --user show -p ControlGroup --value "$1" 2>/dev/null || true)
-    if [[ -n $cg && -d $root$cg ]]; then
-      printf '%s%s\n' "$root" "$cg"
+    cg=$(systemctl "--$mode" show -p ControlGroup --value "$1" 2>/dev/null || true)
+    cg=${cg%$'\r'}
+    if [[ $cg == /* ]]; then
+      cg=${cg#/}
+    fi
+    # An empty ControlGroup is the manager root, not this slice.
+    if [[ -n $cg && -d $root/$cg ]]; then
+      printf '%s/%s\n' "$root" "$cg"
       return
     fi
   fi
-  printf '%s/%s\n' "$root" "$1"
+  printf '%s/%s\n' "$root" "$expanded"
 }
 
 attrs_file=

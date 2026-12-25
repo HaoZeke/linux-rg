@@ -214,35 +214,52 @@ build() {
 }
 
 # Workload slices for the seat, local inference, and coding-agent swarms.
-# Every package gets the three units and linux-rg-agent-run. A fleet
-# profile also gets the drop-in for its RAM: 16 GiB, 32 GiB, or the
-# 48 GiB Terra, which adds a CCD pin. The same files are installed for
-# the system manager and the user manager. generic and warp-guest have
-# no drop-in.
+# Every package gets the three units, their two ancestors, and
+# linux-rg-agent-run. linux-rg.slice is a unit. linux.slice is a
+# drop-in, because that ancestor is created by the dash in the child
+# names and is not a unit this tree owns outright. A fleet profile
+# also gets the drop-in for its RAM: 16 GiB, 32 GiB, or the 48 GiB
+# Terra, which adds a CCD pin and raises the ancestor memory floor.
+# The same files are installed for the system manager and the user
+# manager. generic and warp-guest have no per-machine drop-in.
 _linux_rg_install_ai_slices() {
-  local profile=$1 tier unit dir
+  local profile=$1 tier unit dir tree
   install -Dm755 "$startdir/scripts/linux-rg-agent-run" \
     "$pkgdir/usr/bin/linux-rg-agent-run"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/ai-slices/linux-rg-seat.slice" \
     "$startdir/ai-slices/linux-rg-llm.slice" \
-    "$startdir/ai-slices/linux-rg-agent.slice"
+    "$startdir/ai-slices/linux-rg-agent.slice" \
+    "$startdir/ai-slices/linux-rg.slice"
   install -Dt "$pkgdir/usr/lib/systemd/user" -m644 \
     "$startdir/ai-slices/linux-rg-seat.slice" \
     "$startdir/ai-slices/linux-rg-llm.slice" \
-    "$startdir/ai-slices/linux-rg-agent.slice"
+    "$startdir/ai-slices/linux-rg-agent.slice" \
+    "$startdir/ai-slices/linux-rg.slice"
+  for tree in system user; do
+    install -Dm644 "$startdir/ai-slices/linux.slice/10-linux-rg.conf" \
+      "$pkgdir/usr/lib/systemd/$tree/linux.slice.d/10-linux-rg.conf"
+  done
   case $profile in
     rglat5340|rgSURFLat) tier=16g ;;
     rgx1gen11) tier=32g ;;
     rgam5terra) tier=48g ;;
     *) return 0 ;;
   esac
-  for unit in linux-rg-agent.slice linux-rg-llm.slice; do
+  for unit in linux-rg-agent.slice linux-rg-llm.slice linux-rg.slice; do
     # Source dirs omit the .d suffix. The tree ignores names that end in .d.
     dir=$startdir/ai-slices/drop-in/$tier/$unit
+    [[ -d $dir ]] || continue
     install -Dt "$pkgdir/usr/lib/systemd/system/$unit.d" -m644 "$dir"/*.conf
     install -Dt "$pkgdir/usr/lib/systemd/user/$unit.d" -m644 "$dir"/*.conf
   done
+  dir=$startdir/ai-slices/drop-in/$tier/linux.slice
+  if [[ -d $dir ]]; then
+    for tree in system user; do
+      install -Dt "$pkgdir/usr/lib/systemd/$tree/linux.slice.d" -m644 \
+        "$dir"/*.conf
+    done
+  fi
   install -Dm644 "$startdir/ai-slices/attrs/$tier" \
     "$pkgdir/usr/lib/linux-rg/ai-slices/attrs"
 }

@@ -39,6 +39,35 @@ transient service.
 The seat and the inference slice set =ManagedOOMPreference=omit= so that
 watch does not pick the compositor or the model.
 
+* Ancestor floors
+
+A dash in a slice name is a parent. =linux-rg-seat.slice= is placed at
+=linux.slice/linux-rg.slice/linux-rg-seat.slice=. =memory.min= and
+=memory.low= on a child are effective only up to what every ancestor
+allows, and an ancestor left at 0 clamps the child to 0. =linux-rg.slice=
+is a packaged unit. =linux.slice= stays the implicit slice created by
+that dash; the package adds =linux.slice.d/10-linux-rg.conf= rather than
+replacing a unit named =linux.slice=. Both ancestors set the same floor:
+=MemoryMin=256M= (the seat minimum; inference sets none) and =MemoryLow=
+equal to the seat low plus the inference low.
+
+| Tier | MemoryMin | MemoryLow | Sum |
+| base, 16 GiB | 256M | 1536M | 256M + 0, and 1G + 512M |
+| 32 GiB | 256M | 2G | 256M + 0, and 1G + 1G |
+| 48 GiB | 256M | 3G | 256M + 0, and 1G + 2G |
+
+=linux-rg-agent.slice= sets =MemoryMin=0= and =MemoryLow=0=, so it does
+not take from that reservation. The 32 GiB and 48 GiB packages raise
+both ancestors with =20-memory.conf=. The 16 GiB package restates 1536M.
+=generic= and =warp-guest= install the base unit and the base drop-in,
+which are already the 16 GiB sum.
+
+A user-manager slice has further ancestors the package does not own:
+=user.slice=, =user-<uid>.slice=, and =user@<uid>.service=. Those are
+system units. If their =MemoryMin= or =MemoryLow= is 0, a =--user= seat
+or inference floor is still clamped to 0. Raising them is a system-unit
+change, not something =systemd-run --user= can do.
+
 * Per-machine drop-ins
 
 The installed drop-ins live in =linux-rg-agent.slice.d/= and
@@ -101,6 +130,14 @@ is invoked with =--slice==, =--same-dir=, =--collect=, =--wait=, and
 and =cpu.pressure=, =memory.pressure=, and =io.pressure=. A slice that
 has not been started prints =absent= and the command exits 1.
 =cpu.max.burst= may be absent before =--tune=.
+
+The cgroup directory is not the flat slice name. =systemctl show -p
+ControlGroup --value= is asked for the selected manager (=--system= or
+=--user=). When that property is empty, or names a directory that is
+not there, the path is the expanded slice name:
+=linux.slice/linux-rg.slice/linux-rg-agent.slice= under the cgroup
+root. A user unit's =ControlGroup= includes =user.slice/user-<uid>.slice/user@<uid>.service/=
+in front of that. The flat name is never used.
 
 =LINUX_RG_CGROUP_ROOT= replaces =/sys/fs/cgroup= for =--status= and
 =--tune=. =LINUX_RG_AI_SLICE_ATTRS= is the attribute table. Unset, the

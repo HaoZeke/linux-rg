@@ -325,9 +325,12 @@ parameter is absent. `generic` and `rgam5terra` do not install the rule.
 
 `linux-rg-seat.slice`, `linux-rg-llm.slice`, and `linux-rg-agent.slice`
 keep the Wayland seat, local inference, and coding-agent swarms on
-separate cgroup v2 budgets. `linux-rg-agent-run` starts a command in
-the agent or inference slice. `docs/ai-workload-slices.org` lists the
-16 GiB, 32 GiB, and 48 GiB drop-ins.
+separate cgroup v2 budgets. `linux-rg.slice` and a `linux.slice`
+drop-in hold the seat and inference memory floors, because a child
+floor is clamped to zero when an ancestor is zero. `linux-rg-agent-run`
+starts a command in the agent or inference slice.
+`docs/ai-workload-slices.org` lists the 16 GiB, 32 GiB, and 48 GiB
+drop-ins.
 
 ## Where the rest is
 
