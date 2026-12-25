@@ -1,0 +1,96 @@
+name: evdev and partition scan
+
+# A guest with a partitioned disk, loop devices and event devices. It counts the
+# RCU grace periods below close() of an event device, and the reads of the
+# partition parsers with block.no_part_scan on and off. The second kernel has
+# KASAN, for clients that come and go while events arrive.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '00*-input-*.patch'
+      - '00*-block-*.patch'
+      - '0058-*.patch'
+      - 'ci/evdev-partscan/**'
+      - ci/kasan.config
+      - .github/workflows/evdev-partscan.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  guest:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: plain
+            memory: 1G
+          - name: kasan
+            memory: 2G
+            fragment: ci/kasan.config
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: evdev-partscan-${{ matrix.name }}-${{ hashFiles('*.patch', 'ci/evdev-partscan/**') }}
+          restore-keys: evdev-partscan-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev zstd cpio \
+            busybox-static qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo "this runner has no /dev/kvm" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build the kernel
+        run: |
+          export PATH=/usr/lib/ccache:$PATH
+          ci/evdev-partscan/run.sh build ~/replay/linux-* ~/build ${{ matrix.fragment }}
+      - name: The touched objects have no warning with W=1
+        run: |
+          mkdir -p ~/records
+          ci/evdev-partscan/run.sh w1 ~/replay/linux-* ~/build ~/records/w1.log
+      - name: Without the parameter
+        env:
+          MEMORY: ${{ matrix.memory }}
+        run: ci/evdev-partscan/run.sh guest ~/build ~/records/scan scan
+      - name: With block.no_part_scan=1
+        env:
+          MEMORY: ${{ matrix.memory }}
+          SECONDS_RACE: 60
+        run: ci/evdev-partscan/run.sh guest ~/build ~/records/noscan noscan
+      - name: Summary
+        if: always()
+        run: |
+          for name in scan noscan; do
+            [ -f ~/records/$name ] || continue
+            { echo "$name"; echo '```'; cat ~/records/$name; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          done
+      - name: Keep the records and the logs of the guests
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: evdev-partscan-${{ matrix.name }}
+          path: ~/records/*

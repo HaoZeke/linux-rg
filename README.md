@@ -114,6 +114,7 @@ block does not match.
 | 0063 | mm/madvise: allow remote cold and pageout hints to a ptrace-capable caller | linux-rg <linux-rg@local>: process_madvise() on another process needs CAP_SYS_NICE for every hint. |
 | 0064 | sched/bore: scale the burst penalty per cgroup | linux-rg <linux-rg@local>: BORE gives a penalty to each thread that computes without a pause. |
 | 0066 | HID: check report descriptors in Rust, lock out new keyboards | linux-rg <linux-rg@local>: A device that is plugged in sends the HID core a program of up to 4 KiB, the report descriptor, and a C parser in the kernel runs it. |
+| 0079 | Input, block: free evdev clients after RCU, and add block.no_part_scan | linux-rg <linux-rg@local>: Two small changes, after "Input: evdev - use call_rcu when detaching client" by Kenny Levinsen in the zen tree and "block: add no_part_scan module parameter" by Rusty Bird in the Qubes OS kernel. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
 <!-- linux-rg-patch-table:end -->
 

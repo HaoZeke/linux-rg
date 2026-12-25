@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# What can be checked of 0079 without a kernel: the package applies it, nothing
+# that the package ships turns block.no_part_scan on, and the program of its
+# guest test compiles and writes the partition table that the guest expects.
+# ci/evdev-partscan/run.sh boots the kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+patch=0079-input-block-evdev-rcu-detach-no-part-scan.patch
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+added() {
+  grep -qxF -- "+$1" "$repo/$patch" || fail "$patch does not add: $1"
+}
+
+grep -qx "  $patch" "$repo/PKGBUILD" || fail "PKGBUILD does not apply $patch"
+
+# An initializer would change the default, which is off.
+added 'static bool disk_no_part_scan;'
+added 'module_param_named(no_part_scan, disk_no_part_scan, bool, 0644);'
+added $'\tcall_rcu(&client->rcu, evdev_reclaim_client);'
+added $'\trcu_barrier();'
+
+# On the command line it hides every root file system on a partition.
+if git -C "$repo" grep -nE 'no_part_scan *[= ] *[1yY]' -- '*.conf' '*.config' \
+  '*.rules' '*.service' '*.preset' 'config.*' PKGBUILD; then
+  fail "a file of the package turns block.no_part_scan on"
+fi
+
+gcc -O2 -pthread -Wall -Wextra -Werror -o "$work/probe" "$repo/ci/evdev-partscan/probe.c"
+"$work/probe" mkdisk "$work/disk"
+[[ $(stat -c %s "$work/disk") == 8388608 ]] || fail "the disk is not 8 MiB"
+# Type, first sector and length of both entries, and the signature.
+table=$(od -An -v -tx1 -j446 -N66 "$work/disk" | tr -d ' \n')
+want=000000008300000000080000001000000000000083000000001800000010000$(printf '0%.0s' {1..65})55aa
+[[ $table == "$want" ]] || fail "the partition table is $table"
+
+rc=0
+"$repo/ci/evdev-partscan/run.sh" guest "$work" "$work/record" other >"$work/out" 2>&1 || rc=$?
+((rc == 1)) || fail "run.sh took an unknown kind of kernel"
+grep -qx 'FAIL: no such kind of kernel: other' "$work/out" || fail "run.sh did not say why"
+
+echo "ok: 0079 is applied, off by default, and its guest program works"
