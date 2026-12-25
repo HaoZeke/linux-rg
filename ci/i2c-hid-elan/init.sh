@@ -81,6 +81,47 @@ for client in /sys/bus/i2c/drivers/i2c_hid_acpi/i2c-*; do
 done
 sleep 3
 show unbound
+
+# From here on, what userspace and the drivers of the laptop get from DMI.
+for field in bios_vendor bios_version bios_date sys_vendor product_name product_serial \
+	product_uuid board_name chassis_type; do
+	say "dmi $field=$(cat /sys/class/dmi/id/$field)"
+done
+# The udev database would keep the uevent of the coldplug, so ask the kernel.
+say "dmi uevent $(cat /sys/class/dmi/id/uevent)"
+chmod 0444 /sys/class/dmi/id/product_serial
+say "dmi product_serial as nobody: $(su nobody -s /bin/sh -c 'cat /sys/class/dmi/id/product_serial' 2>&1)"
+for profile in generic pc; do
+	grep -q "dmi_profile=$profile" /proc/cmdline &&
+		say "table $(dmi-warp-test profile $profile 2>&1)"
+done
+
+insmod /dmi-card.ko || say "the sound card did not load"
+say "card $(tail -n 1 /proc/asound/cards | sed 's/^ *//')"
+
+for name in dell-wmi-descriptor dell-smbios dell-laptop; do
+	error=$(insmod /$name.ko 2>&1) && error=loaded
+	say "module $name: $error"
+done
+# QEMU has no SMM handler of Dell. "force" makes the driver bind without one.
+insmod /dell-smm-hwmon.ko force=1 || say "dell-smm-hwmon did not load"
+say "i8k $(cut -d ' ' -f 1-3 /proc/i8k)"
+
+# run.sh puts one of these in every SMBIOS string that it gives to the guest.
+# The dcdbas driver logs "Dell Systems Management" on every machine.
+strings='Dell Inc\|DellInc\|Dell System$\|Latitude\|REAL5340\|4c4c4544'
+dmesg >/tmp/after
+cat /tmp/before /tmp/after >/tmp/log
+for where in /sys/class/dmi/id/ /sys/firmware/dmi/tables /sys/firmware/dmi/entries \
+	/sys/bus/pci/devices/0000:00:15.0/label /proc/asound/cards /proc/i8k \
+	/tmp/log; do
+	[ -e $where ] || continue
+	hits=$(find $where -follow -maxdepth 2 -type f 2>/dev/null | while read -r file; do
+		tr '\0' '\n' <"$file" 2>/dev/null | grep -a -c "$strings"
+	done | grep -vc '^0$')
+	say "firmware strings in $where: $hits files"
+done
+cat /tmp/after
 say end
 sleep 1
 poweroff -f
