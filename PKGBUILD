@@ -186,6 +186,8 @@ build() {
   make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
   gcc $CPPFLAGS $CFLAGS $LDFLAGS -pthread \
     -o "$srcdir/linux-rg-frame" "$startdir/bench/linux-rg-frame.c"
+  gcc $CPPFLAGS $CFLAGS -Wall -Wextra $LDFLAGS \
+    -o "$srcdir/linux-rg-location-clock" "$startdir/ci/linux-rg-location-clock.c"
 }
 
 _package() {
@@ -258,7 +260,9 @@ _package() {
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
     "$startdir/scripts/linux-rg-sysrq-check" \
-    "$startdir/scripts/linux-rg-tailscale-gro"
+    "$startdir/scripts/linux-rg-tailscale-gro" \
+    "$startdir/scripts/linux-rg-location-audit" \
+    "$srcdir/linux-rg-location-clock"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/linux-rg-tailscale-gro.service"
   install -Dm644 "$startdir/99-linux-rg-tailscale-gro.rules" \
