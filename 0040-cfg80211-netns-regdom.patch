@@ -8,7 +8,7 @@ multicast notifications by network namespace so non-initial namespaces
 do not observe the host country code or cross-namespace wiphy regulatory
 domains.
 
-In Linux 7.3.11, cfg80211 exposes the host's global regulatory domain
+In Linux 7.4, cfg80211 exposes the host's global regulatory domain
 and every wiphy's private regulatory domain across network namespace
 boundaries:
 
@@ -47,13 +47,21 @@ Fix all four surfaces while keeping init_net behavior unchanged:
   the owning wiphy's namespace or init_net, and emit per-netns synthetic
   changes only to that namespace.
 
+Linux 7.4 protects the regulatory domains and the list of wiphys with
+cfg80211_mutex. Up to 7.3 that was the RTNL. The per-netns domain, the
+world domain and the lookup in regulatory.db use the mutex here too, so
+setting a domain in a namespace does not wait for the RTNL.
+regulatory_set_wiphy_regd_sync() no longer takes the RTNL and holds only
+the wiphy mutex, so the event code finds the wiphy under RCU.
+
 There is no upstream commit.
 
 ---
 diff --git a/Documentation/admin-guide/sysctl/net.rst b/Documentation/admin-guide/sysctl/net.rst
+index fe43e85..8e7e0ab 100644
 --- a/Documentation/admin-guide/sysctl/net.rst
 +++ b/Documentation/admin-guide/sysctl/net.rst
-@@ -583,5 +583,33 @@
+@@ -597,5 +597,33 @@ traffic. Environments that rely on H2G-only isolation should set it to 0.
  Values:
  
  	- 0 - Connections to CIDs <= 2 or with VMADDR_FLAG_TO_HOST use G2H;
@@ -88,9 +96,10 @@ diff --git a/Documentation/admin-guide/sysctl/net.rst b/Documentation/admin-guid
 +continue to enforce the global hardware regulatory domain (or their own
 +private/self-managed domain) for RF safety and compliance.
 diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index 1059c4a..fea5582 100644
 --- a/net/wireless/nl80211.c
 +++ b/net/wireless/nl80211.c
-@@ -10193,10 +10193,11 @@
+@@ -10666,10 +10666,11 @@ static int nl80211_set_bss(struct sk_buff *skb, struct genl_info *info)
  	return rdev_change_bss(rdev, dev, &params);
  }
  
@@ -102,7 +111,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  	enum nl80211_user_reg_hint_type user_reg_hint_type;
  	u32 owner_nlportid;
  
-@@ -10211,10 +10212,30 @@
+@@ -10684,10 +10685,30 @@ static int nl80211_req_set_reg(struct sk_buff *skb, struct genl_info *info)
  
  	user_reg_hint_type =
  		nla_get_u32_default(info->attrs[NL80211_ATTR_USER_REG_HINT_TYPE],
@@ -133,7 +142,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  	case NL80211_USER_REG_HINT_CELL_BASE:
  		if (!info->attrs[NL80211_ATTR_REG_ALPHA2])
  			return -EINVAL;
-@@ -10715,10 +10736,11 @@
+@@ -11188,10 +11209,11 @@ static int nl80211_put_regdom(const struct ieee80211_regdomain *regdom,
  	return -EMSGSIZE;
  }
  
@@ -145,8 +154,8 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  	struct wiphy *wiphy = NULL;
  	struct sk_buff *msg;
  	int err = -EMSGSIZE;
-@@ -10736,11 +10758,11 @@
- 	rtnl_lock();
+@@ -11209,11 +11231,11 @@ static int nl80211_get_reg_do(struct sk_buff *skb, struct genl_info *info)
+ 	rcu_read_lock();
  
  	if (info->attrs[NL80211_ATTR_WIPHY]) {
  		bool self_managed;
@@ -158,17 +167,17 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  			goto nla_put_failure;
  		}
  
-@@ -10763,17 +10785,22 @@
- 			goto nla_put_failure_rcu;
- 	} else {
- 		rcu_read_lock();
+@@ -11232,17 +11254,22 @@ static int nl80211_get_reg_do(struct sk_buff *skb, struct genl_info *info)
+ 		if (regdom &&
+ 		    nla_put_u32(msg, NL80211_ATTR_WIPHY, get_wiphy_idx(wiphy)))
+ 			goto nla_put_failure;
  	}
  
 -	if (!wiphy && reg_last_request_cell_base() &&
 +	if (!wiphy && net_eq(net, &init_net) && reg_last_request_cell_base() &&
  	    nla_put_u32(msg, NL80211_ATTR_USER_REG_HINT_TYPE,
  			NL80211_USER_REG_HINT_CELL_BASE))
- 		goto nla_put_failure_rcu;
+ 		goto nla_put_failure;
  
  	if (!regdom)
 -		regdom = rcu_dereference(cfg80211_regdomain);
@@ -176,14 +185,14 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
 +
 +	if (unlikely(!regdom)) {
 +		err = -EINPROGRESS;
-+		goto nla_put_failure_rcu;
++		goto nla_put_failure;
 +	}
  
  	if (nl80211_put_regdom(regdom, msg))
- 		goto nla_put_failure_rcu;
+ 		goto nla_put_failure;
  
  	rcu_read_unlock();
-@@ -10804,11 +10831,12 @@
+@@ -11270,11 +11297,12 @@ static int nl80211_send_regdom(struct sk_buff *msg, struct netlink_callback *cb,
  	genl_dump_check_consistent(cb, hdr);
  
  	if (nl80211_put_regdom(regdom, msg))
@@ -197,7 +206,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  		goto nla_put_failure;
  
  	if (wiphy &&
-@@ -10828,27 +10856,31 @@
+@@ -11294,27 +11322,31 @@ static int nl80211_send_regdom(struct sk_buff *msg, struct netlink_callback *cb,
  }
  
  static int nl80211_get_reg_dump(struct sk_buff *skb,
@@ -223,7 +232,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  
  	/* the global regdom is idx 0 */
  	reg_idx = 1;
- 	list_for_each_entry_rcu(rdev, &cfg80211_rdev_list, list) {
+ 	for_each_rdev(rdev) {
 +		if (!net_eq(wiphy_net(&rdev->wiphy), net))
 +			continue;
 +
@@ -232,7 +241,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  			continue;
  
  		if (++reg_idx <= start)
-@@ -20003,11 +20035,11 @@
+@@ -20641,11 +20673,11 @@ static const struct genl_small_ops nl80211_small_ops[] = {
  #endif
  	{
  		.cmd = NL80211_CMD_REQ_SET_REG,
@@ -245,7 +254,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  		.cmd = NL80211_CMD_RELOAD_REGDB,
  		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
  		.doit = nl80211_reload_regdb,
-@@ -20998,16 +21030,13 @@
+@@ -21648,16 +21680,13 @@ static bool nl80211_reg_change_event_fill(struct sk_buff *msg,
  
  nla_put_failure:
  	return false;
@@ -265,7 +274,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  	void *hdr;
  
  	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
-@@ -21021,19 +21050,38 @@
+@@ -21671,19 +21700,46 @@ void nl80211_common_reg_change_event(enum nl80211_commands cmd_id,
  	if (!nl80211_reg_change_event_fill(msg, request))
  		goto nla_put_failure;
  
@@ -291,11 +300,19 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
 +{
 +	struct net *target = &init_net;
 +
++	/*
++	 * regulatory_set_wiphy_regd_sync() gets here with the wiphy mutex and
++	 * no lock for the list. The namespace stays, because moving a wiphy
++	 * takes both its mutex and cfg80211_mutex, and callers hold one.
++	 */
 +	if (request->wiphy_idx != WIPHY_IDX_INVALID) {
-+		struct wiphy *wiphy = wiphy_idx_to_wiphy(request->wiphy_idx);
++		struct wiphy *wiphy;
 +
++		rcu_read_lock();
++		wiphy = wiphy_idx_to_wiphy(request->wiphy_idx);
 +		if (wiphy)
 +			target = wiphy_net(wiphy);
++		rcu_read_unlock();
 +	}
 +
 +	nl80211_common_reg_change_event_net(target, cmd_id, request);
@@ -306,7 +323,7 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  	const u8 *buf;
  	size_t buf_len;
  	int uapsd_queues;
-@@ -21776,12 +21824,12 @@
+@@ -22425,12 +22481,12 @@ void nl80211_send_beacon_hint_event(struct wiphy *wiphy,
  		goto nla_put_failure;
  	nla_nest_end(msg, nl_freq);
  
@@ -322,9 +339,10 @@ diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
  nla_put_failure:
  	nlmsg_free(msg);
 diff --git a/net/wireless/nl80211.h b/net/wireless/nl80211.h
+index bdb065d..fe75442 100644
 --- a/net/wireless/nl80211.h
 +++ b/net/wireless/nl80211.h
-@@ -42,18 +42,29 @@
+@@ -42,17 +42,28 @@ struct sk_buff *nl80211_build_scan_msg(struct cfg80211_registered_device *rdev,
  void nl80211_send_scan_msg(struct cfg80211_registered_device *rdev,
  			   struct sk_buff *msg);
  void nl80211_send_sched_scan(struct cfg80211_sched_scan_request *req, u32 cmd);
@@ -340,7 +358,7 @@ diff --git a/net/wireless/nl80211.h b/net/wireless/nl80211.h
  	nl80211_common_reg_change_event(NL80211_CMD_REG_CHANGE, request);
  }
  
- static inline void
++static inline void
 +nl80211_send_reg_change_event_net(struct net *net,
 +				  struct regulatory_request *request)
 +{
@@ -348,13 +366,13 @@ diff --git a/net/wireless/nl80211.h b/net/wireless/nl80211.h
 +					    request);
 +}
 +
-+static inline void
+ static inline void
  nl80211_send_wiphy_reg_change_event(struct regulatory_request *request)
  {
  	nl80211_common_reg_change_event(NL80211_CMD_WIPHY_REG_CHANGE, request);
  }
- 
 diff --git a/net/wireless/reg.c b/net/wireless/reg.c
+index 5cd3880..7093bae 100644
 --- a/net/wireless/reg.c
 +++ b/net/wireless/reg.c
 @@ -45,11 +45,15 @@
@@ -373,7 +391,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  #include "reg.h"
  #include "rdev-ops.h"
  #include "nl80211.h"
-@@ -267,13 +271,18 @@
+@@ -268,13 +272,19 @@ static const struct ieee80211_regdomain world_regdom = {
  		/* IEEE 802.11ad (60GHz), channels 1..3 */
  		REG_RULE(56160+2160*1-1080, 56160+2160*3+1080, 2160, 0, 0, 0),
  	}
@@ -382,20 +400,21 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
 -/* protected by RTNL */
 -static const struct ieee80211_regdomain *cfg80211_world_regdom =
 -	&world_regdom;
-+/* protected by RTNL, can be read under RCU */
++/* protected by cfg80211_mutex, can be read under RCU */
 +static const struct ieee80211_regdomain __rcu *cfg80211_world_regdom =
 +	(const struct ieee80211_regdomain __force __rcu *)&world_regdom;
 +
 +static const struct ieee80211_regdomain *get_cfg80211_world_regdom(void)
 +{
-+	return rcu_dereference_rtnl(cfg80211_world_regdom);
++	return rcu_dereference_check(cfg80211_world_regdom,
++				     lockdep_is_held(&cfg80211_mutex));
 +}
  
  static char *ieee80211_regdom = "00";
  static char user_alpha2[2];
  static const struct ieee80211_regdomain *cfg80211_user_regdom;
  
-@@ -310,30 +319,31 @@
+@@ -311,30 +321,31 @@ static void reg_update_last_request(struct regulatory_request *request)
  }
  
  static void reset_regdomains(bool full_reset,
@@ -404,7 +423,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
 -	const struct ieee80211_regdomain *r;
 +	const struct ieee80211_regdomain *r, *w;
  
- 	ASSERT_RTNL();
+ 	lockdep_assert_held(&cfg80211_mutex);
  
  	r = get_cfg80211_regdom();
 +	w = get_cfg80211_world_regdom();
@@ -435,7 +454,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  
  	reg_update_last_request(&core_request_world);
  }
-@@ -350,11 +360,11 @@
+@@ -351,11 +362,11 @@ static void update_world_regdomain(const struct ieee80211_regdomain *rd)
  
  	WARN_ON(!lr);
  
@@ -448,7 +467,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  bool is_world_regdom(const char *alpha2)
  {
  	if (!alpha2)
-@@ -917,21 +927,22 @@
+@@ -918,21 +929,22 @@ int reg_query_regdb_wmm(char *alpha2, int freq, struct ieee80211_reg_rule *rule)
  
  	return -ENODATA;
  }
@@ -474,7 +493,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  	regdom->alpha2[0] = country->alpha2[0];
  	regdom->alpha2[1] = country->alpha2[1];
  	regdom->dfs_region = coll->dfs_region;
-@@ -969,13 +980,43 @@
+@@ -970,13 +982,46 @@ static int regdb_query_country(const struct fwdb_header *db,
  				1000 * be16_to_cpu(rule->cac_timeout);
  		if (rule->len >= offsetofend(struct fwdb_rule, wmm_ptr))
  			set_wmm_rule(db, country, rule, rrule);
@@ -497,8 +516,11 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  
 +static struct ieee80211_regdomain *regdb_lookup_regdom(const char *alpha2)
 +{
-+	const struct fwdb_header *regdb = rtnl_dereference(global_regdb);
 +	const struct fwdb_country *country;
++	const struct fwdb_header *regdb;
++
++	regdb = rcu_dereference_protected(global_regdb,
++					  lockdep_is_held(&cfg80211_mutex));
 +
 +	if (IS_ERR_OR_NULL(regdb))
 +		return NULL;
@@ -515,10 +537,10 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
 +
  static int query_regdb(const char *alpha2)
  {
- 	const struct fwdb_header *regdb = rtnl_dereference(global_regdb);
  	const struct fwdb_country *country;
+ 	const struct fwdb_header *regdb;
  
-@@ -3567,23 +3608,23 @@
+@@ -3595,12 +3640,12 @@ static void restore_regulatory_settings(bool reset_user, bool cached)
  		list_del(&reg_beacon->list);
  		kfree(reg_beacon);
  	}
@@ -532,8 +554,9 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  	for_each_rdev(rdev) {
  		if (rdev->wiphy.regulatory_flags & REGULATORY_WIPHY_SELF_MANAGED)
  			continue;
- 		if (rdev->wiphy.regulatory_flags & REGULATORY_CUSTOM_REG)
- 			restore_custom_reg_settings(&rdev->wiphy);
+ 		if (rdev->wiphy.regulatory_flags & REGULATORY_CUSTOM_REG) {
+@@ -3610,11 +3655,11 @@ static void restore_regulatory_settings(bool reset_user, bool cached)
+ 		}
  	}
  
  	if (cached && (!is_an_alpha2(alpha2) ||
@@ -545,7 +568,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  		nl80211_send_reg_change_event(&core_request_world);
  		reg_set_request_processed();
  
-@@ -4320,10 +4361,238 @@
+@@ -4364,10 +4409,240 @@ void regulatory_propagate_dfs_state(struct wiphy *wiphy,
  
  		nl80211_radar_notify(rdev, chandef, event, NULL, GFP_KERNEL);
  	}
@@ -584,7 +607,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
 +	struct ieee80211_regdomain *regd;
 +	unsigned int i;
 +
-+	ASSERT_RTNL();
++	lockdep_assert_held(&cfg80211_mutex);
 +
 +	regd = regdb_lookup_regdom(code);
 +	if (regd)
@@ -626,18 +649,19 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
 +	code[1] = toupper(alpha2[1]);
 +	code[2] = '\0';
 +
-+	rtnl_lock();
++	mutex_lock(&cfg80211_mutex);
 +	if (!is_world_regdom(code)) {
 +		new_rd = reg_build_net_regdom(code);
 +		if (IS_ERR(new_rd)) {
-+			rtnl_unlock();
++			mutex_unlock(&cfg80211_mutex);
 +			return PTR_ERR(new_rd);
 +		}
 +	}
 +
 +	rnet = net_generic(net, cfg80211_reg_net_id);
-+	old = rcu_replace_pointer(rnet->regdom, new_rd, lockdep_rtnl_is_held());
-+	rtnl_unlock();
++	old = rcu_replace_pointer(rnet->regdom, new_rd,
++				  lockdep_is_held(&cfg80211_mutex));
++	mutex_unlock(&cfg80211_mutex);
 +
 +	rcu_free_regdom(old);
 +
@@ -764,10 +788,11 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
 +
 +	reg_net_sysctl_exit(rnet);
 +
-+	rtnl_lock();
-+	old = rcu_dereference_protected(rnet->regdom, lockdep_rtnl_is_held());
++	mutex_lock(&cfg80211_mutex);
++	old = rcu_dereference_protected(rnet->regdom,
++					lockdep_is_held(&cfg80211_mutex));
 +	RCU_INIT_POINTER(rnet->regdom, NULL);
-+	rtnl_unlock();
++	mutex_unlock(&cfg80211_mutex);
 +
 +	rcu_free_regdom(old);
 +}
@@ -784,7 +809,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  	int err;
  
  	/*
-@@ -4340,11 +4609,11 @@
+@@ -4384,11 +4659,11 @@ static int __init regulatory_init_db(void)
  		faux_device_destroy(reg_fdev);
  		return err;
  	}
@@ -797,7 +822,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  			faux_device_destroy(reg_fdev);
  			return err;
  		}
-@@ -4372,21 +4641,34 @@
+@@ -4416,21 +4691,34 @@ static int __init regulatory_init_db(void)
  late_initcall(regulatory_init_db);
  #endif
  
@@ -834,7 +859,7 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  #endif
  }
  
-@@ -4394,10 +4676,12 @@
+@@ -4438,10 +4726,12 @@ void regulatory_exit(void)
  {
  	struct regulatory_request *reg_request, *tmp;
  	struct reg_beacon *reg_beacon, *btmp;
@@ -848,9 +873,10 @@ diff --git a/net/wireless/reg.c b/net/wireless/reg.c
  
  	/* Lock to suppress warnings */
 diff --git a/net/wireless/reg.h b/net/wireless/reg.h
+index 76e7f9e..b108c3a 100644
 --- a/net/wireless/reg.h
 +++ b/net/wireless/reg.h
-@@ -15,10 +15,13 @@
+@@ -15,10 +15,13 @@ enum ieee80211_regd_source {
  	REGD_SOURCE_CACHED,
  };
  
