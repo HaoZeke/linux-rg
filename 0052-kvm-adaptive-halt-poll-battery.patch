@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] KVM: cap halt polling on efficiency cores and on battery
+
+Limit halt polling to kvm.halt_poll_ns_low_power, 10 us by default, on an
+efficiency core and on every CPU while kvm.low_power_mode is set.
+
+When a vCPU halts, KVM first spins for up to halt_poll_ns, 200 us on x86,
+because a wakeup in that time is faster than a sleep. The CPU stays in C0
+meanwhile. A small VM that is mostly idle wakes up often enough for KVM
+to keep polling, which costs a laptop battery time for little gain.
+
+The limit is the lower of the two values, so it never raises
+halt_poll_ns, and it also holds for a VM that set KVM_CAP_HALT_POLL. It is
+read at every halt, so a change reaches a running VM. A limit of 0 turns
+polling off.
+
+x86 asks for the type of the core. Its capacity does not tell: intel_pstate
+scales the capacity only when SMT is not possible, so on a hybrid CPU with
+SMT an E-core has SCHED_CAPACITY_SCALE like a P-core. Where SMT is off, a
+slower P-core is below SCHED_CAPACITY_SCALE as well. Other architectures
+use the capacity.
+
+Nothing changes on a CPU with one type of core while low_power_mode is off,
+which is the default. The kernel does not follow the power supply;
+userspace sets low_power_mode.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/virt/kvm/halt-polling.rst b/Documentation/virt/kvm/halt-polling.rst
+index a6790a67e205..b31cb45630f4 100644
+--- a/Documentation/virt/kvm/halt-polling.rst
++++ b/Documentation/virt/kvm/halt-polling.rst
+@@ -79,7 +79,7 @@ adjustment of the polling interval.
+ Module Parameters
+ =================
+ 
+-The kvm module has 4 tunable module parameters to adjust the global max polling
++The kvm module has 6 tunable module parameters to adjust the global max polling
+ interval, the initial value (to grow from 0), and the rate at which the polling
+ interval is grown and shrunk. These variables are defined in
+ include/linux/kvm_host.h and as module parameters in virt/kvm/kvm_main.c, or
+@@ -111,6 +111,14 @@ arch/powerpc/kvm/book3s_hv.c in the powerpc kvm-hv case.
+ |			| shrink_halt_poll_ns()	    |			      |
+ |			| function.		    |			      |
+ +-----------------------+---------------------------+-------------------------+
++|halt_poll_ns_low_power	| The ceiling value on an   | 10000		      |
++|			| efficiency core, and on   |			      |
++|			| every CPU while	    |			      |
++|			| low_power_mode is set.    |			      |
+++-----------------------+---------------------------+-------------------------+
++|low_power_mode		| Whether every CPU has the | N			      |
++|			| low power ceiling.	    |			      |
+++-----------------------+---------------------------+-------------------------+
+ 
+ These module parameters can be set from the sysfs files in:
+ 
+@@ -129,6 +137,7 @@ KVM_CAP_HALT_POLL
+ KVM_CAP_HALT_POLL is a VM capability that allows userspace to override halt_poll_ns
+ on a per-VM basis. VMs using KVM_CAP_HALT_POLL ignore halt_poll_ns completely (but
+ still obey halt_poll_ns_grow, halt_poll_ns_grow_start, and halt_poll_ns_shrink).
++The value is still limited by halt_poll_ns_low_power where that applies.
+ 
+ See Documentation/virt/kvm/api.rst for more information on this capability.
+ 
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 3bf5d38810b5..1cf1462d9052 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -79,6 +79,14 @@
+ 
+ #define KVM_HALT_POLL_NS_DEFAULT 200000
+ 
++/*
++ * Ask for the type of the core. The capacity stays at SCHED_CAPACITY_SCALE on
++ * a hybrid CPU with SMT, and without SMT slower P-cores are below it as well.
++ */
++#define kvm_arch_is_low_power_cpu(cpu)					\
++	(cpu_data(cpu).topo.cpu_type == TOPO_CPU_TYPE_EFFICIENCY ||	\
++	 cpu_data(cpu).topo.cpu_type == TOPO_CPU_TYPE_LOW_POWER)
++
+ #define KVM_IRQCHIP_NUM_PINS  KVM_IOAPIC_NUM_PINS
+ 
+ #define KVM_DIRTY_LOG_MANUAL_CAPS   (KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | \
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index be9f4cc6e2ed..1ba2be7c108a 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -97,6 +97,19 @@ unsigned int __read_mostly halt_poll_ns_shrink = 2;
+ module_param(halt_poll_ns_shrink, uint, 0644);
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(halt_poll_ns_shrink);
+ 
++/* The most that a vCPU polls on an efficiency core or in low_power_mode. */
++static unsigned int __read_mostly halt_poll_ns_low_power = 10000; /* 10us */
++module_param(halt_poll_ns_low_power, uint, 0644);
++
++/* Hold every CPU to halt_poll_ns_low_power, e.g. while on battery. */
++static bool __read_mostly low_power_mode;
++module_param(low_power_mode, bool, 0644);
++
++#ifndef kvm_arch_is_low_power_cpu
++#define kvm_arch_is_low_power_cpu(cpu) \
++	(arch_scale_cpu_capacity(cpu) < SCHED_CAPACITY_SCALE)
++#endif
++
+ /*
+  * Allow direct access (from KVM or the CPU) without MMU notifier protection
+  * to unpinned pages.
+@@ -3811,7 +3824,7 @@ static inline void update_halt_poll_stats(struct kvm_vcpu *vcpu, ktime_t start,
+ 	}
+ }
+ 
+-static unsigned int kvm_vcpu_max_halt_poll_ns(struct kvm_vcpu *vcpu)
++static unsigned int __kvm_vcpu_max_halt_poll_ns(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm *kvm = vcpu->kvm;
+ 
+@@ -3829,6 +3842,18 @@ static unsigned int kvm_vcpu_max_halt_poll_ns(struct kvm_vcpu *vcpu)
+ 	return READ_ONCE(halt_poll_ns);
+ }
+ 
++static unsigned int kvm_vcpu_max_halt_poll_ns(struct kvm_vcpu *vcpu)
++{
++	unsigned int max = __kvm_vcpu_max_halt_poll_ns(vcpu);
++
++	/* The vCPU may move at any time. The next halt then uses the new CPU. */
++	if (READ_ONCE(low_power_mode) ||
++	    kvm_arch_is_low_power_cpu(raw_smp_processor_id()))
++		max = min(max, READ_ONCE(halt_poll_ns_low_power));
++
++	return max;
++}
++
+ /*
+  * Emulate a vCPU halt condition, e.g. HLT on x86, WFI on arm, etc...  If halt
+  * polling is enabled, busy wait for a short time before blocking to avoid the

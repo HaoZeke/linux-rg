@@ -1,0 +1,71 @@
+name: kvm
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*-kvm-*.patch'
+      - PKGBUILD
+      - 'ci/kvm/**'
+      - .github/workflows/kvm.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: What the runner offers
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m1 -owE 'vmx|svm' /proc/cpuinfo || echo 'neither vmx nor svm'
+          ls -l /dev/kvm
+          grep -H . /sys/module/kvm_*/parameters/nested
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: kvm-${{ hashFiles('*.patch', 'ci/kvm/guest.config') }}
+          restore-keys: kvm-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          # The package of QEMU sets the mode of the device again.
+          sudo udevadm settle
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay-work
+      - name: Build
+        run: PATH=/usr/lib/ccache:$PATH ci/kvm/run.sh build ~/replay-work/linux-* ~/kvm-build
+      - name: Keep the compiled objects
+        if: always() && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Run the guests
+        run: ci/kvm/run.sh guest ~/kvm-build ~/kvm-work
+      - name: Output of the guests
+        if: always()
+        run: cat ~/kvm-work/console
+      - name: Check the output
+        run: ci/kvm/run.sh check ~/kvm-work/console
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: kvm-console
+          path: ~/kvm-work/console

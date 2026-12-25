@@ -16,6 +16,14 @@ reason for each patch.
   drivers, 9p, e1000, device-mapper snapshots and thin pools, vhost-scsi,
   vhost-vdpa, and legacy iptables NAT. `warp-guest.config` still turns
   off passthrough, 9p, and virtio-vsock.
+- `0051` adds `kvm.hide_host_wallclock`, off by default. A VM that is created
+  while it is on cannot read the host's clocks through KVM: the clock pairing
+  hypercall fails, the wall clock and system time MSRs raise `#GP`, and
+  kvmclock is no longer offered.
+- `0052` limits how long KVM polls when a vCPU halts, to 10 us in place of
+  200 us, on an efficiency core and everywhere while `kvm.low_power_mode` is
+  set. `kvm.halt_poll_ns_low_power` changes the limit. Nothing sets
+  `low_power_mode` on battery yet.
 - `0053` adds `kernel.dmi_restrict`, default 1. A task without
   `CAP_SYS_ADMIN` in the initial user namespace gets `EACCES` from
   `product_uuid`, `product_serial`, `board_serial`, `chassis_serial`,
@@ -55,6 +63,7 @@ reason for each patch.
 - `ci/i2c-hid-elan` boots the kernel and the rule in a KVM guest. It checks
   that the controllers stay active with an ELAN device, suspend without one
   and on another machine, and reach D3hot in suspend-to-idle.
+- `ci/kvm/run.sh` tests `0051` and `0052` with guests inside a virtual machine.
 
 ### Docs
 

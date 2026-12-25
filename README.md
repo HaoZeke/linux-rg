@@ -93,6 +93,8 @@ block does not match.
 | 0048 | mm/mglru: cap priority in lruvec_is_reclaimable() | Xiang Liu <liuxiang.277@bytedance.com>: lruvec_is_reclaimable() currently evaluates lruvec_is_sizable() using total >> sc->priority. commit 38bc3863359f |
 | 0049 | drm: fence drm-ras generic netlink to init_net | linux-rg <linux-rg@local>: Keep drm-ras queries, counters, and error reports in the initial network namespace. |
 | 0050 | sched/bore: exempt user workers and bound the penalty of vCPUs | linux-rg <linux-rg@local>: BORE gives a penalty to each thread that computes without a pause, also to the kernel threads that serve a program and to those that run a guest. |
+| 0051 | KVM: x86: add a switch that hides the host clocks from guests | linux-rg <linux-rg@local>: Add kvm.hide_host_wallclock, which stops KVM from telling a guest what time it is on the host. |
+| 0052 | KVM: cap halt polling on efficiency cores and on battery | linux-rg <linux-rg@local>: Limit halt polling to kvm.halt_poll_ns_low_power, 10 us by default, on an efficiency core and on every CPU while kvm.low_power_mode is set. |
 | 0053 | firmware: dmi: restrict unprivileged identifying reads | linux-rg <linux-rg@local>: Hide product_uuid, product_serial, board_serial, chassis_serial and chassis_asset_tag, and /proc/net/wireless, from a task that lacks CAP_SYS_ADMIN in the initial user namespace. kernel.dmi_restrict defaults to 1. dmi_match() and the firmware strings in-kernel quirks read are unchanged. |
 | 0054 | security: warp: add a reversible session plane | linux-rg <linux-rg@local>: session_seal on /sys/kernel/security/warp/seal puts the caller and the children it forks or execs into a Warp plane without setting warp_global_sealed. |
 | 0055 | HID: i2c-hid: keep the bus of ELAN devices active on the Latitude 5340 | linux-rg <linux-rg@local>: The touchscreen ELAN900C and the touchpad 04F3:328E of the Dell Latitude 5340 freeze when the LPSS I2C controller above them is runtime suspended. |
@@ -279,6 +281,7 @@ calls.
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
+- `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine

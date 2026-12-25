@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] KVM: x86: add a switch that hides the host clocks from guests
+
+Add kvm.hide_host_wallclock, which stops KVM from telling a guest what
+time it is on the host.
+
+A guest whose RTC is shifted can still ask KVM. KVM_HC_CLOCK_PAIRING
+returns the host's CLOCK_REALTIME. The MSRs KVM_WALL_CLOCK and
+KVM_SYSTEM_TIME, in their old and new numbers, make KVM write the wall
+clock at boot and the time since then to guest memory. Userspace can
+clear the CPUID bits, but KVM checks those bits only for a guest that
+enabled KVM_CAP_ENFORCE_PV_FEATURE_CPUID, and never for the hypercall.
+
+With the switch on, the hypercall fails with -KVM_EOPNOTSUPP and the four
+MSRs raise #GP in the guest, also with kvm.ignore_msrs. The value is
+latched when a VM is created, so a running guest does not lose its clock.
+
+Two things keep ordinary guests working. KVM_GET_SUPPORTED_CPUID leaves
+out the kvmclock bits, because a guest that sees them writes the MSRs
+without a check. Userspace can still read the MSRs and write 0 to them,
+because QEMU does so when it resets a vCPU.
+
+The switch is off by default, and nothing changes then. It does not cover
+the Xen wall clock, which userspace has to enable, or a clock that
+userspace itself emulates, such as the RTC or vmclock.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index 4572723cd7e5..c0882852e401 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -3224,6 +3224,16 @@ Kernel parameters
+ 
+ 			Default is N (off).
+ 
++	kvm.hide_host_wallclock=
++			[KVM,X86] If enabled, a VM created from then on cannot
++			read the host's clocks through KVM's paravirtual
++			interface: KVM_HC_CLOCK_PAIRING fails with
++			-KVM_EOPNOTSUPP, the wall clock and system time MSRs
++			raise #GP, and KVM_GET_SUPPORTED_CPUID leaves out
++			kvmclock. Existing VMs do not change.
++
++			Default is N (off).
++
+ 	kvm.nx_huge_pages=
+ 			[KVM] Controls the software workaround for the
+ 			X86_BUG_ITLB_MULTIHIT bug.
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 1ee4b127004d..3bf5d38810b5 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1288,6 +1288,7 @@ struct kvm_arch {
+ 	bool bus_lock_detection_enabled;
+ 	bool enable_pmu;
+ 	bool created_mediated_pmu;
++	bool hide_host_wallclock;
+ 
+ 	u32 notify_window;
+ 	u32 notify_vmexit_flags;
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+index 7fc5e210d0d8..a3309441e0df 100644
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -1742,6 +1742,12 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
+ 			     (1 << KVM_FEATURE_PV_SCHED_YIELD) |
+ 			     (1 << KVM_FEATURE_ASYNC_PF_INT);
+ 
++		/* A guest that sees these bits writes the MSRs without a check. */
++		if (READ_ONCE(hide_host_wallclock))
++			entry->eax &= ~((1 << KVM_FEATURE_CLOCKSOURCE) |
++					(1 << KVM_FEATURE_CLOCKSOURCE2) |
++					(1 << KVM_FEATURE_CLOCKSOURCE_STABLE_BIT));
++
+ 		if (sched_info_on())
+ 			entry->eax |= (1 << KVM_FEATURE_STEAL_TIME);
+ 
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+index e91650af44c2..3fbf2f684d49 100644
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -1449,11 +1449,28 @@ static inline u64 kvm_guest_supported_xfd(struct kvm_vcpu *vcpu)
+ }
+ #endif
+ 
++/* The MSRs through which KVM writes the host's clocks to guest memory. */
++static bool kvm_is_hidden_clock_msr(struct kvm_vcpu *vcpu, u32 msr)
++{
++	if (likely(!vcpu->kvm->arch.hide_host_wallclock))
++		return false;
++
++	return msr == MSR_KVM_WALL_CLOCK || msr == MSR_KVM_WALL_CLOCK_NEW ||
++	       msr == MSR_KVM_SYSTEM_TIME || msr == MSR_KVM_SYSTEM_TIME_NEW;
++}
++
+ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
+ 	u32 msr = msr_info->index;
+ 	u64 data = msr_info->data;
+ 
++	/*
++	 * The guest gets #GP, also with ignore_msrs. Userspace can still read
++	 * the MSRs and write 0, as QEMU does when it resets a vCPU.
++	 */
++	if (kvm_is_hidden_clock_msr(vcpu, msr))
++		return msr_info->host_initiated ? KVM_MSR_RET_UNSUPPORTED : 1;
++
+ 	/*
+ 	 * Do not allow host-initiated writes to trigger the Xen hypercall
+ 	 * page setup; it could incur locking paths which are not expected
+@@ -1909,6 +1926,9 @@ static int get_msr_mce(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata, bool host)
+ 
+ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ {
++	if (kvm_is_hidden_clock_msr(vcpu, msr_info->index))
++		return msr_info->host_initiated ? KVM_MSR_RET_UNSUPPORTED : 1;
++
+ 	switch (msr_info->index) {
+ 	case MSR_IA32_PLATFORM_ID:
+ 	case MSR_IA32_EBL_CR_POWERON:
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index e2d2f8726367..b781bf78ba5e 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -195,6 +195,13 @@ bool __read_mostly enable_vmware_backdoor = false;
+ module_param(enable_vmware_backdoor, bool, 0444);
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(enable_vmware_backdoor);
+ 
++/*
++ * Refuse the hypercall and the MSRs that hand the host's clocks to a guest.
++ * A VM keeps the value that was set when it was created.
++ */
++bool __read_mostly hide_host_wallclock;
++module_param(hide_host_wallclock, bool, 0644);
++
+ /*
+  * Flags to manipulate forced emulation behavior (any non-zero value will
+  * enable forced emulation).
+@@ -7267,6 +7274,9 @@ static int kvm_pv_clock_pairing(struct kvm_vcpu *vcpu, gpa_t paddr,
+ 	u64 cycle;
+ 	int ret;
+ 
++	if (vcpu->kvm->arch.hide_host_wallclock)
++		return -KVM_EOPNOTSUPP;
++
+ 	if (clock_type != KVM_CLOCK_PAIRING_WALLCLOCK)
+ 		return -KVM_EOPNOTSUPP;
+ 
+@@ -9992,6 +10002,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+ 	kvm->arch.apic_bus_cycle_ns = APIC_BUS_CYCLE_NS_DEFAULT;
+ 	kvm->arch.guest_can_read_msr_platform_info = true;
+ 	kvm->arch.enable_pmu = enable_pmu && !kvm->arch.has_protected_pmu;
++	kvm->arch.hide_host_wallclock = READ_ONCE(hide_host_wallclock);
+ 
+ #if IS_ENABLED(CONFIG_HYPERV)
+ 	spin_lock_init(&kvm->arch.hv_root_tdp_lock);
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+index cc9e28f32d1b..df91686d9454 100644
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -723,6 +723,7 @@ static inline bool kvm_mpx_supported(void)
+ extern unsigned int min_timer_period_us;
+ 
+ extern bool enable_vmware_backdoor;
++extern bool hide_host_wallclock;
+ 
+ extern int pi_inject_timer;
+ 
