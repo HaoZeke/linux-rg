@@ -5,6 +5,23 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0044` gives the profile of `dmi_profile=` and `dmi_warp=` to userspace
+  only. It used to replace the DMI strings that the kernel itself matches, so
+  such a boot lost the touchscreen and touchpad fix of `0055`,
+  `dell-laptop`, `dell-pc`, `dell-smm-hwmon`, `thinkpad_acpi` and every
+  other DMI quirk. These now match the real machine, and the BIOS year
+  cutoffs follow the firmware again.
+- With a profile, the name of an ASoC sound card, `/proc/i8k`, the OEM name
+  in the `iwlwifi` debugfs and the `Hardware name:` line of a stack dump
+  show the profile, as `/sys/class/dmi/id` and `/sys/firmware/dmi` do. PCI
+  devices have no SMBIOS `label` and `index`, DIMM slots have no names, and
+  SPD EEPROMs are not registered.
+- udev reads the modalias of the profile and so does not load a module that
+  has only a DMI alias on such a boot. `dell-laptop` and `dell-pc` need an
+  entry in `modules-load.d`.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel
