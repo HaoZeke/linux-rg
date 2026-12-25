@@ -15,7 +15,10 @@
 #
 # With PROFILE.lsmod, the output of lsmod, only the modules in it and those
 # of the profile are built, at most LINUX_RG_MODULE_BUDGET (1500) of them.
-# LINUX_RG_LOCALMODCONFIG=0 ignores the list.
+# LINUX_RG_LOCALMODCONFIG=0 ignores the list. localmodconfig writes
+# include/config/auto.conf before the overlay is merged. syncconfig runs
+# after olddefconfig so that file matches .config. With SOURCE_DATE_EPOCH,
+# makepkg gives the tree one mtime and a later build keeps auto.conf.
 #
 # A line of the profile that the kernel does not take is an error.
 #
@@ -340,6 +343,12 @@ merge_inputs=("${files[@]}")
 merge <(grep -v '=m$' "$arch") .config "${merge_inputs[@]}" >.config.new
 mv .config.new .config
 kmake -s olddefconfig >/dev/null
+# localmodconfig wrote include/config/auto.conf from the module list.
+# olddefconfig rewrites .config and leaves that file behind. The image
+# is built from auto.conf. With SOURCE_DATE_EPOCH, makepkg gives every
+# file in the tree one mtime after prepare(), so the build never
+# regenerates auto.conf and the overlay is missing from the image.
+kmake -s syncconfig >/dev/null
 
 known=$(grep -rhoE --include='Kconfig*' '^\s*(menu)?config\s+\w+' . | awk '{ print "CONFIG_" $2 }')
 missed=0

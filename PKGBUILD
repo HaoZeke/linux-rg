@@ -505,6 +505,14 @@ _package() {
   _linux_rg_install_ai_slices "$profile"
 }
 
+# makepkg reads package_* as text, so a depends+= line in _package-headers
+# is published for every build. GCC headers do not need this toolchain.
+# The assignment stays here, where that scan does not look.
+_linux_rg_llvm_header_depends() {
+  [[ ${LINUX_RG_LLVM:-} == 1 ]] || return 0
+  depends+=(clang lld llvm)
+}
+
 _package-headers() {
   pkgdesc="Headers and scripts for building modules for the $pkgbase kernel"
   depends=(
@@ -519,11 +527,8 @@ _package-headers() {
     zstd
   )
   provides=(LINUX-HEADERS)
-  # The headers of an LLVM build need the same compiler for out-of-tree
-  # modules. A GCC build does not gain these dependencies.
-  if [[ ${LINUX_RG_LLVM:-} == 1 ]]; then
-    depends+=(clang lld llvm)
-  fi
+  # An LLVM build needs the same compiler for out-of-tree modules.
+  _linux_rg_llvm_header_depends
 
   cd $_srcname
   _linux_rg_apply_path_remap
