@@ -1,0 +1,122 @@
+#!/bin/sh
+# Guest /init for ci/mdwe-priv-wx/run.sh.
+# Exercises PR_SET_MDWE memfd sealing enforcement and kernel.yama.mdwe_privileged.
+export PATH=/bin HOME=/tmp
+failed=0
+knob=/proc/sys/kernel/yama/mdwe_privileged
+test=/bin/mdwe-priv-wx-test
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  ($3)"
+	else
+		echo "FAIL  got='$2' want='$1'  ($3)"
+		failed=$((failed + 1))
+	fi
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+echo 'root:x:0:0::/tmp:/bin/sh
+agent:x:1000:1000::/tmp:/bin/sh' >/etc/passwd
+echo 'root:x:0:
+agent:x:1000:' >/etc/group
+
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+
+title 'Part 1: PR_SET_MDWE memfd F_SEAL_WRITE enforcement (bug 219227)'
+out=$("$test" no-mdwe-control)
+check 'no-mdwe-control mmap=ok mutated=1' "$out" 'unconfined process memfd RX + write'
+
+out=$("$test" mdwe-memfd-unsealed)
+check 'mdwe-memfd-unsealed shared=EACCES mut_shared=0 private=EACCES mut_private=0' \
+	"$out" 'PR_SET_MDWE rejects still-writable memfd PROT_READ|PROT_EXEC'
+
+out=$("$test" mdwe-memfd-procfs-uffd)
+check 'mdwe-memfd-procfs-uffd reopen_rx=EACCES mutated=0' \
+	"$out" 'PR_SET_MDWE rejects /proc/self/fd O_RDONLY reopen of unsealed memfd'
+
+out=$("$test" mdwe-memfd-future-write)
+check 'mdwe-memfd-future-write rx=EACCES' \
+	"$out" 'PR_SET_MDWE rejects memfd with only F_SEAL_FUTURE_WRITE'
+
+out=$("$test" mdwe-memfd-sealed)
+check 'mdwe-memfd-sealed mmap=ok write=EPERM rw_mmap=EPERM punch=EPERM trunc=EPERM' \
+	"$out" 'PR_SET_MDWE allows F_SEAL_WRITE memfd and preserves EPERM on writes'
+
+out=$("$test" mdwe-regfile-no-dos /tmp/mdwe-root-file)
+check 'mdwe-regfile-no-dos uid1000_rx=ok root_write=ok' \
+	"$out" 'unprivileged MDWE RX on regular file does not block root write'
+
+title 'Part 2: kernel.yama.mdwe_privileged sysctl'
+if [ -r "$knob" ]; then
+	check '0' "$(cat "$knob")" 'default kernel.yama.mdwe_privileged is 0'
+else
+	echo "INFO  sysctl $knob is absent on this kernel"
+	check 'present' 'absent' 'kernel.yama.mdwe_privileged sysctl exists'
+fi
+
+out=$("$test" check-exec-wx root-default)
+check 'exec-wx label=root-default uid=0 euid=0 mdwe=0 anon_wx=ok memfd_rx=ok fork_wx=ok' \
+	"$out" 'default sysctl=0 leaves root exec without MDWE'
+
+cp "$test" /tmp/suid-helper
+chown 0:0 /tmp/suid-helper
+chmod 4755 /tmp/suid-helper
+
+cp "$test" /tmp/fcap-helper
+chown 0:0 /tmp/fcap-helper
+chmod 0755 /tmp/fcap-helper
+"$test" set-fcap /tmp/fcap-helper || failed=$((failed + 1))
+
+if [ -w "$knob" ]; then
+	echo 2 2>/dev/null >"$knob"
+	check '0' "$(cat "$knob")" 'out-of-range write 2 rejected'
+
+	su -s /bin/sh agent -c "echo 1 >$knob" 2>/dev/null
+	check '0' "$(cat "$knob")" 'unprivileged write rejected'
+
+	echo 1 >"$knob"
+	check '1' "$(cat "$knob")" 'root enables kernel.yama.mdwe_privileged=1'
+fi
+
+out=$("$test" check-exec-wx root-enabled)
+check 'exec-wx label=root-enabled uid=0 euid=0 mdwe=1 anon_wx=EACCES memfd_rx=EACCES fork_wx=EACCES' \
+	"$out" 'sysctl=1 auto-sets MDWE on uid 0 exec'
+
+out=$(su -s /bin/sh agent -c "$test check-exec-wx unpriv-enabled")
+check 'exec-wx label=unpriv-enabled uid=1000 euid=1000 mdwe=0 anon_wx=ok memfd_rx=ok fork_wx=ok' \
+	"$out" 'sysctl=1 leaves unprivileged uid 1000 exec clear for JIT'
+
+out=$(su -s /bin/sh agent -c "/tmp/suid-helper check-exec-wx suid-enabled")
+check 'exec-wx label=suid-enabled uid=1000 euid=0 mdwe=1 anon_wx=EACCES memfd_rx=EACCES fork_wx=EACCES' \
+	"$out" 'sysctl=1 auto-sets MDWE on setuid-root exec'
+
+out=$(su -s /bin/sh agent -c "/tmp/fcap-helper check-exec-wx fcap-enabled")
+check 'exec-wx label=fcap-enabled uid=1000 euid=1000 mdwe=1 anon_wx=EACCES memfd_rx=EACCES fork_wx=EACCES' \
+	"$out" 'sysctl=1 auto-sets MDWE on file-capability exec'
+
+out=$("$test" explicit-mdwe-exec-unpriv "$test" 1000)
+check 'exec-wx label=explicit-unpriv uid=1000 euid=1000 mdwe=1 anon_wx=EACCES memfd_rx=EACCES fork_wx=EACCES' \
+	"$out" 'explicit PR_SET_MDWE still inherits across unprivileged exec'
+
+if [ -w "$knob" ]; then
+	echo 0 >"$knob"
+	check '0' "$(cat "$knob")" 'root disables kernel.yama.mdwe_privileged=0'
+fi
+
+out=$("$test" check-exec-wx root-restored)
+check 'exec-wx label=root-restored uid=0 euid=0 mdwe=0 anon_wx=ok memfd_rx=ok fork_wx=ok' \
+	"$out" 'sysctl=0 restores root exec W|X'
+
+echo
+echo "mdwe-priv-wx test: $failed checks failed"
+poweroff -f

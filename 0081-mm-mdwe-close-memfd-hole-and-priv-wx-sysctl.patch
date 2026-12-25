@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm: mdwe: require F_SEAL_WRITE on memfd RX and add privileged W^X sysctl
+
+Close the writable-memfd bypass of PR_SET_MDWE (kernel bug 219227) via
+shmem and hugetlbfs sealing, and add an opt-in sysctl
+kernel.yama.mdwe_privileged (default 0) that enables MMF_HAS_MDWE
+automatically on execve(2) of privileged binaries.
+
+Mainline PR_SET_MDWE rejects PROT_WRITE|PROT_EXEC mappings and mprotect(2)
+adding PROT_EXEC, but still lets an MDWE process create a memfd, map it
+PROT_READ|PROT_EXEC (directly or via an O_RDONLY /proc/self/fd reopen),
+and keep mutating its backing pages through write(2) or a shared writable
+mapping. Under MDWE, memfd_check_seals_mmap() now requires F_SEAL_WRITE on
+anonymous memfds (shmem on shm_mnt and hugetlbfs on internal
+hugetlbfs_vfsmount) before allowing PROT_EXEC, returning -EACCES while the
+memfd is unsealed. Because memfd_add_seals(F_SEAL_WRITE) runs under
+inode_lock(), calls mapping_deny_writable(), drains page pins, and
+publishes the seal with smp_store_release() paired with
+smp_load_acquire(), sealed memfds remain mappable PROT_READ|PROT_EXEC
+while writes, hole punches, and shared writable mappings fail with -EPERM
+and regular files on mounted filesystems (including mounted tmpfs) are
+untouched with zero write-path overhead.
+
+When kernel.yama.mdwe_privileged is 1 (writable only with CAP_SYS_ADMIN in
+the initial user namespace), begin_new_exec() sets MMF_HAS_MDWE whenever
+the new credentials have uid/euid/suid 0, hold effective or permitted
+capabilities in the initial user namespace, or raised secureexec (setuid,
+setgid, or file capabilities). A companion bit MMF_HAS_MDWE_PRIV tracks
+automatic activation so forked children of a privileged task keep MDWE
+while dropping privileges and executing an unprivileged binary clears it
+unless PR_SET_MDWE was set explicitly, keeping unprivileged seat JITs
+intact. Mode 0 leaves default behavior unchanged.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/LSM/Yama.rst b/Documentation/admin-guide/LSM/Yama.rst
+index d9cd937..1c8b5d4 100644
+--- a/Documentation/admin-guide/LSM/Yama.rst
++++ b/Documentation/admin-guide/LSM/Yama.rst
+@@ -7,6 +7,39 @@ protections that are not handled by the core kernel itself. This is
+ selectable at build-time with ``CONFIG_SECURITY_YAMA``, and can be controlled
+ at run-time through sysctls in ``/proc/sys/kernel/yama``:
+ 
++mdwe_privileged
++===============
++
++Controls whether ``execve(2)`` automatically enables Memory-Deny-Write-Execute
++(``MMF_HAS_MDWE``) for privileged processes without requiring the binary to
++call ``prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN)`` itself. This sysctl is
++registered by ``fs/exec.c`` so it remains available even when
++``CONFIG_SECURITY_YAMA`` is disabled.
++
++Under ``PR_SET_MDWE`` (whether set explicitly or enabled through
++``mdwe_privileged``), ``mmap(2)`` with ``PROT_EXEC`` on an anonymous
++``memfd_create(2)`` file (shmem or hugetlbfs) requires ``F_SEAL_WRITE`` and
++returns ``EACCES`` while the memfd is still writable, including when reopened
++``O_RDONLY`` through ``/proc/self/fd``. Regular files on mounted filesystems
++(including mounted ``tmpfs``) are unaffected.
++
++The sysctl settings (writable only with ``CAP_SYS_ADMIN`` in the initial user
++namespace) are:
++
++0 - opt-in only (default):
++    ``PR_SET_MDWE`` stays voluntary per process.
++
++1 - enforce on privileged exec:
++    ``execve(2)`` sets ``MMF_HAS_MDWE`` when the new credentials have uid,
++    euid, or suid 0, hold effective or permitted capabilities in the initial
++    user namespace, or triggered ``secureexec`` (setuid, setgid, or file
++    capabilities, including inside a user namespace). Containers without a user
++    namespace run as global uid 0, so JIT runtimes inside such containers are
++    affected while this sysctl is enabled. Unprivileged processes are left
++    clear so user JIT engines keep working, and a privileged process that drops
++    privileges and executes an unprivileged binary clears the automatic bit
++    unless ``PR_SET_MDWE`` was requested explicitly.
++
+ ptrace_scope
+ ============
+ 
+diff --git a/fs/exec.c b/fs/exec.c
+index 8d2b14e..8d39467 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -28,6 +28,7 @@
+ #include <linux/file.h>
+ #include <linux/fdtable.h>
+ #include <linux/mm.h>
++#include <linux/mman.h>
+ #include <linux/stat.h>
+ #include <linux/fcntl.h>
+ #include <linux/futex.h>
+@@ -87,6 +88,45 @@ static int bprm_creds_from_file(struct linux_binprm *bprm);
+ 
+ int suid_dumpable = 0;
+ 
++/*
++ * Opt-in privileged W^X: when set to 1, execve() enables MMF_HAS_MDWE on
++ * binaries running with root uid, host capabilities, or secureexec.
++ */
++static int sysctl_mdwe_privileged __read_mostly;
++
++static bool mdwe_exec_is_privileged(const struct linux_binprm *bprm,
++				    const struct cred *cred)
++{
++	if (bprm->secureexec)
++		return true;
++	if (uid_eq(cred->uid, GLOBAL_ROOT_UID) ||
++	    uid_eq(cred->euid, GLOBAL_ROOT_UID) ||
++	    uid_eq(cred->suid, GLOBAL_ROOT_UID))
++		return true;
++	if (cred->user_ns == &init_user_ns &&
++	    (!cap_isclear(cred->cap_effective) ||
++	     !cap_isclear(cred->cap_permitted)))
++		return true;
++	return false;
++}
++
++static void apply_mdwe_privileged(const struct linux_binprm *bprm)
++{
++	if (!current->mm || !arch_memory_deny_write_exec_supported())
++		return;
++
++	if (READ_ONCE(sysctl_mdwe_privileged) &&
++	    mdwe_exec_is_privileged(bprm, current_cred())) {
++		if (!mm_flags_test(MMF_HAS_MDWE, current->mm)) {
++			mm_flags_set(MMF_HAS_MDWE, current->mm);
++			mm_flags_set(MMF_HAS_MDWE_PRIV, current->mm);
++		}
++	} else if (mm_flags_test(MMF_HAS_MDWE_PRIV, current->mm)) {
++		mm_flags_clear(MMF_HAS_MDWE, current->mm);
++		mm_flags_clear(MMF_HAS_MDWE_PRIV, current->mm);
++	}
++}
++
+ static LIST_HEAD(formats);
+ static DEFINE_RWLOCK(binfmt_lock);
+ 
+@@ -1309,6 +1349,8 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	commit_creds(bprm->cred);
+ 	bprm->cred = NULL;
+ 
++	apply_mdwe_privileged(bprm);
++
+ 	/*
+ 	 * Disable monitoring for regular users
+ 	 * when executing setuid binaries. Must
+@@ -2102,9 +2144,31 @@ static const struct ctl_table fs_exec_sysctls[] = {
+ 	},
+ };
+ 
++static int proc_dointvec_minmax_mdwe_priv(const struct ctl_table *table,
++		int write, void *buffer, size_t *lenp, loff_t *ppos)
++{
++	if (SYSCTL_USER_TO_KERN(write) &&
++	    !ns_capable(&init_user_ns, CAP_SYS_ADMIN))
++		return -EPERM;
++	return proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++}
++
++static const struct ctl_table yama_mdwe_sysctls[] = {
++	{
++		.procname	= "mdwe_privileged",
++		.data		= &sysctl_mdwe_privileged,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax_mdwe_priv,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++};
++
+ static int __init init_fs_exec_sysctls(void)
+ {
+ 	register_sysctl_init("fs", fs_exec_sysctls);
++	register_sysctl_init("kernel/yama", yama_mdwe_sysctls);
+ 	return 0;
+ }
+ 
+diff --git a/fs/hugetlbfs/inode.c b/fs/hugetlbfs/inode.c
+index f83c85c..77748a4 100644
+--- a/fs/hugetlbfs/inode.c
++++ b/fs/hugetlbfs/inode.c
+@@ -1569,6 +1569,17 @@ struct file *hugetlb_file_setup(const char *name, size_t size,
+ 	return file;
+ }
+ 
++bool hugetlb_anon_file(struct file *file)
++{
++	struct hstate *h;
++
++	if (!is_file_hugepages(file))
++		return false;
++
++	h = hstate_file(file);
++	return h && file->f_path.mnt == hugetlbfs_vfsmount[hstate_index(h)];
++}
++
+ static struct vfsmount *__init mount_one_hugetlbfs(struct hstate *h)
+ {
+ 	struct fs_context *fc;
+diff --git a/include/linux/hugetlb.h b/include/linux/hugetlb.h
+index 58f755e..1496e55 100644
+--- a/include/linux/hugetlb.h
++++ b/include/linux/hugetlb.h
+@@ -557,6 +557,8 @@ static inline bool is_file_hugepages(const struct file *file)
+ 	return file->f_op->fop_flags & FOP_HUGE_PAGES;
+ }
+ 
++bool hugetlb_anon_file(struct file *file);
++
+ static inline struct hstate *hstate_inode(struct inode *i)
+ {
+ 	return HUGETLBFS_SB(i->i_sb)->hstate;
+@@ -564,6 +566,10 @@ static inline struct hstate *hstate_inode(struct inode *i)
+ #else /* !CONFIG_HUGETLBFS */
+ 
+ #define is_file_hugepages(file)			false
++static inline bool hugetlb_anon_file(struct file *file)
++{
++	return false;
++}
+ static inline struct file *
+ hugetlb_file_setup(const char *name, size_t size, vma_flags_t acctflag,
+ 		int creat_flags, int page_size_log)
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+index 9f51a0e..d1026f7 100644
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -1996,6 +1996,8 @@ enum {
+ # define MMF_DUMP_MASK_DEFAULT_ELF	0
+ #endif
+ 					/* leave room for more dump flags */
++#define MMF_HAS_MDWE_PRIV	15	/* MDWE set by mdwe_privileged */
++#define MMF_HAS_MDWE_PRIV_MASK	BIT(MMF_HAS_MDWE_PRIV)
+ #define MMF_VM_MERGEABLE	16	/* KSM may merge identical pages */
+ #define MMF_VM_HUGEPAGE		17	/* set when mm is available for khugepaged */
+ 
+@@ -2033,6 +2035,7 @@ enum {
+ 
+ #define MMF_INIT_LEGACY_MASK	(MMF_DUMP_FILTER_MASK |\
+ 				 MMF_DISABLE_THP_MASK | MMF_HAS_MDWE_MASK |\
++				 MMF_HAS_MDWE_PRIV_MASK |\
+ 				 MMF_VM_MERGE_ANY_MASK | MMF_TOPDOWN_MASK)
+ 
+ /* Legacy flags must fit within 32 bits. */
+@@ -2046,7 +2049,8 @@ static inline unsigned long mmf_init_legacy_flags(unsigned long flags)
+ {
+ 	if (flags & (1UL << MMF_HAS_MDWE_NO_INHERIT))
+ 		flags &= ~((1UL << MMF_HAS_MDWE) |
+-			   (1UL << MMF_HAS_MDWE_NO_INHERIT));
++			   (1UL << MMF_HAS_MDWE_NO_INHERIT) |
++			   (1UL << MMF_HAS_MDWE_PRIV));
+ 	return flags & MMF_INIT_LEGACY_MASK;
+ }
+ 
+diff --git a/include/linux/shmem_fs.h b/include/linux/shmem_fs.h
+index f89b4b1..95317a9 100644
+--- a/include/linux/shmem_fs.h
++++ b/include/linux/shmem_fs.h
+@@ -118,6 +118,7 @@ extern unsigned long shmem_get_unmapped_area(struct file *, unsigned long addr,
+ extern int shmem_lock(struct file *file, int lock, struct ucounts *ucounts);
+ #ifdef CONFIG_SHMEM
+ bool shmem_file(struct file *file);
++bool shmem_anon_file(struct file *file);
+ bool shmem_mapping(const struct address_space *mapping);
+ #else
+ static inline bool shmem_file(struct file *file)
+@@ -125,6 +126,11 @@ static inline bool shmem_file(struct file *file)
+ 	return false;
+ }
+ 
++static inline bool shmem_anon_file(struct file *file)
++{
++	return false;
++}
++
+ static inline bool shmem_mapping(const struct address_space *mapping)
+ {
+ 	return false;
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 755bfa5..bcff324 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2465,8 +2465,10 @@ static inline int prctl_set_mdwe(unsigned long bits, unsigned long arg3,
+ 
+ 	if (bits & PR_MDWE_NO_INHERIT)
+ 		mm_flags_set(MMF_HAS_MDWE_NO_INHERIT, current->mm);
+-	if (bits & PR_MDWE_REFUSE_EXEC_GAIN)
++	if (bits & PR_MDWE_REFUSE_EXEC_GAIN) {
+ 		mm_flags_set(MMF_HAS_MDWE, current->mm);
++		mm_flags_clear(MMF_HAS_MDWE_PRIV, current->mm);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/mm/memfd.c b/mm/memfd.c
+index 05088ab..c18908b 100644
+--- a/mm/memfd.c
++++ b/mm/memfd.c
+@@ -310,7 +310,11 @@ int memfd_add_seals(struct file *file, unsigned int seals)
+ 		}
+ 	}
+ 
+-	*file_seals |= seals;
++	/*
++	 * Order mapping_deny_writable() and memfd_wait_for_pins() before
++	 * F_SEAL_WRITE becomes visible to lock-free readers in do_mmap().
++	 */
++	smp_store_release(file_seals, *file_seals | seals);
+ 	error = 0;
+ 
+ unlock:
+@@ -404,11 +408,22 @@ int memfd_check_seals_mmap(struct file *file, vma_flags_t *vma_flags_ptr)
+ {
+ 	int err = 0;
+ 	unsigned int *seals_ptr = memfd_file_seals_ptr(file);
+-	unsigned int seals = seals_ptr ? *seals_ptr : 0;
++	/* Pairs with smp_store_release() in memfd_add_seals(). */
++	unsigned int seals = seals_ptr ? smp_load_acquire(seals_ptr) : 0;
+ 
+ 	if (is_write_sealed(seals))
+ 		err = check_write_seal(vma_flags_ptr);
+ 
++	/*
++	 * Under MDWE, reject PROT_EXEC mappings of anonymous memfds until
++	 * F_SEAL_WRITE has drained writers, writable mappings, and page pins.
++	 */
++	if (!err && vma_flags_test(vma_flags_ptr, VMA_EXEC_BIT) &&
++	    current->mm && mm_flags_test(MMF_HAS_MDWE, current->mm) &&
++	    (shmem_anon_file(file) || hugetlb_anon_file(file)) &&
++	    !(seals & F_SEAL_WRITE))
++		return -EACCES;
++
+ 	return err;
+ }
+ 
+diff --git a/mm/shmem.c b/mm/shmem.c
+index a571310..f6b97f9 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -281,6 +281,11 @@ bool shmem_file(struct file *file)
+ 	return file && file_inode(file)->i_fop == &shmem_file_operations;
+ }
+ 
++bool shmem_anon_file(struct file *file)
++{
++	return shmem_file(file) && file->f_path.mnt == shm_mnt;
++}
++
+ bool shmem_mapping(const struct address_space *mapping)
+ {
+ 	return mapping->a_ops == &shmem_aops;
