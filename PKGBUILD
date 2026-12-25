@@ -77,6 +77,7 @@ _patches=(
   0057-net-l3scope-vrf-parity.patch
   0063-mm-process-madvise-same-uid.patch
   0066-rust-hid-report-guard.patch
+  0082-yama-relational-ptrace-mode-read.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

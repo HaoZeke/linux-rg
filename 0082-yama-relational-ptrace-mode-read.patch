@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] yama: let ptrace_scope cover PTRACE_MODE_READ
+
+A process can read /proc/PID/maps of every dumpable process of the same
+user, although Yama keeps it from attaching to them. It learns where code,
+heap and stack are, and reads the environment, the open files and the
+namespaces of programs that it has nothing to do with.
+
+yama_ptrace_access_check() returns 0 for each mode other than
+PTRACE_MODE_ATTACH. Add the sysctl kernel.yama.read_scope. While it is 1,
+a check for PTRACE_MODE_READ has to pass the current ptrace_scope as well.
+With ptrace_scope=1 a process can read its descendants and the processes
+that name it with PR_SET_PTRACER, and needs CAP_SYS_PTRACE for others.
+ptrace_scope=0 leaves reads open, and ptrace_scope=3 refuses them with the
+capability too.
+
+The default is 0, because lsof, nsenter and other programs read processes
+that they did not start. ps still lists every process with 1, because
+cmdline and status have no ptrace check.
+
+- An open of maps, smaps or pagemap fails with EACCES, because mm_access()
+  returns that for each refusal. A process with CAP_PERFMON can still open
+  them, because mm_access() accepts it for reads.
+- /proc/PID/stat asks with PTRACE_MODE_NOAUDIT. Look up the capability
+  without an audit record then.
+- A refused read is not reported in the kernel log. One run of lsof would use
+  up the rate limit, and hide the report of a refused attach.
+- read_scope can be set back to 0 at any time, unlike ptrace_scope=3.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/LSM/Yama.rst b/Documentation/admin-guide/LSM/Yama.rst
+index d9cd937..02c6151 100644
+--- a/Documentation/admin-guide/LSM/Yama.rst
++++ b/Documentation/admin-guide/LSM/Yama.rst
+@@ -73,3 +73,37 @@ The sysctl settings (writable only with ``CAP_SYS_PTRACE``) are:
+     ``PTRACE_TRACEME``. Once set, this sysctl value cannot be changed.
+ 
+ The original children-only logic was based on the restrictions in grsecurity.
++
++read_scope
++==========
++
++``ptrace_scope`` covers access in the way of ``PTRACE_ATTACH``, which includes
++``/proc/PID/mem`` and ``process_vm_readv(2)``. A process can still read
++``/proc/PID/maps`` of any dumpable process of the same user, and learn where
++its code, heap and stack are.
++
++The sysctl settings (writable only with ``CAP_SYS_PTRACE``) are:
++
++0 - reads are not restricted by Yama:
++    the classic check of the user, the group and dumpability decides. This is
++    the default.
++
++1 - reads follow ``ptrace_scope``:
++    each check for ``PTRACE_MODE_READ`` has to pass the current
++    ``ptrace_scope`` too. With 1 there, a process can read its descendants and
++    the processes that name it with ``PR_SET_PTRACER``, and needs
++    ``CAP_SYS_PTRACE`` for others. With 2 it needs the capability for all
++    others. With 3 it is refused with the capability as well. With 0,
++    ``read_scope`` has no effect.
++
++Among the files that this covers are ``maps``, ``smaps``, ``pagemap``,
++``environ``, ``auxv``, ``io``, ``exe``, ``cwd``, ``root``, ``fd`` and ``ns`` in
++``/proc/PID``. Addresses in ``/proc/PID/stat`` read as they do for another
++user. ``cmdline``, ``comm`` and ``status`` stay readable, so ``ps`` still lists
++every process. A process can always read itself, and ``CAP_PERFMON`` is still
++enough for the files that show the memory layout.
++
++A program that inspects unrelated processes of the same user without a
++capability fails or shows less, for example ``lsof``, ``nsenter`` and a desktop
++portal that identifies its caller by ``/proc/PID/root``. Refused reads are not
++logged.
+diff --git a/security/yama/yama_lsm.c b/security/yama/yama_lsm.c
+index cef3776..596fb21 100644
+--- a/security/yama/yama_lsm.c
++++ b/security/yama/yama_lsm.c
+@@ -27,6 +27,9 @@
+ 
+ static int ptrace_scope = YAMA_SCOPE_RELATIONAL;
+ 
++/* Does ptrace_scope apply to PTRACE_MODE_READ as well? */
++static int read_scope __read_mostly;
++
+ /* describe a ptrace relationship for potential exception */
+ struct ptrace_relation {
+ 	struct task_struct *tracer;
+@@ -339,20 +342,32 @@ unlock:
+ 	return rc;
+ }
+ 
++/* The caller holds rcu_read_lock() for the credentials of @child. */
++static bool yama_ptrace_capable(struct task_struct *child, unsigned int mode)
++{
++	struct user_namespace *ns = __task_cred(child)->user_ns;
++
++	/* Each read of /proc/PID/stat gets here with PTRACE_MODE_NOAUDIT. */
++	if (mode & PTRACE_MODE_NOAUDIT)
++		return ns_capable_noaudit(ns, CAP_SYS_PTRACE);
++	return ns_capable(ns, CAP_SYS_PTRACE);
++}
++
+ /**
+- * yama_ptrace_access_check - validate PTRACE_ATTACH calls
+- * @child: task that current task is attempting to ptrace
+- * @mode: ptrace attach mode
++ * yama_ptrace_access_check - validate PTRACE_ATTACH calls and ptrace reads
++ * @child: task that current task is attempting to ptrace or to read
++ * @mode: ptrace access mode
+  *
+- * Returns 0 if following the ptrace is allowed, -ve on error.
++ * Returns 0 if the access is allowed, -ve on error.
+  */
+ static int yama_ptrace_access_check(struct task_struct *child,
+ 				    unsigned int mode)
+ {
+ 	int rc = 0;
+ 
+-	/* require ptrace target be a child of ptracer on attach */
+-	if (mode & PTRACE_MODE_ATTACH) {
++	/* require ptrace target be a child of ptracer */
++	if ((mode & PTRACE_MODE_ATTACH) ||
++	    ((mode & PTRACE_MODE_READ) && READ_ONCE(read_scope))) {
+ 		switch (ptrace_scope) {
+ 		case YAMA_SCOPE_DISABLED:
+ 			/* No additional restrictions. */
+@@ -363,13 +378,13 @@ static int yama_ptrace_access_check(struct task_struct *child,
+ 				rc = -EPERM;
+ 			if (!rc && !task_is_descendant(current, child) &&
+ 			    !ptracer_exception_found(current, child) &&
+-			    !ns_capable(__task_cred(child)->user_ns, CAP_SYS_PTRACE))
++			    !yama_ptrace_capable(child, mode))
+ 				rc = -EPERM;
+ 			rcu_read_unlock();
+ 			break;
+ 		case YAMA_SCOPE_CAPABILITY:
+ 			rcu_read_lock();
+-			if (!ns_capable(__task_cred(child)->user_ns, CAP_SYS_PTRACE))
++			if (!yama_ptrace_capable(child, mode))
+ 				rc = -EPERM;
+ 			rcu_read_unlock();
+ 			break;
+@@ -380,7 +395,12 @@ static int yama_ptrace_access_check(struct task_struct *child,
+ 		}
+ 	}
+ 
+-	if (rc && (mode & PTRACE_MODE_NOAUDIT) == 0)
++	/*
++	 * Tools like lsof try every process, so a refused read is not reported.
++	 * It would use up the rate limit and hide the refused attach calls.
++	 */
++	if (rc && (mode & PTRACE_MODE_ATTACH) &&
++	    (mode & PTRACE_MODE_NOAUDIT) == 0)
+ 		report_access("attach", child, current);
+ 
+ 	return rc;
+@@ -445,6 +465,16 @@ static int yama_dointvec_minmax(const struct ctl_table *table, int write,
+ 	return proc_dointvec_minmax(&table_copy, write, buffer, lenp, ppos);
+ }
+ 
++/* Unlike ptrace_scope, read_scope can always be lowered again. */
++static int yama_read_scope_handler(const struct ctl_table *table, int write,
++				   void *buffer, size_t *lenp, loff_t *ppos)
++{
++	if (write && !capable(CAP_SYS_PTRACE))
++		return -EPERM;
++
++	return proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++}
++
+ static int max_scope = YAMA_SCOPE_NO_ATTACH;
+ 
+ static const struct ctl_table yama_sysctl_table[] = {
+@@ -457,6 +487,15 @@ static const struct ctl_table yama_sysctl_table[] = {
+ 		.extra1         = SYSCTL_ZERO,
+ 		.extra2         = &max_scope,
+ 	},
++	{
++		.procname       = "read_scope",
++		.data           = &read_scope,
++		.maxlen         = sizeof(int),
++		.mode           = 0644,
++		.proc_handler   = yama_read_scope_handler,
++		.extra1         = SYSCTL_ZERO,
++		.extra2         = SYSCTL_ONE,
++	},
+ };
+ static void __init yama_init_sysctl(void)
+ {

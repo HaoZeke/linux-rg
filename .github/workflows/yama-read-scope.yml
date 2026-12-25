@@ -1,0 +1,71 @@
+name: yama-read-scope
+
+# /proc/PID of an unrelated process of the same user, with
+# kernel.yama.read_scope at 0 and at 1, in a KVM guest with the patched kernel.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.patch'
+      - PKGBUILD
+      - 'ci/yama-read-scope/**'
+      - .github/workflows/yama-read-scope.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: yama-read-scope-${{ hashFiles('*.patch', 'ci/yama-read-scope/guest.config') }}
+          restore-keys: yama-read-scope-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run the guest
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/yama-read-scope/run.sh \
+            ~/replay/linux-* ~/yama-read-scope-work
+      - name: The touched object has no warning with W=1
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          touch "$tree/security/yama/yama_lsm.c"
+          make -C "$tree" O="$HOME/yama-read-scope-work/build" ARCH=x86 W=1 \
+            security/yama/yama_lsm.o 2>&1 | tee ~/w1.log
+          grep -q 'CC .*security/yama/yama_lsm.o' ~/w1.log
+          ! grep -i 'warning:' ~/w1.log
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: yama-read-scope
+          path: |
+            ~/yama-read-scope-work/serial.log
+            ~/w1.log

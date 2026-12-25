@@ -41,6 +41,13 @@ reason for each patch.
   - `rg_hid_descriptors_validated`, `rg_hid_malformed_rejected` and
     `rg_hid_keyboards_blocked` in the same directory count the results.
   - A `LINUX_RG_LLVM=1` build that turns Rust off does not have the check.
+- `0082` adds the sysctl `kernel.yama.read_scope`, which is 0 by default and
+  then changes nothing. With 1, reads of another process follow
+  `kernel.yama.ptrace_scope`. With `ptrace_scope=1` a program can no longer
+  open `/proc/PID/maps`, `environ`, `exe` or `fd` of a process of the same
+  user that is not its descendant, and gets `EACCES`. `CAP_SYS_PTRACE` and
+  `PR_SET_PTRACER` still give access. `ps` still lists every process, but
+  `lsof` and `nsenter` need root for unrelated processes.
 
 ### Machines
 
