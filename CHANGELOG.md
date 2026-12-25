@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-4 - 2026-12-25
+
 ### Kernel
 
 - `0052` evaluates `raw_smp_processor_id()` once when it checks whether
