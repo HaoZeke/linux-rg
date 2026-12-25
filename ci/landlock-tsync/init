@@ -1,0 +1,37 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. Each line that is not
+# what it has to be is a FAIL.
+export PATH=/bin
+trap 'poweroff -f' EXIT
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+exec >/dev/console 2>&1
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# run TITLE COMMAND
+run() {
+	title "$1"
+	echo "root # $2"
+	$2 || echo "FAIL  exit status $? of: $2"
+}
+
+echo '=== the guest'
+echo "Linux $(uname -r)"
+# A task in D state for more than two seconds is a line in the kernel log.
+echo 2 >/proc/sys/kernel/hung_task_timeout_secs
+
+run '4 threads call while another one sleeps in vfork() for 6 s' \
+	'tsync-probe vfork 6 4 8'
+run '16 threads call at once in a program with 1000 others' \
+	'tsync-probe many 16 1000'
+run 'one thread calls while another one uses the TSYNC of seccomp()' \
+	'tsync-probe seccomp 16'
+run "the kernel's own tests" \
+	'tsync_test'
+title 'done'
+sleep 1

@@ -117,6 +117,7 @@ block does not match.
 | 0066 | HID: check report descriptors in Rust, lock out new keyboards | linux-rg <linux-rg@local>: A device that is plugged in sends the HID core a program of up to 4 KiB, the report descriptor, and a C parser in the kernel runs it. |
 | 0068 | kernel: keyed SipHash for futex and pointer-free POSIX timer buckets | linux-rg <linux-rg@local>: Unkeyed jhash2 over futex keys (including raw mm_struct pointers in global private futex keys) and raw signal_struct pointers in POSIX timer hash buckets allows unprivileged bucket-collision timing probes (NDSS 2025 KernelSnitch) to leak kernel heap addresses and build cross-process covert channels. |
 | 0071 | drm: hide the serial number of a monitor from unprivileged reads | linux-rg <linux-rg@local>: Every program can read the EDID of a connected monitor at /sys/class/drm/card*-*/edid. |
+| 0074 | landlock: serialize TSYNC without exec_update_lock | Christian Brauner <brauner@kernel.org>: Backport of the upstream commits 111ba87e521a ("landlock: use TASK_IDLE in the TSYNC task work"), 504648012463 ("landlock: wait for the TSYNC siblings in TASK_IDLE"), a739eede4a0a ("landlock: serialize TSYNC without exec_update_lock") and a66d6f5a7e08 ("selftests/landlock: add a TSYNC test with a sibling in vfork()"). commit a739eede4a0a |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
 <!-- linux-rg-patch-table:end -->
 
@@ -372,3 +373,4 @@ drop-ins.
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
+- `.github/workflows/landlock-tsync.yml` -- `ps` and `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine

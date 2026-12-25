@@ -38,6 +38,12 @@ reason for each patch.
   - A `LINUX_RG_LLVM=1` build that turns Rust off does not scrub, and has no
     such parameter.
 
+- `0074` takes four commits from after Linux 7.4 for
+  `landlock_restrict_self()` with `LANDLOCK_RESTRICT_SELF_TSYNC`. A program
+  without privilege could hold `exec_update_lock` for as long as one of its
+  threads slept in `vfork()`, and `ps` and `top` of root waited for it in
+  `/proc/PID/stat`. The call does not take that lock any more.
+
 ### Tools
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
