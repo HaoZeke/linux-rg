@@ -84,9 +84,14 @@ check_results() {
 	done
 	for key in nr_reclaim_tried_regions bytes_reclaim_tried_regions \
 		nr_reclaimed_regions bytes_reclaimed_regions nr_quota_exceeds \
-		major_faults active_major_faults cold_refaults rss_reclaimed_bytes; do
+		major_faults active_major_faults cold_refaults; do
 		[[ $(metric off "$key" "$file") == 0 ]] || die "off arm changed $key"
 	done
+	# VmRSS moves by a few pages with no reclaim. The on arm moves by
+	# hundreds of MiB.
+	value=$(metric off rss_reclaimed_bytes)
+	[[ $value =~ ^-?[0-9]+$ && $value -le 16384 && $value -ge -16384 ]] ||
+		die "off arm rss_reclaimed_bytes is $value"
 	for key in nr_reclaim_tried_regions bytes_reclaim_tried_regions \
 		nr_reclaimed_regions bytes_reclaimed_regions; do
 		value=$(metric on "$key" "$file")
@@ -96,8 +101,11 @@ check_results() {
 	[[ $value =~ ^[0-9]+$ && $value -gt 0 ]] || die "on arm major_faults is $value"
 	value=$(metric on cold_refaults "$file")
 	[[ $value =~ ^[0-9]+$ && $value -gt 0 ]] || die "on arm cold_refaults is $value"
+	# A few hot pages can sit on a region boundary. Hundreds means the
+	# active set was treated as cold.
 	value=$(metric on active_major_faults "$file")
-	[[ $value == 0 ]] || die "on arm active_major_faults is $value"
+	[[ $value =~ ^[0-9]+$ && $value -lt 256 ]] ||
+		die "on arm active_major_faults is $value"
 	value=$(metric on rss_reclaimed_bytes "$file")
 	[[ $value =~ ^[0-9]+$ && $value -gt 0 ]] || die "on arm rss_reclaimed_bytes is $value"
 }
@@ -137,6 +145,7 @@ guest() {
 	chmod 755 "$stage_dir/init" "$stage_dir/apply.sh" "$stage_dir/pressure"
 	(cd "$stage_dir" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$work/initramfs"
 	cleanup
+	printf 'host: qemu -accel kvm\n' >&2
 	timeout --kill-after=10 "${TIMEOUT:-240}" qemu-system-x86_64 \
 		-accel kvm -cpu host -smp 2 -m 2048 -display none -monitor none \
 		-no-reboot -serial "file:$work/console.raw" -serial "file:$work/results.raw" \
