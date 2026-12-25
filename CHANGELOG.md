@@ -13,8 +13,10 @@ reason for each patch.
   `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6}`. When set to `1`, readers
   without `CAP_NET_ADMIN` in that network namespace see only sockets
   owned by their effective UID (same-UID processes still see each
-  other's sockets), while `CAP_NET_ADMIN` continues to see all sockets.
-  With the default `0`, `ss(8)` and `/proc/net` behave unchanged.
+  other's sockets), unprivileged `SOCK_DESTROY` returns `EPERM` before
+  socket lookup to avoid an existence oracle, and `CAP_NET_ADMIN`
+  continues to see all sockets. With the default `0`, `ss(8)` and
+  `/proc/net` behave unchanged.
 
 ## 7.4-6 - 2026-12-25
 

@@ -31,6 +31,9 @@
 
 #define U2000_TCP4_PORT 43100
 
+#define UNUSED_TCP4_PORT 44100
+#define UNUSED_UDP4_PORT 44102
+
 #define UID_A 1000
 #define UID_B 2000
 
@@ -67,6 +70,10 @@ struct probe_report {
 	int exact_root_tcp4;
 	int exact_root_udp4;
 	int exact_u1000_tcp4;
+	int destroy_root_tcp4;
+	int destroy_unused_tcp4;
+	int destroy_root_udp4;
+	int destroy_unused_udp4;
 	int sysctl_write_errno;
 	int diag_mcast_bind_errno;
 	int ss_has_root;
@@ -293,6 +300,68 @@ static int tcp_diag_compat_dump(uint16_t root_port, uint16_t u1000_port,
 				if (u2000_port && sport == u2000_port)
 					out->u2000_port++;
 			}
+		}
+	}
+
+out:
+	close(fd);
+	return ret;
+}
+
+static int inet_diag_exact_cmd(uint16_t cmd, uint8_t proto, uint16_t sport,
+			       uint16_t dport)
+{
+	struct {
+		struct nlmsghdr nlh;
+		struct inet_diag_req_v2 req;
+	} msg;
+	struct sockaddr_nl nladdr;
+	unsigned char buf[4096];
+	int fd, ret = -EPROTO;
+
+	fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_SOCK_DIAG);
+	if (fd < 0)
+		return -errno;
+
+	memset(&nladdr, 0, sizeof(nladdr));
+	nladdr.nl_family = AF_NETLINK;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.nlh.nlmsg_len = sizeof(msg);
+	msg.nlh.nlmsg_type = cmd;
+	msg.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	msg.nlh.nlmsg_seq = 5;
+	msg.req.sdiag_family = AF_INET;
+	msg.req.sdiag_protocol = proto;
+	msg.req.id.idiag_src[0] = htonl(INADDR_LOOPBACK);
+	msg.req.id.idiag_sport = htons(sport);
+	if (dport) {
+		msg.req.id.idiag_dst[0] = htonl(INADDR_LOOPBACK);
+		msg.req.id.idiag_dport = htons(dport);
+	}
+	msg.req.id.idiag_cookie[0] = INET_DIAG_NOCOOKIE;
+	msg.req.id.idiag_cookie[1] = INET_DIAG_NOCOOKIE;
+
+	if (sendto(fd, &msg, sizeof(msg), 0,
+		   (struct sockaddr *)&nladdr, sizeof(nladdr)) < 0) {
+		ret = -errno;
+		goto out;
+	}
+
+	ssize_t n = recv(fd, buf, sizeof(buf), 0);
+	if (n < 0) {
+		ret = -errno;
+		goto out;
+	}
+	if ((size_t)n >= sizeof(struct nlmsghdr)) {
+		struct nlmsghdr *nlh = (struct nlmsghdr *)buf;
+
+		if (nlh->nlmsg_type == NLMSG_ERROR) {
+			struct nlmsgerr *err = NLMSG_DATA(nlh);
+
+			ret = err->error;
+		} else if (nlh->nlmsg_type == SOCK_DIAG_BY_FAMILY) {
+			ret = 0;
 		}
 	}
 
@@ -742,8 +811,24 @@ static int run_probe_as(uid_t uid, bool keep_net_admin, struct probe_report *rep
 		r.exact_root_tcp4 = inet_diag_exact_tcp4(ROOT_TCP4_PORT);
 		r.exact_root_udp4 = inet_diag_exact_udp4(ROOT_UDP4_PORT);
 		r.exact_u1000_tcp4 = inet_diag_exact_tcp4(U1000_TCP4_PORT);
+		r.destroy_unused_tcp4 = inet_diag_exact_cmd(SOCK_DESTROY,
+							    IPPROTO_TCP,
+							    UNUSED_TCP4_PORT,
+							    12345);
+		r.destroy_unused_udp4 = inet_diag_exact_cmd(SOCK_DESTROY,
+							    IPPROTO_UDP,
+							    UNUSED_UDP4_PORT,
+							    0);
 		run_ss_check(&r);
 		if (uid != 0 && !keep_net_admin) {
+			r.destroy_root_tcp4 = inet_diag_exact_cmd(SOCK_DESTROY,
+								  IPPROTO_TCP,
+								  ROOT_TCP4_PORT,
+								  12345);
+			r.destroy_root_udp4 = inet_diag_exact_cmd(SOCK_DESTROY,
+								  IPPROTO_UDP,
+								  ROOT_UDP4_PORT,
+								  0);
 			r.sysctl_write_errno = try_write_sysctl("1\n");
 			r.diag_mcast_bind_errno = try_diag_mcast_bind();
 		}
@@ -802,6 +887,9 @@ static void print_summary(const char *tag, const struct probe_report *r)
 	       r->diag_compat_tcp4.root_port, r->diag_compat_tcp4.u1000_port,
 	       r->diag_compat_tcp4.u2000_port,
 	       r->exact_root_tcp4, r->exact_root_udp4, r->exact_u1000_tcp4);
+	printf("SUMMARY %s destroy(root_tcp4=%d unused_tcp4=%d root_udp4=%d unused_udp4=%d)\n",
+	       tag, r->destroy_root_tcp4, r->destroy_unused_tcp4,
+	       r->destroy_root_udp4, r->destroy_unused_udp4);
 	printf("SUMMARY %s ss_ltn(root=%d u1000=%d u2000=%d)\n",
 	       tag, r->ss_has_root, r->ss_has_u1000, r->ss_has_u2000);
 	if (r->ss_output[0] != '\0')
@@ -922,6 +1010,9 @@ int main(int argc, char **argv)
 		check(r.exact_root_tcp4 == 0 && r.exact_root_udp4 == 0 &&
 		      r.exact_u1000_tcp4 == 0,
 		      "before: uid 1000 sees root sockets via inet_diag exact lookup");
+		check(r.destroy_root_tcp4 == -EPERM && r.destroy_unused_tcp4 == -ENOENT &&
+		      r.destroy_root_udp4 == -EPERM && r.destroy_unused_udp4 == -ENOENT,
+		      "before: unprivileged SOCK_DESTROY distinguishes root socket (-EPERM) from unused port (-ENOENT)");
 		check(r.ss_has_root == 1 && r.ss_has_u1000 == 1 && r.ss_has_u2000 == 1,
 		      "before: uid 1000 ss -ltn sees root and uid 2000 listeners");
 	} else {
@@ -939,8 +1030,10 @@ int main(int argc, char **argv)
 		      r.proc_tcp.u2000_port == 1 && r.diag_tcp4.root_port == 1 &&
 		      r.diag_tcp6.root_port == 1 && r.diag_udp4.root_port == 1 &&
 		      r.diag_udp6.root_port == 1 && r.diag_raw4.uid0_total >= 1 &&
+		      r.destroy_root_tcp4 == -EPERM && r.destroy_unused_tcp4 == -ENOENT &&
+		      r.destroy_root_udp4 == -EPERM && r.destroy_unused_udp4 == -ENOENT &&
 		      r.ss_has_root == 1 && r.ss_has_u1000 == 1 && r.ss_has_u2000 == 1,
-		      "after(default=0): uid 1000 still sees all sockets when sysctl is 0");
+		      "after(default=0): uid 1000 still sees stock behavior when sysctl is 0");
 
 		/* 2. Enabled state: sysctl = 1 */
 		check(try_write_sysctl("1\n") == 0 && read_sysctl(&val) == 0 && val == 1,
@@ -980,6 +1073,9 @@ int main(int argc, char **argv)
 		check(r.exact_root_tcp4 == -ENOENT && r.exact_root_udp4 == -ENOENT &&
 		      r.exact_u1000_tcp4 == 0,
 		      "after(enabled=1): uid 1000 inet_diag exact lookup hides root sockets (ENOENT) and keeps own");
+		check(r.destroy_root_tcp4 == -EPERM && r.destroy_unused_tcp4 == -EPERM &&
+		      r.destroy_root_udp4 == -EPERM && r.destroy_unused_udp4 == -EPERM,
+		      "after(enabled=1): unprivileged SOCK_DESTROY returns EPERM uniformly on hidden and unused ports");
 		check(r.ss_has_root == 0 && r.ss_has_u2000 == 0 && r.ss_has_u1000 == 1,
 		      "after(enabled=1): uid 1000 ss -ltn hides root and uid 2000 listeners and keeps own");
 		check(r.diag_mcast_bind_errno == EPERM,
@@ -995,6 +1091,7 @@ int main(int argc, char **argv)
 		      r.diag_tcp6.root_port == 1 && r.diag_udp4.root_port == 1 &&
 		      r.diag_udp6.root_port == 1 && r.diag_raw4.uid0_total >= 1 &&
 		      r.exact_root_tcp4 == 0 && r.exact_root_udp4 == 0 &&
+		      r.destroy_unused_tcp4 == -ENOENT && r.destroy_unused_udp4 == -ENOENT &&
 		      r.ss_has_root == 1 && r.ss_has_u1000 == 1 && r.ss_has_u2000 == 1,
 		      "after(enabled=1): root sees all sockets via /proc/net, inet_diag, and ss -ltn");
 
@@ -1004,7 +1101,8 @@ int main(int argc, char **argv)
 		print_summary("after_enabled1_uid1000_cap_net_admin", &r);
 		check(r.proc_tcp.root_port == 1 && r.proc_tcp.u2000_port == 1 &&
 		      r.diag_tcp4.root_port == 1 && r.diag_tcp4.u2000_port == 1 &&
-		      r.exact_root_tcp4 == 0 && r.ss_has_root == 1,
+		      r.exact_root_tcp4 == 0 && r.destroy_unused_tcp4 == -ENOENT &&
+		      r.destroy_unused_udp4 == -ENOENT && r.ss_has_root == 1,
 		      "after(enabled=1): non-root with CAP_NET_ADMIN sees all sockets");
 
 		/* 3. Re-disabled state: sysctl = 0 */
@@ -1014,7 +1112,8 @@ int main(int argc, char **argv)
 		      "after(re-disabled=0): uid 1000 probe ran");
 		print_summary("after_redisabled0_uid1000", &r);
 		check(r.proc_tcp.root_port == 1 && r.diag_tcp4.root_port == 1 &&
-		      r.exact_root_tcp4 == 0 && r.ss_has_root == 1,
+		      r.exact_root_tcp4 == 0 && r.destroy_root_tcp4 == -EPERM &&
+		      r.destroy_unused_tcp4 == -ENOENT && r.ss_has_root == 1,
 		      "after(re-disabled=0): uid 1000 sees root sockets again");
 	}
 

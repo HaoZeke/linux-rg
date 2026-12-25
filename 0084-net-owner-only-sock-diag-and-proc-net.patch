@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: linux-rg <linux-rg@local>
 Date: Fri, 25 Dec 2026 00:00:00 +0000
-Subject: [PATCH] net: add opt-in owner-only visibility for inet_diag and /proc/net
+Subject: [PATCH] net: add opt-in owner-only visibility for inet_diag and
+ /proc/net
 
 Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts
 inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact
@@ -14,22 +15,24 @@ unchanged. When set to 1 in a network namespace, unprivileged readers only
 see sockets whose owner UID matches their effective UID (so same-UID
 processes continue to see each other's sockets), while processes with
 CAP_NET_ADMIN in that namespace continue to see every socket. Unattributed
-TIME_WAIT sockets are visible only to CAP_NET_ADMIN, and SYN_RECV request
-sockets follow their listening socket's owner UID. BPF socket iterators are
-not affected.
+TIME_WAIT sockets are visible only to CAP_NET_ADMIN, SYN_RECV request
+sockets follow their listening socket's owner UID, unprivileged
+SOCK_DESTROY requests return -EPERM before socket lookup to avoid an
+existence oracle, and unprivileged destroy multicast binds return -EPERM.
+BPF socket iterators are not affected.
 
 There is no upstream commit.
 ---
  include/linux/inet_diag.h |   9 ++
- include/linux/sock_diag.h |  15 ++++
- net/core/sock_diag.c      | 214 +++++++++++++++++++++++++++++++++++++++++++++-
- net/ipv4/inet_diag.c      |  13 +++
+ include/linux/sock_diag.h |  15 +++
+ net/core/sock_diag.c      | 214 +++++++++++++++++++++++++++++++++++++-
+ net/ipv4/inet_diag.c      |  19 +++-
  net/ipv4/raw.c            |   7 +-
- net/ipv4/tcp_diag.c       |   5 ++
+ net/ipv4/tcp_diag.c       |   5 +
  net/ipv4/tcp_ipv4.c       |   9 +-
  net/ipv4/udp.c            |   9 +-
  net/ipv4/udp_diag.c       |   3 +
- 9 files changed, 277 insertions(+), 7 deletions(-)
+ 9 files changed, 282 insertions(+), 8 deletions(-)
 
 diff --git a/include/linux/inet_diag.h b/include/linux/inet_diag.h
 index 704fd41..a6016eb 100644
@@ -360,7 +363,7 @@ index f67accd..131953c 100644
  
  static int __init sock_diag_init(void)
 diff --git a/net/ipv4/inet_diag.c b/net/ipv4/inet_diag.c
-index 34b77aa..8dedd3c 100644
+index 34b77aa..cd2aea8 100644
 --- a/net/ipv4/inet_diag.c
 +++ b/net/ipv4/inet_diag.c
 @@ -223,6 +223,10 @@ int inet_sk_diag_fill(struct sock *sk, struct inet_connection_sock *icsk,
@@ -374,7 +377,7 @@ index 34b77aa..8dedd3c 100644
  	protocol = inet_diag_get_protocol(req, cb_data);
  
  	/* inet_diag_lock_handler() made sure inet_diag_table[] is stable. */
-@@ -425,6 +429,9 @@ static int inet_diag_cmd_exact(int cmd, struct sk_buff *in_skb,
+@@ -425,9 +429,16 @@ static int inet_diag_cmd_exact(int cmd, struct sk_buff *in_skb,
  			.skb = in_skb,
  			.data = &dump_data,
  		};
@@ -383,8 +386,16 @@ index 34b77aa..8dedd3c 100644
 +					    sock_net(in_skb->sk), in_skb);
  		err = handler->dump_one(&cb, req);
  	} else if (cmd == SOCK_DESTROY && handler->destroy) {
- 		err = handler->destroy(in_skb, req);
-@@ -602,6 +609,9 @@ int inet_diag_bc_sk(const struct inet_diag_dump_data *cb_data, struct sock *sk)
+-		err = handler->destroy(in_skb, req);
++		if (sock_diag_owner_only(sock_net(in_skb->sk)) &&
++		    !netlink_net_capable(in_skb, CAP_NET_ADMIN))
++			err = -EPERM;
++		else
++			err = handler->destroy(in_skb, req);
+ 	} else {
+ 		err = -EOPNOTSUPP;
+ 	}
+@@ -602,6 +613,9 @@ int inet_diag_bc_sk(const struct inet_diag_dump_data *cb_data, struct sock *sk)
  	const struct inet_sock *inet = inet_sk(sk);
  	struct inet_diag_entry entry;
  
@@ -394,7 +405,7 @@ index 34b77aa..8dedd3c 100644
  	if (!bc)
  		return 1;
  
-@@ -865,6 +875,9 @@ static int __inet_diag_dump_start(struct netlink_callback *cb, int hdrlen)
+@@ -865,6 +879,9 @@ static int __inet_diag_dump_start(struct netlink_callback *cb, int hdrlen)
  		return err;
  	}
  
