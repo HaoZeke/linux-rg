@@ -381,3 +381,4 @@ drop-ins.
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `ps` and `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
+- `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with their holder, in a virtual machine

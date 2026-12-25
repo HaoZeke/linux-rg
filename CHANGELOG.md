@@ -106,6 +106,8 @@ reason for each patch.
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
   `kernel.perf_event_paranoid` to 3 for a machine that copies it to
   `/etc/sysctl.d/`.
+- `ci/rg-lease` boots the patched kernel with lock debugging and checks when a
+  lease ends.
 
 - `ci/rust-lsm` checks `rg_rust_lsm` in a KVM guest, with the oldest `rustc`
   and `bindgen` that Linux 7.4 accepts and with those of `config.x86_64`, and
