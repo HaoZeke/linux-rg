@@ -82,10 +82,6 @@ reason for each patch.
   `dmi_profile=pc`, `dmi_warp=1`, `dmi_warp=0` override, and unknown-profile
   (`dmi_profile=nonexistent`) boots, checking sysfs attributes, raw SMBIOS 3.0
   checksum and structure, `dmi-sysfs` entries, and absence of host DMI strings.
-- `scripts/linux-rg-tailscale-check` reads the options a Tailscale tunnel needs
-  from each machine config, and with `--live` the `tailscale0` device, policy
-  rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS and the tun MTU
-  and UDP offload. `--selftest` checks those paths without a tunnel.
 - `ci/tailscale` boots a guest with those rules, table 52 and the egress fence.
   Personal prefixes, MagicDNS and marked UDP keep working. After the exit route
   is removed, unmarked traffic still follows main, and the fence drops it.
@@ -93,6 +89,12 @@ reason for each patch.
   device, which is what `0038` changes. The guest also reports whether
   `IP_PKTINFO` may name a device other than the one the socket is bound to.
   That check is not a patch in this tree.
+- `scripts/linux-rg-tailscale-check` reads the options a Tailscale tunnel needs
+  from each machine config, and with `--live` the `tailscale0` device, policy
+  rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS, the tun MTU
+  and UDP segmentation on the tunnel. UDP GRO forwarding is reported on the
+  physical underlay and is not required. `--selftest` checks those paths
+  without a tunnel.
 
 ## 7.3.11.arch1-3
 
