@@ -715,16 +715,22 @@ location_phy_driver() {
     printf '%s\n' "$driver"
     return 0
   fi
-  devlink=$root/class/ieee80211/$phy/device
-  if [ -L "$devlink" ]; then
-    target=$(readlink "$devlink" || true)
-    case $target in
-      *mac80211_hwsim*)
-        printf '%s\n' mac80211_hwsim
-        return 0
-        ;;
-    esac
-  fi
+  # The parent link is often a relative "hwsimN", which does not contain the
+  # driver name. The driver link does.
+  for devlink in \
+    "$root/class/ieee80211/$phy/device/driver" \
+    "$root/class/ieee80211/$phy/device"
+  do
+    if [ -L "$devlink" ]; then
+      target=$(readlink "$devlink" || true)
+      case $target in
+        *mac80211_hwsim*)
+          printf '%s\n' mac80211_hwsim
+          return 0
+          ;;
+      esac
+    fi
+  done
   printf '%s\n' unknown
 }
 
@@ -739,7 +745,10 @@ location_list_phys() {
 location_phy_dev() {
   phy=$1
   root=$2
-  for devpath in "$root"/class/ieee80211/"$phy"/device/net/*; do
+  base=$root/class/ieee80211/$phy
+  # The interface is a child of the phy. device/net is the parent, which
+  # does not hold that interface.
+  for devpath in "$base"/net/* "$base"/device/net/*; do
     if [ -d "$devpath" ]; then
       printf '%s\n' "${devpath##*/}"
       return 0
@@ -887,7 +896,7 @@ for phy in "$mnt"/class/ieee80211/phy*; do
   fi
   dev=-
   addr=-
-  for devpath in "$phy"/device/net/*; do
+  for devpath in "$phy"/net/* "$phy"/device/net/*; do
     if [ -d "$devpath" ]; then
       dev=${devpath##*/}
       if [ -r "$mnt/class/net/$dev/address" ]; then
@@ -896,6 +905,12 @@ for phy in "$mnt"/class/ieee80211/phy*; do
       break
     fi
   done
+  if [ "$driver" = unknown ] && [ -L "$phy/device/driver" ]; then
+    target=$(readlink "$phy/device/driver" || true)
+    case $target in
+      *mac80211_hwsim*) driver=mac80211_hwsim ;;
+    esac
+  fi
   printf "radio %s %s %s %s\n" "$name" "$driver" "$dev" "$addr"
 done
 printf "count %s\n" "$n"
