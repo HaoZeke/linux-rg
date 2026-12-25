@@ -13,6 +13,13 @@ reason for each patch.
   network namespace and checks the feed. The feed and the radio are a local
   test boundary: they do not hide the machine from the network, and the radio
   is not an access point.
+- `bbrrg` has the parameter `loss_bundles` for radios that drop a whole send
+  bundle at once. It is 0, which changes nothing. With 1 and 2 a line of 100
+  Mbit/s with such losses carries 81 and 83 instead of 73 Mbit/s in a guest,
+  and a cubic flow on a short queue keeps as much as before. A few runs at 1
+  Gbit/s with 3% loss were slow, most of them with 1.
+- `tcp.yml` measures `bbrrg` with three values of `loss_bundles` and fails when
+  the cubic flow on the short queue keeps less than 95%.
 
 ## 7.3.11.arch1-4
 
