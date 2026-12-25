@@ -82,6 +82,10 @@ reason for each patch.
   `dmi_profile=pc`, `dmi_warp=1`, `dmi_warp=0` override, and unknown-profile
   (`dmi_profile=nonexistent`) boots, checking sysfs attributes, raw SMBIOS 3.0
   checksum and structure, `dmi-sysfs` entries, and absence of host DMI strings.
+- `scripts/linux-rg-tailscale-check` reads the options a Tailscale tunnel needs
+  from each machine config, and with `--live` the `tailscale0` device, policy
+  rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS and the tun MTU
+  and UDP offload. `--selftest` checks those paths without a tunnel.
 
 ## 7.3.11.arch1-3
 
