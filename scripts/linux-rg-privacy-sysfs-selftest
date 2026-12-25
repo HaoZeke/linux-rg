@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# The privacy helper sets mode 0600 on thermal temperature and IIO motion
+# attributes, and leaves the other files alone. The rules are an example
+# the preset's unit links into place. They are not in the default udev
+# directory, so a boot without the preset does not change the modes.
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+helper=$repo/linux-rg-privacy-sysfs
+rules=$repo/80-linux-rg-privacy.rules
+unit=$repo/linux-rg-privacy-sysfs.service
+preset=$repo/80-linux-rg-privacy.preset
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+mode() {
+  stat -c '%a' "$1"
+}
+
+touch_mode() {
+  local path=$1 bits=$2
+  mkdir -p -- "$(dirname -- "$path")"
+  : >"$path"
+  chmod "$bits" -- "$path"
+}
+
+touch_mode "$tmp/sys/class/thermal/thermal_zone0/temp" 644
+touch_mode "$tmp/sys/class/thermal/thermal_zone0/type" 444
+touch_mode "$tmp/sys/class/thermal/cooling_device0/temp" 644
+touch_mode "$tmp/sys/bus/iio/devices/iio:device0/in_accel_x_raw" 644
+touch_mode "$tmp/sys/bus/iio/devices/iio:device0/in_accel0_x_raw" 644
+touch_mode "$tmp/sys/bus/iio/devices/iio:device0/in_anglvel_y_raw" 644
+touch_mode "$tmp/sys/bus/iio/devices/iio:device0/in_magn_z_raw" 644
+touch_mode "$tmp/sys/bus/iio/devices/iio:device0/in_pressure_raw" 644
+touch_mode "$tmp/sys/bus/iio/devices/iio:device0/in_pressure0_raw" 644
+touch_mode "$tmp/sys/bus/iio/devices/iio:device0/in_voltage_raw" 644
+
+"$helper" apply "$tmp/sys"
+"$helper" dev "$tmp/sys/class/thermal/thermal_zone0"
+"$helper" dev "$tmp/sys/bus/iio/devices/iio:device0"
+
+for file in \
+  "$tmp/sys/class/thermal/thermal_zone0/temp" \
+  "$tmp/sys/bus/iio/devices/iio:device0/in_accel_x_raw" \
+  "$tmp/sys/bus/iio/devices/iio:device0/in_accel0_x_raw" \
+  "$tmp/sys/bus/iio/devices/iio:device0/in_anglvel_y_raw" \
+  "$tmp/sys/bus/iio/devices/iio:device0/in_magn_z_raw" \
+  "$tmp/sys/bus/iio/devices/iio:device0/in_pressure_raw" \
+  "$tmp/sys/bus/iio/devices/iio:device0/in_pressure0_raw"
+do
+  [[ $(mode "$file") == 600 ]] || fail "$file is mode $(mode "$file")"
+done
+[[ $(mode "$tmp/sys/class/thermal/thermal_zone0/type") == 444 ]] || fail "zone type changed"
+[[ $(mode "$tmp/sys/class/thermal/cooling_device0/temp") == 644 ]] || fail "cooling temp changed"
+[[ $(mode "$tmp/sys/bus/iio/devices/iio:device0/in_voltage_raw") == 644 ]] || fail "voltage changed"
+
+status=0
+"$helper" dev "$tmp/sys/class/thermal/cooling_device0" >/dev/null 2>"$tmp/err" || status=$?
+[[ $status -eq 1 ]] || fail "cooling device was accepted"
+grep -q 'not a thermal zone' "$tmp/err" || fail "cooling device said $(cat "$tmp/err")"
+
+grep -q 'linux-rg-privacy-sysfs dev /sys%p' "$rules" || fail "the rules do not run the helper"
+grep -q 'KERNEL=="thermal_zone\*"' "$rules" || fail "the rules miss thermal zones"
+grep -q 'KERNEL=="iio:device\*"' "$rules" || fail "the rules miss iio devices"
+grep -q '0600' "$helper" || fail "the helper does not set mode 0600"
+grep -qx 'enable linux-rg-privacy-sysfs.service' "$preset" || fail "the preset does not enable the unit"
+grep -q 'usr/share/linux-rg/examples/80-linux-rg-privacy.rules' "$repo/PKGBUILD" ||
+  fail "PKGBUILD misses the example rules"
+grep -q 'usr/lib/linux-rg/80-linux-rg-privacy.rules' "$repo/PKGBUILD" ||
+  fail "PKGBUILD misses the rule the unit links"
+grep -q 'linux-rg-privacy-sysfs.service' "$repo/PKGBUILD" || fail "PKGBUILD misses the unit"
+if grep -q 'udev/rules.d/80-linux-rg-privacy.rules' "$repo/PKGBUILD"; then
+  fail "PKGBUILD installs the privacy rules into the default udev directory"
+fi
+
+sed 's|/usr/lib/linux-rg/linux-rg-privacy-sysfs|/bin/true|' "$unit" >"$tmp/unit.service"
+said=$(systemd-analyze verify --man=no "$tmp/unit.service" 2>&1) || fail "$said"
+[[ $said != *linux-rg-privacy-sysfs.service* ]] || fail "$said"
+grep -q '^ExecStart=/usr/lib/linux-rg/linux-rg-privacy-sysfs install$' "$unit" ||
+  fail "the unit does not install the rules"
+grep -q '^ExecStop=/usr/lib/linux-rg/linux-rg-privacy-sysfs remove$' "$unit" ||
+  fail "the unit does not remove the rules"
+grep -q '^Before=thermald.service$' "$unit" || fail "thermald is not ordered after the modes"
+grep -q '^WantedBy=multi-user.target$' "$unit" || fail "enable has no boot target"
+
+echo 'privacy sysfs selftest: pass'

@@ -9,12 +9,16 @@
  *   linux-rg-sandbox policy
  *
  * sensor pins a BPF LSM under /sys/fs/bpf/linux-rg-sandbox. It stays when
- * this process ends. enter registers an io_uring allow list on this task,
- * with IORING_REGISTER_RESTRICTIONS and a blind file descriptor, then execs
- * COMMAND. Rings that COMMAND creates inherit the list. READ and WRITE stay
- * allowed. MSG_RING, FUTEX_WAIT and FUTEX_WAITV do not. Register opcodes
- * other than buffers, files, provided-buffer rings, probe and enable-rings
- * do not either, so SEND_MSG_RING cannot stand in for MSG_RING.
+ * this process ends. enter closes every inherited descriptor from 3 up,
+ * then execs COMMAND. io_uring_setup, io_uring_enter and io_uring_register
+ * are refused, so MSG_RING and FUTEX_WAIT cannot cross a ring that was
+ * created earlier or passed in later. --allow-io-uring registers an allow
+ * list on this task instead, with IORING_REGISTER_RESTRICTIONS and a blind
+ * file descriptor. Rings that COMMAND creates then inherit the list. READ
+ * and WRITE stay allowed. MSG_RING, FUTEX_WAIT and FUTEX_WAITV do not.
+ * Register opcodes other than buffers, files, provided-buffer rings, probe
+ * and enable-rings do not either, so SEND_MSG_RING cannot stand in for
+ * MSG_RING. read and write are not io_uring, and both paths leave them.
  *
  * SANDBOX_POLICY_ONLY builds the policy and enter commands without libbpf,
  * for the selftest on a machine that has no kernel tree.
@@ -25,8 +29,13 @@
 #include <getopt.h>
 #include <grp.h>
 #include <limits.h>
+#include <linux/audit.h>
+#include <linux/close_range.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,9 +46,39 @@
 #include "policy.h"
 #include "ways.h"
 
+#ifndef SYS_io_uring_setup
+#define SYS_io_uring_setup 425
+#endif
+#ifndef SYS_io_uring_enter
+#define SYS_io_uring_enter 426
+#endif
 #ifndef SYS_io_uring_register
 #define SYS_io_uring_register 427
 #endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_seccomp
+#define SYS_seccomp 317
+#endif
+#ifndef SYS_getdents64
+#define SYS_getdents64 217
+#endif
+
+/* Linux 7.4. A 7.3 header defines the older close_range flags only. */
+#ifndef CLOSE_RANGE_EXCEPT
+#define CLOSE_RANGE_EXCEPT (1U << 3)
+#endif
+#ifndef CLOSE_RANGE_CLOEXEC_ONLY
+#define CLOSE_RANGE_CLOEXEC_ONLY (1U << 4)
+#endif
+/* x32 sets this bit in the syscall number. The base numbers match. */
+#define SANDBOX_X32_BIT 0x40000000U
+
+/* The i386 numbers of these three calls are the same as the x86_64 numbers. */
+_Static_assert(SYS_io_uring_setup == 425, "io_uring_setup");
+_Static_assert(SYS_io_uring_enter == 426, "io_uring_enter");
+_Static_assert(SYS_io_uring_register == 427, "io_uring_register");
 
 struct sandbox_op {
 	const char *name;
@@ -105,7 +144,7 @@ static void __attribute__((noreturn)) usage(int status)
 	fputs("usage: linux-rg-sandbox sensor [--audit] [--exempt-uid UID]...\n"
 	      "       linux-rg-sandbox status\n"
 	      "       linux-rg-sandbox unload\n"
-	      "       linux-rg-sandbox enter [--uid UID] [--] COMMAND...\n"
+	      "       linux-rg-sandbox enter [--allow-io-uring] [--uid UID] [--] COMMAND...\n"
 	      "       linux-rg-sandbox policy\n",
 	      status ? stderr : stdout);
 	exit(status);
@@ -207,6 +246,154 @@ static void register_restrictions(void)
 #undef N_REG
 }
 
+/* One getdents64 record. The name starts immediately after d_type. */
+struct sandbox_dirent {
+	unsigned long long d_ino;
+	long long d_off;
+	unsigned short d_reclen;
+	unsigned char d_type;
+	char d_name[];
+};
+
+static int fd_of(const char *text)
+{
+	char *end;
+	unsigned long value;
+
+	if (*text < '0' || *text > '9')
+		return -1;
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (*end || errno || value > (unsigned long)INT_MAX)
+		return -1;
+	return (int)value;
+}
+
+/* Close one pass of /proc/self/fd. Returns 1 if a descriptor closed. */
+static int close_proc_pass(int dir)
+{
+	char buf[1024];
+	int closed = 0;
+
+	for (;;) {
+		long n = syscall(SYS_getdents64, dir, buf, sizeof(buf));
+		size_t off = 0;
+
+		if (n < 0)
+			return -1;
+		if (n == 0)
+			return closed;
+		while (off < (size_t)n) {
+			struct sandbox_dirent *ent = (struct sandbox_dirent *)(buf + off);
+			int fd;
+
+			if (ent->d_reclen < offsetof(struct sandbox_dirent, d_name) + 1 ||
+			    off + ent->d_reclen > (size_t)n)
+				return -1;
+			fd = fd_of(ent->d_name);
+			if (fd >= 3 && fd != dir) {
+				if (close(fd)) {
+					if (errno != EBADF)
+						return -1;
+				} else {
+					closed = 1;
+				}
+			}
+			off += ent->d_reclen;
+		}
+	}
+}
+
+/* Kernels without close_range. The directory descriptor is closed last. */
+static int close_from_proc(void)
+{
+	int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	int passes;
+
+	if (dir < 0)
+		return -1;
+	for (passes = 0; passes < 8; passes++) {
+		int closed = close_proc_pass(dir);
+
+		if (closed < 0) {
+			close(dir);
+			return -1;
+		}
+		if (!closed)
+			break;
+		if (lseek(dir, 0, SEEK_SET) < 0) {
+			close(dir);
+			return -1;
+		}
+	}
+	if (close(dir))
+		return -1;
+	return passes == 8 ? -1 : 0;
+}
+
+/* 1 when the kernel accepted the flags. 0 when it does not know them. */
+static int close_range_try(unsigned int first, unsigned int last, unsigned int flags)
+{
+	if (!syscall(SYS_close_range, first, last, flags))
+		return 1;
+	if (errno == EINVAL || errno == ENOSYS)
+		return 0;
+	die("cannot close inherited descriptors: %s", strerror(errno));
+}
+
+/*
+ * Drop every descriptor above stdio before exec. Linux 7.4 can drop the
+ * close-on-exec ones with CLOSE_RANGE_CLOEXEC_ONLY, and everything outside
+ * 0, 1 and 2 with CLOSE_RANGE_EXCEPT. A kernel that does not know a flag
+ * returns EINVAL. close_range(3, ~0U, 0) then drops the rest, including a
+ * descriptor that has no FD_CLOEXEC bit. Without close_range at all, walk
+ * /proc/self/fd.
+ */
+static void close_inherited(void)
+{
+	int modern = 0;
+
+	if (close_range_try(3U, ~0U, CLOSE_RANGE_CLOEXEC_ONLY))
+		modern = 1;
+	if (close_range_try(0U, 2U, CLOSE_RANGE_EXCEPT))
+		return;
+	if (close_range_try(3U, ~0U, 0))
+		return;
+	if (modern)
+		die("cannot close inherited descriptors: %s", strerror(errno));
+	if (close_from_proc())
+		die("cannot close inherited descriptors: %s", strerror(errno));
+}
+
+/* Refuse the three io_uring calls. read and write are not among them. */
+static void deny_io_uring(void)
+{
+	struct sock_filter filter[] = {
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 2, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 1, 0),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_setup, 5, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_enter, 4, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_register, 3, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_setup | SANDBOX_X32_BIT, 2, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_enter | SANDBOX_X32_BIT, 1, 0),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_register | SANDBOX_X32_BIT, 0, 1),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+	};
+	struct sock_fprog prog = {
+		.len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+		.filter = filter,
+	};
+
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+		die("cannot set no_new_privs: %s", strerror(errno));
+	if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog))
+		die("cannot install the io_uring filter: %s", strerror(errno));
+}
+
 static void drop_uid(uid_t uid)
 {
 	if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid))
@@ -215,7 +402,7 @@ static void drop_uid(uid_t uid)
 
 static int enter_main(int argc, char **argv)
 {
-	bool have_uid = false;
+	bool have_uid = false, allow_uring = false;
 	uid_t uid = 0;
 	int i = 1;
 
@@ -230,6 +417,11 @@ static int enter_main(int argc, char **argv)
 			i++;
 			continue;
 		}
+		if (!strcmp(argv[i], "--allow-io-uring")) {
+			allow_uring = true;
+			i++;
+			continue;
+		}
 		usage(2);
 	}
 	if (i >= argc)
@@ -239,13 +431,18 @@ static int enter_main(int argc, char **argv)
 		printf("uid %lu\n", (unsigned long)uid);
 	else
 		printf("uid keep\n");
+	printf("io-uring %s\n", allow_uring ? "allow" : "deny");
 	printf("cmd");
 	for (; i < argc; i++)
 		printf(" %s", argv[i]);
 	printf("\n");
 	return 0;
 #endif
-	register_restrictions();
+	close_inherited();
+	if (allow_uring)
+		register_restrictions();
+	else
+		deny_io_uring();
 	if (have_uid)
 		drop_uid(uid);
 	execvp(argv[i], argv + i);
