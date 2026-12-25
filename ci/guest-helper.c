@@ -18,6 +18,11 @@
  *   guest-helper timens-realtime OFFSET_SEC
  *	Verify per-time_namespace CLOCK_REALTIME offset via both direct vDSO
  *	and raw syscall, plus absolute CLOCK_REALTIME timers.
+ *   guest-helper timens-shield OFFSET_SEC
+ *	Verify CLOCK_TAI alignment, adjtimex/clock_adjtime NTP scrubbing,
+ *	socket software timestamps (UDP/TCP/UNIX/TX errqueue/SIOCGSTAMPNS),
+ *	and /dev/rtc0 + sysfs + procfs RTC isolation in a warped time_ns
+ *	while init_time_ns stays unchanged.
  *   guest-helper tcp-ts-echo PORT
  *	Accept one TCP connection and echo received bytes back.
  *   guest-helper tcp-ts-pace ADDRESS PORT COUNT INTERVAL_MS FLIP_PATH
@@ -33,9 +38,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/errqueue.h>
 #include <linux/futex.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/net_tstamp.h>
+#include <linux/rtc.h>
+#include <linux/sockios.h>
 #include <linux/stat.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -48,6 +57,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -55,6 +65,7 @@
 #include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/timex.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -67,6 +78,12 @@
 #endif
 #ifndef ADJ_SETOFFSET
 #define ADJ_SETOFFSET 0x0100
+#endif
+#ifndef ADJ_TAI
+#define ADJ_TAI 0x0080
+#endif
+#ifndef ADJ_OFFSET_SS_READ
+#define ADJ_OFFSET_SS_READ 0xa001
 #endif
 
 static int waitfor(const char *path, int ms)
@@ -573,6 +590,797 @@ static int timens_realtime_test(long long offset_sec)
 	return 0;
 }
 
+struct sock_ts_sample {
+	long long udp_ts_sec;
+	long long udp_tsns_sec;
+	long long udp_peek_sec;
+	long long udp_peek_nsec;
+	long long udp_real_sec;
+	long long udp_real_nsec;
+	long long udp_rx_tsing_sec;
+	long long udp_tx_tsing_sec;
+	long long udp_ioctl1_sec;
+	long long udp_ioctl1_nsec;
+	long long udp_ioctl2_sec;
+	long long udp_ioctl2_nsec;
+	long long tcp_tsns_sec;
+	long long tcp_tsing_sec;
+	long long unix_tsns_sec;
+};
+
+static int extract_cmsg_ts(struct msghdr *msg, struct timeval *tv_out,
+			   struct timespec *ts_out, struct timespec *tsing_out)
+{
+	struct cmsghdr *cm;
+	int got = 0;
+
+	for (cm = CMSG_FIRSTHDR(msg); cm; cm = CMSG_NXTHDR(msg, cm)) {
+		if (cm->cmsg_level != SOL_SOCKET)
+			continue;
+		if (tv_out && cm->cmsg_type == SCM_TIMESTAMP &&
+		    cm->cmsg_len >= CMSG_LEN(sizeof(*tv_out))) {
+			memcpy(tv_out, CMSG_DATA(cm), sizeof(*tv_out));
+			got |= 1;
+		} else if (ts_out && cm->cmsg_type == SCM_TIMESTAMPNS &&
+			   cm->cmsg_len >= CMSG_LEN(sizeof(*ts_out))) {
+			memcpy(ts_out, CMSG_DATA(cm), sizeof(*ts_out));
+			got |= 2;
+		} else if (tsing_out && cm->cmsg_type == SCM_TIMESTAMPING &&
+			   cm->cmsg_len >= CMSG_LEN(3 * sizeof(*tsing_out))) {
+			struct timespec arr[3];
+
+			memcpy(arr, CMSG_DATA(cm), sizeof(arr));
+			*tsing_out = arr[0];
+			got |= 4;
+		}
+	}
+	return got;
+}
+
+static int probe_sock_timestamps(struct sock_ts_sample *out)
+{
+	struct sockaddr_in a = { 0 }, dst = { 0 };
+	socklen_t alen = sizeof(a);
+	int one = 1, rx = -1, tx = -1, ls = -1, cs = -1, as = -1;
+	int sv[2] = { -1, -1 };
+	char data[16], cbuf[256];
+	struct iovec iov = { .iov_base = data, .iov_len = sizeof(data) };
+	struct msghdr msg;
+	struct timeval tv = { 0 };
+	struct timespec ts = { 0 }, ts2 = { 0 }, tsing = { 0 };
+	int tsflags, got;
+
+	memset(out, 0, sizeof(*out));
+
+	/* 1. UDP loopback: SO_TIMESTAMP */
+	rx = socket(AF_INET, SOCK_DGRAM, 0);
+	tx = socket(AF_INET, SOCK_DGRAM, 0);
+	if (rx < 0 || tx < 0)
+		goto fail;
+	a.sin_family = AF_INET;
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(rx, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    getsockname(rx, (struct sockaddr *)&dst, &alen) < 0)
+		goto fail;
+	if (setsockopt(rx, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one)) < 0)
+		goto fail;
+	if (sendto(tx, "a", 1, 0, (struct sockaddr *)&dst, sizeof(dst)) != 1)
+		goto fail;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = cbuf;
+	msg.msg_controllen = sizeof(cbuf);
+	if (recvmsg(rx, &msg, 0) != 1 ||
+	    !(extract_cmsg_ts(&msg, &tv, NULL, NULL) & 1))
+		goto fail;
+	out->udp_ts_sec = tv.tv_sec;
+	close(rx);
+	rx = -1;
+
+	/* 2. UDP loopback: SO_TIMESTAMPNS + MSG_PEEK no-double-offset + SO_TIMESTAMPING RX/TX */
+	rx = socket(AF_INET, SOCK_DGRAM, 0);
+	if (rx < 0)
+		goto fail;
+	alen = sizeof(dst);
+	if (bind(rx, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    getsockname(rx, (struct sockaddr *)&dst, &alen) < 0)
+		goto fail;
+	if (setsockopt(rx, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one)) < 0)
+		goto fail;
+	tsflags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE;
+	if (setsockopt(rx, SOL_SOCKET, SO_TIMESTAMPING, &tsflags, sizeof(tsflags)) < 0)
+		goto fail;
+	tsflags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_TX_SOFTWARE;
+	if (setsockopt(tx, SOL_SOCKET, SO_TIMESTAMPING, &tsflags, sizeof(tsflags)) < 0)
+		goto fail;
+	if (sendto(tx, "b", 1, 0, (struct sockaddr *)&dst, sizeof(dst)) != 1)
+		goto fail;
+
+	/* MSG_PEEK first */
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = cbuf;
+	msg.msg_controllen = sizeof(cbuf);
+	if (recvmsg(rx, &msg, MSG_PEEK) != 1)
+		goto fail;
+	got = extract_cmsg_ts(&msg, NULL, &ts, &tsing);
+	if ((got & 6) != 6)
+		goto fail;
+	out->udp_peek_sec = ts.tv_sec;
+	out->udp_peek_nsec = ts.tv_nsec;
+
+	/* Real recvmsg must return identical timestamp (no double-shift) */
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = cbuf;
+	msg.msg_controllen = sizeof(cbuf);
+	if (recvmsg(rx, &msg, 0) != 1)
+		goto fail;
+	got = extract_cmsg_ts(&msg, NULL, &ts, &tsing);
+	if ((got & 6) != 6)
+		goto fail;
+	out->udp_tsns_sec = ts.tv_sec;
+	out->udp_real_sec = ts.tv_sec;
+	out->udp_real_nsec = ts.tv_nsec;
+	out->udp_rx_tsing_sec = tsing.tv_sec;
+
+	/* TX software timestamp via MSG_ERRQUEUE */
+	{
+		struct pollfd pfd = { .fd = tx, .events = POLLERR };
+
+		if (poll(&pfd, 1, 1000) != 1)
+			goto fail;
+		memset(&msg, 0, sizeof(msg));
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		msg.msg_control = cbuf;
+		msg.msg_controllen = sizeof(cbuf);
+		if (recvmsg(tx, &msg, MSG_ERRQUEUE) < 0 ||
+		    !(extract_cmsg_ts(&msg, NULL, NULL, &tsing) & 4))
+			goto fail;
+		out->udp_tx_tsing_sec = tsing.tv_sec;
+	}
+	close(rx);
+	close(tx);
+	rx = tx = -1;
+
+	/* 3. UDP SIOCGSTAMPNS called twice (no double-shift) */
+	rx = socket(AF_INET, SOCK_DGRAM, 0);
+	tx = socket(AF_INET, SOCK_DGRAM, 0);
+	if (rx < 0 || tx < 0)
+		goto fail;
+	alen = sizeof(dst);
+	if (bind(rx, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    getsockname(rx, (struct sockaddr *)&dst, &alen) < 0)
+		goto fail;
+	if (sendto(tx, "c", 1, 0, (struct sockaddr *)&dst, sizeof(dst)) != 1 ||
+	    recv(rx, data, sizeof(data), 0) != 1)
+		goto fail;
+	if (ioctl(rx, SIOCGSTAMPNS, &ts) < 0 ||
+	    ioctl(rx, SIOCGSTAMPNS, &ts2) < 0)
+		goto fail;
+	out->udp_ioctl1_sec = ts.tv_sec;
+	out->udp_ioctl1_nsec = ts.tv_nsec;
+	out->udp_ioctl2_sec = ts2.tv_sec;
+	out->udp_ioctl2_nsec = ts2.tv_nsec;
+	close(rx);
+	close(tx);
+	rx = tx = -1;
+
+	/* 4. TCP loopback: SO_TIMESTAMPNS + SO_TIMESTAMPING (tcp_recv_timestamp) */
+	ls = socket(AF_INET, SOCK_STREAM, 0);
+	cs = socket(AF_INET, SOCK_STREAM, 0);
+	if (ls < 0 || cs < 0)
+		goto fail;
+	alen = sizeof(dst);
+	if (bind(ls, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    listen(ls, 1) < 0 ||
+	    getsockname(ls, (struct sockaddr *)&dst, &alen) < 0 ||
+	    connect(cs, (struct sockaddr *)&dst, sizeof(dst)) < 0)
+		goto fail;
+	as = accept(ls, NULL, NULL);
+	if (as < 0)
+		goto fail;
+	if (setsockopt(as, SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one)) < 0)
+		goto fail;
+	tsflags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE;
+	if (setsockopt(as, SOL_SOCKET, SO_TIMESTAMPING, &tsflags, sizeof(tsflags)) < 0)
+		goto fail;
+	if (send(cs, "tcp!", 4, 0) != 4)
+		goto fail;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = cbuf;
+	msg.msg_controllen = sizeof(cbuf);
+	if (recvmsg(as, &msg, 0) <= 0)
+		goto fail;
+	got = extract_cmsg_ts(&msg, NULL, &ts, &tsing);
+	if ((got & 6) != 6)
+		goto fail;
+	out->tcp_tsns_sec = ts.tv_sec;
+	out->tcp_tsing_sec = tsing.tv_sec;
+	close(as);
+	close(cs);
+	close(ls);
+	as = cs = ls = -1;
+
+	/* 5. AF_UNIX SOCK_DGRAM: SO_TIMESTAMPNS */
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0)
+		goto fail;
+	if (setsockopt(sv[0], SOL_SOCKET, SO_TIMESTAMPNS, &one, sizeof(one)) < 0)
+		goto fail;
+	if (send(sv[1], "u", 1, 0) != 1)
+		goto fail;
+	memset(&msg, 0, sizeof(msg));
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	msg.msg_control = cbuf;
+	msg.msg_controllen = sizeof(cbuf);
+	if (recvmsg(sv[0], &msg, 0) != 1 ||
+	    !(extract_cmsg_ts(&msg, NULL, &ts, NULL) & 2))
+		goto fail;
+	out->unix_tsns_sec = ts.tv_sec;
+	close(sv[0]);
+	close(sv[1]);
+	return 0;
+
+fail:
+	if (rx >= 0) close(rx);
+	if (tx >= 0) close(tx);
+	if (as >= 0) close(as);
+	if (cs >= 0) close(cs);
+	if (ls >= 0) close(ls);
+	if (sv[0] >= 0) close(sv[0]);
+	if (sv[1] >= 0) close(sv[1]);
+	return -1;
+}
+
+static long long rtc_tm_to_epoch(const struct rtc_time *rtm)
+{
+	struct tm t;
+
+	memset(&t, 0, sizeof(t));
+	t.tm_sec = rtm->tm_sec;
+	t.tm_min = rtm->tm_min;
+	t.tm_hour = rtm->tm_hour;
+	t.tm_mday = rtm->tm_mday;
+	t.tm_mon = rtm->tm_mon;
+	t.tm_year = rtm->tm_year;
+	return (long long)timegm(&t);
+}
+
+static int read_proc_rtc_epoch(long long *epoch_out)
+{
+	FILE *f = fopen("/proc/driver/rtc", "r");
+	char line[128];
+	int y = -1, m = -1, d = -1, H = -1, M = -1, S = -1;
+	struct tm t;
+
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "rtc_date : %d-%d-%d", &y, &m, &d) == 3)
+			continue;
+		if (sscanf(line, "rtc_time : %d:%d:%d", &H, &M, &S) == 3)
+			continue;
+	}
+	fclose(f);
+	if (y < 1970 || m < 1 || d < 1 || H < 0 || M < 0 || S < 0)
+		return -1;
+	memset(&t, 0, sizeof(t));
+	t.tm_year = y - 1900;
+	t.tm_mon = m - 1;
+	t.tm_mday = d;
+	t.tm_hour = H;
+	t.tm_min = M;
+	t.tm_sec = S;
+	*epoch_out = (long long)timegm(&t);
+	return 0;
+}
+
+static int read_sysfs_rtc_epoch(long long *epoch_out)
+{
+	FILE *f = fopen("/sys/class/rtc/rtc0/since_epoch", "r");
+	long long v = 0;
+	int ok;
+
+	if (!f)
+		return -1;
+	ok = (fscanf(f, "%lld", &v) == 1);
+	fclose(f);
+	if (!ok)
+		return -1;
+	*epoch_out = v;
+	return 0;
+}
+
+static int timex_is_scrubbed(const struct timex *tx)
+{
+	return tx->offset == 0 && tx->freq == 0 && tx->maxerror == 0 &&
+	       tx->esterror == 0 && tx->status == 0 && tx->constant == 0 &&
+	       tx->precision == 0 && tx->tolerance == 0 && tx->tai == 0 &&
+	       tx->ppsfreq == 0 && tx->jitter == 0 && tx->shift == 0 &&
+	       tx->stabil == 0 && tx->jitcnt == 0 && tx->calcnt == 0 &&
+	       tx->errcnt == 0 && tx->stbcnt == 0 && tx->tick == 10000;
+}
+
+struct shield_sample {
+	int err;
+	long long rt_vdso_sec;
+	long long rt_sys_sec;
+	long long tai_vdso_sec;
+	long long tai_sys_sec;
+	long long tai_nsleep_ms;
+	int adj_ret;
+	int adj_scrubbed;
+	long long adj_sec;
+	long long adj_freq;
+	int adj_tai;
+	int cadj_ret;
+	int cadj_scrubbed;
+	long long cadj_sec;
+	int ssread_ret;
+	int ssread_scrubbed;
+	long long ssread_sec;
+	int bypass_eperm;
+	int freq_eperm;
+	int tai_eperm;
+	int badadj_einval;
+	struct sock_ts_sample sock;
+	long long rtc_sec;
+	int rtc_alm_ok;
+	long long rtc_alm_sec;
+	int rtc_set_eperm;
+	int rtc_wkalm_set_eperm;
+	long long sysfs_rtc_sec;
+	long long proc_rtc_sec;
+};
+
+static int restore_host_timex(const struct timex *saved)
+{
+	struct timex tx;
+	int r1, r2;
+
+	memset(&tx, 0, sizeof(tx));
+	tx.modes = ADJ_FREQUENCY | ADJ_MAXERROR | ADJ_ESTERROR | ADJ_TIMECONST;
+	tx.freq = saved->freq;
+	tx.maxerror = saved->maxerror;
+	tx.esterror = saved->esterror;
+	tx.constant = (saved->status & STA_NANO) ? saved->constant :
+		      (saved->constant >= 4 ? saved->constant - 4 : 0);
+	r1 = adjtimex(&tx);
+
+	memset(&tx, 0, sizeof(tx));
+	tx.modes = ADJ_TAI;
+	tx.constant = saved->tai;
+	r2 = adjtimex(&tx);
+	return (r1 >= 0 && r2 >= 0) ? 0 : -1;
+}
+
+static int timens_shield_test(long long offset_sec)
+{
+	vdso_clock_gettime_fn v_cgt = vdso_lookup("__vdso_clock_gettime");
+	struct timex saved_tx, seed_tx, host_tx, host_tx_after;
+	struct timespec h_rt, h_tai, h_rt_after, h_tai_after;
+	struct sock_ts_sample host_sock, host_sock_after;
+	struct rtc_time h_rtc_tm, h_rtc_after_tm;
+	struct rtc_wkalrm h_wkalm;
+	long long host_rtc_sec = 0, host_rtc_after_sec = 0;
+	long long host_alm_sec = 0, host_sysfs_rtc = 0, host_proc_rtc = 0;
+	int host_alm_ok = 0, rfd = -1;
+	int pipefd[2];
+	pid_t pid;
+	struct shield_sample s;
+	int status = 0, ret = 1, seeded = 0;
+	char buf[64];
+
+	if (!v_cgt) {
+		fprintf(stderr, "reason: vDSO __vdso_clock_gettime not found\n");
+		return 1;
+	}
+
+	memset(&saved_tx, 0, sizeof(saved_tx));
+	if (adjtimex(&saved_tx) < 0) {
+		perror("adjtimex save");
+		return 1;
+	}
+
+	/* Seed recognizable host NTP discipline state to verify scrubbing. */
+	memset(&seed_tx, 0, sizeof(seed_tx));
+	seed_tx.modes = ADJ_FREQUENCY | ADJ_MAXERROR | ADJ_ESTERROR | ADJ_TIMECONST;
+	seed_tx.freq = 123456;
+	seed_tx.maxerror = 777777;
+	seed_tx.esterror = 333333;
+	seed_tx.constant = 6;
+	if (adjtimex(&seed_tx) < 0) {
+		perror("adjtimex seed");
+		return 1;
+	}
+	seeded = 1;
+
+	/* ADJ_TAI takes its value from timex.constant in Linux's adjtimex ABI. */
+	memset(&seed_tx, 0, sizeof(seed_tx));
+	seed_tx.modes = ADJ_TAI;
+	seed_tx.constant = 37;
+	if (adjtimex(&seed_tx) < 0) {
+		perror("adjtimex seed tai");
+		goto out;
+	}
+
+	memset(&host_tx, 0, sizeof(host_tx));
+	if (adjtimex(&host_tx) < 0 ||
+	    llabs((long long)host_tx.freq - 123456LL) > 10 ||
+	    host_tx.maxerror < 777777 || host_tx.maxerror > 800000 ||
+	    host_tx.esterror != 333333 || host_tx.constant < 6 ||
+	    host_tx.tai != 37) {
+		fprintf(stderr, "reason: init_time_ns adjtimex did not observe seeded host NTP state (freq=%ld maxerr=%ld esterr=%ld const=%ld tai=%d)\n",
+			host_tx.freq, host_tx.maxerror, host_tx.esterror,
+			host_tx.constant, host_tx.tai);
+		goto out;
+	}
+
+	if (v_cgt(CLOCK_REALTIME, &h_rt) != 0 ||
+	    v_cgt(CLOCK_TAI, &h_tai) != 0)
+		goto out;
+	if (llabs(((long long)h_tai.tv_sec - (long long)h_rt.tv_sec) - 37) > 1) {
+		fprintf(stderr, "reason: host CLOCK_TAI - CLOCK_REALTIME != 37 (%lld)\n",
+			(long long)h_tai.tv_sec - (long long)h_rt.tv_sec);
+		goto out;
+	}
+
+	if (probe_sock_timestamps(&host_sock) != 0) {
+		fprintf(stderr, "reason: init_time_ns socket timestamp probe failed\n");
+		goto out;
+	}
+	if (llabs(host_sock.udp_ts_sec - (long long)h_rt.tv_sec) > 2 ||
+	    llabs(host_sock.udp_tsns_sec - (long long)h_rt.tv_sec) > 2 ||
+	    llabs(host_sock.udp_rx_tsing_sec - (long long)h_rt.tv_sec) > 2 ||
+	    llabs(host_sock.udp_tx_tsing_sec - (long long)h_rt.tv_sec) > 2 ||
+	    llabs(host_sock.udp_ioctl1_sec - (long long)h_rt.tv_sec) > 2 ||
+	    llabs(host_sock.tcp_tsns_sec - (long long)h_rt.tv_sec) > 2 ||
+	    llabs(host_sock.tcp_tsing_sec - (long long)h_rt.tv_sec) > 2 ||
+	    llabs(host_sock.unix_tsns_sec - (long long)h_rt.tv_sec) > 2 ||
+	    host_sock.udp_peek_sec != host_sock.udp_real_sec ||
+	    host_sock.udp_peek_nsec != host_sock.udp_real_nsec ||
+	    host_sock.udp_ioctl1_sec != host_sock.udp_ioctl2_sec ||
+	    host_sock.udp_ioctl1_nsec != host_sock.udp_ioctl2_nsec) {
+		fprintf(stderr, "reason: init_time_ns socket timestamps out of range\n");
+		goto out;
+	}
+
+	/* Read host /dev/rtc0, sysfs, procfs, and close /dev/rtc0 before forking. */
+	rfd = open("/dev/rtc0", O_RDONLY);
+	if (rfd < 0) {
+		perror("open /dev/rtc0 host");
+		goto out;
+	}
+	if (ioctl(rfd, RTC_RD_TIME, &h_rtc_tm) < 0) {
+		perror("RTC_RD_TIME host");
+		close(rfd);
+		goto out;
+	}
+	host_rtc_sec = rtc_tm_to_epoch(&h_rtc_tm);
+	memset(&h_wkalm, 0, sizeof(h_wkalm));
+	if (ioctl(rfd, RTC_WKALM_RD, &h_wkalm) == 0 && h_wkalm.time.tm_year >= 70) {
+		host_alm_sec = rtc_tm_to_epoch(&h_wkalm.time);
+		host_alm_ok = 1;
+	}
+	close(rfd);
+	rfd = -1;
+
+	if (read_sysfs_rtc_epoch(&host_sysfs_rtc) != 0 ||
+	    read_proc_rtc_epoch(&host_proc_rtc) != 0) {
+		fprintf(stderr, "reason: init_time_ns sysfs/proc RTC read failed\n");
+		goto out;
+	}
+
+	if (pipe(pipefd) != 0)
+		goto out;
+	if (unshare(CLONE_NEWTIME) != 0) {
+		perror("unshare(CLONE_NEWTIME)");
+		close(pipefd[0]);
+		close(pipefd[1]);
+		goto out;
+	}
+	snprintf(buf, sizeof(buf), "realtime %lld 0\n", offset_sec);
+	{
+		int ofd = open("/proc/self/timens_offsets", O_WRONLY);
+		ssize_t nw = -1;
+
+		if (ofd >= 0) {
+			nw = write(ofd, buf, strlen(buf));
+			close(ofd);
+		}
+		if (ofd < 0 || nw != (ssize_t)strlen(buf)) {
+			perror("write /proc/self/timens_offsets");
+			close(pipefd[0]);
+			close(pipefd[1]);
+			goto out;
+		}
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		close(pipefd[0]);
+		close(pipefd[1]);
+		goto out;
+	}
+	if (pid == 0) {
+		struct timespec c_rt, c_rt_sys, c_tai, c_tai_sys, target;
+		struct timex tx;
+		struct rtc_time rtm;
+		struct rtc_wkalrm wkalm;
+		long long t0, t1;
+		int fd;
+
+		close(pipefd[0]);
+		memset(&s, 0, sizeof(s));
+		s.err = 1;
+
+		if (v_cgt(CLOCK_REALTIME, &c_rt) == 0 &&
+		    syscall(SYS_clock_gettime, CLOCK_REALTIME, &c_rt_sys) == 0 &&
+		    v_cgt(CLOCK_TAI, &c_tai) == 0 &&
+		    syscall(SYS_clock_gettime, CLOCK_TAI, &c_tai_sys) == 0) {
+			s.rt_vdso_sec = c_rt.tv_sec;
+			s.rt_sys_sec = c_rt_sys.tv_sec;
+			s.tai_vdso_sec = c_tai.tv_sec;
+			s.tai_sys_sec = c_tai_sys.tv_sec;
+
+			/* Absolute CLOCK_TAI nanosleep (+50 ms) */
+			target = c_tai;
+			target.tv_nsec += 50000000L;
+			if (target.tv_nsec >= 1000000000L) {
+				target.tv_sec += 1;
+				target.tv_nsec -= 1000000000L;
+			}
+			t0 = mono_ms_now();
+			if (syscall(SYS_clock_nanosleep, CLOCK_TAI,
+				    TIMER_ABSTIME, &target, NULL) == 0) {
+				t1 = mono_ms_now();
+				s.tai_nsleep_ms = t1 - t0;
+			}
+
+			/* adjtimex(modes=0) scrubbed read */
+			memset(&tx, 0, sizeof(tx));
+			s.adj_ret = adjtimex(&tx);
+			s.adj_scrubbed = timex_is_scrubbed(&tx);
+			s.adj_sec = tx.time.tv_sec;
+			s.adj_freq = tx.freq;
+			s.adj_tai = tx.tai;
+
+			/* clock_adjtime(CLOCK_REALTIME, modes=0) scrubbed read */
+			memset(&tx, 0, sizeof(tx));
+			s.cadj_ret = (int)syscall(SYS_clock_adjtime, CLOCK_REALTIME, &tx);
+			s.cadj_scrubbed = timex_is_scrubbed(&tx);
+			s.cadj_sec = tx.time.tv_sec;
+
+			/* adjtimex(ADJ_OFFSET_SS_READ) scrubbed read */
+			memset(&tx, 0, sizeof(tx));
+			tx.modes = ADJ_OFFSET_SS_READ;
+			s.ssread_ret = adjtimex(&tx);
+			s.ssread_scrubbed = timex_is_scrubbed(&tx);
+			s.ssread_sec = tx.time.tv_sec;
+
+			/* Mutating and combined bypass modes must be rejected */
+			memset(&tx, 0, sizeof(tx));
+			tx.modes = ADJ_OFFSET_SS_READ | ADJ_SETOFFSET;
+			tx.time.tv_sec = 5;
+			if (adjtimex(&tx) == -1 && errno == EPERM)
+				s.bypass_eperm = 1;
+
+			memset(&tx, 0, sizeof(tx));
+			tx.modes = ADJ_FREQUENCY;
+			tx.freq = 1000;
+			if (adjtimex(&tx) == -1 && errno == EPERM)
+				s.freq_eperm = 1;
+
+			memset(&tx, 0, sizeof(tx));
+			tx.modes = ADJ_TAI;
+			tx.tai = 10;
+			if (adjtimex(&tx) == -1 && errno == EPERM)
+				s.tai_eperm = 1;
+
+			memset(&tx, 0, sizeof(tx));
+			tx.modes = 0x8000;
+			if (adjtimex(&tx) == -1 && errno == EINVAL)
+				s.badadj_einval = 1;
+
+			/* Socket software wall-clock timestamps */
+			if (probe_sock_timestamps(&s.sock) == 0) {
+				/* /dev/rtc0 read isolation + write denial */
+				fd = open("/dev/rtc0", O_RDWR);
+				if (fd < 0)
+					fd = open("/dev/rtc0", O_RDONLY);
+				if (fd >= 0) {
+					if (ioctl(fd, RTC_RD_TIME, &rtm) == 0) {
+						s.rtc_sec = rtc_tm_to_epoch(&rtm);
+						if (ioctl(fd, RTC_SET_TIME, &rtm) == -1 &&
+						    errno == EPERM)
+							s.rtc_set_eperm = 1;
+					}
+					memset(&wkalm, 0, sizeof(wkalm));
+					if (ioctl(fd, RTC_WKALM_RD, &wkalm) == 0 &&
+					    wkalm.time.tm_year >= 70) {
+						s.rtc_alm_sec = rtc_tm_to_epoch(&wkalm.time);
+						s.rtc_alm_ok = 1;
+					}
+					if (ioctl(fd, RTC_WKALM_SET, &wkalm) == -1 &&
+					    errno == EPERM)
+						s.rtc_wkalm_set_eperm = 1;
+					close(fd);
+				}
+				if (read_sysfs_rtc_epoch(&s.sysfs_rtc_sec) == 0 &&
+				    read_proc_rtc_epoch(&s.proc_rtc_sec) == 0)
+					s.err = 0;
+			}
+		}
+
+		if (write(pipefd[1], &s, sizeof(s)) != sizeof(s))
+			_exit(1);
+		close(pipefd[1]);
+		_exit(s.err);
+	}
+
+	close(pipefd[1]);
+	if (read(pipefd[0], &s, sizeof(s)) != sizeof(s)) {
+		close(pipefd[0]);
+		waitpid(pid, &status, 0);
+		fprintf(stderr, "reason: short read from timens-shield child\n");
+		goto out;
+	}
+	close(pipefd[0]);
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0 || s.err != 0) {
+		fprintf(stderr, "reason: timens-shield child failed\n");
+		goto out;
+	}
+
+	/* Verify init_time_ns remained completely unchanged after child ran. */
+	memset(&host_tx_after, 0, sizeof(host_tx_after));
+	if (adjtimex(&host_tx_after) < 0 ||
+	    host_tx_after.freq != host_tx.freq ||
+	    host_tx_after.maxerror < host_tx.maxerror ||
+	    host_tx_after.maxerror > 800000 ||
+	    host_tx_after.esterror != host_tx.esterror ||
+	    host_tx_after.constant != host_tx.constant ||
+	    host_tx_after.tai != 37) {
+		fprintf(stderr, "reason: host NTP state mutated by warped timens (freq=%ld maxerr=%ld esterr=%ld const=%ld tai=%d)\n",
+			host_tx_after.freq, host_tx_after.maxerror,
+			host_tx_after.esterror, host_tx_after.constant,
+			host_tx_after.tai);
+		goto out;
+	}
+	if (v_cgt(CLOCK_REALTIME, &h_rt_after) != 0 ||
+	    v_cgt(CLOCK_TAI, &h_tai_after) != 0 ||
+	    llabs((long long)h_rt_after.tv_sec - (long long)h_rt.tv_sec) > 5 ||
+	    llabs((long long)h_tai_after.tv_sec - (long long)h_tai.tv_sec) > 5) {
+		fprintf(stderr, "reason: host CLOCK_REALTIME/CLOCK_TAI shifted\n");
+		goto out;
+	}
+	if (probe_sock_timestamps(&host_sock_after) != 0 ||
+	    llabs(host_sock_after.udp_tsns_sec - (long long)h_rt_after.tv_sec) > 2) {
+		fprintf(stderr, "reason: host socket timestamps shifted\n");
+		goto out;
+	}
+	rfd = open("/dev/rtc0", O_RDONLY);
+	if (rfd < 0 || ioctl(rfd, RTC_RD_TIME, &h_rtc_after_tm) < 0) {
+		if (rfd >= 0) close(rfd);
+		fprintf(stderr, "reason: post-child host RTC_RD_TIME failed\n");
+		goto out;
+	}
+	close(rfd);
+	rfd = -1;
+	host_rtc_after_sec = rtc_tm_to_epoch(&h_rtc_after_tm);
+	if (llabs(host_rtc_after_sec - host_rtc_sec) > 5) {
+		fprintf(stderr, "reason: host /dev/rtc0 shifted (%lld -> %lld)\n",
+			host_rtc_sec, host_rtc_after_sec);
+		goto out;
+	}
+
+	/* Validate CLOCK_TAI alignment in warped child */
+	if (llabs(s.tai_vdso_sec - s.tai_sys_sec) > 1 ||
+	    llabs((s.tai_vdso_sec - (long long)h_tai_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.tai_vdso_sec - s.rt_vdso_sec) - 37) > 1 ||
+	    s.tai_nsleep_ms < 20 || s.tai_nsleep_ms > 1000) {
+		fprintf(stderr, "reason: warped CLOCK_TAI mismatch (tai=%lld rt=%lld host_tai=%lld nsleep=%lld)\n",
+			s.tai_vdso_sec, s.rt_vdso_sec, (long long)h_tai_after.tv_sec, s.tai_nsleep_ms);
+		goto out;
+	}
+
+	/* Validate adjtimex / clock_adjtime scrubbing & EPERM rejections */
+	if (s.adj_ret != TIME_OK || !s.adj_scrubbed ||
+	    llabs((s.adj_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    s.cadj_ret != TIME_OK || !s.cadj_scrubbed ||
+	    llabs((s.cadj_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    s.ssread_ret != TIME_OK || !s.ssread_scrubbed ||
+	    llabs((s.ssread_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    !s.bypass_eperm || !s.freq_eperm || !s.tai_eperm || !s.badadj_einval) {
+		fprintf(stderr, "reason: adjtimex shielding failed (adj=%d/%d cadj=%d/%d ss=%d/%d eperm=%d/%d/%d einval=%d)\n",
+			s.adj_ret, s.adj_scrubbed, s.cadj_ret, s.cadj_scrubbed,
+			s.ssread_ret, s.ssread_scrubbed, s.bypass_eperm,
+			s.freq_eperm, s.tai_eperm, s.badadj_einval);
+		goto out;
+	}
+
+	/* Validate socket software wall-clock timestamps in warped child */
+	if (llabs((s.sock.udp_ts_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.sock.udp_tsns_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.sock.udp_rx_tsing_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.sock.udp_tx_tsing_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.sock.udp_ioctl1_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.sock.tcp_tsns_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.sock.tcp_tsing_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    llabs((s.sock.unix_tsns_sec - (long long)h_rt_after.tv_sec) - offset_sec) > 2 ||
+	    s.sock.udp_peek_sec != s.sock.udp_real_sec ||
+	    s.sock.udp_peek_nsec != s.sock.udp_real_nsec ||
+	    s.sock.udp_ioctl1_sec != s.sock.udp_ioctl2_sec ||
+	    s.sock.udp_ioctl1_nsec != s.sock.udp_ioctl2_nsec) {
+		fprintf(stderr, "reason: warped socket timestamps mismatch (host=%lld off=%lld udp=%lld udpns=%lld rxts=%lld txts=%lld ioctl=%lld tcpns=%lld tcpts=%lld unix=%lld)\n",
+			(long long)h_rt_after.tv_sec, offset_sec,
+			s.sock.udp_ts_sec, s.sock.udp_tsns_sec,
+			s.sock.udp_rx_tsing_sec, s.sock.udp_tx_tsing_sec,
+			s.sock.udp_ioctl1_sec, s.sock.tcp_tsns_sec,
+			s.sock.tcp_tsing_sec, s.sock.unix_tsns_sec);
+		goto out;
+	}
+
+	/* Validate /dev/rtc0, sysfs, and /proc/driver/rtc isolation */
+	if (llabs((s.rtc_sec - host_rtc_after_sec) - offset_sec) > 3 ||
+	    llabs((s.sysfs_rtc_sec - host_sysfs_rtc) - offset_sec) > 3 ||
+	    llabs((s.proc_rtc_sec - host_proc_rtc) - offset_sec) > 3 ||
+	    !s.rtc_set_eperm || !s.rtc_wkalm_set_eperm) {
+		fprintf(stderr, "reason: warped RTC mismatch (host=%lld child=%lld sysfs=%lld proc=%lld eperm=%d/%d)\n",
+			host_rtc_after_sec, s.rtc_sec, s.sysfs_rtc_sec,
+			s.proc_rtc_sec, s.rtc_set_eperm, s.rtc_wkalm_set_eperm);
+		goto out;
+	}
+	if (host_alm_ok && s.rtc_alm_ok &&
+	    llabs((s.rtc_alm_sec - host_alm_sec) - offset_sec) > 3) {
+		fprintf(stderr, "reason: warped RTC_WKALM_RD mismatch (host=%lld child=%lld off=%lld)\n",
+			host_alm_sec, s.rtc_alm_sec, offset_sec);
+		goto out;
+	}
+
+	printf("ok timens-shield offset=%lld host_rt=%lld host_tai=%lld child_rt=%lld child_tai=%lld tai_nsleep_ms=%lld host_ntp_freq=%ld host_ntp_tai=%d child_ntp_freq=%lld child_ntp_tai=%d adj_sec=%lld cadj_sec=%lld ssread_sec=%lld bypass_eperm=1 host_udp_tsns=%lld child_udp_ts=%lld child_udp_tsns=%lld child_rx_tsing=%lld child_tx_tsing=%lld child_siocgstampns=%lld child_tcp_tsns=%lld child_tcp_tsing=%lld child_unix_tsns=%lld host_rtc=%lld child_rtc=%lld child_sysfs_rtc=%lld child_proc_rtc=%lld rtc_eperm=1\n",
+	       offset_sec,
+	       (long long)h_rt_after.tv_sec,
+	       (long long)h_tai_after.tv_sec,
+	       s.rt_vdso_sec,
+	       s.tai_vdso_sec,
+	       s.tai_nsleep_ms,
+	       host_tx_after.freq,
+	       host_tx_after.tai,
+	       s.adj_freq,
+	       s.adj_tai,
+	       s.adj_sec,
+	       s.cadj_sec,
+	       s.ssread_sec,
+	       host_sock_after.udp_tsns_sec,
+	       s.sock.udp_ts_sec,
+	       s.sock.udp_tsns_sec,
+	       s.sock.udp_rx_tsing_sec,
+	       s.sock.udp_tx_tsing_sec,
+	       s.sock.udp_ioctl1_sec,
+	       s.sock.tcp_tsns_sec,
+	       s.sock.tcp_tsing_sec,
+	       s.sock.unix_tsns_sec,
+	       host_rtc_after_sec,
+	       s.rtc_sec,
+	       s.sysfs_rtc_sec,
+	       s.proc_rtc_sec);
+	fflush(stdout);
+	ret = 0;
+
+out:
+	if (seeded)
+		restore_host_timex(&saved_tx);
+	return ret;
+}
+
 static int tcp_ts_echo(int port)
 {
 	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
@@ -961,6 +1769,8 @@ int main(int argc, char **argv)
 		return drop(argv + 2);
 	if (argc == 3 && !strcmp(argv[1], "timens-realtime"))
 		return timens_realtime_test(strtoll(argv[2], NULL, 10));
+	if (argc == 3 && !strcmp(argv[1], "timens-shield"))
+		return timens_shield_test(strtoll(argv[2], NULL, 10));
 	if (argc == 3 && !strcmp(argv[1], "tcp-ts-echo"))
 		return tcp_ts_echo(atoi(argv[2]));
 	if (argc == 7 && !strcmp(argv[1], "tcp-ts-pace"))
