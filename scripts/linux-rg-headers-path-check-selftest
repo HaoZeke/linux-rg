@@ -74,6 +74,30 @@ rg -Fq 'vdso64.so.dbg' "$other_out" || fail "checker should name the vDSO debug 
 rg -Fq 'ok: linux-rg headers package source paths are remapped' "$tmpdir/safe-dir.out" \
   || fail "a remapped package should pass with --build-dir"
 
+slash_text='/var/tmp/mybuild'
+slash_pkg="$tmpdir/linux-rg-headers-slash.pkg.tar.zst"
+make_headers_pkg "$slash_pkg" "$slash_text"
+slash_out="$tmpdir/slash.out"
+if "$checker" --build-dir /var/tmp/mybuild/ "$slash_pkg" >"$slash_out" 2>&1; then
+  fail "a trailing slash on --build-dir should still match the directory"
+fi
+rg -Fq '/var/tmp/mybuild' "$slash_out" \
+  || fail "the stripped build directory should be printed"
+
+cp -- "$safe_pkg" "$tmpdir/-dash.pkg.tar.zst"
+(
+  cd -- "$tmpdir"
+  "$checker" -- -dash.pkg.tar.zst >"$tmpdir/dash.out"
+)
+rg -Fq 'ok: linux-rg headers package source paths are remapped' "$tmpdir/dash.out" \
+  || fail "a package name that starts with a dash should be accepted after --"
+if (
+  cd -- "$tmpdir"
+  "$checker" -- -dash.pkg.tar.zst extra >"$tmpdir/dash-extra.out" 2>&1
+); then
+  fail "two packages after -- should fail"
+fi
+
 if "$checker" --build-dir relative "$safe_pkg" >"$tmpdir/rel.out" 2>&1; then
   fail "a relative build directory should be rejected"
 fi
