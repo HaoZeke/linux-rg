@@ -47,8 +47,8 @@ proc=$tmpdir/proc
 pci=$sys/bus/pci/devices
 usb=$sys/bus/usb/devices
 mkdir -p "$pci/0000:00:02.0" "$pci/0000:00:14.3" "$pci/0000:00:15.0/power" \
-  "$pci/0000:00:15.1/power" "$usb/1-4" "$sys/class/nvme/nvme0" "$sys/power" \
-  "$sys/bus/pci/drivers" "$sys/bus/usb/drivers" \
+  "$pci/0000:00:15.1/power" "$usb/1-4" "$usb/1-4:1.0" "$sys/class/nvme/nvme0" \
+  "$sys/power" "$sys/bus/pci/drivers" "$sys/bus/usb/drivers" \
   "$proc/sys/net/ipv4" "$proc/sys/net/core"
 printf '0x8086\n' >"$pci/0000:00:02.0/vendor"
 printf '0xa7a1\n' >"$pci/0000:00:02.0/device"
@@ -58,7 +58,8 @@ printf '0x51f1\n' >"$pci/0000:00:14.3/device"
 ln -s ../drivers/iwlwifi "$pci/0000:00:14.3/driver"
 printf '8087\n' >"$usb/1-4/idVendor"
 printf '0033\n' >"$usb/1-4/idProduct"
-ln -s ../drivers/btusb "$usb/1-4/driver"
+ln -s ../drivers/usb "$usb/1-4/driver"
+ln -s ../drivers/btusb "$usb/1-4:1.0/driver"
 printf 'KIOXIA BG5\n' >"$sys/class/nvme/nvme0/model"
 printf '[s2idle]\n' >"$sys/power/mem_sleep"
 printf 'on\n' >"$pci/0000:00:15.0/power/control"
@@ -106,7 +107,29 @@ printf 'bbr3\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
 expect_rc 1 'FAIL proc-net.ipv4.tcp_congestion_control found=bbr3 expected=cubic' live
 printf 'cubic\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
 
-printf 'model name\t: Intel(R) Core(TM) i7-1365U\n' >"$proc/cpuinfo"
+cat >"$proc/cpuinfo" <<'EOF'
+processor	: 0
+cpu family	: 6
+model		: 186
+model name	: Intel(R) Core(TM) i7-1365U
+EOF
 expect_rc 2 'SKIP machine found=Intel(R) Core(TM) i7-1365U expected=i5-1345U' live
+printf 'CONFIG_BTRFS_FS is not set\n' | gzip -c >"$proc/config.gz"
+expect_rc 2 'SKIP machine found=Intel(R) Core(TM) i7-1365U expected=i5-1345U' \
+  "$checker" --sys-root "$sys" --proc-root "$proc" --live
+rg -q -F 'FAIL config-' "$tmpdir/last.out" && fail "wrong CPU must skip before symbol checks"
+
+printf 'model name\t: 13th Gen Intel(R) Core(TM) i5-1345U\n' >"$proc/cpuinfo"
+rm "$usb/1-4:1.0/driver"
+expect_rc 1 'FAIL usb-8087:0033 found=usb expected=btusb' live
+ln -s ../drivers/btusb "$usb/1-4:1.0/driver"
+
+printf '# net.core.default_qdisc = fq\n' >"$tmpdir/comment-qdisc.conf"
+cat "$repo/51-linux-rg-net-rglat5340.conf" >>"$tmpdir/comment-qdisc.conf"
+expect_rc 0 'ok net-qdisc found=unset expected=unset' \
+  "$checker" --config "$repo/rglat5340.config" --net-file "$tmpdir/comment-qdisc.conf"
+printf 'net.core.default_qdisc=fq\n' >>"$tmpdir/comment-qdisc.conf"
+expect_rc 1 'FAIL net-qdisc found=set expected=unset' \
+  "$checker" --config "$repo/rglat5340.config" --net-file "$tmpdir/comment-qdisc.conf"
 
 printf 'ok\n'
