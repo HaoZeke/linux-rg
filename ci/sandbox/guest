@@ -176,6 +176,14 @@ need type "$kind" || true
 need hwmon "$hwmon" || true
 need hwmon-name "$hwname" || true
 
+# IIO registers a write method, so a channel file is 0644. The others are 0444.
+creation_mode() {
+	case $1 in
+	thermal|hwmon|freq) printf '%s\n' 0444 ;;
+	*) printf '%s\n' 0644 ;;
+	esac
+}
+
 title "born world-readable"
 for pair in \
 	"iio $iio" "anglvel $angl" "magn $magn" "pressure $pres" \
@@ -187,22 +195,28 @@ do
 	if [ -e "$2" ]; then
 		got=$(probe mode "$2") || true
 		echo "born $1 $got"
-		expect 0444 "$got" "born $1"
+		expect "$(creation_mode "$1")" "$got" "born $1"
 	fi
 done
 
-title "chmod is honored, and IIO is 0444 again after it is created"
+title "chmod is honored, and IIO is 0644 again after it is created"
 if [ -e "$iio" ]; then
 	got=$(probe chmod "$iio" 0600) || true
 	echo "chmod iio $got"
 	expect 0600 "$got" "chmod iio"
 fi
+# id -1 registers the device under its name, with no ".N" suffix.
 dev=
-for d in /sys/bus/platform/drivers/rg-sandbox-fixture/rg-sandbox-fixture.*; do
-	if [ -e "$d" ]; then
-		dev=${d##*/}
-	fi
-done
+base=/sys/bus/platform/drivers/rg-sandbox-fixture
+if [ -e "$base/rg-sandbox-fixture" ]; then
+	dev=rg-sandbox-fixture
+else
+	for d in "$base"/rg-sandbox-fixture.*; do
+		if [ -e "$d" ]; then
+			dev=${d##*/}
+		fi
+	done
+fi
 if [ -n "$dev" ]; then
 	echo "$dev" >/sys/bus/platform/drivers/rg-sandbox-fixture/unbind
 	echo "$dev" >/sys/bus/platform/drivers/rg-sandbox-fixture/bind
@@ -210,7 +224,7 @@ if [ -n "$dev" ]; then
 	if [ -e "$iio" ]; then
 		got=$(probe mode "$iio") || true
 		echo "rebind iio $got"
-		expect 0444 "$got" "rebind iio"
+		expect 0644 "$got" "rebind iio"
 	else
 		echo "FAIL  missing  iio after rebind"
 		failed=$((failed + 1))
@@ -218,7 +232,7 @@ if [ -n "$dev" ]; then
 	if [ -e "$pres0" ]; then
 		got=$(probe mode "$pres0") || true
 		echo "rebind pressure0 $got"
-		expect 0444 "$got" "rebind pressure0"
+		expect 0644 "$got" "rebind pressure0"
 	else
 		echo "FAIL  missing  pressure0 after rebind"
 		failed=$((failed + 1))
@@ -266,7 +280,7 @@ do
 	if [ -e "$2" ]; then
 		got=$(probe mode "$2") || true
 		echo "fenced $1 $got"
-		expect 0444 "$got" "mode while fenced $1"
+		expect "$(creation_mode "$1")" "$got" "mode while fenced $1"
 		run EACCES "on $1" linux-rg-sandbox enter --uid 65534 -- probe open "$2"
 	fi
 done
