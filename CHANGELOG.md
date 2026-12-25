@@ -31,6 +31,9 @@ reason for each patch.
   returns to the fair class, and the unit is sandboxed. `--fair` waits
   until sched_ext reports disabled. The loader returns as soon as it
   accepts the stop.
+- `80-linux-rg-asa.rules` starts the router for a charger or a dock, not
+  for a battery percentage. The same power class twice does not reload a
+  scheduler.
 
 ### Tools
 
