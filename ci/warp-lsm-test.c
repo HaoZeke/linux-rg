@@ -3,7 +3,7 @@
  * Self-contained KVM boot test for Phase 1 Warp LSM and underlay TX allowlist.
  *
  * Usage:
- *   warp-lsm-test <warp_ns> <isp_ns> <phy_dev> <isp_dev> <tun_dev>
+ *   warp-lsm-test <warp_ns> <isp_ns> <phy_dev> <isp_dev> <tun_dev> [fwd_ns]
  *   warp-lsm-test --baseline <warp_ns> <isp_ns> <phy_dev> <isp_dev>
  *   warp-lsm-test --sealed-exec <init_net_fd> <init_sock_fd> <outside_pid> <phy_dev> <tun_dev>
  */
@@ -28,6 +28,7 @@
 #include <linux/securebits.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
+#include <linux/wireguard.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -60,6 +61,7 @@
 #define UNDERLAY_LOCAL_IP6  "fd00:51::1"
 #define UNDERLAY_PEER_IP6   "fd00:51::2"
 #define UNDERLAY_WG_PORT    51820
+#define UNDERLAY_WG_UNREG_PORT 51821
 #define UNDERLAY_BAD_PORT   9999
 
 #define TUN_PEER_IP4        "10.77.0.1"
@@ -280,6 +282,58 @@ static bool sniffer_wait_tag(int s, uint16_t want_ethertype,
 		if (!tag || tag_len == 0)
 			return true;
 		if (memmem(buf, (size_t)n, tag, tag_len) != NULL)
+			return true;
+	}
+	return false;
+}
+
+static bool sniffer_wait_udp4(int s, const char *want_dst_ip,
+			      uint16_t want_sport, uint16_t want_dport,
+			      int timeout_ms)
+{
+	uint8_t buf[2048];
+	struct in_addr dst_addr;
+	int elapsed = 0;
+
+	if (inet_pton(AF_INET, want_dst_ip, &dst_addr) != 1)
+		die("inet_pton(%s)", want_dst_ip);
+
+	while (elapsed < timeout_ms) {
+		struct pollfd pfd = { .fd = s, .events = POLLIN };
+		int step = timeout_ms - elapsed;
+		ssize_t n;
+
+		if (step > 50)
+			step = 50;
+		int r = poll(&pfd, 1, step);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			die("sniffer udp4 poll: %s", strerror(errno));
+		}
+		if (r == 0) {
+			elapsed += step;
+			continue;
+		}
+		n = recv(s, buf, sizeof(buf), MSG_DONTWAIT);
+		if (n < (ssize_t)(sizeof(struct ethhdr) + sizeof(struct iphdr)))
+			continue;
+		const struct ethhdr *eth = (const struct ethhdr *)buf;
+		if (ntohs(eth->h_proto) != ETH_P_IP)
+			continue;
+		const struct iphdr *iph =
+			(const struct iphdr *)(buf + sizeof(*eth));
+		size_t ihl = (size_t)iph->ihl * 4;
+		if (iph->version != 4 || ihl < sizeof(*iph) ||
+		    iph->protocol != IPPROTO_UDP ||
+		    (size_t)n < sizeof(*eth) + ihl + sizeof(struct udphdr))
+			continue;
+		const struct udphdr *uh =
+			(const struct udphdr *)(buf + sizeof(*eth) + ihl);
+		if (iph->daddr == dst_addr.s_addr &&
+		    ntohs(uh->source) == want_sport &&
+		    ntohs(uh->dest) == want_dport)
 			return true;
 	}
 	return false;
@@ -1185,7 +1239,7 @@ static int send_genl_lookup(int nl, const char *family_name)
 	return (int)send(nl, &req, req.nlh.nlmsg_len, 0);
 }
 
-static int resolve_warp_genl_id(int nl)
+static int resolve_genl_id(int nl, const char *family_name)
 {
 	uint8_t resp[1024];
 	ssize_t n;
@@ -1193,7 +1247,7 @@ static int resolve_warp_genl_id(int nl)
 	struct nlattr *nla;
 	int rem;
 
-	if (send_genl_lookup(nl, "warp") < 0)
+	if (send_genl_lookup(nl, family_name) < 0)
 		return -errno;
 	n = recv(nl, resp, sizeof(resp), 0);
 	if (n < (ssize_t)(NLMSG_HDRLEN + GENL_HDRLEN))
@@ -1219,6 +1273,113 @@ static int resolve_warp_genl_id(int nl)
 		rem -= step;
 	}
 	return -ENOENT;
+}
+
+static int resolve_warp_genl_id(int nl)
+{
+	return resolve_genl_id(nl, "warp");
+}
+
+static struct nlattr *nl_put_attr(uint8_t *buf, size_t *off, uint16_t type,
+				  const void *data, size_t len)
+{
+	struct nlattr *nla = (struct nlattr *)(buf + *off);
+
+	nla->nla_type = type;
+	nla->nla_len = (uint16_t)(NLA_HDRLEN + len);
+	if (len > 0 && data)
+		memcpy((uint8_t *)nla + NLA_HDRLEN, data, len);
+	*off += NLA_ALIGN(nla->nla_len);
+	return nla;
+}
+
+static void configure_wg_device(const char *ifname, uint8_t priv_byte,
+				uint8_t peer_byte, uint16_t listen_port,
+				const char *peer_ip, uint16_t peer_port)
+{
+	uint8_t buf[1024];
+	uint8_t resp[256];
+	uint8_t privkey[WG_KEY_LEN], peerkey[WG_KEY_LEN];
+	struct sockaddr_in ep;
+	struct in_addr any_addr;
+	struct nlmsghdr *nlh;
+	struct genlmsghdr *genl;
+	struct nlattr *peers_nest, *peer0_nest, *aips_nest, *aip0_nest;
+	uint32_t dev_flags = WGDEVICE_F_REPLACE_PEERS;
+	uint32_t peer_flags = WGPEER_F_REPLACE_ALLOWEDIPS;
+	uint16_t aip_fam = AF_INET;
+	uint8_t aip_cidr = 0;
+	size_t off;
+	int nl, fam_id;
+	ssize_t n;
+
+	memset(privkey, priv_byte, sizeof(privkey));
+	memset(peerkey, peer_byte, sizeof(peerkey));
+	memset(&ep, 0, sizeof(ep));
+	ep.sin_family = AF_INET;
+	ep.sin_port = htons(peer_port);
+	if (inet_pton(AF_INET, peer_ip, &ep.sin_addr) != 1)
+		die("wg endpoint inet_pton(%s)", peer_ip);
+	memset(&any_addr, 0, sizeof(any_addr));
+
+	nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+	if (nl < 0)
+		die("wg genl socket: %s", strerror(errno));
+	fam_id = resolve_genl_id(nl, WG_GENL_NAME);
+	if (fam_id <= 0)
+		die("resolve wireguard genl family failed: %d", fam_id);
+
+	memset(buf, 0, sizeof(buf));
+	nlh = (struct nlmsghdr *)buf;
+	nlh->nlmsg_type = (uint16_t)fam_id;
+	nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	nlh->nlmsg_seq = 10;
+	genl = (struct genlmsghdr *)(buf + NLMSG_HDRLEN);
+	genl->cmd = WG_CMD_SET_DEVICE;
+	genl->version = WG_GENL_VERSION;
+	off = NLMSG_HDRLEN + GENL_HDRLEN;
+
+	nl_put_attr(buf, &off, WGDEVICE_A_IFNAME, ifname, strlen(ifname) + 1);
+	nl_put_attr(buf, &off, WGDEVICE_A_FLAGS, &dev_flags, sizeof(dev_flags));
+	nl_put_attr(buf, &off, WGDEVICE_A_PRIVATE_KEY, privkey, sizeof(privkey));
+	nl_put_attr(buf, &off, WGDEVICE_A_LISTEN_PORT, &listen_port,
+		    sizeof(listen_port));
+
+	peers_nest = nl_put_attr(buf, &off, WGDEVICE_A_PEERS | NLA_F_NESTED,
+				 NULL, 0);
+	peer0_nest = nl_put_attr(buf, &off, 0 | NLA_F_NESTED, NULL, 0);
+	nl_put_attr(buf, &off, WGPEER_A_PUBLIC_KEY, peerkey, sizeof(peerkey));
+	nl_put_attr(buf, &off, WGPEER_A_FLAGS, &peer_flags, sizeof(peer_flags));
+	nl_put_attr(buf, &off, WGPEER_A_ENDPOINT, &ep, sizeof(ep));
+
+	aips_nest = nl_put_attr(buf, &off, WGPEER_A_ALLOWEDIPS | NLA_F_NESTED,
+				NULL, 0);
+	aip0_nest = nl_put_attr(buf, &off, 0 | NLA_F_NESTED, NULL, 0);
+	nl_put_attr(buf, &off, WGALLOWEDIP_A_FAMILY, &aip_fam, sizeof(aip_fam));
+	nl_put_attr(buf, &off, WGALLOWEDIP_A_IPADDR, &any_addr,
+		    sizeof(any_addr));
+	nl_put_attr(buf, &off, WGALLOWEDIP_A_CIDR_MASK, &aip_cidr,
+		    sizeof(aip_cidr));
+
+	aip0_nest->nla_len = (uint16_t)(buf + off - (uint8_t *)aip0_nest);
+	aips_nest->nla_len = (uint16_t)(buf + off - (uint8_t *)aips_nest);
+	peer0_nest->nla_len = (uint16_t)(buf + off - (uint8_t *)peer0_nest);
+	peers_nest->nla_len = (uint16_t)(buf + off - (uint8_t *)peers_nest);
+	nlh->nlmsg_len = (uint32_t)off;
+
+	if (send(nl, buf, off, 0) != (ssize_t)off)
+		die("wg set %s send: %s", ifname, strerror(errno));
+	n = recv(nl, resp, sizeof(resp), 0);
+	close(nl);
+	if (n < (ssize_t)sizeof(struct nlmsghdr))
+		die("wg set %s short ack", ifname);
+	nlh = (struct nlmsghdr *)resp;
+	if (nlh->nlmsg_type == NLMSG_ERROR) {
+		struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(nlh);
+		if (err->error < 0)
+			die("wg set %s failed: %s", ifname,
+			    strerror(-err->error));
+	}
 }
 
 static int send_warp_portal_cmd_attr(int nl, uint16_t fam_id, uint8_t cmd,
@@ -1874,11 +2035,13 @@ static void run_tun_arp_spoof_test(void)
 static void run_underlay_allowlist_test(const char *warp_ns_path,
 					const char *isp_ns_path,
 					const char *phy_dev,
-					const char *isp_dev)
+					const char *isp_dev,
+					const char *fwd_ns_path)
 {
 	int init_ns_fd = open_ns("/proc/self/ns/net");
 	int warp_ns_fd = open_ns(warp_ns_path);
 	int isp_ns_fd = open_ns(isp_ns_path);
+	int fwd_ns_fd = fwd_ns_path ? open_ns(fwd_ns_path) : -1;
 	uint8_t phy_mac[6], isp_mac[6], bcast_mac[6];
 	uint8_t frame[256], vframe[260];
 	int phy_idx = get_ifindex_and_mac(phy_dev, phy_mac);
@@ -2004,7 +2167,7 @@ static void run_underlay_allowlist_test(const char *warp_ns_path,
 	check_tx_allow(sniffer, "arp", ETH_P_ARP, "ALLOW-ARP-FRAME",
 		       phy_idx, frame, flen);
 
-	/* 12. Allowlisted EAPOL / 802.1X (0x888E) valid passes, bogus drops */
+	/* 12. Allowlisted EAPOL / 802.1X (0x888E) valid passes, bogus and trailing garbage drop */
 	flen = build_eapol_frame(frame, phy_mac, isp_mac, 2, 1,
 				 "ALLOW-EAPOL-8021X");
 	check_tx_allow(sniffer, "eapol", ETH_P_PAE, "ALLOW-EAPOL-8021X",
@@ -2014,6 +2177,12 @@ static void run_underlay_allowlist_test(const char *warp_ns_path,
 				 "DROP-BOGUS-EAPOL");
 	check_tx_drop(sniffer, phy_dev, "bogus-eapol", ETH_P_PAE,
 		      "DROP-BOGUS-EAPOL", phy_idx, frame, flen, false);
+
+	flen = build_eapol_frame(frame, phy_mac, isp_mac, 2, 1, "BODY");
+	memcpy(frame + flen, "TRAILING-GARBAGE", 16);
+	flen += 16;
+	check_tx_drop(sniffer, phy_dev, "eapol-trailing-garbage", ETH_P_PAE,
+		      "TRAILING-GARBAGE", phy_idx, frame, flen, false);
 
 	/* 13. Allowlisted ICMPv6 Neighbor Solicitation (type 135) */
 	flen = build_ipv6_icmp_frame(frame, phy_mac, isp_mac,
@@ -2203,6 +2372,18 @@ static void run_underlay_allowlist_test(const char *warp_ns_path,
 			die("U child failed to enter underlay role");
 		close(p_u_ready[0]);
 
+		/* Pre-global_seal: configure real kernel WireGuard devs and register port 51820 */
+		configure_wg_device("warp_wg_ok", 0x11, 0x22,
+				    UNDERLAY_WG_PORT,
+				    UNDERLAY_PEER_IP4, UNDERLAY_WG_PORT);
+		configure_wg_device("warp_wg_bad", 0x33, 0x44,
+				    UNDERLAY_WG_UNREG_PORT,
+				    UNDERLAY_PEER_IP4, UNDERLAY_WG_PORT);
+		snprintf(cmd, sizeof(cmd), "reg_kern_udp %u\n",
+			 UNDERLAY_WG_PORT);
+		if (write_file_str(WARP_UNDERLAY_PATH, cmd) < 0)
+			die("reg_kern_udp %u failed", UNDERLAY_WG_PORT);
+
 		/* Trigger one-way atomic global_seal */
 		if (write_file_str(WARP_SEAL_PATH, "global_seal\n") < 0)
 			die("global_seal failed");
@@ -2216,6 +2397,10 @@ static void run_underlay_allowlist_test(const char *warp_ns_path,
 		snprintf(cmd, sizeof(cmd), "reg_sock %d\n", unreg_s);
 		if (write_file_str(WARP_UNDERLAY_PATH, cmd) != -EPERM)
 			die("reg_sock succeeded after global_seal");
+		snprintf(cmd, sizeof(cmd), "reg_kern_udp %u\n",
+			 UNDERLAY_WG_UNREG_PORT);
+		if (write_file_str(WARP_UNDERLAY_PATH, cmd) != -EPERM)
+			die("reg_kern_udp succeeded after global_seal");
 		if (write_file_str(WARP_SEAL_PATH, "global_seal\n") != -EPERM)
 			die("re-global_seal did not fail with EPERM");
 		EXPECT_DENIED("post-global-seal host bpf(BPF_MAP_CREATE)",
@@ -2275,12 +2460,91 @@ static void run_underlay_allowlist_test(const char *warp_ns_path,
 		    read_underlay_counter("dropped_packets") <= drop_before)
 			die("unregistered socket was not dropped after global_seal");
 
-		printf("ok warp global-seal disable=EPERM reg_sock=EPERM u_exec=EPERM u_ptrace_w=EPERM u_setns=EPERM u_mount=EPERM u_mod=EPERM u_portal=scoped unset_root_portal=EPERM host_bpf=EPERM host_sqpoll=EPERM au_tx=pass\n");
+		printf("ok warp global-seal disable=EPERM reg_sock=EPERM reg_kern_udp=EPERM u_exec=EPERM u_ptrace_w=EPERM u_setns=EPERM u_mount=EPERM u_mod=EPERM u_portal=scoped unset_root_portal=EPERM host_bpf=EPERM host_sqpoll=EPERM au_tx=pass\n");
+
+		/*
+		 * 19. Real kernel WireGuard (skb->sk == NULL, skb_iif == 0)
+		 * and IP-forwarded spoof (skb->sk == NULL, skb_iif != 0)
+		 */
+		allow_before = read_underlay_counter("allowed_packets");
+		drain_sniffer(sniffer);
+		send_inet_udp4("10.99.1.2", 1234, "WG-OK-TRIGGER");
+		if (!sniffer_wait_udp4(sniffer, UNDERLAY_PEER_IP4,
+				       UNDERLAY_WG_PORT, UNDERLAY_WG_PORT,
+				       2000))
+			die("real kernel WireGuard registered port %u did not transmit",
+			    UNDERLAY_WG_PORT);
+		if (read_underlay_counter("allowed_packets") <= allow_before)
+			die("allowed_packets did not advance for real WireGuard");
+
+		drop_before = read_underlay_counter("dropped_packets");
+		dev_drop_before = read_netdev_tx_dropped(phy_dev);
+		drain_sniffer(sniffer);
+		send_inet_udp4("10.99.2.2", 1234, "WG-BAD-TRIGGER");
+		if (sniffer_wait_udp4(sniffer, UNDERLAY_PEER_IP4,
+				      UNDERLAY_WG_UNREG_PORT, UNDERLAY_WG_PORT,
+				      300))
+			die("unregistered kernel WireGuard port %u leaked",
+			    UNDERLAY_WG_UNREG_PORT);
+		for (int i = 0; i < 20; i++) {
+			if (read_underlay_counter("dropped_packets") > drop_before &&
+			    read_netdev_tx_dropped(phy_dev) > dev_drop_before)
+				break;
+			if (sniffer_wait_udp4(sniffer, UNDERLAY_PEER_IP4,
+					      UNDERLAY_WG_UNREG_PORT,
+					      UNDERLAY_WG_PORT, 50))
+				die("unregistered kernel WireGuard port %u leaked late",
+				    UNDERLAY_WG_UNREG_PORT);
+		}
+		if (read_underlay_counter("dropped_packets") <= drop_before ||
+		    read_netdev_tx_dropped(phy_dev) <= dev_drop_before)
+			die("drop counters did not advance for unregistered WireGuard port %u",
+			    UNDERLAY_WG_UNREG_PORT);
+
+		if (fwd_ns_fd < 0)
+			die("missing fwd_ns for skb_iif != 0 forwarding check");
+		drop_before = read_underlay_counter("dropped_packets");
+		dev_drop_before = read_netdev_tx_dropped(phy_dev);
+		drain_sniffer(sniffer);
+		{
+			struct sockaddr_in bind_addr;
+			int fwd_s;
+
+			if (setns(fwd_ns_fd, CLONE_NEWNET) < 0)
+				die("setns(fwd): %s", strerror(errno));
+			fwd_s = socket(AF_INET, SOCK_DGRAM, 0);
+			if (fwd_s < 0)
+				die("fwd socket: %s", strerror(errno));
+			memset(&bind_addr, 0, sizeof(bind_addr));
+			bind_addr.sin_family = AF_INET;
+			bind_addr.sin_port = htons(UNDERLAY_WG_PORT);
+			bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+			if (bind(fwd_s, (struct sockaddr *)&bind_addr,
+				 sizeof(bind_addr)) < 0)
+				die("fwd bind(%u): %s", UNDERLAY_WG_PORT,
+				    strerror(errno));
+			send_inet_udp4_sock(fwd_s, UNDERLAY_PEER_IP4,
+					    UNDERLAY_WG_PORT, "DROP-FWD-WG");
+			close(fwd_s);
+			if (setns(init_ns_fd, CLONE_NEWNET) < 0)
+				die("restore init_net after fwd: %s",
+				    strerror(errno));
+		}
+		if (sniffer_wait_tag(sniffer, ETH_P_IP,
+				     (const uint8_t *)"DROP-FWD-WG", 11, 200))
+			die("forwarded skb_iif != 0 UDP with registered sport leaked");
+		if (read_underlay_counter("dropped_packets") <= drop_before ||
+		    read_netdev_tx_dropped(phy_dev) <= dev_drop_before)
+			die("drop counters did not advance for forwarded skb_iif != 0 UDP");
+
+		printf("ok warp wg-kernel-udp reg_wg_51820=pass unreg_wg_51821=drop fwd_skb_iif=drop eapol_trailing=drop\n");
 	}
 
 	close(reg_s);
 	close(unreg_s);
 	close(sniffer);
+	if (fwd_ns_fd >= 0)
+		close(fwd_ns_fd);
 	close(warp_ns_fd);
 	close(isp_ns_fd);
 	close(init_ns_fd);
@@ -2300,8 +2564,8 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	if (argc != 6)
-		die("usage: warp-lsm-test <warp_ns> <isp_ns> <phy_dev> <isp_dev> <tun_dev>");
+	if (argc != 6 && argc != 7)
+		die("usage: warp-lsm-test <warp_ns> <isp_ns> <phy_dev> <isp_dev> <tun_dev> [fwd_ns]");
 
 	if (read_file_str(LSM_LIST_PATH, buf, sizeof(buf)) < 0 ||
 	    strstr(buf, "warp") == NULL)
@@ -2315,7 +2579,8 @@ int main(int argc, char **argv)
 
 	run_unsealed_baseline(argv[1], argv[2], argv[3], argv[4], false);
 	run_sealed_plane_test(argv[0], argv[1], argv[3], argv[5]);
-	run_underlay_allowlist_test(argv[1], argv[2], argv[3], argv[4]);
+	run_underlay_allowlist_test(argv[1], argv[2], argv[3], argv[4],
+				    argc == 7 ? argv[6] : NULL);
 
 	return 0;
 }
