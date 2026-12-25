@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Fixture checks for scripts/linux-rg-location-audit.
+# A leaky tree must fail every check. A hardened tree must pass.
+# --strict fails a tree whose only problem is a warning.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+audit=$repo/scripts/linux-rg-location-audit
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+ids=(
+  net.ipv6-eui64
+  net.slaac-ra
+  net.mdns-llmnr
+  net.policy-routing
+  net.dns-resolver
+  radio.wifi-scan
+  radio.regdom
+  radio.bluetooth
+  radio.wwan
+  radio.gnss
+  clock.tz
+  clock.delta
+  clock.ntp
+  clock.rtc
+  clock.tcp-timestamps
+  hw.dmi
+  hw.iio
+  hw.pci-usb-radio
+  broker.geoclue
+  broker.gpsd
+  broker.avahi
+  broker.modemmanager
+)
+
+write_file() {
+  local path=$1
+  local body=$2
+  mkdir -p -- "$(dirname -- "$path")"
+  printf '%s\n' "$body" >"$path"
+}
+
+build_leaky() {
+  local root=$1
+  write_file "$root/proc/net/if_inet6" \
+    "20010db800000000020c29fffe123456 02 40 00 00 wlan0"
+  write_file "$root/proc/sys/net/ipv6/conf/wlan0/accept_ra" 1
+  write_file "$root/proc/sys/net/ipv6/conf/wlan0/addr_gen_mode" 0
+  mkdir -p "$root/sys/class/net/wlan0"
+  write_file "$root/proc/net/udp" \
+    "   sl  local_address rem_address   st
+  123: 00000000:14E9 00000000:0000 07"
+  write_file "$root/net/ipv4.rules" \
+    "0:	from all lookup local
+32766:	from all lookup main
+32767:	from all unreachable"
+  write_file "$root/net/ipv4.routes" \
+    "default via 192.0.2.1 dev eth0 proto static"
+  write_file "$root/etc/resolv.conf" "nameserver 192.0.2.53"
+  write_file "$root/sys/class/ieee80211/phy0/bssids" "aa:bb:cc:dd:ee:ff"
+  write_file "$root/sys/module/cfg80211/parameters/alpha2" DE
+  write_file "$root/sys/class/bluetooth/hci0/address" "11:22:33:44:55:66"
+  mkdir -p "$root/sys/class/wwan/wwan0"
+  write_file "$root/dev/gnss0" ""
+  write_file "$root/clock/realtime" 1700000000
+  write_file "$root/clock/tai" 1699990000
+  write_file "$root/clock/boottime" 100
+  write_file "$root/clock/ntp_status" 0
+  write_file "$root/clock/ntp_offset_usec" 0
+  write_file "$root/clock/ntp_stratum" 2
+  write_file "$root/clock/ntp_refid" 203.0.113.10
+  write_file "$root/proc/sys/net/ipv4/tcp_timestamps" 2
+  write_file "$root/dev/rtc0" ""
+  chmod 644 "$root/dev/rtc0"
+  write_file "$root/etc/TZ" Europe/Amsterdam
+  write_file "$root/etc/localtime" "Zone: America/New_York"
+  write_file "$root/sys/class/dmi/id/sys_vendor" "Dell Inc."
+  write_file "$root/sys/class/dmi/id/product_serial" SN-LEAK-1
+  write_file "$root/sys/class/dmi/id/product_uuid" \
+    "00112233-4455-6677-8899-aabbccddeeff"
+  write_file "$root/sys/firmware/dmi/tables/DMI" dmi
+  chmod 644 "$root/sys/firmware/dmi/tables/DMI"
+  write_file "$root/sys/bus/iio/devices/iio:device0/name" magn_3d
+  write_file "$root/sys/bus/iio/devices/iio:device0/in_magn_x_raw" 1
+  chmod 644 "$root/sys/bus/iio/devices/iio:device0/in_magn_x_raw"
+  write_file "$root/sys/bus/pci/devices/0000:00:1f.0/class" 0x028000
+  write_file "$root/usr/lib/systemd/system/geoclue.service" "[Service]"
+  write_file "$root/usr/lib/systemd/system/gpsd.service" "[Service]"
+  write_file "$root/usr/lib/systemd/system/avahi-daemon.service" "[Service]"
+  write_file "$root/usr/lib/systemd/system/ModemManager.service" "[Service]"
+}
+
+build_hardened() {
+  local root=$1
+  write_file "$root/proc/net/if_inet6" \
+    "00000000000000000000000000000001 01 80 10 80 lo
+20010db8000000000000000000000001 03 40 00 00 eth0"
+  write_file "$root/proc/sys/net/ipv6/conf/eth0/accept_ra" 0
+  write_file "$root/proc/sys/net/ipv6/conf/eth0/addr_gen_mode" 2
+  mkdir -p "$root/sys/class/net/lo" "$root/sys/class/net/eth0"
+  write_file "$root/proc/net/udp" "   sl  local_address rem_address   st"
+  write_file "$root/proc/net/udp6" "   sl  local_address rem_address   st"
+  write_file "$root/net/ipv4.rules" \
+    "0:	from all lookup local
+100:	from all lookup 51821
+32767:	from all unreachable"
+  write_file "$root/net/ipv4.routes" "default dev wg0 table 51821"
+  write_file "$root/etc/resolv.conf" "nameserver 127.0.0.1"
+  write_file "$root/sys/module/cfg80211/parameters/alpha2" US
+  write_file "$root/clock/realtime" 1700000000
+  write_file "$root/clock/tai" 1700000037
+  write_file "$root/clock/boottime" 50
+  write_file "$root/clock/ntp_status" 64
+  write_file "$root/clock/ntp_offset_usec" 0
+  write_file "$root/clock/ntp_stratum" 0
+  write_file "$root/clock/ntp_refid" INIT
+  write_file "$root/proc/sys/net/ipv4/tcp_timestamps" 1
+  write_file "$root/dev/rtc0" ""
+  chmod 600 "$root/dev/rtc0"
+  write_file "$root/etc/TZ" UTC
+  write_file "$root/etc/localtime" "Zone: UTC"
+  write_file "$root/sys/class/dmi/id/sys_vendor" Generic
+  write_file "$root/sys/class/dmi/id/product_serial" None
+  write_file "$root/sys/class/dmi/id/product_uuid" \
+    "00000000-0000-0000-0000-000000000000"
+  write_file "$root/sys/firmware/dmi/tables/DMI" dmi
+  chmod 400 "$root/sys/firmware/dmi/tables/DMI"
+  write_file "$root/sys/bus/pci/devices/0000:00:02.0/class" 0x020000
+}
+
+status_of() {
+  local out=$1
+  local id=$2
+  awk -v id="$id" '$2 == id { print $1; found = 1 } END { if (!found) exit 1 }' "$out"
+}
+
+expect_all() {
+  local out=$1
+  local want=$2
+  local id got
+  for id in "${ids[@]}"; do
+    got=$(status_of "$out" "$id") || fail "missing $id in $out"
+    [[ $got == "$want" ]] || fail "$id is $got, want $want: $(grep -F "$id" "$out")"
+  done
+}
+
+[[ -x $audit ]] || chmod +x "$audit"
+
+build_leaky "$tmp/leaky"
+build_hardened "$tmp/hardened"
+
+set +e
+leaky_out=$("$audit" --fixture-root "$tmp/leaky" --expect-country US --expect-tz UTC 2>"$tmp/leaky.err")
+leaky_rc=$?
+hard_out=$("$audit" --fixture-root "$tmp/hardened" --expect-country US --expect-tz UTC 2>"$tmp/hard.err")
+hard_rc=$?
+set -e
+printf '%s\n' "$leaky_out" >"$tmp/leaky.out"
+printf '%s\n' "$hard_out" >"$tmp/hard.out"
+
+[[ $leaky_rc -eq 1 ]] || fail "leaky exit $leaky_rc"
+[[ $hard_rc -eq 0 ]] || fail "hardened exit $hard_rc: $(tail -n 30 "$tmp/hard.out")"
+expect_all "$tmp/leaky.out" FAIL
+expect_all "$tmp/hard.out" PASS
+grep -q 'location-audit pass=22 warn=0 fail=0' "$tmp/hard.out" || fail "hardened summary"
+grep -q 'location-audit pass=0 warn=0 fail=22' "$tmp/leaky.out" || fail "leaky summary"
+
+set +e
+json=$("$audit" --json --fixture-root "$tmp/leaky" --expect-country US --expect-tz UTC)
+json_rc=$?
+set -e
+[[ $json_rc -eq 1 ]] || fail "json exit $json_rc"
+python3 - "$json" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+assert doc["result"] == "FAIL"
+assert doc["fail"] == 22 and doc["pass"] == 0 and doc["warn"] == 0
+seen = {item["id"]: item["status"] for item in doc["checks"]}
+assert len(seen) == 22
+assert set(seen.values()) == {"FAIL"}
+PY
+
+# A world-readable timestamp switch is a warning, not a failure.
+cp -a "$tmp/hardened" "$tmp/warn"
+printf '0\n' >"$tmp/warn/proc/sys/net/ipv4/tcp_timestamps"
+set +e
+warn_out=$("$audit" --fixture-root "$tmp/warn" --expect-country US --expect-tz UTC)
+warn_rc=$?
+strict_out=$("$audit" --strict --fixture-root "$tmp/warn" --expect-country US --expect-tz UTC)
+strict_rc=$?
+set -e
+[[ $warn_rc -eq 0 ]] || fail "warning tree exit $warn_rc"
+[[ $strict_rc -eq 1 ]] || fail "strict exit $strict_rc"
+printf '%s\n' "$warn_out" >"$tmp/warn.out"
+grep -q '^WARN clock.tcp-timestamps ' "$tmp/warn.out" || fail "tcp_timestamps was not a warning"
+grep -q '^PASS net.ipv6-eui64 ' "$tmp/warn.out" || fail "warning tree failed a clean check"
+
+"$audit" --help >/dev/null
+set +e
+"$audit" --expect-country USA >/dev/null 2>&1
+bad=$?
+"$audit" --no-such >/dev/null 2>&1
+unknown=$?
+set -e
+[[ $bad -eq 2 && $unknown -eq 2 ]] || fail "usage exits $bad and $unknown"
+
+printf 'ok location-audit-selftest\n'
