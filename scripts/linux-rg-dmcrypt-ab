@@ -5,11 +5,12 @@
 #   linux-rg-dmcrypt-ab loop --out DIR [--smoke] [--rounds N] [--seconds N]
 #   linux-rg-dmcrypt-ab run --device PATH --out DIR [--smoke] [--rounds N] [--seconds N]
 #   linux-rg-dmcrypt-ab plan [--smoke] [--rounds N] [--seconds N]
+#   linux-rg-dmcrypt-ab kernels
 #   linux-rg-dmcrypt-ab report FILE
 #   linux-rg-dmcrypt-ab check FILE
 #
-# kvm boots the running kernel in KVM. The disk is virtio-blk. loop uses a
-# file on this machine. Both format LUKS aes-xts-plain64 and btrfs. Each arm
+# kvm boots a kernel installed on this machine. The disk is virtio-blk. loop
+# uses a file on this machine. Both format LUKS aes-xts-plain64 and btrfs. Each arm
 # runs two buffered 1 MiB writers, a 16 KiB write and fsync every 50 ms, and
 # 4 KiB direct reads. --smoke is one round of 8 seconds. The full default is
 # 12 rounds of 40 seconds. Odd rounds run the default arm first.
@@ -41,6 +42,7 @@ usage: linux-rg-dmcrypt-ab kvm --out DIR [--smoke] [--rounds N] [--seconds N]
        linux-rg-dmcrypt-ab loop --out DIR [--smoke] [--rounds N] [--seconds N]
        linux-rg-dmcrypt-ab run --device PATH --out DIR [--smoke] [--rounds N] [--seconds N]
        linux-rg-dmcrypt-ab plan [--smoke] [--rounds N] [--seconds N]
+       linux-rg-dmcrypt-ab kernels
        linux-rg-dmcrypt-ab report FILE
        linux-rg-dmcrypt-ab check FILE
 EOF
@@ -125,7 +127,7 @@ run_campaign() {
 
 add_mod() {
   local name=$1 line cmd path
-  line=$(modprobe --show-depends "$name" 2>/dev/null || true)
+  line=$(modprobe -S "$KVER" --show-depends "$name" 2>/dev/null || true)
   [[ -n $line ]] || return 0
   while read -r cmd path _; do
     [[ $cmd == insmod && -n ${path:-} && -f $path ]] || continue
@@ -142,24 +144,62 @@ EOF
 feature_ok() {
   local name
   for name in "$@"; do
-    if modprobe --show-depends "$name" 2>/dev/null | grep -q '^insmod '; then
+    if modprobe -S "$KVER" --show-depends "$name" 2>/dev/null | grep -q '^insmod '; then
       return 0
     fi
-    if modprobe -n -v "$name" 2>/dev/null | grep -qi builtin; then
+    if modprobe -S "$KVER" -n -v "$name" 2>/dev/null | grep -qi builtin; then
       return 0
     fi
   done
   return 1
 }
 
-require_feature() {
-  local label=$1
-  shift
-  feature_ok "$@" || die "this kernel has no $label"
+find_vmlinuz() {
+  local ver=$1 cand
+  for cand in "/boot/vmlinuz-$ver" "/usr/lib/modules/$ver/vmlinuz" "/lib/modules/$ver/vmlinuz"; do
+    if [[ -r $cand ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+kernel_ok() {
+  KVER=$1
+  feature_ok virtio_blk virtio-blk &&
+    feature_ok dm-crypt dm_crypt &&
+    feature_ok btrfs &&
+    feature_ok xts &&
+    feature_ok aes-x86_64 aes_x86_64 aesni-intel aes_generic
+}
+
+# The running kernel first, then any other installed image. GitHub's runner
+# image often has modules and no /boot/vmlinuz until the image package is
+# installed, and that image may not include virtio-blk.
+choose_kernel() {
+  local ver img
+  local -a versions=()
+  kver=
+  vmlinuz=
+  versions+=("$(uname -r)")
+  if [[ -d /lib/modules ]]; then
+    while read -r ver; do
+      [[ -n $ver && $ver != "$(uname -r)" ]] && versions+=("$ver")
+    done < <(ls -1 /lib/modules | sort -Vr)
+  fi
+  for ver in "${versions[@]}"; do
+    img=$(find_vmlinuz "$ver") || continue
+    kernel_ok "$ver" || continue
+    kver=$ver
+    vmlinuz=$img
+    return 0
+  done
+  die "no bootable kernel with dm-crypt, btrfs, virtio-blk, xts, and aes"
 }
 
 kvm() {
-  local kver vmlinuz cand timeout_s rc=0 name guest
+  local timeout_s rc=0 name guest
   mods=()
   seen=
   need_out
@@ -169,25 +209,12 @@ kvm() {
   for name in qemu-system-x86_64 busybox cpio gzip gcc python3 cryptsetup dmsetup mkfs.btrfs modprobe zstd xz; do
     command -v "$name" >/dev/null || die "missing $name"
   done
-  kver=$(uname -r)
-  vmlinuz=
-  for cand in "/boot/vmlinuz-$kver" /boot/vmlinuz; do
-    if [[ -r $cand ]]; then
-      vmlinuz=$cand
-      break
-    fi
-  done
-  [[ -n $vmlinuz ]] || die "no vmlinuz for $kver"
+  choose_kernel
   for name in virtio_ring virtio virtio_pci virtio-pci virtio_blk virtio-blk \
     dm-mod dm_mod dm-crypt dm_crypt aes-x86_64 aes_x86_64 aes_generic \
     xts aesni-intel aesni_intel crc32c crc32c-intel btrfs; do
     add_mod "$name"
   done
-  require_feature virtio-blk virtio_blk virtio-blk
-  require_feature dm-crypt dm-crypt dm_crypt
-  require_feature btrfs btrfs
-  require_feature xts xts
-  require_feature aes aes-x86_64 aes_x86_64 aesni-intel aes_generic
   stage=$(mktemp -d)
   trap 'rm -rf -- "${stage:-}"' EXIT
   mkdir -p "$stage"/{bin,dev,proc,sys,tmp,mnt,run,sbin}
@@ -312,12 +339,16 @@ check)
   python3 "$report" check "$2"
   exit
   ;;
-kvm | loop | run | plan) shift ;;
+kvm | loop | run | plan | kernels) shift ;;
 *) usage; exit 2 ;;
 esac
 parse_flags "$@"
 case $cmd in
 plan) plan ;;
+kernels)
+  choose_kernel
+  printf 'kver=%s\nvmlinuz=%s\n' "$kver" "$vmlinuz"
+  ;;
 kvm) kvm ;;
 loop) run_campaign loop-file "$OUT/disk.img" ;;
 run)

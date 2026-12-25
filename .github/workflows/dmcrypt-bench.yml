@@ -3,7 +3,7 @@ name: dmcrypt-bench
 # LUKS aes-xts-plain64 and btrfs on one virtio disk. The harness in the
 # checked-out commit compares the default dm-crypt write workqueue with
 # no_write_workqueue. Push runs the short smoke. A dispatch can ask for
-# the full rounds. The guest kernel is the runner's, which has dm-crypt.
+# the full rounds. The guest kernel is an image installed on the runner.
 on:
   push:
     branches: ['**']
@@ -41,6 +41,16 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 busybox-static cpio \
             cryptsetup btrfs-progs kmod zstd gcc python3 xz-utils
+          kver=$(uname -r)
+          if [ ! -r "/boot/vmlinuz-$kver" ]; then
+            sudo apt-get install -y -qq --no-install-recommends "linux-image-$kver" \
+              || sudo apt-get install -y -qq --no-install-recommends "linux-image-unsigned-$kver" \
+              || true
+          fi
+          if ! scripts/linux-rg-dmcrypt-ab kernels; then
+            sudo apt-get install -y -qq --no-install-recommends linux-image-generic || true
+            scripts/linux-rg-dmcrypt-ab kernels
+          fi
           if [ ! -c /dev/kvm ]; then
             echo "this runner has no /dev/kvm" >&2
             exit 1
