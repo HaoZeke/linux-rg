@@ -7,6 +7,10 @@
  * and those whose effective user is in exempt_uids. A user can have every
  * capability in a user namespace of its own, so those do not count.
  *
+ * Fine timing measurement is narrower than a scan. A privileged caller is
+ * still refused NL80211_CMD_PEER_MEASUREMENT_START unless the process is
+ * wpa_supplicant or iwd. An exempt uid is not enough for that command.
+ *
  * The kernel answers these reads for everyone, by nl80211 and by the wireless
  * extensions. Both also send events, so a filter on requests is not enough.
  */
@@ -15,6 +19,7 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 #include "fence.h"
+#include "supplicant.h"
 #include "record.bpf.h"
 
 char LICENSE[] SEC("license") = "GPL";
@@ -96,8 +101,10 @@ struct walk {
 	__u32 message; /* the next message */
 	__u32 attr, attr_end; /* the next attribute of a link message */
 	bool route;
+	bool full; /* do not stop at the first nl80211 message */
 	bool ended;
 	bool found;
+	bool ftm;
 };
 
 /*
@@ -135,8 +142,19 @@ static long walk_step(__u64 i, struct walk *w)
 		return 1;
 	}
 	if (!w->route && is_nl80211(h.nlmsg_type)) {
+		__u8 cmd = 0;
+
 		w->found = true;
-		return 1;
+		/* The generic netlink command is the first byte after nlmsghdr. */
+		if (h.nlmsg_len >= sizeof(h) + 1) {
+			if (bpf_probe_read_kernel(&cmd, sizeof(cmd),
+						  w->data + w->message + sizeof(h)))
+				return 1;
+			if (cmd == FENCE_NL80211_PMSR_START)
+				w->ftm = true;
+		}
+		if (!w->full)
+			return 1;
 	}
 	if (w->route && h.nlmsg_type == RTM_NEWLINK) {
 		w->attr = w->message + sizeof(h) + sizeof(struct ifinfomsg);
@@ -159,6 +177,35 @@ static __always_inline bool tells_radio(struct sk_buff *skb, bool route)
 	/* An attribute has at least 4 bytes, and one more step sees the end. */
 	bpf_loop(w.len / 4 + 2, walk_step, &w, 0);
 	return w.found || !w.ended;
+}
+
+/* Whether a buffer holds NL80211_CMD_PEER_MEASUREMENT_START.
+ * A buffer that cannot be read to its end counts as one.
+ */
+static __always_inline bool holds_ftm(struct sk_buff *skb)
+{
+	struct walk w = { .data = skb->data, .len = skb->len, .full = true };
+
+	if (skb->data_len || w.len > 1 << 24)
+		return true;
+	bpf_loop(w.len / 4 + 2, walk_step, &w, 0);
+	return w.ftm || !w.ended;
+}
+
+/* CAP_NET_ADMIN in the initial user namespace, and the supplicant's name.
+ * An exempt uid can still scan. It cannot start a measurement.
+ */
+static __always_inline bool ftm_allowed(void)
+{
+	const struct cred *cred = BPF_CORE_READ(bpf_get_current_task_btf(), cred);
+	char comm[FENCE_COMM] = {};
+
+	if (BPF_CORE_READ(cred, user_ns, level))
+		return false;
+	if (!(BPF_CORE_READ(cred, cap_effective.val) & NET_ADMIN))
+		return false;
+	bpf_get_current_comm(comm, sizeof(comm));
+	return fence_is_supplicant(comm);
 }
 
 SEC("fexit/genl_register_family")
@@ -194,8 +241,11 @@ int BPF_PROG(on_socket, struct socket *sock, int family, int type, int protocol,
 SEC("lsm/netlink_send")
 int BPF_PROG(on_send, struct sock *sk, struct sk_buff *skb)
 {
-	if (sk->sk_protocol != NETLINK_GENERIC ||
-	    caller_privileged(NET_ADMIN) || !tells_radio(skb, false))
+	if (sk->sk_protocol != NETLINK_GENERIC)
+		return 0;
+	if (holds_ftm(skb) && !ftm_allowed())
+		return refuse(WAY_FTM_START, caller(), true) ? -EPERM : 0;
+	if (caller_privileged(NET_ADMIN) || !tells_radio(skb, false))
 		return 0;
 	return refuse(WAY_NL80211_SEND, caller(), true) ? -EPERM : 0;
 }

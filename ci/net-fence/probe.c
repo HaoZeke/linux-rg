@@ -15,6 +15,7 @@
 #include <linux/wireless.h>
 #include <poll.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "fence.h"
 
 /* <net/if.h> and <linux/wireless.h> define the same names. */
 unsigned int if_nametoindex(const char *name);
@@ -370,6 +372,103 @@ static int inquiry(void)
 	return 0;
 }
 
+/* One nl80211 request: the command, then the interface index. */
+struct ftm_req {
+	struct nlmsghdr h;
+	struct genlmsghdr g;
+	struct nlattr a;
+	uint32_t ifindex;
+};
+
+_Static_assert(FENCE_NL80211_PMSR_START == NL80211_CMD_PEER_MEASUREMENT_START,
+	       "fence command number");
+_Static_assert(offsetof(struct ftm_req, g) == sizeof(struct nlmsghdr),
+	       "the command is the first byte after nlmsghdr");
+
+static void fill_req(struct ftm_req *m, int family, uint8_t cmd, uint32_t ifindex)
+{
+	memset(m, 0, sizeof(*m));
+	m->h.nlmsg_len = sizeof(*m);
+	m->h.nlmsg_type = family;
+	m->h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	m->g.cmd = cmd;
+	m->g.version = 1;
+	m->a.nla_len = NLA_HDRLEN + sizeof(m->ifindex);
+	m->a.nla_type = NL80211_ATTR_IFINDEX;
+	m->ifindex = ifindex;
+}
+
+static void say_ftm(int kernel_errno)
+{
+	int n = kernel_errno < 0 ? -kernel_errno : kernel_errno;
+
+	if (kernel_errno < 0)
+		printf("ftm: errno=%d %s\n", n, strerror(n));
+	else
+		printf("ftm: errno=0 ok\n");
+}
+
+/* The last error in the replies, or 0 when every reply succeeded. */
+static int read_errs(int fd)
+{
+	int last = 0, saw = 0, i;
+
+	for (i = 0; i < 8; i++) {
+		char buf[2048];
+		struct pollfd p = { fd, POLLIN, 0 };
+		ssize_t got, left;
+		struct nlmsghdr *h;
+
+		if (poll(&p, 1, saw ? 100 : 2000) < 1)
+			break;
+		got = recv(fd, buf, sizeof(buf), 0);
+		if (got < NLMSG_HDRLEN)
+			break;
+		left = got;
+		for (h = (struct nlmsghdr *)buf; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
+			if (h->nlmsg_type == NLMSG_ERROR &&
+			    h->nlmsg_len >= NLMSG_LENGTH(sizeof(int))) {
+				last = ((struct nlmsgerr *)NLMSG_DATA(h))->error;
+				saw = 1;
+			} else {
+				saw = 1;
+			}
+		}
+	}
+	return saw ? last : -ETIMEDOUT;
+}
+
+/* ftm DEVICE, or ftm-lead DEVICE: a get-interface message and then the start. */
+static int ftm(const char *device, int lead)
+{
+	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+	int family = 0, ifindex = if_nametoindex(device);
+	struct ftm_req msg[2];
+	int count = 0;
+
+	if (fd >= 0)
+		family = family_id(fd);
+	printf("ftm: cmd=%u family=%d ifindex=%u%s\n", NL80211_CMD_PEER_MEASUREMENT_START,
+	       family, ifindex, lead ? " lead-in=get-interface" : "");
+	if (fd < 0 || family <= 0 || !ifindex) {
+		say_ftm(-ENODEV);
+		if (fd >= 0)
+			close(fd);
+		return 1;
+	}
+	if (lead)
+		fill_req(&msg[count++], family, NL80211_CMD_GET_INTERFACE, ifindex);
+	fill_req(&msg[count++], family, NL80211_CMD_PEER_MEASUREMENT_START, ifindex);
+	if (send(fd, msg, sizeof(msg[0]) * count, 0) < 0) {
+		say_ftm(-errno);
+		close(fd);
+		return 1;
+	}
+	say_ftm(read_errs(fd));
+	close(fd);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *command = argc > 1 ? argv[1] : "";
@@ -401,6 +500,15 @@ int main(int argc, char **argv)
 		printf("%d\n", family_id(socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC)));
 		return 0;
 	}
+	if (!strcmp(command, "layout")) {
+		printf("cmd=%u offset=%zu\n", (unsigned)NL80211_CMD_PEER_MEASUREMENT_START,
+		       offsetof(struct ftm_req, g));
+		return 0;
+	}
+	if (!strcmp(command, "ftm") && argc == 3)
+		return ftm(argv[2], 0);
+	if (!strcmp(command, "ftm-lead") && argc == 3)
+		return ftm(argv[2], 1);
 	fputs("probe: unknown command\n", stderr);
 	return 2;
 }
