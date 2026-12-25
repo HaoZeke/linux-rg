@@ -52,8 +52,11 @@ echo 0 >"$asa/enabled"
 : >"$asa/seat_cgroup"
 
 # Answers like scxctl. Refuses every load while the file "refuse" exists.
+# stop returns before the state file says disabled, as the real client does.
 loader=$tmp/fake-loader
 log=$tmp/loader.log
+state=$tmp/scx-state
+echo disabled >"$state"
 cat >"$loader" <<EOF
 #!/bin/bash
 cd "$tmp" || exit
@@ -64,6 +67,8 @@ fi
 if [[ \$1 == stop ]]; then
 	echo "\$*" >>loader.log
 	rm -f running
+	echo disabling >"$state"
+	( sleep 0.2; echo disabled >"$state" ) >/dev/null 2>&1 &
 	echo stopped
 	exit 0
 fi
@@ -72,12 +77,14 @@ if [[ -e refuse ]]; then
 	echo "no such scheduler"
 	exit 1
 fi
+echo enabled >"$state"
 echo "running \$3" >running
 EOF
 chmod +x "$loader"
 
 export ASA_SYSFS=$asa
 export SCX_LOADER=$loader
+export SCX_STATE=$state
 
 probe=$("$router" --probe) || fail "probe"
 grep -qx "ASA_SYSFS=$asa" <<<"$probe" || fail "probe ASA_SYSFS"
@@ -152,6 +159,7 @@ out=$("$router" --fair) || fail "--fair: $out"
 grep -qx 'ASA: fair class' <<<"$out" || fail "--fair must say fair class: $out"
 grep -qx stop "$log" || fail "--fair must stop the scheduler"
 [[ ! -e $tmp/running ]] || fail "--fair must clear the running scheduler"
+[[ $(<"$state") == disabled ]] || fail "--fair returned before sched_ext was disabled"
 out=$("$router" --fair) || fail "second --fair: $out"
 grep -qx 'ASA: fair class' <<<"$out" || fail "second --fair must say fair class"
 [[ $(grep -cx stop "$log") -eq 1 ]] || fail "second --fair must leave the fair class alone"
