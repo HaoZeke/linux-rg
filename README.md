@@ -50,7 +50,11 @@ is forwarded out the physical device, and an underlay device cannot move
 to another network namespace.
 
 The machine overlays share PSI, MGLRU (`min_ttl_ms` 1000 at boot), zswap
-(zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. `rgx1gen11`, `rgSURFLat`, and
+(zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. Seat profiles install
+`50-linux-rg-mthp.conf`, which sets the 16K, 32K, and 64K transparent
+hugepage orders to `madvise` at boot. The 2M order keeps the top-level
+policy. Orders from 128K through 1024K stay off. `generic` and `warp-guest`
+do not install that file. `rgx1gen11`, `rgSURFLat`, and
 `rgam5terra` build BBRv3 in and select it. `rglat5340` builds BBRv3 as a
 module and selects cubic. `rgam5terra` leaves PCIe ASPM supersave off and
 turns the Intel iGPU and iwlwifi options off. The desktop GPU driver is the
@@ -324,3 +328,4 @@ parameter is absent. `generic` and `rgam5terra` do not install the rule.
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload
+- `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`

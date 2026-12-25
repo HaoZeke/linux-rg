@@ -360,6 +360,11 @@ _package() {
 
   # What the overlays with config.seat share.
   if grep -qx '# include config.seat' "$startdir/$profile.config"; then
+    # 16K, 32K, and 64K mTHP follow madvise. The 2M order already
+    # follows the top-level policy. w- does not fail the boot when the
+    # sysfs node is absent.
+    install -Dm644 "$startdir/50-linux-rg-mthp.conf" \
+      "$pkgdir/usr/lib/tmpfiles.d/50-linux-rg-mthp.conf"
     install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
     # The preset leaves asa-router off. A headless build host does not
     # install a seat preset. The mains rule is for the laptops only:
