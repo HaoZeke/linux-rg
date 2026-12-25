@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Launcher checks that need no root and no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+vm=$repo/scripts/linux-rg-warp-vm
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+"$vm" --help >/dev/null
+
+fake_pci() {
+	local bdf=$1 class=$2 root=$tmp/sys-$3
+	mkdir -p "$root/bus/pci/devices/$bdf"
+	printf '%s\n' "$class" >"$root/bus/pci/devices/$bdf/class"
+	printf '0x8086\n' >"$root/bus/pci/devices/$bdf/vendor"
+	printf '%s\n' "$root"
+}
+
+expect_fail() {
+	local needle=$1
+	shift
+	if "$@" >"$tmp/out" 2>"$tmp/err"; then
+		fail "accepted: $*"
+	fi
+	grep -q -F -- "$needle" "$tmp/err" || {
+		cat "$tmp/err" >&2
+		fail "expected '$needle'"
+	}
+}
+
+root=$(fake_pci 0000:00:01.0 0x028000 wifi)
+expect_fail 'Wi-Fi and NIC' "$vm" --passthrough 0000:00:01.0 --sysfs "$root" --kernel /tmp/bzImage
+
+root=$(fake_pci 0000:00:02.0 0x020000 nic)
+expect_fail 'Wi-Fi and NIC' "$vm" --passthrough 0000:00:02.0 --sysfs "$root" --kernel /tmp/bzImage
+
+root=$(fake_pci 0000:00:03.0 0x0d0000 radio)
+expect_fail 'Wi-Fi and NIC' "$vm" --passthrough 0000:00:03.0 --sysfs "$root" --kernel /tmp/bzImage
+
+root=$(fake_pci 0000:00:04.0 0x030000 vga)
+expect_fail 'physical PCI' "$vm" --passthrough 0000:00:04.0 --sysfs "$root" --kernel /tmp/bzImage
+
+expect_fail 'multiple of 1000' "$vm" --dry-run --kernel /tmp/bzImage --tsc-frequency 1500
+expect_fail 'display server' env -u DISPLAY "$vm" --dry-run --gpu --kernel /tmp/bzImage --workdir "$tmp/gpu"
+expect_fail 'Wi-Fi and NIC' "$vm" --dry-run --kernel /tmp/bzImage -- --device vfio-pci,host=0000:01:00.0
+expect_fail 'Wi-Fi and NIC' "$vm" --dry-run --kernel /tmp/bzImage -- -nic user
+
+out=$("$vm" --dry-run --accel tcg --kernel /tmp/bzImage --workdir "$tmp/dry" --tsc-frequency 2000000000)
+for needle in virtio-net-pci host_mtu=1420 virtio-gpu-pci 'display none' \
+	'smbios type=0' 'smbios type=1' 'smbios type=2' 'smbios type=3' \
+	clock=vm accel=tcg no-kvmclock tsc-frequency=2000000000 \
+	52:54:00:77:77:02 WarpGuest WARP-GUEST-0000; do
+	grep -q -F -- "$needle" <<<"$out" || fail "dry-run missing $needle"
+done
+if grep -q -E 'vfio-pci|pci-assign|-nic |bridge' <<<"$out"; then
+	fail "dry-run names a forbidden device"
+fi
+
+for key in '# CONFIG_WLAN is not set' '# CONFIG_CFG80211 is not set' \
+	'# CONFIG_BT is not set' '# CONFIG_VFIO is not set' \
+	'# CONFIG_DEVMEM is not set' '# CONFIG_PROC_KCORE is not set' \
+	'# CONFIG_KEXEC is not set' CONFIG_VIRTIO_NET=m CONFIG_DRM_VIRTIO_GPU=m \
+	CONFIG_DRM_VIRTIO_GPU_KMS=y CONFIG_KVM_GUEST=y \
+	CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY=y; do
+	grep -Fqx -- "$key" "$repo/warp-guest.config" || fail "profile missing $key"
+done
+grep -qx '# include config.seat' "$repo/warp-guest.config" && fail "profile includes a seat" || true
+
+text=$("$repo/scripts/linux-rg-configure" --print warp-guest)
+grep -q 'CONFIG_CRYPTO_CRYPTD=m' <<<"$text" || fail "merged profile lost CRYPTO_CRYPTD"
+grep -q 'CONFIG_SCHED_CLASS_EXT=y' <<<"$text" || fail "merged profile lost SCHED_CLASS_EXT"
+grep -Fqx '# CONFIG_WLAN is not set' <<<"$text" || fail "merged profile keeps WLAN"
+grep -Fqx 'CONFIG_VIRTIO_NET=m' <<<"$text" || fail "merged profile lost modular virtio-net"
+
+if [[ ! -e /dev/kvm ]]; then
+	expect_fail '/dev/kvm' "$vm" --selftest --require-kvm --workdir "$tmp/nokvm" --tree "$tmp"
+fi
+
+printf 'ok\n'

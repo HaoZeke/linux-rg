@@ -17,6 +17,10 @@ not repeat the version number.
 Hardware, drivers, targets, and boot safety: `docs/rgx1gen11.org`,
 `docs/rglat5340.org`, `docs/rgSURFLat.org`, `docs/rgam5terra.org`.
 
+`warp-guest` is the interactive guest of the split-kernel layout, not one
+of these machines. The overlay, the launcher, and the virtio-only device
+list are in `docs/warp-vm.org`.
+
 ## How this differs from Arch's kernel
 
 `prepare()` starts from Arch's `config.x86_64`, applies the numbered patches
@@ -31,8 +35,8 @@ When `<profile>.lsmod` exists, `localmodconfig` runs first
 the build if the module count exceeds 1500, unless `LINUX_RG_MODULE_BUDGET`
 is set higher. `rgam5terra` has no snapshot in the tree and no module cap.
 
-The overlays share PSI, MGLRU, zswap (zstd, on), DAMON, BORE, sched_ext, ASA,
-BFQ, modular ADIOS (not the default), and fq. `rgx1gen11`, `rgSURFLat`, and
+The machine overlays share PSI, MGLRU, zswap (zstd, on), DAMON, BORE,
+sched_ext, ASA, BFQ, modular ADIOS (not the default), and fq. `rgx1gen11`, `rgSURFLat`, and
 `rgam5terra` build BBRv3 in and select it. `rglat5340` builds BBRv3 as a
 module and selects cubic. `rgam5terra` leaves PCIe ASPM supersave off and
 turns the Intel iGPU and iwlwifi options off. The desktop GPU driver is the
