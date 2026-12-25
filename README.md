@@ -65,6 +65,7 @@ block does not match.
 | 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
 | 0038 | ipv4: restrict on-link fallback to lookup misses | Liam Smith <liamsmith827@proton.me>: Backport of the upstream commits ebcfb8e24044 ("ipv4: add FIB_LOOKUP_REPORT_MISS") and 67de0b38f68a ("ipv4: restrict on-link fallback to lookup misses"). commit 67de0b38f68a |
 | 0039 | ipv4: honor the socket binding in IP_PKTINFO on send | linux-rg <linux-rg@local>: A program without privilege cannot leave the device or the VRF that its socket is bound to by naming another device in IP_PKTINFO. |
+| 0040 | wifi: cfg80211: isolate regulatory domain reads and events per netns | linux-rg <linux-rg@local>: Isolate cfg80211 regulatory domain queries, synthetic overrides, and multicast notifications by network namespace so non-initial namespaces do not observe the host country code or cross-namespace wiphy regulatory domains. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

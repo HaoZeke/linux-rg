@@ -16,6 +16,14 @@ reason for each patch.
   `IP_PKTINFO` could name any other device, also for a program without
   privilege, and gets `EINVAL` now as in IPv6. The patch is written for mainline.
   `docs/patches.org` says which programs it can break.
+- `0040` isolates `cfg80211` regulatory domain queries, per-namespace synthetic
+  overrides (`net.cfg80211.regdom` and `NL80211_CMD_REQ_SET_REG`), and
+  regulatory multicast notifications by network namespace so non-initial
+  namespaces see `"00"` or their own configured alpha2 instead of the host
+  country code. Global regulatory events go to `init_net` and wiphy events go
+  to `wiphy_net()`, keeping host Wi-Fi operation in `init_net` intact while
+  physical `wiphy` radios continue to enforce the global hardware regulatory
+  domain (or their own private domain) for RF safety.
 
 ### Tools
 
