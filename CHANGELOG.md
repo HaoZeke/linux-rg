@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-7 - 2026-12-25
+
 ### Kernel
 
 - `0063` adds the sysctl `vm.process_madvise_same_uid`, which is 1 by

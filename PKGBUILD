@@ -5,7 +5,7 @@ pkgbase=linux-rg
 # Without .archN: a kernel.org release that Arch has not tagged yet. pacman
 # takes 7.4.arch1 as newer than 7.4.
 pkgver=7.4
-pkgrel=6
+pkgrel=7
 pkgdesc="Arch's kernel with BORE, BBRv3 and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
