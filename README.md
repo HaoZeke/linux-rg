@@ -255,6 +255,18 @@ and the KVM parameters `hide_host_wallclock`, `low_power_mode`, and
 `halt_poll_ns_low_power`. A missing parameter is `absent`. `status --json`
 prints that report as one JSON object, with `null` for a missing parameter.
 
+`audit` reads the booted machine and does not change it. It prints the
+kernel release, those three KVM parameters, `kernel.sched_bore`,
+`kernel.sched_bore_vcpu_penalty_cap`, the multi-gen LRU `min_ttl_ms` and
+`enabled` values, `kernel.dmi_restrict`, the mode of the thermal and IIO
+files the privacy rules cover, whether `bpf` is an active LSM, the
+programs pinned under `/sys/fs/bpf/linux-rg-fence`, the Landlock ABI, and
+the radio and sensor fence modes. `audit --json` prints one JSON object.
+A missing value is `absent` in text and `null` in JSON. When
+`LINUX_RG_SYSROOT` is set, the Landlock ABI is the number in
+`sys/kernel/security/landlock/abi` under that root. Otherwise it is read
+from the kernel.
+
 `kvm status` prints those three parameters. `kvm wallclock-shield on`
 and `off` write `hide_host_wallclock`. `kvm low-power on` and `off` write
 `low_power_mode`. `kvm halt-poll-cap` writes `halt_poll_ns_low_power` in

@@ -104,7 +104,7 @@ Environment="SANDBOX_OPTIONS=--exempt-uid 1000"
 
 * The io_uring sandbox
 
-=linux-rg-sandbox enter [--allow-io-uring] [--uid UID] [--] COMMAND...=
+=linux-rg-sandbox enter [--allow-io-uring] [--allow-abstract-unix] [--allow-signal-escape] [--uid UID] [--] COMMAND...=
 
 Before it execs, =enter= closes every inherited descriptor at 3 or above.
 On Linux 7.4 it tries =close_range= with =CLOSE_RANGE_CLOEXEC_ONLY= and then
@@ -118,6 +118,20 @@ By default =enter= then installs a seccomp filter that returns =EPERM= for
 system call is allowed. A ring created before =enter=, or passed in later,
 cannot be entered. =--allow-io-uring= skips that filter and registers the
 allow list below. A kernel that refuses the registration does not exec.
+An architecture the filter does not know is killed, so that architecture
+cannot skip the denials.
+
+When the running kernel reports Landlock ABI 6 or newer, =enter= also
+restricts the task to a Landlock domain that scopes abstract Unix sockets
+and signals. =connect= to an abstract socket created outside that domain
+returns =EPERM=. A signal to a process outside it does too, including
+=kill(pid, 0)=. A socket the domain creates itself, and a signal to the
+task or to another task in the domain, still succeed. Pathname sockets
+are not scoped. =--allow-abstract-unix= and =--allow-signal-escape= each
+leave one of those open. The default is both. =linux-rg-ctl sandbox run=
+forwards the same flags. A kernel whose ABI is older than 6, or whose
+Landlock is disabled, prints a notice on the standard error and still
+execs the command. Any other Landlock error stops =enter=.
 
 The allow list is the whole set of opcodes a ring of this task may submit:
 
@@ -180,8 +194,10 @@ nothing is loaded or the link is gone.
   later, is not covered by the allow list. The list applies to rings created
   afterwards. The default path refuses =io_uring_enter= on that descriptor.
 - =energy_uj= and =perf_event_paranoid= are not touched.
-- =enter= does not confine =read=, =write= or =open=. It confines =io_uring=.
-  A program that does not use =io_uring= is unchanged.
+- =enter= does not confine =read=, =write= or =open=. It confines
+  =io_uring=, and, on Landlock ABI 6 or newer, abstract Unix sockets and
+  signals. A pathname socket is not scoped. =--allow-abstract-unix= and
+  =--allow-signal-escape= leave those two open.
 - The cost of the hook is not measured.
 
 * Test
@@ -208,6 +224,14 @@ submits them under the list: the three waits are =EACCES=, and =READ= and
 =IORING_SETUP_R_DISABLED= ring, and a child after =fork= and after =exec=.
 =enter= also closes a non-stdio descriptor the parent left open.
 
+The guest also listens on an abstract Unix socket outside the sandbox.
+=enter= then gets =EPERM= from =connect= to that socket and from
+=kill= of the listener. Each opt-out leaves only its own operation
+working. A socket created inside the domain still connects, and the task
+can still signal itself.
+
 =.github/workflows/sandbox.yml= runs this on =ubuntu-24.04= with KVM, and
 again with KASAN. =sandbox/policy-selftest= checks the allow list and =enter=
-parsing without a kernel, and =sandbox/unit-selftest= checks the unit.
+parsing without a kernel. =sandbox/ipc-selftest= checks the Landlock scope
+on a kernel whose ABI is 6 or newer, and the notice on an older one.
+=sandbox/unit-selftest= checks the unit.

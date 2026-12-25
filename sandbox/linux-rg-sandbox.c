@@ -5,7 +5,8 @@
  *   linux-rg-sandbox sensor [--audit] [--exempt-uid UID]...
  *   linux-rg-sandbox status
  *   linux-rg-sandbox unload
- *   linux-rg-sandbox enter [--uid UID] [--] COMMAND...
+ *   linux-rg-sandbox enter [--allow-io-uring] [--allow-abstract-unix]
+ *       [--allow-signal-escape] [--uid UID] [--] COMMAND...
  *   linux-rg-sandbox policy
  *
  * sensor pins a BPF LSM under /sys/fs/bpf/linux-rg-sandbox. It stays when
@@ -19,6 +20,15 @@
  * Register opcodes other than buffers, files, provided-buffer rings, probe
  * and enable-rings do not either, so SEND_MSG_RING cannot stand in for
  * MSG_RING. read and write are not io_uring, and both paths leave them.
+ *
+ * When the running kernel's Landlock ABI is 6 or newer, enter also puts
+ * the task in a Landlock domain that scopes abstract Unix sockets and
+ * signals. connect to an abstract socket created outside that domain
+ * returns EPERM, and so does a signal to a process outside it, including
+ * kill(pid, 0). --allow-abstract-unix and --allow-signal-escape each leave
+ * one of those open. The default is both scopes. A kernel whose ABI is
+ * older than 6, or whose Landlock is disabled, prints a notice and still
+ * enters.
  *
  * SANDBOX_POLICY_ONLY builds the policy and enter commands without libbpf,
  * for the selftest on a machine that has no kernel tree.
@@ -64,6 +74,27 @@
 #ifndef SYS_getdents64
 #define SYS_getdents64 217
 #endif
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#endif
+#ifndef SYS_landlock_restrict_self
+#define SYS_landlock_restrict_self 446
+#endif
+#ifndef LANDLOCK_CREATE_RULESET_VERSION
+#define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+#endif
+
+/* Landlock ABI 6. A header from before that ABI has no scoped field. */
+#define SANDBOX_SCOPE_ABSTRACT_UNIX_SOCKET (1ULL << 0)
+#define SANDBOX_SCOPE_SIGNAL (1ULL << 1)
+
+struct sandbox_landlock_attr {
+	unsigned long long handled_access_fs;
+	unsigned long long handled_access_net;
+	unsigned long long scoped;
+};
+
+_Static_assert(sizeof(struct sandbox_landlock_attr) == 24, "landlock attr");
 
 /* Linux 7.4. A 7.3 header defines the older close_range flags only. */
 #ifndef CLOSE_RANGE_EXCEPT
@@ -144,7 +175,8 @@ static void __attribute__((noreturn)) usage(int status)
 	fputs("usage: linux-rg-sandbox sensor [--audit] [--exempt-uid UID]...\n"
 	      "       linux-rg-sandbox status\n"
 	      "       linux-rg-sandbox unload\n"
-	      "       linux-rg-sandbox enter [--allow-io-uring] [--uid UID] [--] COMMAND...\n"
+	      "       linux-rg-sandbox enter [--allow-io-uring] [--allow-abstract-unix]\n"
+	      "           [--allow-signal-escape] [--uid UID] [--] COMMAND...\n"
 	      "       linux-rg-sandbox policy\n",
 	      status ? stderr : stdout);
 	exit(status);
@@ -365,14 +397,16 @@ static void close_inherited(void)
 		die("cannot close inherited descriptors: %s", strerror(errno));
 }
 
-/* Refuse the three io_uring calls. read and write are not among them. */
+/* Refuse the three io_uring calls. read and write are not among them.
+ * An architecture this filter does not know is killed: allowing it would
+ * skip the denials. */
 static void deny_io_uring(void)
 {
 	struct sock_filter filter[] = {
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 2, 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 1, 0),
-		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+		BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_setup, 5, 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_io_uring_enter, 4, 0),
@@ -400,9 +434,67 @@ static void drop_uid(uid_t uid)
 		die("cannot drop privileges: %s", strerror(errno));
 }
 
+static void ipc_open_notice(const char *why)
+{
+	fprintf(stderr, "linux-rg-sandbox: %s, so abstract sockets and signals stay open\n", why);
+}
+
+/* Scope abstract Unix sockets and signals. Both opt-outs skip Landlock. */
+static void scope_ipc(bool allow_abstract, bool allow_signal)
+{
+	unsigned long long scoped = 0;
+	struct sandbox_landlock_attr attr;
+	long raw;
+	int abi, fd;
+
+	if (allow_abstract && allow_signal)
+		return;
+	raw = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+	if (raw < 0) {
+		if (errno == ENOSYS || errno == EOPNOTSUPP) {
+			ipc_open_notice("Landlock is disabled");
+			return;
+		}
+		die("cannot read the Landlock ABI: %s", strerror(errno));
+	}
+	if (raw > INT_MAX)
+		die("cannot read the Landlock ABI");
+	abi = (int)raw;
+	if (abi < 6) {
+		fprintf(stderr,
+			"linux-rg-sandbox: Landlock ABI %d has no IPC scope, so abstract sockets and signals stay open\n",
+			abi);
+		return;
+	}
+	if (!allow_abstract)
+		scoped |= SANDBOX_SCOPE_ABSTRACT_UNIX_SOCKET;
+	if (!allow_signal)
+		scoped |= SANDBOX_SCOPE_SIGNAL;
+	memset(&attr, 0, sizeof(attr));
+	attr.scoped = scoped;
+	raw = syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0);
+	if (raw < 0) {
+		if (errno == ENOSYS || errno == EOPNOTSUPP) {
+			ipc_open_notice("Landlock is disabled");
+			return;
+		}
+		die("cannot create the Landlock ruleset: %s", strerror(errno));
+	}
+	if (raw > INT_MAX)
+		die("cannot create the Landlock ruleset");
+	fd = (int)raw;
+	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))
+		die("cannot set no_new_privs: %s", strerror(errno));
+	if (syscall(SYS_landlock_restrict_self, fd, 0))
+		die("cannot restrict IPC with Landlock: %s", strerror(errno));
+	if (close(fd))
+		die("cannot close the Landlock ruleset: %s", strerror(errno));
+}
+
 static int enter_main(int argc, char **argv)
 {
 	bool have_uid = false, allow_uring = false;
+	bool allow_abstract = false, allow_signal = false;
 	uid_t uid = 0;
 	int i = 1;
 
@@ -422,6 +514,16 @@ static int enter_main(int argc, char **argv)
 			i++;
 			continue;
 		}
+		if (!strcmp(argv[i], "--allow-abstract-unix")) {
+			allow_abstract = true;
+			i++;
+			continue;
+		}
+		if (!strcmp(argv[i], "--allow-signal-escape")) {
+			allow_signal = true;
+			i++;
+			continue;
+		}
 		usage(2);
 	}
 	if (i >= argc)
@@ -432,6 +534,8 @@ static int enter_main(int argc, char **argv)
 	else
 		printf("uid keep\n");
 	printf("io-uring %s\n", allow_uring ? "allow" : "deny");
+	printf("ipc abstract-unix %s\n", allow_abstract ? "allow" : "deny");
+	printf("ipc signal %s\n", allow_signal ? "allow" : "deny");
 	printf("cmd");
 	for (; i < argc; i++)
 		printf(" %s", argv[i]);
@@ -439,6 +543,7 @@ static int enter_main(int argc, char **argv)
 	return 0;
 #endif
 	close_inherited();
+	scope_ipc(allow_abstract, allow_signal);
 	if (allow_uring)
 		register_restrictions();
 	else

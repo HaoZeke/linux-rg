@@ -16,6 +16,21 @@ reason for each patch.
 
 ### Tools
 
+- `linux-rg-sandbox enter` scopes abstract Unix sockets and signals when
+  the kernel's Landlock ABI is 6 or newer. A connect to an abstract
+  socket created outside the sandbox, and a signal to a process outside
+  it, including `kill(pid, 0)`, return `EPERM`. `--allow-abstract-unix`
+  and `--allow-signal-escape` each leave one of those open. The default
+  is both. An older ABI, or Landlock disabled, prints a notice and still
+  enters. An unrecognized seccomp architecture is killed.
+- `linux-rg-ctl audit` reads the booted machine and does not change it.
+  The text report and `audit --json` cover the kernel release, the KVM
+  parameters, BORE, the multi-gen LRU, `kernel.dmi_restrict`, privacy
+  sysfs modes, the BPF LSM, pinned net-fence programs, the Landlock ABI,
+  and the radio and sensor fence modes. `LINUX_RG_SYSROOT` prefixes
+  `/proc` and `/sys`. Under that root the Landlock ABI is the number in
+  `sys/kernel/security/landlock/abi`. `sandbox run` forwards
+  `--allow-abstract-unix` and `--allow-signal-escape`.
 - `linux-rg-ctl kvm` reads and writes `hide_host_wallclock`,
   `low_power_mode`, and `halt_poll_ns_low_power`. `status` prints the
   same three values, or `absent` when the parameter is missing.

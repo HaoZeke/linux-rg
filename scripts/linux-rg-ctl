@@ -7,7 +7,8 @@
 #   linux-rg-ctl fence egress add|remove|status --name NAME [--cgroup DIR]
 #                 [--allow IFACE]... [--bind IFACE] [--audit]
 #   linux-rg-ctl sandbox sensor on|off|audit|status [--exempt-uid UID]...
-#   linux-rg-ctl sandbox run [--allow-io-uring] [--uid UID] [--] COMMAND...
+#   linux-rg-ctl sandbox run [--allow-io-uring] [--allow-abstract-unix]
+#                 [--allow-signal-escape] [--uid UID] [--] COMMAND...
 #   linux-rg-ctl net ts-warp PPM|off
 #   linux-rg-ctl net dns-upcall host|block
 #   linux-rg-ctl net regdom CC|00 [--netns NAME]
@@ -17,17 +18,22 @@
 #   linux-rg-ctl kvm halt-poll-cap NANOSECONDS
 #   linux-rg-ctl profile apply minimal|audit|hardened
 #   linux-rg-ctl profile persist minimal|audit|hardened [--enable]
-#   linux-rg-ctl audit [ARGS...]
+#   linux-rg-ctl audit [--json]
 #
-# status reads the booted system. The other commands call linux-rg-fence,
-# linux-rg-sandbox, or write a sysctl or a kvm module parameter. --dry-run
-# prints those commands and does not run them. profile persist writes
-# /etc/linux-rg/fence.conf and /etc/linux-rg/sandbox.conf for the systemd
-# units and prints the systemctl commands. It does not run them unless
-# --enable is given. audit and hardened reload an active unit; enable --now
-# would leave it unchanged.
+# status and audit read the booted system. audit does not change it.
+# The other commands call linux-rg-fence, linux-rg-sandbox, or write a
+# sysctl or a kvm module parameter. --dry-run prints those commands and
+# does not run them. It does not change audit, which only reads.
+# profile persist writes /etc/linux-rg/fence.conf and
+# /etc/linux-rg/sandbox.conf for the systemd units and prints the
+# systemctl commands. It does not run them unless --enable is given.
+# audit and hardened reload an active unit; enable --now would leave it
+# unchanged.
 #
 # LINUX_RG_SYSROOT prefixes /proc and /sys, for a fixture.
+# When it is set, audit reads the Landlock ABI from
+# $LINUX_RG_SYSROOT/sys/kernel/security/landlock/abi instead of asking
+# the kernel. The file holds a decimal ABI, or is absent.
 # LINUX_RG_CONF_DIR is the directory persist writes (default /etc/linux-rg).
 set -euo pipefail
 export LC_ALL=C
@@ -57,7 +63,8 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
   fence egress add|remove|status --name NAME --cgroup DIR
       [--allow IFACE]... [--bind IFACE] [--audit]
   sandbox sensor on|off|audit|status [--exempt-uid UID]...
-  sandbox run [--allow-io-uring] [--uid UID] [--] COMMAND...
+  sandbox run [--allow-io-uring] [--allow-abstract-unix] [--allow-signal-escape]
+      [--uid UID] [--] COMMAND...
   net ts-warp PPM|off
   net dns-upcall host|block
   net regdom CC|00 [--netns NAME]
@@ -67,7 +74,7 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
   kvm halt-poll-cap NANOSECONDS
   profile apply minimal|audit|hardened
   profile persist minimal|audit|hardened [--enable]
-  audit [ARGS...]
+  audit [--json]
 
 profile apply audit loads the radio and sensor fences in audit mode.
 profile apply hardened loads them in enforce mode and sets
@@ -81,6 +88,10 @@ so an active unit takes the new options. hardened also enables
 linux-rg-kvm-wallclock.service. minimal disables the units, because
 enabling them loads the fences, and disables the clock-shield unit.
 --dry-run prints commands and does not run them or write the files.
+audit reads the kernel release, the KVM parameters, BORE and the
+multi-gen LRU, kernel.dmi_restrict, privacy sysfs modes, the BPF LSM,
+pinned net-fence programs, the Landlock ABI, and the radio and sensor
+fence modes. It does not change them. --json prints one JSON object.
 EOF
   exit "${1:-0}"
 }
@@ -803,12 +814,20 @@ cmd_sandbox_sensor() {
 }
 
 cmd_sandbox_run() {
-  local uid= have_uid=0 allow_uring=0 bin
+  local uid= have_uid=0 allow_uring=0 allow_abstract=0 allow_signal=0 bin
   local -a args
   while [[ $# -gt 0 ]]; do
     case $1 in
       --allow-io-uring)
         allow_uring=1
+        shift
+        ;;
+      --allow-abstract-unix)
+        allow_abstract=1
+        shift
+        ;;
+      --allow-signal-escape)
+        allow_signal=1
         shift
         ;;
       --uid)
@@ -831,6 +850,12 @@ cmd_sandbox_run() {
   args=(enter)
   if (( allow_uring )); then
     args+=(--allow-io-uring)
+  fi
+  if (( allow_abstract )); then
+    args+=(--allow-abstract-unix)
+  fi
+  if (( allow_signal )); then
+    args+=(--allow-signal-escape)
   fi
   if (( have_uid )); then
     args+=(--uid "$uid")
@@ -1103,14 +1128,303 @@ cmd_kvm() {
   esac
 }
 
-cmd_audit() {
-  local bin
-  bin=$(need_tool linux-rg-location-audit)
-  if (( dry_run )); then
-    dry "$bin" "$@"
+json_word() {
+  case $1 in
+    absent | unreadable) printf 'null' ;;
+    *) json_string "$1" ;;
+  esac
+}
+
+human_file() {
+  local path=$1
+  if [[ -r $path ]]; then
+    read_line "$path"
+  elif [[ -e $path ]]; then
+    printf 'unreadable'
+  else
+    printf 'absent'
+  fi
+}
+
+release_text() {
+  local path
+  path=$(root_path /proc/sys/kernel/osrelease)
+  if [[ -r $path ]]; then
+    read_line "$path"
     return 0
   fi
-  exec "$bin" "$@"
+  if [[ -z ${LINUX_RG_SYSROOT:-} ]]; then
+    uname -r
+    return 0
+  fi
+  if [[ -e $path ]]; then
+    printf 'unreadable'
+  else
+    printf 'absent'
+  fi
+}
+
+# absent, unreadable, or a decimal ABI. A fixture root never asks the kernel.
+read_landlock_abi() {
+  local file line abi
+  if [[ -n ${LINUX_RG_SYSROOT:-} ]]; then
+    file=$(root_path /sys/kernel/security/landlock/abi)
+    if [[ ! -e $file ]]; then
+      printf 'absent'
+      return 0
+    fi
+    if [[ ! -r $file ]]; then
+      printf 'unreadable'
+      return 0
+    fi
+    line=$(read_line "$file" || true)
+    if [[ $line =~ ^[0-9]+$ && ${#line} -le 4 ]]; then
+      printf '%s' "$((10#$line))"
+      return 0
+    fi
+    printf 'unreadable'
+    return 0
+  fi
+  if command -v perl >/dev/null 2>&1 &&
+    abi=$(perl -e 'my $n = syscall(444, 0, 0, 1); if (!defined $n || $n < 0) { exit 1; } print $n' 2>/dev/null) &&
+    [[ $abi =~ ^[0-9]+$ ]]; then
+    printf '%s' "$abi"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1 &&
+    abi=$(python3 -c 'import ctypes,sys; libc=ctypes.CDLL(None, use_errno=True); s=libc.syscall; s.restype=ctypes.c_long; n=s(444, None, 0, 1); sys.exit(1) if n < 0 else sys.stdout.write(str(int(n)))' 2>/dev/null) &&
+    [[ $abi =~ ^[0-9]+$ ]]; then
+    printf '%s' "$abi"
+    return 0
+  fi
+  printf 'absent'
+}
+
+cmd_audit() {
+  local as_json=$want_json work fence_state sensor_state
+  local rel abi abi_json bpf_state lsm_line item
+  local sys fence_root file relpath raw shown mode
+  local link name rest gen prog line first
+  local privacy_checked=0 privacy_open=0 privacy_private=0
+  local -a lsm_items=() privacy_lines=() privacy_sorted=()
+  local -a net_lines=() net_sorted=() trimmed=()
+  local -A privacy_seen=() net_seen=()
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --json) as_json=1; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  rel=$(release_text)
+  abi=$(read_landlock_abi)
+  case $abi in
+    absent | unreadable) abi_json=null ;;
+    '' | *[!0-9]*) abi=unreadable; abi_json=null ;;
+    *) abi_json=$abi ;;
+  esac
+
+  lsm_line=
+  bpf_state=absent
+  lsm_items=()
+  file=$(root_path /sys/kernel/security/lsm)
+  if [[ -r $file ]]; then
+    lsm_line=$(read_line "$file" || true)
+    bpf_state=no
+    if [[ -n $lsm_line ]]; then
+      IFS=',' read -ra lsm_items <<<"$lsm_line"
+    fi
+    trimmed=()
+    for item in "${lsm_items[@]+"${lsm_items[@]}"}"; do
+      item=${item#"${item%%[![:space:]]*}"}
+      item=${item%"${item##*[![:space:]]}"}
+      [[ -n $item ]] || continue
+      trimmed+=("$item")
+      [[ $item == bpf ]] && bpf_state=yes
+    done
+    lsm_items=("${trimmed[@]+"${trimmed[@]}"}")
+  elif [[ -e $file ]]; then
+    bpf_state=unreadable
+  fi
+
+  sys=$(root_path /sys)
+  shopt -s nullglob
+  for file in \
+    "$sys"/class/thermal/thermal_zone*/temp \
+    "$sys"/bus/iio/devices/iio:device*/in_accel_* \
+    "$sys"/bus/iio/devices/iio:device*/in_accel[0-9]* \
+    "$sys"/bus/iio/devices/iio:device*/in_anglvel_* \
+    "$sys"/bus/iio/devices/iio:device*/in_anglvel[0-9]* \
+    "$sys"/bus/iio/devices/iio:device*/in_magn_* \
+    "$sys"/bus/iio/devices/iio:device*/in_magn[0-9]* \
+    "$sys"/bus/iio/devices/iio:device*/in_pressure_* \
+    "$sys"/bus/iio/devices/iio:device*/in_pressure[0-9]*
+  do
+    [[ -f $file && ! -L $file ]] || continue
+    relpath=${file#"$sys"/}
+    [[ -n ${privacy_seen[$relpath]:-} ]] && continue
+    privacy_seen[$relpath]=1
+    raw=$(stat -c %a -- "$file" 2>/dev/null || true)
+    [[ $raw =~ ^[0-7]+$ && ${#raw} -le 5 ]] || continue
+    if (( 8#$raw & 4 )); then
+      privacy_open=$((privacy_open + 1))
+    else
+      privacy_private=$((privacy_private + 1))
+    fi
+    privacy_checked=$((privacy_checked + 1))
+    printf -v shown '%04d' "$((10#$raw))"
+    privacy_lines+=("$relpath $shown")
+  done
+  fence_root=$(root_path /sys/fs/bpf/linux-rg-fence)
+  if [[ -d $fence_root ]]; then
+    for link in "$fence_root"/*/*/link_*; do
+      [[ -e $link && ! -L $link ]] || continue
+      relpath=${link#"$fence_root"/}
+      [[ $relpath == */*/link_* ]] || continue
+      name=${relpath%%/*}
+      rest=${relpath#*/}
+      gen=${rest%%/*}
+      prog=${relpath##*/link_}
+      [[ $gen =~ ^[0-9]+$ && -n $name && -n $prog ]] || continue
+      [[ -n ${net_seen[$name/$prog]:-} ]] && continue
+      net_seen[$name/$prog]=1
+      net_lines+=("$name $prog")
+    done
+  fi
+  shopt -u nullglob
+  if (( ${#privacy_lines[@]} )); then
+    mapfile -t privacy_sorted < <(printf '%s\n' "${privacy_lines[@]}" | LC_ALL=C sort)
+  fi
+  if (( ${#net_lines[@]} )); then
+    mapfile -t net_sorted < <(printf '%s\n' "${net_lines[@]}" | LC_ALL=C sort)
+  fi
+
+  work=$(mktemp -d)
+  fence_state=$(capture_status linux-rg-fence "$work/fence.out" "$work/fence.err")
+  sensor_state=$(capture_status linux-rg-sandbox "$work/sensor.out" "$work/sensor.err")
+  radio_active=0
+  radio_mode=inactive
+  sensor_active=0
+  sensor_mode=inactive
+  egress_names=()
+  egress_modes=()
+  egress_flags=()
+  case $fence_state in
+    missing) radio_mode=missing ;;
+    error) radio_mode=error ;;
+    inactive) radio_mode=inactive ;;
+    report) parse_fence_file "$work/fence.out" ;;
+  esac
+  case $sensor_state in
+    missing) sensor_mode=missing ;;
+    error) sensor_mode=error ;;
+    inactive) sensor_mode=inactive ;;
+    report) parse_sensor_file "$work/sensor.out" ;;
+  esac
+  rm -rf -- "$work"
+
+  if (( as_json )); then
+    printf '{'
+    printf '"release":%s,' "$(json_word "$rel")"
+    printf '"hide_host_wallclock":%s,' "$(json_kvm hide_host_wallclock)"
+    printf '"low_power_mode":%s,' "$(json_kvm low_power_mode)"
+    printf '"halt_poll_ns_low_power":%s,' "$(json_kvm halt_poll_ns_low_power)"
+    printf '"sched_bore":%s,' "$(json_sysctl kernel.sched_bore)"
+    printf '"sched_bore_vcpu_penalty_cap":%s,' "$(json_sysctl kernel.sched_bore_vcpu_penalty_cap)"
+    printf '"min_ttl_ms":%s,' "$(json_file_at "$(root_path /sys/kernel/mm/lru_gen/min_ttl_ms)")"
+    printf '"mglru_enabled":%s,' "$(json_file_at "$(root_path /sys/kernel/mm/lru_gen/enabled)")"
+    printf '"dmi_restrict":%s,' "$(json_sysctl kernel.dmi_restrict)"
+    printf '"privacy_sysfs":{"checked":%s,"world_readable":%s,"private":%s,"files":[' \
+      "$privacy_checked" "$privacy_open" "$privacy_private"
+    first=1
+    for line in "${privacy_sorted[@]+"${privacy_sorted[@]}"}"; do
+      relpath=${line%% *}
+      mode=${line#* }
+      if (( first )); then first=0; else printf ','; fi
+      printf '{"path":%s,"mode":%s}' "$(json_string "$relpath")" "$(json_string "$mode")"
+    done
+    printf ']},'
+    if [[ $bpf_state == yes ]]; then
+      printf '"bpf_lsm":true,'
+    elif [[ $bpf_state == no ]]; then
+      printf '"bpf_lsm":false,'
+    else
+      printf '"bpf_lsm":null,'
+    fi
+    if [[ $bpf_state == absent || $bpf_state == unreadable ]]; then
+      printf '"lsm":null,'
+    else
+      printf '"lsm":['
+      first=1
+      for item in "${lsm_items[@]+"${lsm_items[@]}"}"; do
+        if (( first )); then first=0; else printf ','; fi
+        json_string "$item"
+      done
+      printf '],'
+    fi
+    printf '"net_fence":['
+    first=1
+    for line in "${net_sorted[@]+"${net_sorted[@]}"}"; do
+      name=${line%% *}
+      prog=${line#* }
+      if (( first )); then first=0; else printf ','; fi
+      printf '{"name":%s,"program":%s}' "$(json_string "$name")" "$(json_string "$prog")"
+    done
+    printf '],'
+    printf '"landlock_abi":%s,' "$abi_json"
+    printf '"radio":%s,' "$(json_string "$radio_mode")"
+    printf '"sensor":%s' "$(json_string "$sensor_mode")"
+    printf '}\n'
+  else
+    printf 'release: %s\n' "$rel"
+    printf 'hide_host_wallclock: %s\n' "$(human_kvm hide_host_wallclock)"
+    printf 'low_power_mode: %s\n' "$(human_kvm low_power_mode)"
+    printf 'halt_poll_ns_low_power: %s\n' "$(human_kvm halt_poll_ns_low_power)"
+    printf 'sched_bore: %s\n' "$(human_file "$(root_path /proc/sys/kernel/sched_bore)")"
+    printf 'sched_bore_vcpu_penalty_cap: %s\n' \
+      "$(human_file "$(root_path /proc/sys/kernel/sched_bore_vcpu_penalty_cap)")"
+    printf 'min_ttl_ms: %s\n' "$(human_file "$(root_path /sys/kernel/mm/lru_gen/min_ttl_ms)")"
+    printf 'mglru_enabled: %s\n' "$(human_file "$(root_path /sys/kernel/mm/lru_gen/enabled)")"
+    printf 'dmi_restrict: %s\n' "$(human_file "$(root_path /proc/sys/kernel/dmi_restrict)")"
+    printf 'privacy_sysfs: %s checked, %s world-readable, %s private\n' \
+      "$privacy_checked" "$privacy_open" "$privacy_private"
+    for line in "${privacy_sorted[@]+"${privacy_sorted[@]}"}"; do
+      relpath=${line%% *}
+      mode=${line#* }
+      printf 'privacy %s %s\n' "$relpath" "$mode"
+    done
+    printf 'bpf_lsm: %s\n' "$bpf_state"
+    if [[ $bpf_state == absent || $bpf_state == unreadable ]]; then
+      printf 'lsm: %s\n' "$bpf_state"
+    elif (( ${#lsm_items[@]} )); then
+      printf 'lsm: %s\n' "$lsm_line"
+    else
+      printf 'lsm:\n'
+    fi
+    if (( ${#net_sorted[@]} )); then
+      for line in "${net_sorted[@]}"; do
+        name=${line%% *}
+        prog=${line#* }
+        printf 'net_fence: %s/%s\n' "$name" "$prog"
+      done
+    else
+      printf 'net_fence: none\n'
+    fi
+    printf 'landlock_abi: %s\n' "$abi"
+    printf 'radio: %s\n' "$radio_mode"
+    printf 'sensor: %s\n' "$sensor_mode"
+  fi
+  if [[ $radio_mode == error || $sensor_mode == error ]]; then
+    return 1
+  fi
+}
+
+json_file_at() {
+  local path=$1
+  if [[ -r $path ]]; then
+    json_string "$(read_line "$path")"
+  else
+    printf 'null'
+  fi
 }
 
 while [[ $# -gt 0 ]]; do
@@ -1127,8 +1441,8 @@ done
 [[ $# -gt 0 ]] || usage 2
 command=$1
 shift
-if (( want_json )) && [[ $command != status ]]; then
-  die "--json is only for status"
+if (( want_json )) && [[ $command != status && $command != audit ]]; then
+  die "--json is only for status and audit"
 fi
 case $command in
   status) cmd_status "$@" ;;
