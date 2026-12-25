@@ -124,7 +124,10 @@ guest() {
 	mkdir -p "$stage_dir"/{bin,dev,proc,sys,tmp}
 	install "$bb" "$stage_dir/bin/busybox"
 	local name
+	# --list includes busybox itself. Linking that name would replace the
+	# real binary with a symlink to itself, and exec of /init returns ELOOP.
 	for name in $("$bb" --list); do
+		[[ $name == busybox ]] && continue
 		ln -sf busybox "$stage_dir/bin/$name"
 	done
 	install "$here/init.sh" "$stage_dir/init"
