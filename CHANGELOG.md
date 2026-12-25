@@ -5,6 +5,24 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0059` adds `kernel.irq_restrict`, default 1. For a user that is neither
+  root nor has `CAP_SYS_ADMIN`, `/proc/interrupts`, `/proc/irq/IRQ/spurious`,
+  `/proc/schedstat` and `/sys/kernel/irq/IRQ/per_cpu_count` return `EACCES`,
+  and the `intr` line of `/proc/stat` has only zeroes. Their counts tell when
+  a key is pressed. `top`, `ps` and `htop` work as before. `vmstat` shows 0
+  interrupts to such a user.
+- `0059` also adds level 3 to `kernel.perf_event_paranoid`:
+  `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
+  stays 2.
+
+### Tools
+
+- `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
+  `kernel.perf_event_paranoid` to 3 for a machine that copies it to
+  `/etc/sysctl.d/`.
+
 ## 7.4-7 - 2026-12-25
 
 ### Kernel

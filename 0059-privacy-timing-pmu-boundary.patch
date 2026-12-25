@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] genirq, perf: hide interrupt counts and add perf_event_paranoid 3
+
+The count of the keyboard or touchpad interrupt goes up with every key
+press. A program without privilege can poll it and learn when each key was
+pressed, which is enough to guess at typed text. A performance counter that
+a program opens for itself is a precise clock for attacks on caches and on
+branch prediction.
+
+Add kernel.irq_restrict, 1 by default. While it is 1, these files return
+-EACCES to a reader that is neither root nor has CAP_SYS_ADMIN, both in the
+initial user namespace:
+
+  /proc/interrupts
+  /proc/irq/<irq>/spurious
+  /proc/schedstat
+  /sys/kernel/irq/<irq>/per_cpu_count
+
+/proc/stat has the same counts, but top, ps and many others need the file.
+The intr line keeps its number of columns, and each of them is 0 for such a
+reader. The other lines do not change.
+
+Root needs no capability, as with a file of mode 0400. irqbalance runs as
+root, drops every capability, and reads /proc/interrupts.
+
+The files stay in mode 0444: kernel.irq_restrict=0 opens them again. Those
+in /proc go by the credentials of the open, as kallsyms does: a privileged
+program cannot be made to read a file that someone else opened. A refusal
+is not audited, because monitors read /proc/stat every second.
+
+Most architectures, x86 among them, serve /proc/interrupts from
+kernel/irq/proc.c. fs/proc/interrupts.c is for those without
+GENERIC_IRQ_SHOW. Both have the check.
+
+Also give kernel.perf_event_paranoid a level 3, which refuses every
+perf_event_open() of a caller without CAP_PERFMON or CAP_SYS_ADMIN with
+-EACCES. Debian and the hardened kernel of Arch have patches for such a
+level. The default stays 2. Breakpoints that a debugger sets with ptrace do
+not use the system call and keep working.
+
+Not covered: the context switches and softirqs in /proc/stat, /proc/softirqs
+and /proc/<pid>/schedstat also move when an interrupt does, together with
+everything else that the machine is doing.
+
+There is no upstream commit.
+---
+diff --git a/Documentation/ABI/testing/sysfs-kernel-irq b/Documentation/ABI/testing/sysfs-kernel-irq
+index 8910d0c..c916c26 100644
+--- a/Documentation/ABI/testing/sysfs-kernel-irq
++++ b/Documentation/ABI/testing/sysfs-kernel-irq
+@@ -44,7 +44,9 @@ Description:	The number of times the interrupt has fired since boot.  This
+ 		is a comma-separated list of counters; one per CPU in CPU id
+ 		order.  NOTE: This file consistently shows counters for all
+ 		CPU ids.  This differs from the behavior of /proc/interrupts
+-		which only shows counters for online CPUs.
++		which only shows counters for online CPUs.  Only root and
++		CAP_SYS_ADMIN can read it while the sysctl kernel.irq_restrict
++		is 1.
+ 
+ What:		/sys/kernel/irq/<irq>/type
+ Date:		September 2016
+diff --git a/Documentation/admin-guide/perf-security.rst b/Documentation/admin-guide/perf-security.rst
+index 34aa334..c3fb918 100644
+--- a/Documentation/admin-guide/perf-security.rst
++++ b/Documentation/admin-guide/perf-security.rst
+@@ -258,6 +258,10 @@ is governed by perf_event_paranoid [2]_ setting:
+      perf_event_mlock_kb locking limit is imposed but ignored for
+      unprivileged processes with CAP_IPC_LOCK capability.
+ 
++>=3:
++     unprivileged processes cannot use perf_events performance monitoring,
++     also not for themselves.
++
+ Resource control
+ ---------------------------------
+ 
+diff --git a/Documentation/admin-guide/sysctl/kernel.rst b/Documentation/admin-guide/sysctl/kernel.rst
+index 608055d..aa8548b 100644
+--- a/Documentation/admin-guide/sysctl/kernel.rst
++++ b/Documentation/admin-guide/sysctl/kernel.rst
+@@ -523,6 +523,27 @@ default), only processes with the CAP_SYS_ADMIN capability may create
+ io_uring instances.
+ 
+ 
++irq_restrict
++============
++
++Controls who can read how often each interrupt fired. A program that polls the
++count of the keyboard interrupt learns when each key was pressed.
++
++= ==================================================================
++0 All users can read the counts.
++1 ``/proc/interrupts``, ``/proc/irq/<irq>/spurious``,
++  ``/proc/schedstat`` and ``/sys/kernel/irq/<irq>/per_cpu_count``
++  return ``EACCES`` to a reader that is neither root nor has
++  ``CAP_SYS_ADMIN``, both in the initial user namespace. In
++  ``/proc/stat`` such a reader finds zeroes in the ``intr`` line, and
++  the rest of the file as before. This is the default setting. The
++  files in ``/proc`` go by the credentials of the process that opened
++  them.
++= ==================================================================
++
++``CAP_SYS_ADMIN`` is required to change it.
++
++
+ kernel_sys_info
+ ===============
+ A comma separated list of extra system information to be dumped when
+@@ -1016,6 +1037,9 @@ with respect to CAP_PERFMON use cases.
+ >=1  Disallow CPU event access by users without ``CAP_PERFMON``.
+ 
+ >=2  Disallow kernel profiling by users without ``CAP_PERFMON``.
++
++>=3  Disallow all use of ``perf_event_open`` by users without
++     ``CAP_PERFMON``. It returns ``EACCES``.
+ ===  ==================================================================
+ 
+ 
+diff --git a/Documentation/filesystems/proc.rst b/Documentation/filesystems/proc.rst
+index fa7a468..0cdf8dd 100644
+--- a/Documentation/filesystems/proc.rst
++++ b/Documentation/filesystems/proc.rst
+@@ -1624,6 +1624,8 @@ of the  possible system interrupts.   The first  column  is the  total of  all
+ interrupts serviced  including  unnumbered  architecture specific  interrupts;
+ each  subsequent column is the  total for that particular numbered interrupt.
+ Unnumbered interrupts are not shown, only summed into the total.
++While the sysctl kernel.irq_restrict is 1, all columns are zero for a reader
++that is neither root nor has CAP_SYS_ADMIN.
+ 
+ The "ctxt" line gives the total number of context switches across all CPUs.
+ 
+diff --git a/fs/proc/interrupts.c b/fs/proc/interrupts.c
+index 714a22d..eaa563e 100644
+--- a/fs/proc/interrupts.c
++++ b/fs/proc/interrupts.c
+@@ -11,6 +11,9 @@
+  */
+ static void *int_seq_start(struct seq_file *f, loff_t *pos)
+ {
++	if (!irq_counts_visible(f->file->f_cred))
++		return ERR_PTR(-EACCES);
++
+ 	return *pos <= irq_get_nr_irqs() ? pos : NULL;
+ }
+ 
+diff --git a/fs/proc/stat.c b/fs/proc/stat.c
+index 79b42f2..ec64f67 100644
+--- a/fs/proc/stat.c
++++ b/fs/proc/stat.c
+@@ -130,9 +130,15 @@ static int show_stat(struct seq_file *p, void *v)
+ 		seq_put_decimal_ull(p, " ", nsec_to_clock_t(guest_nice));
+ 		seq_putc(p, '\n');
+ 	}
+-	seq_put_decimal_ull(p, "intr ", (unsigned long long)sum);
+ 
+-	show_all_irqs(p);
++	/* Zeroes in place of the counts: programs expect the line to be there. */
++	if (irq_counts_visible(p->file->f_cred)) {
++		seq_put_decimal_ull(p, "intr ", (unsigned long long)sum);
++		show_all_irqs(p);
++	} else {
++		seq_puts(p, "intr 0");
++		show_irq_gap(p, irq_get_nr_irqs());
++	}
+ 
+ 	seq_printf(p,
+ 		"\nctxt %llu\n"
+diff --git a/include/linux/irqnr.h b/include/linux/irqnr.h
+index e97206c..36ed4df 100644
+--- a/include/linux/irqnr.h
++++ b/include/linux/irqnr.h
+@@ -4,7 +4,9 @@
+ 
+ #include <uapi/linux/irqnr.h>
+ 
++struct cred;
+ 
++bool irq_counts_visible(const struct cred *cred);
+ unsigned int irq_get_nr_irqs(void) __pure;
+ unsigned int irq_set_nr_irqs(unsigned int nr);
+ extern struct irq_desc *irq_to_desc(unsigned int irq);
+diff --git a/kernel/events/core.c b/kernel/events/core.c
+index 466f76b..9bfbec3 100644
+--- a/kernel/events/core.c
++++ b/kernel/events/core.c
+@@ -496,6 +496,7 @@ static __always_inline bool is_guest_mediated_pmu_loaded(void)
+  *   0 - disallow raw tracepoint access for unpriv
+  *   1 - disallow cpu events for unpriv
+  *   2 - disallow kernel profiling for unpriv
++ *   3 - disallow all use of perf_event_open() for unpriv
+  */
+ int sysctl_perf_event_paranoid __read_mostly = 2;
+ 
+@@ -14151,6 +14152,9 @@ SYSCALL_DEFINE5(perf_event_open,
+ 	if (flags & ~PERF_FLAG_ALL)
+ 		return -EINVAL;
+ 
++	if (sysctl_perf_event_paranoid > 2 && !perfmon_capable())
++		return -EACCES;
++
+ 	err = perf_copy_attr(attr_uptr, &attr);
+ 	if (err)
+ 		return err;
+diff --git a/kernel/irq/irqdesc.c b/kernel/irq/irqdesc.c
+index 7cbcc3f..61177ba 100644
+--- a/kernel/irq/irqdesc.c
++++ b/kernel/irq/irqdesc.c
+@@ -8,14 +8,20 @@
+  *
+  */
+ #include <linux/irq.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/security.h>
+ #include <linux/slab.h>
+ #include <linux/export.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel_stat.h>
+ #include <linux/maple_tree.h>
+ #include <linux/irqdomain.h>
++#include <linux/sysctl.h>
+ #include <linux/sysfs.h>
++#include <linux/uidgid.h>
+ #include <linux/string_choices.h>
++#include <linux/user_namespace.h>
+ 
+ #include "internals.h"
+ 
+@@ -24,6 +30,57 @@
+  */
+ static struct lock_class_key irq_desc_lock_class;
+ 
++/*
++ * The counter of the keyboard interrupt gives the time of each key press to
++ * anyone who polls it. 1: only root and CAP_SYS_ADMIN get the counters.
++ */
++static int irq_restrict __read_mostly = 1;
++
++/**
++ * irq_counts_visible - May a reader see how often interrupts fired?
++ * @cred:	The credentials the file was opened with
++ *
++ * Root needs no capability, as with a file of mode 0400: irqbalance drops all
++ * of them. A refusal is not audited, because top and similar programs read
++ * /proc/stat once per second.
++ */
++bool irq_counts_visible(const struct cred *cred)
++{
++	if (!READ_ONCE(irq_restrict) || uid_eq(cred->fsuid, GLOBAL_ROOT_UID))
++		return true;
++	return !security_capable(cred, &init_user_ns, CAP_SYS_ADMIN,
++				 CAP_OPT_NOAUDIT);
++}
++
++#ifdef CONFIG_SYSCTL
++static int irq_restrict_sysctl(const struct ctl_table *table, int dir,
++			       void *buf, size_t *lenp, loff_t *ppos)
++{
++	if (SYSCTL_USER_TO_KERN(dir) && !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	return proc_dointvec_minmax(table, dir, buf, lenp, ppos);
++}
++
++static const struct ctl_table irq_restrict_table[] = {
++	{
++		.procname	= "irq_restrict",
++		.data		= &irq_restrict,
++		.maxlen		= sizeof(irq_restrict),
++		.mode		= 0644,
++		.proc_handler	= irq_restrict_sysctl,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++};
++
++static int __init irq_restrict_init(void)
++{
++	register_sysctl_init("kernel", irq_restrict_table);
++	return 0;
++}
++late_initcall(irq_restrict_init);
++#endif
++
+ #if defined(CONFIG_SMP)
+ static int __init irq_affinity_setup(char *str)
+ {
+@@ -259,6 +316,9 @@ static ssize_t per_cpu_count_show(struct kobject *kobj, struct kobj_attribute *a
+ 	char *p = "";
+ 	int cpu;
+ 
++	if (!irq_counts_visible(current_cred()))
++		return -EACCES;
++
+ 	for_each_possible_cpu(cpu) {
+ 		unsigned int c = irq_desc_kstat_cpu(desc, cpu);
+ 
+diff --git a/kernel/irq/proc.c b/kernel/irq/proc.c
+index 0c0df16..14257d2 100644
+--- a/kernel/irq/proc.c
++++ b/kernel/irq/proc.c
+@@ -289,6 +289,10 @@ static int irq_spurious_proc_show(struct seq_file *m, void *v)
+ {
+ 	struct irq_desc *desc = irq_to_desc((long) m->private);
+ 
++	/* This counts every interrupt once one was not handled. */
++	if (!irq_counts_visible(m->file->f_cred))
++		return -EACCES;
++
+ 	seq_printf(m, "count %u\n" "unhandled %u\n" "last_unhandled %u ms\n",
+ 		   desc->irq_count, desc->irqs_unhandled,
+ 		   jiffies_to_msecs(desc->last_unhandled));
+@@ -638,6 +642,9 @@ static void *irq_seq_start(struct seq_file *f, loff_t *pos)
+ 	bool first = !*pos;
+ 	void *ret;
+ 
++	if (!irq_counts_visible(f->file->f_cred))
++		return ERR_PTR(-EACCES);
++
+ 	if (first) {
+ 		constr->num_prec = READ_ONCE(irq_proc_constraints.num_prec);
+ 		constr->chip_width = READ_ONCE(irq_proc_constraints.chip_width);
+@@ -666,7 +673,7 @@ static void *irq_seq_next(struct seq_file *f, void *v, loff_t *pos)
+ 
+ static void irq_seq_stop(struct seq_file *f, void *v)
+ {
+-	if (v && v != ARCH_PROC_IRQDESC)
++	if (!IS_ERR_OR_NULL(v) && v != ARCH_PROC_IRQDESC)
+ 		irq_desc_put_ref(v);
+ }
+ 
+diff --git a/kernel/sched/stats.c b/kernel/sched/stats.c
+index d1c9429..6a69bc4 100644
+--- a/kernel/sched/stats.c
++++ b/kernel/sched/stats.c
+@@ -2,6 +2,8 @@
+ /*
+  * /proc/schedstat implementation
+  */
++#include <linux/irqnr.h>
++
+ #include "sched.h"
+ 
+ void __update_stats_wait_start(struct rq *rq, struct task_struct *p,
+@@ -176,6 +178,10 @@ static void *schedstat_start(struct seq_file *file, loff_t *offset)
+ {
+ 	unsigned long n = *offset;
+ 
++	/* An interrupt that wakes a thread also counts here. */
++	if (!irq_counts_visible(file->file->f_cred))
++		return ERR_PTR(-EACCES);
++
+ 	if (n == 0)
+ 		return (void *) 1;
+ 
