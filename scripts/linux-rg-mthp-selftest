@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# systemd-tmpfiles accepts 50-linux-rg-mthp.conf. A w- line writes its
+# argument when the node exists, and the boot does not fail when the node
+# is missing or not writable. On a regular file the write is the argument
+# alone: sysfs replaces the line, and this test checks the bytes written.
+# Which packages install the file is linux-rg-package-selftest.
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+conf=$repo/50-linux-rg-mthp.conf
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+[[ -f $conf ]] || fail "missing $conf"
+command -v systemd-tmpfiles >/dev/null || fail "systemd-tmpfiles is missing"
+
+got=$(grep -vE '^[[:space:]]*(#|$)' "$conf")
+want=$(printf '%s\n' \
+	'w- /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled - - - - madvise' \
+	'w- /sys/kernel/mm/transparent_hugepage/hugepages-32kB/enabled - - - - madvise' \
+	'w- /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled - - - - madvise')
+[[ $got == "$want" ]] || fail "tmpfiles lines are:
+$got"
+if grep -E 'hugepages-(8|128|256|512|1024|2048)kB' "$conf"; then
+	fail "the conf names an order it must leave alone"
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+seed='always inherit madvise [never]'
+inherit='always [inherit] madvise never'
+top='always [madvise] never'
+
+prepare() {
+	local root=$1 size dir
+	mkdir -p "$root/usr/lib/tmpfiles.d" \
+		"$root/sys/kernel/mm/transparent_hugepage"
+	install -m644 "$conf" "$root/usr/lib/tmpfiles.d/50-linux-rg-mthp.conf"
+	for size in 16 32 64 128 256 512 1024; do
+		dir=$root/sys/kernel/mm/transparent_hugepage/hugepages-${size}kB
+		mkdir -p "$dir"
+		printf '%s\n' "$seed" >"$dir/enabled"
+	done
+	dir=$root/sys/kernel/mm/transparent_hugepage/hugepages-2048kB
+	mkdir -p "$dir"
+	printf '%s\n' "$inherit" >"$dir/enabled"
+	printf '%s\n' "$top" >"$root/sys/kernel/mm/transparent_hugepage/enabled"
+}
+
+apply() {
+	local root=$1 status
+	status=0
+	systemd-tmpfiles --create --root="$root" || status=$?
+	[[ $status -eq 0 ]] || fail "systemd-tmpfiles --create exited $status"
+}
+
+read_node() {
+	cat -- "$1/sys/kernel/mm/transparent_hugepage/$2"
+}
+
+root=$tmp/applied
+prepare "$root"
+apply "$root"
+for size in 16 32 64; do
+	got=$(read_node "$root" "hugepages-${size}kB/enabled")
+	[[ ${got:0:7} == madvise ]] || fail "hugepages-${size}kB was not written: $got"
+	grep -qF '[never]' <<<"$got" || fail "hugepages-${size}kB was truncated: $got"
+done
+for size in 128 256 512 1024; do
+	got=$(read_node "$root" "hugepages-${size}kB/enabled")
+	[[ $got == "$seed" ]] || fail "hugepages-${size}kB changed to $got"
+done
+got=$(read_node "$root" "hugepages-2048kB/enabled")
+[[ $got == "$inherit" ]] || fail "hugepages-2048kB changed to $got"
+got=$(read_node "$root" enabled)
+[[ $got == "$top" ]] || fail "top-level enabled changed to $got"
+
+root=$tmp/readonly
+prepare "$root"
+chmod 444 "$root/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled" \
+	"$root/sys/kernel/mm/transparent_hugepage/hugepages-32kB/enabled" \
+	"$root/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled"
+apply "$root"
+for size in 16 32 64; do
+	got=$(read_node "$root" "hugepages-${size}kB/enabled")
+	[[ $got == "$seed" ]] || fail "unwritable hugepages-${size}kB changed to $got"
+done
+
+root=$tmp/missing
+mkdir -p "$root/usr/lib/tmpfiles.d"
+install -m644 "$conf" "$root/usr/lib/tmpfiles.d/50-linux-rg-mthp.conf"
+apply "$root"
+[[ ! -e $root/sys ]] || fail "a missing sysfs node was created"
+
+printf 'ok\n'

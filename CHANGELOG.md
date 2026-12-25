@@ -53,6 +53,13 @@ reason for each patch.
   default, which is off. When `kvm` is loaded later,
   `80-linux-rg-kvm-wallclock.rules` applies the same write only if the
   unit is enabled. Guests already running keep the value from creation.
+- Seat profiles (`rglat5340`, `rgx1gen11`, `rgSURFLat`, `rgam5terra`)
+  install `50-linux-rg-mthp.conf`. It writes `madvise` to
+  `hugepages-16kB/enabled`, `hugepages-32kB/enabled`, and
+  `hugepages-64kB/enabled`. The 2M order is left on the top-level
+  policy. Orders from 128K through 1024K stay `never`. `generic` and
+  `warp-guest` do not install the file. The lines are `w-`, so a boot
+  whose kernel has no such sysfs node does not fail.
 
 ## 7.4-3 - 2026-12-25
 

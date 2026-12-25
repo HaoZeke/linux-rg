@@ -1,0 +1,47 @@
+#!/bin/sh
+# First process of the mTHP guest. Read the per-order enabled files, run
+# systemd-tmpfiles --create, and read them again.
+export PATH=/bin:/usr/bin
+set -eu
+trap 'poweroff -f' EXIT
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /tmp /run
+if [ ! -c /dev/console ]; then
+	mknod -m 600 /dev/console c 5 1
+fi
+exec >/dev/console 2>&1
+
+echo "mthp: version $(cat /proc/version)"
+
+read_orders() {
+	phase=$1
+	dir=
+	for dir in /sys/kernel/mm/transparent_hugepage/hugepages-*; do
+		[ -d "$dir" ] || continue
+		if [ -f "$dir/enabled" ]; then
+			printf 'mthp: %s %s/enabled %s\n' \
+				"$phase" "${dir##*/}" "$(cat "$dir/enabled")"
+		else
+			printf 'mthp: %s %s/enabled MISSING\n' "$phase" "${dir##*/}"
+		fi
+	done
+	printf 'mthp: %s enabled %s\n' \
+		"$phase" "$(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+}
+
+read_orders before
+set +e
+systemd-tmpfiles --create
+status=$?
+set -e
+echo "mthp: tmpfiles_status $status"
+read_orders after
+if [ "$status" -ne 0 ]; then
+	echo "mthp: FAIL tmpfiles status $status"
+	exit 1
+fi
+echo "mthp: ok"
+sleep 1
