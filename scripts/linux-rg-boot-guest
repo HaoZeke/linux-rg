@@ -381,6 +381,208 @@ check_idle() {
 	[ "$entries" -gt 100 ] || fail "CPU 1 went idle $entries times"
 }
 
+# Per-time_namespace CLOCK_REALTIME offset via both direct vDSO and raw
+# syscall, with positive and negative offsets, leaving the host clock intact.
+check_timens() {
+	guest-helper timens-realtime 86400 || fail "positive realtime timens offset failed"
+	guest-helper timens-realtime -3600 || fail "negative realtime timens offset failed"
+}
+
+# Per-netns wire-level TCP timestamp warp over a veth pair with live AF_PACKET
+# packet capture comparing an unwarped netns, positive/negative warped netns,
+# mid-connection slope transitions, fq+netem EDT/retransmit PAWS safety, and
+# clean deactivation back to 0 ppm.
+check_tcpts() {
+	sysctl=net/ipv4/tcp_ts_warp_ppm
+	[ -w "/proc/sys/$sysctl" ] || fail "tcp_ts_warp_ppm sysctl is missing"
+	[ "$(cat "/proc/sys/$sysctl")" = "0" ] || fail "init_net tcp_ts_warp_ppm is not 0"
+	mode=$(stat -c %a "/proc/sys/$sysctl")
+	[ "$mode" = "600" ] || fail "tcp_ts_warp_ppm mode is $mode, expected 600"
+	if guest-helper drop cat "/proc/sys/$sysctl" >/dev/null 2>&1; then
+		fail "unprivileged task could read tcp_ts_warp_ppm"
+	fi
+
+	ip netns add tsw_plain
+	ip netns add tsw_warp
+	ip netns add tsw_rx
+
+	ip link add tsw_p0 type veth peer name tsw_prx netns tsw_rx
+	ip link set tsw_p0 netns tsw_plain
+	ip -n tsw_plain addr add 198.51.100.1/24 dev tsw_p0
+	ip -n tsw_plain link set tsw_p0 up
+	ip -n tsw_rx addr add 198.51.100.2/24 dev tsw_prx
+	ip -n tsw_rx link set tsw_prx up
+
+	ip link add tsw_w0 type veth peer name tsw_wrx netns tsw_rx
+	ip link set tsw_w0 netns tsw_warp
+	ip -n tsw_warp addr add 203.0.113.1/24 dev tsw_w0
+	ip -n tsw_warp link set tsw_w0 up
+	ip -n tsw_rx addr add 203.0.113.2/24 dev tsw_wrx
+	ip -n tsw_rx link set tsw_wrx up
+
+	# Out-of-range sysctl writes must be rejected.
+	if ip netns exec tsw_warp sh -c "echo 200000 >/proc/sys/$sysctl" 2>/dev/null; then
+		fail "tcp_ts_warp_ppm accepted 200000"
+	fi
+	if ip netns exec tsw_warp sh -c "echo -200000 >/proc/sys/$sysctl" 2>/dev/null; then
+		fail "tcp_ts_warp_ppm accepted -200000"
+	fi
+
+	run_flow() {
+		ns=$1
+		rxif=$2
+		dst=$3
+		port=$4
+		ppm=$5
+		count=$6
+		flip=$7
+		cap=$8
+
+		ip netns exec "$ns" sh -c "echo $ppm >/proc/sys/$sysctl" ||
+			fail "$ns: failed to set tcp_ts_warp_ppm=$ppm"
+		rm -f /tmp/tsw.ready "$cap"
+		ip netns exec tsw_rx guest-helper tcp-ts-echo "$port" &
+		echo_pid=$!
+		ip netns exec tsw_rx guest-helper tcp-ts-sniff "$rxif" "$port" "$count" 20000 /tmp/tsw.ready >"$cap" &
+		sniff_pid=$!
+		tries=0
+		while [ ! -e /tmp/tsw.ready ] && [ "$tries" -lt 50 ]; do
+			usleep 50000
+			tries=$((tries + 1))
+		done
+		[ -e /tmp/tsw.ready ] || fail "$ns: sniffer did not become ready"
+		ip netns exec "$ns" guest-helper tcp-ts-pace "$dst" "$port" "$count" 100 "$flip" ||
+			fail "$ns: paced TCP transfer failed"
+		wait "$echo_pid" || fail "$ns: TCP echo server failed"
+		wait "$sniff_pid" || fail "$ns: packet capture failed or saw TSval regression"
+		cat "$cap"
+	}
+
+	paws_count() {
+		ip netns exec "$1" awk '
+			/^TcpExt:/ && !hdr {
+				for (i = 1; i <= NF; i++) if ($i == "PAWSEstab") col = i
+				hdr = 1
+				next
+			}
+			/^TcpExt:/ && hdr { print (col ? $col : 0); exit }
+		' /proc/net/netstat
+	}
+
+	run_flow tsw_plain tsw_prx 198.51.100.2 9101 0 22 - /tmp/tsw-plain.cap
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9102 100000 22 - /tmp/tsw-warp-pos.cap
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9103 -50000 22 - /tmp/tsw-warp-neg.cap
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9104 100000 30 "/proc/sys/$sysctl" /tmp/tsw-warp-flip.cap
+	# After flip ended at 0, a fresh connection in tsw_warp must observe clean 0 ppm.
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9105 0 22 - /tmp/tsw-warp-deact.cap
+
+	# EDT/fq pacing + netem delay/loss + BBRv3 downward flip must not rewind TSval or drop PAWS.
+	tc -n tsw_warp qdisc replace dev tsw_w0 root fq maxrate 16mbit
+	tc -n tsw_rx qdisc replace dev tsw_wrx root netem delay 20ms loss random 3%
+	ip netns exec tsw_warp sh -c "echo bbr3 >/proc/sys/net/ipv4/tcp_congestion_control"
+	ip netns exec tsw_warp sh -c "echo 100000 >/proc/sys/$sysctl"
+	paws_rx_before=$(paws_count tsw_rx)
+	paws_tx_before=$(paws_count tsw_warp)
+	rm -f /tmp/tsw.ready /tmp/tsw-edt.cap /tmp/tsw-edt.rx
+	ip netns exec tsw_rx guest-helper listen 9106 >/tmp/tsw-edt.rx &
+	rx_pid=$!
+	ip netns exec tsw_rx guest-helper tcp-ts-sniff tsw_wrx 9106 100 30000 /tmp/tsw.ready >/tmp/tsw-edt.cap &
+	sniff_pid=$!
+	tries=0
+	while [ ! -e /tmp/tsw.ready ] && [ "$tries" -lt 50 ]; do
+		usleep 50000
+		tries=$((tries + 1))
+	done
+	[ -e /tmp/tsw.ready ] || fail "edt: sniffer did not become ready"
+	ip netns exec tsw_warp guest-helper tcp-ts-bulk 203.0.113.2 9106 2097152 "/proc/sys/$sysctl" ||
+		fail "edt: paced bulk transfer failed"
+	wait "$rx_pid" || fail "edt: listener failed"
+	wait "$sniff_pid" || fail "edt: packet capture saw TSval regression"
+	paws_rx_after=$(paws_count tsw_rx)
+	paws_tx_after=$(paws_count tsw_warp)
+	rx_bytes=$(wc -c </tmp/tsw-edt.rx)
+	[ "$rx_bytes" -eq 2097152 ] || fail "edt: received $rx_bytes bytes, expected 2097152"
+	cat /tmp/tsw-edt.cap
+	rm -f /tmp/tsw-edt.rx
+
+	# Start a fresh EDT/fq + netem + BBRv3 flow at ppm=0 (fast path never warped)
+	# and flip mid-flow to -100000 ppm; future EDT stamps must never rewind TSval.
+	tc -n tsw_plain qdisc replace dev tsw_p0 root fq maxrate 16mbit
+	tc -n tsw_rx qdisc replace dev tsw_prx root netem delay 20ms loss random 3%
+	ip netns exec tsw_plain sh -c "echo bbr3 >/proc/sys/net/ipv4/tcp_congestion_control"
+	[ "$(ip netns exec tsw_plain cat "/proc/sys/$sysctl")" = "0" ] ||
+		fail "tsw_plain: expected default 0 before 0->-100000 EDT test"
+	paws0_rx_before=$(paws_count tsw_rx)
+	paws0_tx_before=$(paws_count tsw_plain)
+	rm -f /tmp/tsw.ready /tmp/tsw-edt0.cap /tmp/tsw-edt0.rx
+	ip netns exec tsw_rx guest-helper listen 9107 >/tmp/tsw-edt0.rx &
+	rx_pid=$!
+	ip netns exec tsw_rx guest-helper tcp-ts-sniff tsw_prx 9107 100 30000 /tmp/tsw.ready >/tmp/tsw-edt0.cap &
+	sniff_pid=$!
+	tries=0
+	while [ ! -e /tmp/tsw.ready ] && [ "$tries" -lt 50 ]; do
+		usleep 50000
+		tries=$((tries + 1))
+	done
+	[ -e /tmp/tsw.ready ] || fail "edt0: sniffer did not become ready"
+	ip netns exec tsw_plain guest-helper tcp-ts-bulk 198.51.100.2 9107 2097152 "/proc/sys/$sysctl" -100000 - ||
+		fail "edt0: 0->-100000 paced bulk transfer failed"
+	wait "$rx_pid" || fail "edt0: listener failed"
+	wait "$sniff_pid" || fail "edt0: packet capture saw TSval regression"
+	paws0_rx_after=$(paws_count tsw_rx)
+	paws0_tx_after=$(paws_count tsw_plain)
+	rx0_bytes=$(wc -c </tmp/tsw-edt0.rx)
+	[ "$rx0_bytes" -eq 2097152 ] || fail "edt0: received $rx0_bytes bytes, expected 2097152"
+	cat /tmp/tsw-edt0.cap
+	rm -f /tmp/tsw-edt0.rx
+
+	ip netns del tsw_plain
+	ip netns del tsw_warp
+	ip netns del tsw_rx
+
+	[ "$(cat "/proc/sys/$sysctl")" = "0" ] || fail "init_net tcp_ts_warp_ppm leaked"
+
+	plain_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-plain.cap)
+	pos_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-warp-pos.cap)
+	neg_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-warp-neg.cap)
+	deact_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-warp-deact.cap)
+	flip_reg=$(awk '/^summary / { sub(/^regressions=/, "", $4); print $4 }' /tmp/tsw-warp-flip.cap)
+	flip_s1=$(awk '/^summary / { sub(/^seg1_ppm=/, "", $8); print $8 }' /tmp/tsw-warp-flip.cap)
+	flip_s2=$(awk '/^summary / { sub(/^seg2_ppm=/, "", $9); print $9 }' /tmp/tsw-warp-flip.cap)
+	flip_s3=$(awk '/^summary / { sub(/^seg3_ppm=/, "", $10); print $10 }' /tmp/tsw-warp-flip.cap)
+	edt_pkts=$(awk '/^summary / { sub(/^packets=/, "", $3); print $3 }' /tmp/tsw-edt.cap)
+	edt_reg=$(awk '/^summary / { sub(/^regressions=/, "", $4); print $4 }' /tmp/tsw-edt.cap)
+	edt0_pkts=$(awk '/^summary / { sub(/^packets=/, "", $3); print $3 }' /tmp/tsw-edt0.cap)
+	edt0_reg=$(awk '/^summary / { sub(/^regressions=/, "", $4); print $4 }' /tmp/tsw-edt0.cap)
+	paws_rx_delta=$((paws_rx_after - paws_rx_before))
+	paws_tx_delta=$((paws_tx_after - paws_tx_before))
+	paws0_rx_delta=$((paws0_rx_after - paws0_rx_before))
+	paws0_tx_delta=$((paws0_tx_after - paws0_tx_before))
+
+	echo "ok tcpts mode=$mode plain_ppm=$plain_ppm pos_ppm=$pos_ppm neg_ppm=$neg_ppm deact_ppm=$deact_ppm flip_s1=$flip_s1 flip_s2=$flip_s2 flip_s3=$flip_s3 flip_reg=$flip_reg edt_pkts=$edt_pkts edt_reg=$edt_reg paws_rx=$paws_rx_delta paws_tx=$paws_tx_delta edt0_pkts=$edt0_pkts edt0_reg=$edt0_reg paws0_rx=$paws0_rx_delta paws0_tx=$paws0_tx_delta"
+	[ "$plain_ppm" -ge -15000 ] && [ "$plain_ppm" -le 15000 ] ||
+		fail "unwarped netns rate_ppm=$plain_ppm out of bounds"
+	[ "$pos_ppm" -ge 80000 ] && [ "$pos_ppm" -le 120000 ] ||
+		fail "positive warped netns rate_ppm=$pos_ppm out of bounds"
+	[ "$neg_ppm" -ge -70000 ] && [ "$neg_ppm" -le -30000 ] ||
+		fail "negative warped netns rate_ppm=$neg_ppm out of bounds"
+	[ "$deact_ppm" -ge -15000 ] && [ "$deact_ppm" -le 15000 ] ||
+		fail "deactivated netns rate_ppm=$deact_ppm out of bounds"
+	[ "$flip_reg" -eq 0 ] || fail "mid-connection sysctl flip regressed TSval"
+	[ "$flip_s1" -ge 70000 ] && [ "$flip_s1" -le 130000 ] ||
+		fail "flip segment 1 slope $flip_s1 out of bounds"
+	[ "$flip_s2" -ge -80000 ] && [ "$flip_s2" -le -20000 ] ||
+		fail "flip segment 2 slope $flip_s2 out of bounds"
+	[ "$flip_s3" -ge -25000 ] && [ "$flip_s3" -le 25000 ] ||
+		fail "flip segment 3 slope $flip_s3 out of bounds"
+	[ "$edt_reg" -eq 0 ] || fail "EDT paced downward flip regressed TSval"
+	[ "$paws_rx_delta" -eq 0 ] && [ "$paws_tx_delta" -eq 0 ] ||
+		fail "EDT paced downward flip triggered PAWSEstab drops (rx=$paws_rx_delta tx=$paws_tx_delta)"
+	[ "$edt0_reg" -eq 0 ] || fail "EDT 0->-100000 flip regressed TSval"
+	[ "$paws0_rx_delta" -eq 0 ] && [ "$paws0_tx_delta" -eq 0 ] ||
+		fail "EDT 0->-100000 flip triggered PAWSEstab drops (rx=$paws0_rx_delta tx=$paws0_tx_delta)"
+}
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
@@ -388,7 +590,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
 failed=0
-for part in bpf asa bore adios tcp memory loopback fuse idle; do
+for part in bpf asa bore adios tcp memory loopback fuse idle timens tcpts; do
 	(
 		set -eu
 		"check_$part"
