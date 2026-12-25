@@ -38,6 +38,9 @@ reason for each patch.
 - `linux-rg-tailscale-gro` turns on `rx-udp-gro-forwarding` and turns off
   `rx-gro-list` on an uplink that can change both. A link that cannot is
   skipped. udev, networkd, and NetworkManager run that program.
+- The boot guest checks those settings, forwards one UDP datagram, carries
+  another through WireGuard, and checks that a new device takes the `fq`
+  queue.
 - `ci/text-folios` compares the kernel with and without `0037`, which reads
   program text in 16K folios on AMD Zen. `0037` is not in the package. In KVM
   guests clang compiled a file in 6 to 13% less time with an empty page cache,
