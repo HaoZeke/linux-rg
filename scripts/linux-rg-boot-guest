@@ -28,11 +28,14 @@ check_asa() {
 }
 
 # Warp LSM and physical-device underlay TX allowlist. Tests unsealed baseline
-# behavior, sealed uid 0 containment and tunnel traffic, and ndo_start_xmit
-# frame filtering on a marked underlay device.
+# behavior, sealed uid 0 containment and tunnel traffic, hard-link and pre-open
+# bypass resistance, io_uring SQPOLL refusal, ndo_start_xmit frame filtering on
+# Ethernet and raw-IP underlay devices, A_U socket registration, and one-way
+# global seal. Runs last because global_seal is irreversible until reboot.
 check_warp() {
 	created_nodes=
 	cleanup_warp() {
+		rm -f /dev/warp-hl-vfio /dev/warp-hl-rtc /tmp/warp-hl-rtc
 		ip link del warp_phy0 2>/dev/null || :
 		ip link del warp_tun_u 2>/dev/null || :
 		ip netns del warp_isp 2>/dev/null || :
@@ -54,14 +57,34 @@ check_warp() {
 			fail "debugfs did not mount"
 	fi
 
-	mkdir -p /dev/vfio
-	for node in /dev/kmem /dev/port /dev/vfio/vfio /dev/rfkill /dev/vhci; do
+	mkdir -p /dev/vfio /dev/net
+	for spec in \
+		/dev/kmem:1:2 \
+		/dev/port:1:4 \
+		/dev/vfio/vfio:10:196 \
+		/dev/rfkill:10:242 \
+		/dev/vhci:10:137 \
+		/dev/rtc_warp_test:253:0; do
+		node=${spec%%:*}
+		rest=${spec#*:}
+		maj=${rest%%:*}
+		min=${rest#*:}
 		if [ ! -e "$node" ]; then
-			mknod "$node" c 1 3
+			mknod "$node" c "$maj" "$min"
 			chmod 0600 "$node"
 			created_nodes="$created_nodes $node"
 		fi
 	done
+	if [ ! -e /dev/net/tun ]; then
+		mknod /dev/net/tun c 10 200
+		chmod 0666 /dev/net/tun
+		created_nodes="$created_nodes /dev/net/tun"
+	fi
+
+	ln /dev/vfio/vfio /dev/warp-hl-vfio
+	ln /dev/rtc_warp_test /dev/warp-hl-rtc
+	mknod /tmp/warp-hl-rtc c 253 0
+	chmod 0600 /tmp/warp-hl-rtc
 
 	ip netns add warp_isp
 	ip netns add warp_plane
@@ -446,7 +469,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
 failed=0
-for part in bpf warp asa bore adios tcp memory loopback fuse idle; do
+for part in bpf asa bore adios tcp memory loopback fuse idle warp; do
 	(
 		set -eu
 		"check_$part"

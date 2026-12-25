@@ -3,6 +3,17 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## Unreleased
+
+### Kernel
+
+- `0043` adds a compiled-in immutable warp plane LSM (`CONFIG_SECURITY_WARP`,
+  named in `CONFIG_LSM`) and an opt-in physical-device underlay TX allowlist
+  enforced at `__netdev_start_xmit()`. Both stay inert behind static keys until
+  a task seals a warp plane or underlay role via `/sys/kernel/security/warp/seal`
+  or marks an underlay device via `/sys/kernel/security/warp/underlay`, leaving
+  ordinary boots unaffected.
+
 ## 7.3.11.arch1-3
 
 ### Kernel
