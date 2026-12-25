@@ -47,6 +47,25 @@ reason for each patch.
   A DIMM above 50 C fails. `rgam5terra-nvidia.conf` sets
   `nvidia_drm fbdev=1`. `rgam5terra-nvme.rules` sets `rq_affinity=2` on
   PCI `15b7:5030`.
+- `rgam5terra` installs `rgam5terra-nvme.conf` and
+  `60-linux-rg-nvme-rgam5terra.rules`. The modprobe file sets
+  `options nvme poll_queues=4`. The udev rule sets `queue/rq_affinity`
+  to 2 on NVMe namespaces, so completion stays on the CPU that submitted
+  the I/O. Other profiles do not install either file.
+  `rgam5terra-nvme-check` reads both files. With `--live` it also reads
+  `queue/rq_affinity` and `module/nvme/parameters/poll_queues`.
+
+### Tools
+
+- `linux-rg-bpf-memcontrol-check` reads each merged profile for
+  `CONFIG_MEMCG=y`, `CONFIG_BPF_SYSCALL=y`, and `CONFIG_DEBUG_INFO_BTF=y`.
+  Linux 7.4 compiles `mm/bpf_memcontrol.o` when the first two are on.
+  `bpf_proactive_reclaim` is a sleepable kfunc for `BPF_PROG_TYPE_SYSCALL`.
+  Its arguments are a memory cgroup, a size in bytes, and a swappiness.
+  There is no `bpf_memcontrol_ops` struct_ops. `--build` compiles the
+  object. `--compile-bpf` compiles `scripts/bpf/proactive-reclaim.bpf.c`
+  with `clang -target bpf` against that tree's libbpf headers. `--live`
+  looks for the kfuncs in vmlinux BTF.
 
 ## 7.4-4 - 2026-12-25
 

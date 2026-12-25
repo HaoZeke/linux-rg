@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+checker=$repo/scripts/linux-rg-bpf-memcontrol-check
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable bpf memcontrol checker"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+expect_rc() {
+  local want=$1
+  local needle=$2
+  shift 2
+  local out rc
+  set +e
+  out=$("$@" 2>&1)
+  rc=$?
+  set -e
+  printf '%s\n' "$out" >"$tmpdir/last.out"
+  [[ $rc -eq $want ]] || fail "expected exit $want (rc=$rc) for [$needle]: $(tail -n 30 "$tmpdir/last.out")"
+  if [[ -n $needle ]]; then
+    rg -q -F "$needle" <<<"$out" || fail "missing [$needle] in: $out"
+  fi
+}
+
+expect_rc 0 'ok config-rgam5terra-CONFIG_MEMCG found=CONFIG_MEMCG=y expected=CONFIG_MEMCG=y' \
+  "$checker"
+rg -q -F 'ok config-rgam5terra-CONFIG_BPF_SYSCALL found=CONFIG_BPF_SYSCALL=y expected=CONFIG_BPF_SYSCALL=y' \
+  "$tmpdir/last.out"
+rg -q -F 'ok config-rgam5terra-CONFIG_DEBUG_INFO_BTF found=CONFIG_DEBUG_INFO_BTF=y expected=CONFIG_DEBUG_INFO_BTF=y' \
+  "$tmpdir/last.out"
+rg -q -F 'ok config-generic-CONFIG_MEMCG found=CONFIG_MEMCG=y expected=CONFIG_MEMCG=y' \
+  "$tmpdir/last.out"
+rg -q -F 'ok bpf-example found=syscall+bpf_proactive_reclaim expected=syscall+bpf_proactive_reclaim' \
+  "$tmpdir/last.out"
+
+printf '%s\n' '# CONFIG_MEMCG is not set' 'CONFIG_BPF_SYSCALL=y' 'CONFIG_DEBUG_INFO_BTF=y' \
+  >"$tmpdir/bad.config"
+expect_rc 1 'FAIL config-file-CONFIG_MEMCG found=# CONFIG_MEMCG is not set expected=CONFIG_MEMCG=y' \
+  "$checker" --config "$tmpdir/bad.config"
+
+mkdir -p "$tmpdir/mm"
+cat >"$tmpdir/mm/Makefile" <<'EOF'
+ifdef CONFIG_BPF_SYSCALL
+obj-$(CONFIG_MEMCG) += bpf_memcontrol.o
+endif
+EOF
+expect_rc 0 'ok makefile-bpf_memcontrol found=CONFIG_MEMCG+CONFIG_BPF_SYSCALL expected=CONFIG_MEMCG+CONFIG_BPF_SYSCALL' \
+  "$checker" --makefile "$tmpdir/mm/Makefile"
+printf '%s\n' 'obj-y += memcontrol.o' >"$tmpdir/mm/Makefile"
+expect_rc 1 'FAIL makefile-bpf_memcontrol found=missing expected=CONFIG_MEMCG+CONFIG_BPF_SYSCALL' \
+  "$checker" --makefile "$tmpdir/mm/Makefile"
+
+cat >"$tmpdir/bpf_memcontrol.c" <<'EOF'
+__bpf_kfunc long bpf_proactive_reclaim(struct mem_cgroup *memcg,
+				       unsigned long size,
+				       int swappiness)
+{
+}
+BTF_ID_FLAGS(func, bpf_proactive_reclaim, KF_SLEEPABLE)
+register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
+			  &bpf_memcontrol_reclaim_kfunc_set);
+EOF
+expect_rc 0 'ok bpf-source found=BPF_PROG_TYPE_SYSCALL+KF_SLEEPABLE expected=BPF_PROG_TYPE_SYSCALL+KF_SLEEPABLE' \
+  "$checker" --source "$tmpdir/bpf_memcontrol.c"
+rg -q -F 'ok bpf-struct-ops found=absent expected=absent' "$tmpdir/last.out"
+printf '%s\n' '__bpf_kfunc int bpf_proactive_reclaim(struct mem_cgroup *memcg, unsigned long size, int swappiness)' \
+  >"$tmpdir/bad.c"
+expect_rc 1 'FAIL bpf-source found=mismatch expected=BPF_PROG_TYPE_SYSCALL+KF_SLEEPABLE' \
+  "$checker" --source "$tmpdir/bad.c"
+
+cat >"$tmpdir/good.btf" <<'EOF'
+[1] FUNC 'bpf_get_root_mem_cgroup' type_id=2 linkage=global
+[2] FUNC_PROTO 'struct mem_cgroup *' ret_type_id=3 vlen=0
+[4] FUNC 'bpf_get_mem_cgroup' type_id=5 linkage=global
+[5] FUNC_PROTO 'struct mem_cgroup *' ret_type_id=3 vlen=1
+	'css' type_id=6
+[7] FUNC 'bpf_put_mem_cgroup' type_id=8 linkage=global
+[8] FUNC_PROTO 'void' ret_type_id=9 vlen=1
+	'memcg' type_id=3
+[10] FUNC 'bpf_mem_cgroup_usage' type_id=11 linkage=global
+[11] FUNC_PROTO 'unsigned long' ret_type_id=12 vlen=1
+	'memcg' type_id=3
+[13] FUNC 'bpf_mem_cgroup_page_state' type_id=14 linkage=global
+[14] FUNC_PROTO 'unsigned long' ret_type_id=12 vlen=2
+	'memcg' type_id=3
+	'idx' type_id=15
+[16] FUNC 'bpf_mem_cgroup_vm_events' type_id=17 linkage=global
+[17] FUNC_PROTO 'unsigned long' ret_type_id=12 vlen=2
+	'memcg' type_id=3
+	'event' type_id=15
+[18] FUNC 'bpf_mem_cgroup_memory_events' type_id=19 linkage=global
+[19] FUNC_PROTO 'unsigned long' ret_type_id=12 vlen=2
+	'memcg' type_id=3
+	'event' type_id=15
+[20] FUNC 'bpf_mem_cgroup_flush_stats' type_id=21 linkage=global
+[21] FUNC_PROTO 'void' ret_type_id=9 vlen=1
+	'memcg' type_id=3
+[22] FUNC 'bpf_proactive_reclaim' type_id=23 linkage=global
+[23] FUNC_PROTO 'long' ret_type_id=24 vlen=3
+	'memcg' type_id=3
+	'size' type_id=12
+	'swappiness' type_id=15
+EOF
+expect_rc 0 'ok reclaim-signature found=long memcg size swappiness expected=long memcg size swappiness' \
+  "$checker" --btf-dump "$tmpdir/good.btf"
+rg -q -F 'ok kfunc-bpf_proactive_reclaim found=bpf_proactive_reclaim expected=bpf_proactive_reclaim' \
+  "$tmpdir/last.out"
+rg -q -F 'ok bpf-struct-ops found=absent expected=absent' "$tmpdir/last.out"
+
+sed '/bpf_proactive_reclaim/d' "$tmpdir/good.btf" >"$tmpdir/missing.btf"
+expect_rc 1 'FAIL kfunc-bpf_proactive_reclaim found=missing expected=bpf_proactive_reclaim' \
+  "$checker" --btf-dump "$tmpdir/missing.btf"
+
+sed "s/'swappiness'/'swap'/" "$tmpdir/good.btf" >"$tmpdir/bad.btf"
+expect_rc 1 'FAIL reclaim-signature found=long memcg size swap expected=long memcg size swappiness' \
+  "$checker" --btf-dump "$tmpdir/bad.btf"
+
+printf '%s\n' "[99] STRUCT 'bpf_memcontrol_ops' size=16 vlen=0" >>"$tmpdir/good.btf"
+expect_rc 1 'FAIL bpf-struct-ops found=present expected=absent' \
+  "$checker" --btf-dump "$tmpdir/good.btf"
+
+mkdir -p "$tmpdir/bin"
+cat >"$tmpdir/bin/nm" <<'SH'
+#!/bin/sh
+printf '%s\n' \
+  '0000000000000010 T bpf_get_root_mem_cgroup' \
+  '0000000000000040 T bpf_get_mem_cgroup' \
+  '0000000000000110 T bpf_put_mem_cgroup' \
+  '00000000000002a0 T bpf_proactive_reclaim'
+SH
+chmod +x "$tmpdir/bin/nm"
+: >"$tmpdir/fake.o"
+PATH="$tmpdir/bin:$PATH" expect_rc 0 'ok bpf-object found=T bpf_proactive_reclaim expected=T bpf_proactive_reclaim' \
+  "$checker" --object "$tmpdir/fake.o"
+rg -q -F 'ok bpf-symbol-bpf_put_mem_cgroup found=T bpf_put_mem_cgroup expected=bpf_put_mem_cgroup' \
+  "$tmpdir/last.out"
+
+cat >"$tmpdir/bin/nm" <<'SH'
+#!/bin/sh
+printf '%s\n' '0000000000000010 T bpf_get_root_mem_cgroup'
+SH
+PATH="$tmpdir/bin:$PATH" expect_rc 1 'FAIL bpf-object found=missing expected=T bpf_proactive_reclaim' \
+  "$checker" --object "$tmpdir/fake.o"
+
+expect_rc 1 'FAIL bpf-program found=missing-tree expected=' \
+  "$checker" --compile-bpf "$tmpdir/no-tree"
+
+if [[ -n ${LINUX_RG_KERNEL_SRC:-} ]]; then
+  expect_rc 0 'ok bpf-program found=syscall expected=clang -target bpf' \
+    "$checker" --compile-bpf "$LINUX_RG_KERNEL_SRC" \
+    --makefile "$LINUX_RG_KERNEL_SRC/mm/Makefile" \
+    --source "$LINUX_RG_KERNEL_SRC/mm/bpf_memcontrol.c"
+  rg -q -F 'ok makefile-bpf_memcontrol found=CONFIG_MEMCG+CONFIG_BPF_SYSCALL expected=CONFIG_MEMCG+CONFIG_BPF_SYSCALL' \
+    "$tmpdir/last.out"
+  rg -q -F 'ok bpf-struct-ops found=absent expected=absent' "$tmpdir/last.out"
+fi
+
+printf 'ok\n'

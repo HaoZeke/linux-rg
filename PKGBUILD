@@ -411,6 +411,13 @@ _package() {
   fi
   if [[ $profile == rgam5terra ]]; then
     install -Dt "$pkgdir/usr/bin" -m755 "$startdir/rg-terra-power"
+    # poll_queues is the nvme module parameter. rq_affinity 2 keeps
+    # completions on the submitting CPU. The modprobe file is also
+    # installed by the profile glob above.
+    install -Dm644 "$startdir/rgam5terra-nvme.conf" \
+      "$pkgdir/usr/lib/modprobe.d/rgam5terra-nvme.conf"
+    install -Dm644 "$startdir/60-linux-rg-nvme-rgam5terra.rules" \
+      "$pkgdir/usr/lib/udev/rules.d/60-linux-rg-nvme-rgam5terra.rules"
   fi
   # S0ix residency is an Intel laptop question. generic has no such
   # contract, and the Terra is a desktop.
