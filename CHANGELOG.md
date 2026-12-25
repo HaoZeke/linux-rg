@@ -5,6 +5,17 @@ reason for each patch.
 
 ## Unreleased
 
+### Tools
+
+- `ci/kvm` no longer depends on the speed of the runner. `0052` is unchanged.
+  - A vCPU polls for longer than every limit before a limit of `0052` is
+    measured. It started from 0 before, and KVM leaves 0 only after a halt
+    that is shorter than the limit. A nested guest seldom sleeps and wakes up
+    within 10 us, so `halt_poll_ns` was sometimes 0 and not 10000.
+  - The Linux guest without kvmclock gets the frequency of the TSC on its
+    command line. It gave up the TSC before, and on slow runners its boot did
+    not finish in the 120 seconds that it has.
+
 ## 7.4-6 - 2026-12-25
 
 ### Kernel

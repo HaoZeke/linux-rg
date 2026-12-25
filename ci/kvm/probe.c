@@ -3,13 +3,15 @@
  * What a guest can learn from KVM, and how long KVM polls for it.
  *
  *   probe clock                    ask for the host's clocks from a small VM
+ *   probe khz                      print the frequency of a guest's TSC
  *   probe poll CPU MAX SETTING...  measure halt polling on one CPU
  *   probe as /init                 print the clocks of a Linux guest
  *
  * The small VM has 32-bit code and no kernel, so nothing in the guest holds
- * the requests back. A SETTING is "asis" or LOW_POWER_MODE:LIMIT, which is
- * written to the parameters of the kvm module while the VM exists. MAX is the
- * value for KVM_CAP_HALT_POLL, or "-" to leave the VM without one.
+ * the requests back. A SETTING is "asis" or LOW_POWER_MODE:LIMIT, with a mode
+ * of 0 or 1, which is written to the parameters of the kvm module while the VM
+ * exists. MAX is the value for KVM_CAP_HALT_POLL, or "-" to leave the VM
+ * without one.
  */
 #define _GNU_SOURCE
 #include <cpuid.h>
@@ -39,6 +41,7 @@
 #define DATA		0x6000
 #define PARAM		"/sys/module/kvm/parameters/"
 #define TRACE		"/sys/kernel/tracing/"
+#define WARM		"1000000000"
 
 /* The code of the guest. Every entry ends in an exit to this program. */
 extern const char guest_start[], guest_end[];
@@ -264,6 +267,14 @@ static void probe_clock(void)
 	clock_msr(&vm, "MSR_KVM_SYSTEM_TIME", MSR_KVM_SYSTEM_TIME, DATA | 1);
 }
 
+static void print_khz(void)
+{
+	struct vm vm;
+
+	vm_create(&vm);
+	printf("%d\n", xioctl(vm.vcpu, KVM_GET_TSC_KHZ, 0, "KVM_GET_TSC_KHZ"));
+}
+
 static void put_file(const char *path, const char *text)
 {
 	int fd = open(path, O_WRONLY | O_TRUNC);
@@ -271,6 +282,17 @@ static void put_file(const char *path, const char *text)
 	if (fd < 0 || write(fd, text, strlen(text)) != (ssize_t)strlen(text))
 		die("%s", path);
 	close(fd);
+}
+
+static unsigned int get_number(const char *path)
+{
+	FILE *file = fopen(path, "r");
+	unsigned int value;
+
+	if (!file || fscanf(file, "%u", &value) != 1)
+		die("%s", path);
+	fclose(file);
+	return value;
 }
 
 static uint64_t statistic(int fd, const char *name)
@@ -299,8 +321,11 @@ static uint64_t statistic(int fd, const char *name)
 	return 0;
 }
 
-/* The largest value that a vCPU had when KVM decided about the next one. */
-static unsigned int traced_maximum(void)
+/*
+ * Returns the largest value that a vCPU had when KVM grew or shrank it. LAST is
+ * the value that the vCPU has since then.
+ */
+static unsigned int traced_maximum(unsigned int *last)
 {
 	unsigned int new, old, max = 0;
 	FILE *trace = fopen(TRACE "trace", "r");
@@ -308,15 +333,76 @@ static unsigned int traced_maximum(void)
 
 	if (!trace)
 		die("trace");
+	*last = 0;
 	while (fgets(line, sizeof(line), trace)) {
 		at = strstr(line, "halt_poll_ns ");
-		if (at && (sscanf(at, "halt_poll_ns %u (grow %u)", &new, &old) == 2 ||
-			   sscanf(at, "halt_poll_ns %u (shrink %u)", &new, &old) == 2) &&
-		    old > max)
+		if (!at || (sscanf(at, "halt_poll_ns %u (grow %u)", &new, &old) != 2 &&
+			    sscanf(at, "halt_poll_ns %u (shrink %u)", &new, &old) != 2))
+			continue;
+		*last = new;
+		if (old > max)
 			max = old;
 	}
 	fclose(trace);
 	return max;
+}
+
+static void halt(struct vm *vm, unsigned int count, unsigned int us)
+{
+	struct kvm_regs regs = { .rcx = count, .rdi = us * 1000 };
+
+	vm_run(vm, guest_halt, &regs);
+}
+
+static void limit_vm(struct vm *vm, const char *max)
+{
+	struct kvm_enable_cap cap = {
+		.cap = KVM_CAP_HALT_POLL, .args[0] = strtoul(max, NULL, 0),
+	};
+
+	xioctl(vm->vm, KVM_ENABLE_CAP, &cap, "KVM_CAP_HALT_POLL");
+}
+
+/*
+ * Makes the vCPU poll for longer than any limit that the test measures. KVM
+ * raises halt_poll_ns only after a halt that was shorter than the limit. A
+ * nested guest seldom sleeps and wakes up within 10 us, so under that limit a
+ * vCPU that starts from 0 gets there by luck. With a limit of a second every
+ * halt is short enough. Once the limits are back, the next halt cuts the value
+ * to the lowest of them, however slow the machine is.
+ */
+static void warm_up(struct vm *vm, const char *max, const char *setting)
+{
+	unsigned int ceiling = get_number(PARAM "halt_poll_ns"), last;
+	bool own = strcmp(max, "-"), asis = !strcmp(setting, "asis");
+	char text[16], mode[2] = { setting[0] };
+
+	snprintf(text, sizeof(text), "%u", ceiling);
+	if (own) {
+		ceiling = strtoul(max, NULL, 0);
+		limit_vm(vm, WARM);
+	} else {
+		put_file(PARAM "halt_poll_ns", WARM);
+	}
+	if (!asis) {
+		put_file(PARAM "halt_poll_ns_low_power", WARM);
+		put_file(PARAM "low_power_mode", mode);
+	}
+
+	put_file(TRACE "trace", "\n");
+	halt(vm, 50, 2000);
+	traced_maximum(&last);
+	if (own)
+		limit_vm(vm, max);
+	else
+		put_file(PARAM "halt_poll_ns", text);
+	if (!asis)
+		put_file(PARAM "halt_poll_ns_low_power", setting + 2);
+
+	if (last < ceiling) {
+		errno = ERANGE;
+		die("the vCPU polls for %u ns and not for %u", last, ceiling);
+	}
 }
 
 static void probe_poll(int cpu, const char *max, int count, char **settings)
@@ -330,29 +416,14 @@ static void probe_poll(int cpu, const char *max, int count, char **settings)
 	if (sched_setaffinity(0, sizeof(set), &set))
 		die("CPU %d", cpu);
 	vm_create(&vm);
-	if (strcmp(max, "-")) {
-		struct kvm_enable_cap cap = {
-			.cap = KVM_CAP_HALT_POLL, .args[0] = strtoul(max, NULL, 0),
-		};
-
-		xioctl(vm.vm, KVM_ENABLE_CAP, &cap, "KVM_CAP_HALT_POLL");
-	}
 	stats = xioctl(vm.vcpu, KVM_GET_STATS_FD, 0, "KVM_GET_STATS_FD");
 	put_file(TRACE "events/kvm/kvm_halt_poll_ns/enable", "1");
 
 	for (i = 0; i < count; i++) {
-		struct kvm_regs regs;
 		uint64_t polled, waited;
-		unsigned int us, halts = 0;
+		unsigned int us, last, halts = 0;
 
-		if (strcmp(settings[i], "asis")) {
-			char *limit = strchr(settings[i], ':');
-
-			*limit = 0;
-			put_file(PARAM "low_power_mode", settings[i]);
-			put_file(PARAM "halt_poll_ns_low_power", limit + 1);
-			*limit = ':';
-		}
+		warm_up(&vm, max, settings[i]);
 		put_file(TRACE "trace", "\n");
 		polled = statistic(stats, "halt_poll_success_ns") +
 			 statistic(stats, "halt_poll_fail_ns");
@@ -362,18 +433,16 @@ static void probe_poll(int cpu, const char *max, int count, char **settings)
 		 * up to 200 us on x86. The timer starts before the halt, and an exit
 		 * can take 100 us in a nested guest, so go well beyond that.
 		 */
-		for (us = 10; us < 600; us += 5, halts += 50) {
-			regs = (struct kvm_regs){ .rcx = 50, .rdi = us * 1000 };
-			vm_run(&vm, guest_halt, &regs);
-		}
-		regs = (struct kvm_regs){ .rcx = 100, .rdi = 2000000 };
-		vm_run(&vm, guest_halt, &regs);
+		for (us = 10; us < 600; us += 5, halts += 50)
+			halt(&vm, 50, us);
+		/* KVM reports a value when it changes. These halts shrink any to 0. */
+		halt(&vm, 100, 2000);
 		halts += 100;
 		polled = statistic(stats, "halt_poll_success_ns") +
 			 statistic(stats, "halt_poll_fail_ns") - polled;
 		waited = statistic(stats, "halt_wait_ns") - waited;
 		printf("cpu %d  setting %-10s vm limit %-7s halts %u  largest halt_poll_ns %6u  polled %8.3f ms  slept %8.3f ms\n",
-		       cpu, settings[i], max, halts, traced_maximum(), polled / 1e6, waited / 1e6);
+		       cpu, settings[i], max, halts, traced_maximum(&last), polled / 1e6, waited / 1e6);
 	}
 }
 
@@ -426,6 +495,8 @@ int main(int argc, char **argv)
 		linux_guest();
 	else if (argc == 2 && !strcmp(argv[1], "clock"))
 		probe_clock();
+	else if (argc == 2 && !strcmp(argv[1], "khz"))
+		print_khz();
 	else if (argc >= 5 && !strcmp(argv[1], "poll"))
 		probe_poll(atoi(argv[2]), argv[3], argc - 4, argv + 4);
 	else
