@@ -53,6 +53,7 @@ _patches=(
   0035-tcp-bbrrg.patch
   0036-fuse-passthrough-unpriv-ro.patch
   0038-ipv4-onlink-fallback.patch
+  0039-rust-remap-proc-macro-paths.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
@@ -98,18 +99,38 @@ _linux_rg_builds() {
   grep -qE "^CONFIG_$1=[ym]$" .config
 }
 
+# Rewrite the build directory out of the files the headers package ships.
+# KCFLAGS covers vDSO C objects. KAFLAGS covers vDSO assembly, which does
+# not inherit KCFLAGS. KRUSTFLAGS covers Rust library crates. Proc-macro
+# crates take the same prefix from KBUILD_RUSTFLAGS.
 _linux_rg_apply_path_remap() {
-  local map_path
-  local map_paths=(
-    "$PWD"
-    "$srcdir"
-    "$startdir"
-  )
-  for map_path in "${map_paths[@]}"; do
+  local map_path real candidate seen
+  local -a map_paths=()
+  if [[ -n ${_linux_rg_path_remap:-} ]]; then
+    return 0
+  fi
+  _linux_rg_path_remap=1
+  seen=" "
+  for map_path in "$PWD" "${srcdir:-}" "${startdir:-}"; do
     [[ -n $map_path ]] || continue
-    export KCPPFLAGS="${KCPPFLAGS:+$KCPPFLAGS }-fmacro-prefix-map=$map_path=."
-    export KCFLAGS="${KCFLAGS:+$KCFLAGS }-fdebug-prefix-map=$map_path=. -ffile-prefix-map=$map_path=. -fmacro-prefix-map=$map_path=."
-    export KRUSTFLAGS="${KRUSTFLAGS:+$KRUSTFLAGS }--remap-path-prefix=$map_path=."
+    real=$(realpath -m -- "$map_path" 2>/dev/null || true)
+    for candidate in "$map_path" "$real"; do
+      [[ -n $candidate ]] || continue
+      [[ $seen == *" $candidate "* ]] && continue
+      seen+="$candidate "
+      map_paths+=("$candidate")
+    done
+  done
+  # Shortest prefix first. rustc keeps the last matching prefix, and GCC
+  # keeps the longest, so the build directory itself wins for both.
+  if ((${#map_paths[@]} > 1)); then
+    mapfile -t map_paths < <(printf '%s\n' "${map_paths[@]}" | LC_ALL=C sort)
+  fi
+  for map_path in "${map_paths[@]}"; do
+    export KCPPFLAGS="${KCPPFLAGS:+$KCPPFLAGS }-fmacro-prefix-map=${map_path}=."
+    export KCFLAGS="${KCFLAGS:+$KCFLAGS }-fdebug-prefix-map=${map_path}=. -ffile-prefix-map=${map_path}=. -fmacro-prefix-map=${map_path}=."
+    export KAFLAGS="${KAFLAGS:+$KAFLAGS }-fdebug-prefix-map=${map_path}=. -ffile-prefix-map=${map_path}=. -fmacro-prefix-map=${map_path}=."
+    export KRUSTFLAGS="${KRUSTFLAGS:+$KRUSTFLAGS }--remap-path-prefix=${map_path}=."
   done
 }
 

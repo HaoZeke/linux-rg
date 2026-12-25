@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
+# Reject build-directory paths in the Rust and vDSO files of a
+# linux-rg-headers package.
+#
+#   linux-rg-headers-path-check [--build-dir DIR]... PACKAGE
+#
+# PACKAGE is a pacman package. The check reads Rust metadata, Rust
+# libraries, proc-macro shared objects, dep-info files, and vDSO
+# payloads under usr/lib/modules. It needs at least one Rust file and
+# one vDSO payload.
+#
+# With no --build-dir, absolute paths from a few well known build roots
+# are rejected. Each --build-dir is rejected as well. DIR must be absolute.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: linux-rg-headers-path-check PATH
+Usage: linux-rg-headers-path-check [--build-dir DIR]... PACKAGE
 
 Validate that linux-rg-headers Rust metadata and VDSO payloads do not carry
-host-specific build/source roots.
+host build directories.
 EOF
 }
 
@@ -15,7 +27,45 @@ if [[ ${1:-} == -h || ${1:-} == --help ]]; then
   exit 0
 fi
 
-pkg=${1:-}
+build_dirs=()
+pkg=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --build-dir)
+      if [[ $# -lt 2 || -z ${2:-} ]]; then
+        printf 'error: --build-dir needs an absolute directory\n' >&2
+        exit 2
+      fi
+      if [[ $2 != /* ]]; then
+        printf 'error: build directory must be absolute: %s\n' "$2" >&2
+        exit 2
+      fi
+      build_dirs+=("$2")
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      printf 'error: unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -n $pkg ]]; then
+        printf 'error: unexpected argument: %s\n' "$1" >&2
+        exit 2
+      fi
+      pkg=$1
+      shift
+      ;;
+  esac
+done
+if [[ $# -gt 0 ]]; then
+  printf 'error: unexpected argument: %s\n' "$1" >&2
+  exit 2
+fi
 if [[ -z $pkg ]]; then
   usage >&2
   exit 2
@@ -27,25 +77,41 @@ fi
 
 mapfile -t targets < <(
   bsdtar -tf "$pkg" |
-    rg 'usr/lib/modules/[^/]+/(build/rust/.*\.(rmeta|so)|vdso/vdso.*\.so)$'
+    rg 'usr/lib/modules/[^/]+/(build/rust/.*\.(rmeta|rlib|so|d)|vdso/vdso.*\.so(\.dbg)?)$'
 )
 
-if (( ${#targets[@]} == 0 )); then
+rust_n=0
+vdso_n=0
+for target in "${targets[@]}"; do
+  case $target in
+    */build/rust/*) rust_n=$((rust_n + 1)) ;;
+    */vdso/*) vdso_n=$((vdso_n + 1)) ;;
+  esac
+done
+if (( rust_n == 0 || vdso_n == 0 )); then
   printf 'error: no Rust metadata or VDSO payloads found in %s\n' "$pkg" >&2
   exit 1
 fi
 
+legacy='(/home/[^[:space:]]*(\.kernel-build|/Git/Github/Tools/linux-rg)[^[:space:]]*|/tmp/[^[:space:]]*linux-rg[^[:space:]]*|/build/[^[:space:]]*linux-rg[^[:space:]]*)'
 status=0
+work=$(mktemp)
+trap 'rm -f "$work"' EXIT
+
 for target in "${targets[@]}"; do
+  : >"$work"
+  bsdtar -xOf "$pkg" "$target" | strings -a >"$work"
   while IFS= read -r leak; do
     [[ -n $leak ]] || continue
     printf 'fail: leaked source/build path: %s: %s\n' "$target" "$leak" >&2
     status=1
-  done < <(
-    bsdtar -xOf "$pkg" "$target" |
-      strings -a |
-      rg -o '(/home/[^[:space:]]*(\.kernel-build|/Git/Github/Tools/linux-rg)[^[:space:]]*|/tmp/[^[:space:]]*linux-rg[^[:space:]]*|/build/[^[:space:]]*linux-rg[^[:space:]]*)' || true
-  )
+  done < <(rg -o "$legacy" "$work" || true)
+  for dir in "${build_dirs[@]}"; do
+    if grep -F -q -- "$dir" "$work"; then
+      printf 'fail: leaked source/build path: %s: %s\n' "$target" "$dir" >&2
+      status=1
+    fi
+  done
 done
 
 if (( status != 0 )); then
