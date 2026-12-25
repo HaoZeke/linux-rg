@@ -1,8 +1,10 @@
 #!/bin/sh
 # The first process of the boot test. scripts/linux-rg-boot-test packs it with
-# busybox, iproute2, the programs of ci and scripts/linux-rg-asa-guest-test. It
-# runs each part in a subshell, prints "ok PART" or "FAIL PART", and ends with
-# the number of failed parts. What the kernel logs meanwhile is for the host.
+# busybox, iproute2, ethtool, wg, the programs of ci,
+# scripts/linux-rg-asa-guest-test, scripts/linux-rg-bpf-lsm-guard, and
+# scripts/linux-rg-udp-gro-guest. It runs each part in a subshell, prints
+# "ok PART" or "FAIL PART", and ends with the number of failed parts. What
+# the kernel logs meanwhile is for the host.
 export PATH=/bin
 
 fail() {
@@ -24,6 +26,241 @@ end_load() {
 
 check_asa() {
 	linux-rg-asa-guest-test
+}
+
+# Warp LSM and physical-device underlay TX allowlist. Tests unsealed baseline
+# behavior, sealed uid 0 containment and tunnel traffic, hard-link and pre-open
+# bypass resistance, io_uring SQPOLL refusal, ndo_start_xmit frame filtering on
+# Ethernet and raw-IP underlay devices, A_U socket registration, and one-way
+# global seal. Runs last because global_seal is irreversible until reboot.
+check_warp() {
+	created_nodes=
+	cleanup_warp() {
+		echo 0 >/proc/sys/net/ipv4/ip_forward 2>/dev/null || :
+		rm -f /dev/warp-hl-vfio /dev/warp-hl-rtc /tmp/warp-hl-rtc
+		ip link del warp_wg_ok 2>/dev/null || :
+		ip link del warp_wg_bad 2>/dev/null || :
+		ip link del warp_fwd_in 2>/dev/null || :
+		ip link del warp_phy0 2>/dev/null || :
+		ip link del warp_tun_u 2>/dev/null || :
+		ip netns del warp_fwd 2>/dev/null || :
+		ip netns del warp_isp 2>/dev/null || :
+		ip netns del warp_plane 2>/dev/null || :
+		for node in $created_nodes; do
+			rm -f "$node"
+		done
+		rmdir /dev/vfio 2>/dev/null || :
+	}
+	trap cleanup_warp EXIT
+
+	mkdir -p /sys/kernel/security /sys/kernel/debug
+	if [ ! -r /sys/kernel/security/lsm ]; then
+		mount -t securityfs securityfs /sys/kernel/security ||
+			fail "securityfs did not mount"
+	fi
+	if ! grep -q ' /sys/kernel/debug debugfs ' /proc/mounts; then
+		mount -t debugfs debugfs /sys/kernel/debug ||
+			fail "debugfs did not mount"
+	fi
+
+	mkdir -p /dev/vfio /dev/net
+	for spec in \
+		/dev/kmem:1:2 \
+		/dev/port:1:4 \
+		/dev/vfio/vfio:10:196 \
+		/dev/rfkill:10:242 \
+		/dev/vhci:10:137 \
+		/dev/rtc_warp_test:253:0; do
+		node=${spec%%:*}
+		rest=${spec#*:}
+		maj=${rest%%:*}
+		min=${rest#*:}
+		if [ ! -e "$node" ]; then
+			mknod "$node" c "$maj" "$min"
+			chmod 0600 "$node"
+			created_nodes="$created_nodes $node"
+		fi
+	done
+	if [ ! -e /dev/net/tun ]; then
+		mknod /dev/net/tun c 10 200
+		chmod 0666 /dev/net/tun
+		created_nodes="$created_nodes /dev/net/tun"
+	fi
+
+	ln /dev/vfio/vfio /dev/warp-hl-vfio
+	ln /dev/rtc_warp_test /dev/warp-hl-rtc
+	mknod /tmp/warp-hl-rtc c 253 0
+	chmod 0600 /tmp/warp-hl-rtc
+
+	ip netns add warp_isp
+	ip netns add warp_plane
+	ip link add warp_phy0 type veth peer name warp_isp0 netns warp_isp
+	ip addr add 198.51.100.1/24 dev warp_phy0
+	ip -6 addr add fd00:51::1/64 dev warp_phy0 nodad
+	ip link set warp_phy0 up
+	ip -n warp_isp addr add 198.51.100.2/24 dev warp_isp0
+	ip -n warp_isp -6 addr add fd00:51::2/64 dev warp_isp0 nodad
+	ip -n warp_isp link set warp_isp0 up
+
+	ip link add warp_tun_u type veth peer name warp_tun0 netns warp_plane
+	ip addr add 10.77.0.1/24 dev warp_tun_u
+	ip link set warp_tun_u up
+	ip -n warp_plane link set lo up
+	ip -n warp_plane addr add 10.77.0.2/24 dev warp_tun0
+	ip -n warp_plane link set warp_tun0 up
+	ip -n warp_plane route add default via 10.77.0.1 dev warp_tun0
+
+	ip link add warp_wg_ok type wireguard
+	ip addr add 10.99.1.1/24 dev warp_wg_ok
+	ip link set warp_wg_ok up
+
+	ip link add warp_wg_bad type wireguard
+	ip addr add 10.99.2.1/24 dev warp_wg_bad
+	ip link set warp_wg_bad up
+
+	ip netns add warp_fwd
+	ip link add warp_fwd_in type veth peer name warp_fwd_out netns warp_fwd
+	ip addr add 10.98.0.1/24 dev warp_fwd_in
+	ip link set warp_fwd_in up
+	ip -n warp_fwd addr add 10.98.0.2/24 dev warp_fwd_out
+	ip -n warp_fwd link set warp_fwd_out up
+	ip -n warp_fwd route add default via 10.98.0.1 dev warp_fwd_out
+	echo 1 >/proc/sys/net/ipv4/ip_forward
+
+	warp-lsm-test /run/netns/warp_plane /run/netns/warp_isp \
+		warp_phy0 warp_isp0 warp_tun0 /run/netns/warp_fwd
+}
+
+# BPF LSM is active, the main image has type information, and the booted
+# configuration keeps the pinned security options. A fixture that drops bpf,
+# hides that file, or breaks the configuration has to be rejected. The same
+# program makes the check on a host. Root can read a mode of 000, so those
+# fixtures run as an unprivileged uid.
+check_bpf() {
+	mkdir -p /sys/kernel/security
+	if [ ! -r /sys/kernel/security/lsm ]; then
+		mount -t securityfs securityfs /sys/kernel/security ||
+			fail "securityfs did not mount"
+	fi
+	[ -r /sys/kernel/security/lsm ] || fail "the LSM list is not readable"
+	[ -s /sys/kernel/btf/vmlinux ] || fail "vmlinux BTF is missing"
+	echo "ok bpf runtime-lsm $(cat /sys/kernel/security/lsm)"
+	echo "ok bpf runtime-btf present"
+	linux-rg-bpf-lsm-guard --sys-root /sys >/tmp/bpf-live
+	awk -F '\t' '$1 == "ok" {
+		printf "ok bpf %s found=%s expected=%s\n", $2, $3, $4
+	}' /tmp/bpf-live
+	awk -F '\t' '$1 == "ok" && $2 == "bpf-lsm" && $3 == "bpf" { found = 1 }
+		END { exit !found }' /tmp/bpf-live || fail "the guard did not accept bpf"
+	awk -F '\t' '$1 == "ok" && $2 == "btf" && $3 == "present" { found = 1 }
+		END { exit !found }' /tmp/bpf-live || fail "the guard did not accept BTF"
+
+	gzip -dc /proc/config.gz >/tmp/bpf-running ||
+		fail "the booted configuration is not readable"
+	linux-rg-bpf-lsm-guard --config /tmp/bpf-running --label config-booted \
+		--require-lsm >/tmp/bpf-cfg
+	awk -F '\t' '$1 == "ok" {
+		printf "ok bpf %s found=%s expected=%s\n", $2, $3, $4
+	}' /tmp/bpf-cfg
+	for key in CONFIG_BPF_LSM CONFIG_CGROUP_BPF CONFIG_DEBUG_INFO_BTF \
+		CONFIG_SECURITY_LANDLOCK CONFIG_NETFILTER_EGRESS CONFIG_NET_VRF; do
+		awk -F '\t' -v key="$key" '
+			$1 == "ok" && $2 == "config-booted-" key && $3 == key "=y" { hit = 1 }
+			END { exit !hit }
+		' /tmp/bpf-cfg || fail "$key is not enabled"
+	done
+	awk -F '\t' '$1 == "ok" && $2 == "config-booted-CONFIG_LSM" && $3 == "bpf" { hit = 1 }
+		END { exit !hit }' /tmp/bpf-cfg || fail "bpf is not in the booted LSM list"
+
+	reject() {
+		out=$1
+		name=$2
+		found=$3
+		shift 3
+		if "$@" >"$out"; then
+			fail "fixture $name was accepted"
+		fi
+		awk -F '\t' '$1 == "FAIL" {
+			printf "reason: fixture FAIL %s found=%s expected=%s\n", $2, $3, $4
+		}' "$out"
+		awk -F '\t' -v name="$name" -v found="$found" '
+			$1 == "FAIL" && $2 == name && $3 == found { hit = 1 }
+			END { exit !hit }
+		' "$out" || fail "fixture $name did not report $found"
+	}
+
+	rm -rf /tmp/bpf-fix
+	mkdir -p /tmp/bpf-fix/kernel/security /tmp/bpf-fix/kernel/btf
+	printf '%s\n' 'lockdown,yama,integrity' >/tmp/bpf-fix/kernel/security/lsm
+	printf 'x\n' >/tmp/bpf-fix/kernel/btf/vmlinux
+	reject /tmp/bpf-fix-lsm bpf-lsm lockdown,yama,integrity \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	printf '%s\n' 'foobar_bpf,bpf_foo' >/tmp/bpf-fix/kernel/security/lsm
+	reject /tmp/bpf-fix-sub bpf-lsm 'foobar_bpf,bpf_foo' \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	printf '%s\n' 'lockdown,yama,integrity,bpf' >/tmp/bpf-fix/kernel/security/lsm
+	rm -f /tmp/bpf-fix/kernel/btf/vmlinux
+	reject /tmp/bpf-fix-btf btf missing \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	mkdir /tmp/bpf-fix/kernel/btf/vmlinux
+	reject /tmp/bpf-fix-dir btf not-file \
+		linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	rmdir /tmp/bpf-fix/kernel/btf/vmlinux
+	printf 'x\n' >/tmp/bpf-fix/kernel/btf/vmlinux
+	chmod 000 /tmp/bpf-fix/kernel/btf/vmlinux
+	reject /tmp/bpf-fix-un btf unreadable \
+		guest-helper drop linux-rg-bpf-lsm-guard --sys-root /tmp/bpf-fix
+
+	cat >/tmp/bpf-nolsm <<'EOF'
+CONFIG_DEFAULT_TCP_CONG="cubic"
+CONFIG_BPF_LSM=y
+CONFIG_CGROUP_BPF=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_NETFILTER_EGRESS=y
+CONFIG_NET_VRF=y
+EOF
+	reject /tmp/bpf-nolsm-out config-nolsm-CONFIG_LSM missing \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-nolsm --label config-nolsm \
+		--require-lsm
+
+	printf '%s\n' '# CONFIG_LSM is not set' >>/tmp/bpf-nolsm
+	reject /tmp/bpf-unset-out config-nolsm-CONFIG_LSM '# CONFIG_LSM is not set' \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-nolsm --label config-nolsm \
+		--require-lsm
+
+	cat >/tmp/bpf-subcfg <<'EOF'
+CONFIG_DEFAULT_TCP_CONG="cubic"
+CONFIG_BPF_LSM=y
+CONFIG_CGROUP_BPF=y
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_SECURITY_LANDLOCK=y
+CONFIG_NETFILTER_EGRESS=y
+CONFIG_NET_VRF=y
+CONFIG_LSM="foobar_bpf,bpf_foo"
+EOF
+	reject /tmp/bpf-subcfg-out config-sub-CONFIG_LSM 'foobar_bpf,bpf_foo' \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-subcfg --label config-sub \
+		--require-lsm
+
+	mkdir -p /tmp/bpf-dir
+	reject /tmp/bpf-dir-out config-dir not-file \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-dir --label config-dir \
+		--require-lsm
+
+	printf 'x\n' >/tmp/bpf-mode
+	chmod 000 /tmp/bpf-mode
+	reject /tmp/bpf-mode-out config-mode unreadable \
+		guest-helper drop linux-rg-bpf-lsm-guard --config /tmp/bpf-mode \
+		--label config-mode --require-lsm
+
+	reject /tmp/bpf-miss-out config-missing missing \
+		linux-rg-bpf-lsm-guard --config /tmp/bpf-missing --label config-missing \
+		--require-lsm
 }
 
 # How long a process has run, in 1/100 s.
@@ -139,6 +376,11 @@ check_adios() {
 	echo none >$queue/scheduler
 }
 
+# Forwarded UDP, a WireGuard tunnel, and the fq queue.
+check_gro() {
+	linux-rg-udp-gro-guest
+}
+
 # 20 MiB over a link that delays and loses packets, for each congestion control.
 check_tcp() {
 	ip netns add far
@@ -162,6 +404,38 @@ check_tcp() {
 			fail "$param took 100000000"
 		fi
 	done
+}
+
+# A routing rule that forbids an address holds for a program that names the
+# output device. 198.51.100.7 is behind the other end of a veth pair, which has
+# that address itself, so that it also answers when no route leads there.
+check_rules() {
+	ip netns add client
+	ip netns add peer
+	ip -n client link add rule0 type veth peer name rule1 netns peer
+	ip -n client addr add 198.18.0.1/24 dev rule0
+	ip -n client link set rule0 up
+	ip -n peer addr add 198.18.0.2/24 dev rule1
+	ip -n peer addr add 198.51.100.7/32 dev rule1
+	ip -n peer link set rule1 up
+	ip -n client route add default via 198.18.0.2
+	send_past none
+	ip -n client route del default
+	send_past miss
+	ip -n client route add default via 198.18.0.2
+	ip -n client rule add pref 90 to 198.18.0.0/24 lookup main
+	for action in unreachable prohibit blackhole; do
+		ip -n client rule add pref 100 "$action"
+		send_past "$action"
+		ip -n client rule del pref 100
+	done
+}
+
+# The client knows no neighbour before each run, so a leak needs ARP first.
+send_past() {
+	ip -n client neigh flush dev rule0
+	ip netns exec client unreachable-rule-test "$1" rule0 198.51.100.7 \
+		198.18.0.2 peer rule1 || fail "a send with the rule $1 went wrong"
 }
 
 # Fills the page cache from the disk, then takes as much memory as there is.
@@ -230,6 +504,72 @@ check_fuse() {
 	fuse-passthrough-test /tmp/fuse
 }
 
+# Sockets that are bound to a device or a VRF name other devices in IP_PKTINFO.
+check_pktinfo() {
+	ip link set lo up
+	ip netns add away
+	ip link add red type vrf table 77
+	ip link set red up
+	number=0
+	for device in red0 red1 out0 out1; do
+		ip link add $device type veth peer name $device netns away
+		case $device in
+		red*) ip link set $device master red ;;
+		esac
+		ip addr add 10.77.$number.1/24 dev $device
+		ip addr add fd77:$number::1/64 dev $device nodad
+		ip link set $device up
+		ip -n away addr add 10.77.$number.2/24 dev $device
+		ip -n away addr add fd77:$number::2/64 dev $device nodad
+		ip -n away link set $device up
+		number=$((number + 1))
+	done
+	# connect() wants a route for every destination of the test.
+	ip route add default via 10.77.2.2
+	ip route add default via 10.77.0.2 vrf red
+	echo "0 65534" >/proc/sys/net/ipv4/ping_group_range
+	pktinfo-scope-test "$@"
+}
+
+# Host regulatory changes stay in init_net, and isolated namespaces see world
+# ("00") or their own configured synthetic regulatory domain without host
+# wiphy leaks or cross-netns regulatory change events.
+check_regdom() {
+	cfg80211-regdom-test
+}
+
+# request_key("dns_resolver") upcalls stay contained to init_net unless opted in,
+# and Bluetooth HCI/vhci devices stay scoped to their own network namespace.
+check_netns_isolation() {
+	ip netns add dns-underlay
+	ip link add dns0 type veth peer name dns1 netns dns-underlay
+	ip addr add 198.51.100.1/24 dev dns0
+	ip link set dns0 up
+	ip -n dns-underlay addr add 198.51.100.2/24 dev dns1
+	ip -n dns-underlay link set dns1 up
+	rm -f /tmp/dns-underlay.log /tmp/dns-underlay.log.ready
+	ip netns exec dns-underlay netns-isolation-test dns-server 198.51.100.2 53 /tmp/dns-underlay.log &
+	dns_pid=$!
+	i=0
+	while [ ! -f /tmp/dns-underlay.log.ready ] && [ "$i" -lt 50 ]; do
+		usleep 50000
+		i=$((i + 1))
+	done
+	[ -f /tmp/dns-underlay.log.ready ] || {
+		kill "$dns_pid" 2>/dev/null || :
+		ip link del dns0 2>/dev/null || :
+		ip netns del dns-underlay 2>/dev/null || :
+		fail "dns underlay server did not start"
+	}
+	rc=0
+	netns-isolation-test run /tmp/dns-underlay.log || rc=$?
+	kill "$dns_pid" 2>/dev/null || :
+	wait "$dns_pid" 2>/dev/null || :
+	ip link del dns0 2>/dev/null || :
+	ip netns del dns-underlay 2>/dev/null || :
+	[ "$rc" -eq 0 ] || exit "$rc"
+}
+
 # The guest gets the idle states of a laptop, and the governors take turns while
 # a CPU wakes another one, mostly soon and at times late.
 check_idle() {
@@ -248,14 +588,256 @@ check_idle() {
 	[ "$entries" -gt 100 ] || fail "CPU 1 went idle $entries times"
 }
 
+# Per-time_namespace CLOCK_REALTIME offset via both direct vDSO and raw
+# syscall, plus CLOCK_TAI, adjtimex NTP scrubbing, socket software timestamps,
+# and RTC read/write isolation with positive and negative offsets, leaving
+# init_time_ns intact.
+check_timens() {
+	ip link set lo up
+	guest-helper timens-realtime 86400 || fail "positive realtime timens offset failed"
+	guest-helper timens-realtime -3600 || fail "negative realtime timens offset failed"
+	guest-helper timens-shield 86400 || fail "positive timens shield failed"
+	guest-helper timens-shield -3600 || fail "negative timens shield failed"
+}
+
+# Per-netns wire-level TCP timestamp warp over a veth pair with live AF_PACKET
+# packet capture comparing an unwarped netns, positive/negative warped netns,
+# mid-connection slope transitions, fq+netem EDT/retransmit PAWS safety, and
+# clean deactivation back to 0 ppm.
+check_tcpts() {
+	sysctl=net/ipv4/tcp_ts_warp_ppm
+	[ -w "/proc/sys/$sysctl" ] || fail "tcp_ts_warp_ppm sysctl is missing"
+	[ "$(cat "/proc/sys/$sysctl")" = "0" ] || fail "init_net tcp_ts_warp_ppm is not 0"
+	mode=$(stat -c %a "/proc/sys/$sysctl")
+	[ "$mode" = "600" ] || fail "tcp_ts_warp_ppm mode is $mode, expected 600"
+	if guest-helper drop cat "/proc/sys/$sysctl" >/dev/null 2>&1; then
+		fail "unprivileged task could read tcp_ts_warp_ppm"
+	fi
+
+	ip netns add tsw_plain
+	ip netns add tsw_warp
+	ip netns add tsw_rx
+
+	ip link add tsw_p0 type veth peer name tsw_prx netns tsw_rx
+	ip link set tsw_p0 netns tsw_plain
+	ip -n tsw_plain addr add 198.51.100.1/24 dev tsw_p0
+	ip -n tsw_plain link set tsw_p0 up
+	ip -n tsw_rx addr add 198.51.100.2/24 dev tsw_prx
+	ip -n tsw_rx link set tsw_prx up
+
+	ip link add tsw_w0 type veth peer name tsw_wrx netns tsw_rx
+	ip link set tsw_w0 netns tsw_warp
+	ip -n tsw_warp addr add 203.0.113.1/24 dev tsw_w0
+	ip -n tsw_warp link set tsw_w0 up
+	ip -n tsw_rx addr add 203.0.113.2/24 dev tsw_wrx
+	ip -n tsw_rx link set tsw_wrx up
+
+	# Out-of-range sysctl writes must be rejected.
+	if ip netns exec tsw_warp sh -c "echo 200000 >/proc/sys/$sysctl" 2>/dev/null; then
+		fail "tcp_ts_warp_ppm accepted 200000"
+	fi
+	if ip netns exec tsw_warp sh -c "echo -200000 >/proc/sys/$sysctl" 2>/dev/null; then
+		fail "tcp_ts_warp_ppm accepted -200000"
+	fi
+
+	run_flow() {
+		ns=$1
+		rxif=$2
+		dst=$3
+		port=$4
+		ppm=$5
+		count=$6
+		flip=$7
+		cap=$8
+
+		ip netns exec "$ns" sh -c "echo $ppm >/proc/sys/$sysctl" ||
+			fail "$ns: failed to set tcp_ts_warp_ppm=$ppm"
+		rm -f /tmp/tsw.ready "$cap"
+		ip netns exec tsw_rx guest-helper tcp-ts-echo "$port" &
+		echo_pid=$!
+		ip netns exec tsw_rx guest-helper tcp-ts-sniff "$rxif" "$port" "$count" 20000 /tmp/tsw.ready >"$cap" &
+		sniff_pid=$!
+		tries=0
+		while [ ! -e /tmp/tsw.ready ] && [ "$tries" -lt 50 ]; do
+			usleep 50000
+			tries=$((tries + 1))
+		done
+		[ -e /tmp/tsw.ready ] || fail "$ns: sniffer did not become ready"
+		ip netns exec "$ns" guest-helper tcp-ts-pace "$dst" "$port" "$count" 100 "$flip" ||
+			fail "$ns: paced TCP transfer failed"
+		wait "$echo_pid" || fail "$ns: TCP echo server failed"
+		wait "$sniff_pid" || fail "$ns: packet capture failed or saw TSval regression"
+		cat "$cap"
+	}
+
+	paws_count() {
+		ip netns exec "$1" awk '
+			/^TcpExt:/ && !hdr {
+				for (i = 1; i <= NF; i++) if ($i == "PAWSEstab") col = i
+				hdr = 1
+				next
+			}
+			/^TcpExt:/ && hdr { print (col ? $col : 0); exit }
+		' /proc/net/netstat
+	}
+
+	run_flow tsw_plain tsw_prx 198.51.100.2 9101 0 22 - /tmp/tsw-plain.cap
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9102 100000 22 - /tmp/tsw-warp-pos.cap
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9103 -50000 22 - /tmp/tsw-warp-neg.cap
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9104 100000 30 "/proc/sys/$sysctl" /tmp/tsw-warp-flip.cap
+	# After flip ended at 0, a fresh connection in tsw_warp must observe clean 0 ppm.
+	run_flow tsw_warp tsw_wrx 203.0.113.2 9105 0 22 - /tmp/tsw-warp-deact.cap
+
+	# EDT/fq pacing + netem delay/loss + BBRv3 downward flip must not rewind TSval or drop PAWS.
+	tc -n tsw_warp qdisc replace dev tsw_w0 root fq maxrate 16mbit
+	tc -n tsw_rx qdisc replace dev tsw_wrx root netem delay 20ms loss random 3%
+	ip netns exec tsw_warp sh -c "echo bbr3 >/proc/sys/net/ipv4/tcp_congestion_control"
+	ip netns exec tsw_warp sh -c "echo 100000 >/proc/sys/$sysctl"
+	paws_rx_before=$(paws_count tsw_rx)
+	paws_tx_before=$(paws_count tsw_warp)
+	rm -f /tmp/tsw.ready /tmp/tsw-edt.cap /tmp/tsw-edt.rx
+	ip netns exec tsw_rx guest-helper listen 9106 >/tmp/tsw-edt.rx &
+	rx_pid=$!
+	ip netns exec tsw_rx guest-helper tcp-ts-sniff tsw_wrx 9106 100 30000 /tmp/tsw.ready >/tmp/tsw-edt.cap &
+	sniff_pid=$!
+	tries=0
+	while [ ! -e /tmp/tsw.ready ] && [ "$tries" -lt 50 ]; do
+		usleep 50000
+		tries=$((tries + 1))
+	done
+	[ -e /tmp/tsw.ready ] || fail "edt: sniffer did not become ready"
+	ip netns exec tsw_warp guest-helper tcp-ts-bulk 203.0.113.2 9106 2097152 "/proc/sys/$sysctl" ||
+		fail "edt: paced bulk transfer failed"
+	wait "$rx_pid" || fail "edt: listener failed"
+	wait "$sniff_pid" || fail "edt: packet capture saw TSval regression"
+	paws_rx_after=$(paws_count tsw_rx)
+	paws_tx_after=$(paws_count tsw_warp)
+	rx_bytes=$(wc -c </tmp/tsw-edt.rx)
+	[ "$rx_bytes" -eq 2097152 ] || fail "edt: received $rx_bytes bytes, expected 2097152"
+	cat /tmp/tsw-edt.cap
+	rm -f /tmp/tsw-edt.rx
+
+	# Start a fresh EDT/fq + netem + BBRv3 flow at ppm=0 (fast path never warped)
+	# and flip mid-flow to -100000 ppm; future EDT stamps must never rewind TSval.
+	tc -n tsw_plain qdisc replace dev tsw_p0 root fq maxrate 16mbit
+	tc -n tsw_rx qdisc replace dev tsw_prx root netem delay 20ms loss random 3%
+	ip netns exec tsw_plain sh -c "echo bbr3 >/proc/sys/net/ipv4/tcp_congestion_control"
+	[ "$(ip netns exec tsw_plain cat "/proc/sys/$sysctl")" = "0" ] ||
+		fail "tsw_plain: expected default 0 before 0->-100000 EDT test"
+	paws0_rx_before=$(paws_count tsw_rx)
+	paws0_tx_before=$(paws_count tsw_plain)
+	rm -f /tmp/tsw.ready /tmp/tsw-edt0.cap /tmp/tsw-edt0.rx
+	ip netns exec tsw_rx guest-helper listen 9107 >/tmp/tsw-edt0.rx &
+	rx_pid=$!
+	ip netns exec tsw_rx guest-helper tcp-ts-sniff tsw_prx 9107 100 30000 /tmp/tsw.ready >/tmp/tsw-edt0.cap &
+	sniff_pid=$!
+	tries=0
+	while [ ! -e /tmp/tsw.ready ] && [ "$tries" -lt 50 ]; do
+		usleep 50000
+		tries=$((tries + 1))
+	done
+	[ -e /tmp/tsw.ready ] || fail "edt0: sniffer did not become ready"
+	ip netns exec tsw_plain guest-helper tcp-ts-bulk 198.51.100.2 9107 2097152 "/proc/sys/$sysctl" -100000 - ||
+		fail "edt0: 0->-100000 paced bulk transfer failed"
+	wait "$rx_pid" || fail "edt0: listener failed"
+	wait "$sniff_pid" || fail "edt0: packet capture saw TSval regression"
+	paws0_rx_after=$(paws_count tsw_rx)
+	paws0_tx_after=$(paws_count tsw_plain)
+	rx0_bytes=$(wc -c </tmp/tsw-edt0.rx)
+	[ "$rx0_bytes" -eq 2097152 ] || fail "edt0: received $rx0_bytes bytes, expected 2097152"
+	cat /tmp/tsw-edt0.cap
+	rm -f /tmp/tsw-edt0.rx
+
+	ip netns del tsw_plain
+	ip netns del tsw_warp
+	ip netns del tsw_rx
+
+	[ "$(cat "/proc/sys/$sysctl")" = "0" ] || fail "init_net tcp_ts_warp_ppm leaked"
+
+	plain_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-plain.cap)
+	pos_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-warp-pos.cap)
+	neg_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-warp-neg.cap)
+	deact_ppm=$(awk '/^summary / { sub(/^rate_ppm=/, "", $7); print $7 }' /tmp/tsw-warp-deact.cap)
+	flip_reg=$(awk '/^summary / { sub(/^regressions=/, "", $4); print $4 }' /tmp/tsw-warp-flip.cap)
+	flip_s1=$(awk '/^summary / { sub(/^seg1_ppm=/, "", $8); print $8 }' /tmp/tsw-warp-flip.cap)
+	flip_s2=$(awk '/^summary / { sub(/^seg2_ppm=/, "", $9); print $9 }' /tmp/tsw-warp-flip.cap)
+	flip_s3=$(awk '/^summary / { sub(/^seg3_ppm=/, "", $10); print $10 }' /tmp/tsw-warp-flip.cap)
+	edt_pkts=$(awk '/^summary / { sub(/^packets=/, "", $3); print $3 }' /tmp/tsw-edt.cap)
+	edt_reg=$(awk '/^summary / { sub(/^regressions=/, "", $4); print $4 }' /tmp/tsw-edt.cap)
+	edt0_pkts=$(awk '/^summary / { sub(/^packets=/, "", $3); print $3 }' /tmp/tsw-edt0.cap)
+	edt0_reg=$(awk '/^summary / { sub(/^regressions=/, "", $4); print $4 }' /tmp/tsw-edt0.cap)
+	paws_rx_delta=$((paws_rx_after - paws_rx_before))
+	paws_tx_delta=$((paws_tx_after - paws_tx_before))
+	paws0_rx_delta=$((paws0_rx_after - paws0_rx_before))
+	paws0_tx_delta=$((paws0_tx_after - paws0_tx_before))
+
+	echo "ok tcpts mode=$mode plain_ppm=$plain_ppm pos_ppm=$pos_ppm neg_ppm=$neg_ppm deact_ppm=$deact_ppm flip_s1=$flip_s1 flip_s2=$flip_s2 flip_s3=$flip_s3 flip_reg=$flip_reg edt_pkts=$edt_pkts edt_reg=$edt_reg paws_rx=$paws_rx_delta paws_tx=$paws_tx_delta edt0_pkts=$edt0_pkts edt0_reg=$edt0_reg paws0_rx=$paws0_rx_delta paws0_tx=$paws0_tx_delta"
+	[ "$plain_ppm" -ge -15000 ] && [ "$plain_ppm" -le 15000 ] ||
+		fail "unwarped netns rate_ppm=$plain_ppm out of bounds"
+	[ "$pos_ppm" -ge 80000 ] && [ "$pos_ppm" -le 120000 ] ||
+		fail "positive warped netns rate_ppm=$pos_ppm out of bounds"
+	[ "$neg_ppm" -ge -70000 ] && [ "$neg_ppm" -le -30000 ] ||
+		fail "negative warped netns rate_ppm=$neg_ppm out of bounds"
+	[ "$deact_ppm" -ge -15000 ] && [ "$deact_ppm" -le 15000 ] ||
+		fail "deactivated netns rate_ppm=$deact_ppm out of bounds"
+	[ "$flip_reg" -eq 0 ] || fail "mid-connection sysctl flip regressed TSval"
+	[ "$flip_s1" -ge 70000 ] && [ "$flip_s1" -le 130000 ] ||
+		fail "flip segment 1 slope $flip_s1 out of bounds"
+	[ "$flip_s2" -ge -80000 ] && [ "$flip_s2" -le -20000 ] ||
+		fail "flip segment 2 slope $flip_s2 out of bounds"
+	[ "$flip_s3" -ge -25000 ] && [ "$flip_s3" -le 25000 ] ||
+		fail "flip segment 3 slope $flip_s3 out of bounds"
+	[ "$edt_reg" -eq 0 ] || fail "EDT paced downward flip regressed TSval"
+	[ "$paws_rx_delta" -eq 0 ] && [ "$paws_tx_delta" -eq 0 ] ||
+		fail "EDT paced downward flip triggered PAWSEstab drops (rx=$paws_rx_delta tx=$paws_tx_delta)"
+	[ "$edt0_reg" -eq 0 ] || fail "EDT 0->-100000 flip regressed TSval"
+	[ "$paws0_rx_delta" -eq 0 ] && [ "$paws0_tx_delta" -eq 0 ] ||
+		fail "EDT 0->-100000 flip triggered PAWSEstab drops (rx=$paws0_rx_delta tx=$paws0_tx_delta)"
+}
+
+# Opt-in DMI/SMBIOS profile overwrite: default boots keep firmware DMI intact,
+# while dmi_profile= / dmi_warp= boots expose a valid synthetic SMBIOS 3.0 table.
+check_dmi_warp() {
+	mode=default
+	read -r cmdline </proc/cmdline
+	for arg in $cmdline; do
+		case "$arg" in
+		dmi_profile=generic|dmi_warp=1|dmi_warp=on|dmi_warp=generic)
+			mode=generic
+			;;
+		dmi_profile=pc|dmi_warp=pc)
+			mode=pc
+			;;
+		dmi_profile=off|dmi_profile=none|dmi_warp=0|dmi_warp=off|dmi_warp=none)
+			mode=default
+			;;
+		esac
+	done
+	if [ "$mode" = default ]; then
+		dmi-warp-test default
+	else
+		dmi-warp-test profile "$mode"
+	fi
+}
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
+parts="bpf asa bore adios tcp gro rules memory loopback fuse pktinfo regdom idle timens tcpts netns_isolation dmi_warp warp"
+read -r cmdline </proc/cmdline
+for arg in $cmdline; do
+	case "$arg" in
+	linux_rg_parts=*)
+		parts=$(printf '%s' "${arg#linux_rg_parts=}" | tr ',' ' ')
+		;;
+	esac
+done
+
 failed=0
-for part in asa bore adios tcp memory loopback fuse idle; do
+for part in $parts; do
 	(
 		set -eu
 		"check_$part"

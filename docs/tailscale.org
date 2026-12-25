@@ -1,0 +1,96 @@
+#+TITLE: Tailscale rules and the egress fence
+#+DATE: [2026-12-25 Fri]
+
+A Tailscale client on Linux does not send every packet into its tunnel. It
+installs policy rules, and one of them is an unreachable rule for its own
+packets. =scripts/linux-rg-tailscale-check= reads the options that tunnel
+needs, and with =--live= the device and the rules on a running system.
+=ci/tailscale/= boots a guest that builds the same rules beside the egress
+fence of =net-fence/=.
+
+* The rules
+
+The client uses table 52 and, with the usual base of 5200, these rules for
+IPv4 and IPv6. The mark is =0x80000= and the mask is =0xff0000=.
+
+| Pref | Match | Action |
+|------+-------+--------|
+| 5210 | fwmark =0x80000/0xff0000= | lookup main |
+| 5230 | fwmark =0x80000/0xff0000= | lookup default |
+| 5250 | fwmark =0x80000/0xff0000= | unreachable |
+| 5270 | every packet still here | lookup 52 |
+
+5210, 5230 and 5250 match only packets that carry the mark. That is how the
+client keeps its own UDP on the underlay: WireGuard and DERP are marked, so
+they use main and default, and 5250 stops them when those tables have no
+route. An unmarked packet does not match 5250. It reaches 5270.
+
+Table 52 holds the personal prefixes (=100.64.0.0/10= and
+=fd7a:115c:a1e0::/48=) and MagicDNS (=100.100.100.100/32=), all through the
+tun. While an exit node is selected it also holds a default through the tun.
+A packet that misses table 52 falls through to main (preference 32766).
+
+* When the exit route is removed
+
+Deleting the default in table 52 does not make rule 5250 match an unmarked
+socket. The personal prefixes and MagicDNS still use the tun. Anything else
+misses table 52 and follows main, so it leaves by the underlay. That is what
+the rules do. The egress fence is what drops it: a cgroup pinned to the tun
+and to =lo= may still send those prefixes, and a packet that main would send
+by another device is dropped.
+
+Rule 5250 fires for a marked socket once main and default have no route. A
+plain socket then gets =ENETUNREACH= and no frame leaves. The same has to hold
+when the socket names a device with =SO_BINDTODEVICE=, =IP_UNICAST_IF= or
+=IP_PKTINFO=. That is what =0038= changes, and this tree carries it. See
+=docs/patches.org=. Without it, a lookup that finds nothing is treated as a
+destination on the link, and the frame leaves.
+
+* The bound device
+
+Whether =IP_PKTINFO= may name a device other than the one the socket is bound
+to is a different question. Rule 5250 does not need that check: the rule
+already refuses the lookup, and =0038= stops the send. The check matters when
+a route to the named device exists and the socket is bound to another one.
+This tree carries that check as =0039-ipv4-pktinfo-l3scope.patch=. IPv4 then
+returns =EINVAL= and no frame leaves, as IPv6 does. The guest reports the
+running kernel as open or closed, and the result is a pass either way. For a
+cgroup the fence is pinned to, no frame leaves in either case.
+
+* What the guest checks
+
+=ci/tailscale/run.sh TREE WORKDIR= builds a kernel, =linux-rg-fence=, and an
+initramfs, and boots them under QEMU. KVM is tried first. The guest builds
+the rules, the tun and a veth, then:
+
+- with the exit route up, personal prefixes, MagicDNS, the IPv6 prefix and
+  the exit route leave by the tun, and marked UDP leaves by the veth
+- the same sends from a cgroup pinned to the tun still leave by the tun, and
+  a send that names the veth or carries the mark is dropped
+- after the exit route is gone, the personal prefixes stay on the tun, an
+  unmarked send to any other address leaves by the veth, and the fence drops
+  that send from the pinned cgroup
+- after the main default is gone as well, a marked socket gets
+  =ENETUNREACH= and no frame, including =SO_BINDTODEVICE=, =IP_UNICAST_IF=
+  and =IP_PKTINFO=. Those sends are not in the pinned cgroup, so a drop by
+  the fence cannot hide a missing =0038=
+- the =IP_PKTINFO= binding check is reported open or closed
+
+=.github/workflows/tailscale.yml= runs that guest on a plain kernel and on
+one with KASAN.
+
+* The checker
+
+=scripts/linux-rg-tailscale-check= reads =CONFIG_TUN=, =CONFIG_WIREGUARD=,
+=CONFIG_IP_ADVANCED_ROUTER=, =CONFIG_IP_MULTIPLE_TABLES=,
+=CONFIG_IPV6_MULTIPLE_TABLES=, =CONFIG_NET_CLS_BPF=, =CONFIG_BPF_LSM=,
+=CONFIG_CGROUP_BPF= and =CONFIG_NET_UDP_TUNNEL= from each machine config.
+WireGuard selects =CONFIG_NET_UDP_TUNNEL=. UDP segmentation and UDP GRO
+forwarding come with =CONFIG_INET=. The mark match is
+=CONFIG_NETFILTER_XT_MATCH_MARK= or =CONFIG_NFT_META=. =--config FILE= reads
+one file. =--live= reads =tailscale0=, rules 5210, 5230, 5250 and 5270
+(table 52 may be named =tailscale=), the bypass mark, the route to
+=100.100.100.100=, the MTU, and UDP segmentation on the tunnel. UDP GRO
+forwarding is off on =tailscale0=. It is reported for the physical device
+of the main default route and is not required. A missing =ethtool= is
+=SKIP=. =--selftest= checks those paths without a tunnel.

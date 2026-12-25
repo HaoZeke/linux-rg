@@ -63,7 +63,20 @@ block does not match.
 | 0018 | mm: Add working set protection for anon and clean file pages | Masahito S <firelzrd@gmail.com>: sysctl vm.workingset_protection=1 by default. |
 | 0035 | tcp_bbrrg: BBRv3 for lines with random loss | linux-rg <linux-rg@local>: A module made from tcp_bbr3.c of 0003 that does not take every lost packet for a full queue. |
 | 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
+| 0038 | ipv4: restrict on-link fallback to lookup misses | Liam Smith <liamsmith827@proton.me>: Backport of the upstream commits ebcfb8e24044 ("ipv4: add FIB_LOOKUP_REPORT_MISS") and 67de0b38f68a ("ipv4: restrict on-link fallback to lookup misses"). commit 67de0b38f68a |
+| 0039 | ipv4: honor the socket binding in IP_PKTINFO on send | linux-rg <linux-rg@local>: A program without privilege cannot leave the device or the VRF that its socket is bound to by naming another device in IP_PKTINFO. |
+| 0040 | wifi: cfg80211: isolate regulatory domain reads and events per netns | linux-rg <linux-rg@local>: Isolate cfg80211 regulatory domain queries, synthetic overrides, and multicast notifications by network namespace so non-initial namespaces do not observe the host country code or cross-namespace wiphy regulatory domains. |
+| 0041 | timens, tcp: add per-namespace CLOCK_REALTIME offsets and wire-level TCP TS warp | linux-rg <linux-rg@local>: Extend time namespaces to support per-namespace CLOCK_REALTIME and CLOCK_REALTIME_COARSE offsets through /proc/<pid>/timens_offsets while preserving host wall-clock integrity, and add an opt-in admin-only per-netns sysctl net.ipv4.tcp_ts_warp_ppm for wire-level synthetic TCP timestamp rate warping. |
+| 0042 | netns: isolate dns_resolver request_key upcalls and Bluetooth HCI/vhci | linux-rg <linux-rg@local>: Block non-init_net network-domain request_key() upcalls by default and scope Bluetooth HCI devices and vhci controllers per network namespace. |
+| 0043 | security: add Warp LSM, portal genl, and underlay TX allowlist | Rohit Goswami <rgoswami@ieee.org>: Add the optional Warp Linux Security Module (CONFIG_SECURITY_WARP, LSM_ID_WARP = 114, LSM_ORDER_MUTABLE), a shared UAPI header (include/uapi/linux/warp.h), a bounded "warp" generic netlink portal family (version 1: WARP_PORTAL_GET=1, WARP_PORTAL_SUBMIT=2, WARP_PORTAL_STATUS=3), and a physical-device underlay TX allowlist gate in __netdev_start_xmit(). |
+| 0044 | firmware: dmi: add opt-in boot-time DMI/SMBIOS profile overwrite | linux-rg <linux-rg@local>: Add opt-in early boot kernel command-line parameters (dmi_profile=<name> and dmi_warp=1\|0\|<name>) that replace dmi_ident[] and the exposed SMBIOS table with a valid, checksummed synthetic SMBIOS 3.0 table before sysfs and kernel DMI consumers run. |
+| 0045 | timens, net, rtc: shield adjtimex, socket timestamps, and RTC inside warped time namespaces | linux-rg <linux-rg@local>: Extend 0041-timens-realtime-tcp-ts-warp.patch to close remaining wall-clock and NTP side channels exposed to tasks inside a non-init time namespace while staying completely default-inert in init_time_ns. |
+| 0046 | rust: remap build paths in proc-macro crates | linux-rg <linux-rg@local>: Proc-macro crates are compiled without KBUILD_RUSTFLAGS, so the headers package keeps the build directory in Rust metadata. |
 <!-- linux-rg-patch-table:end -->
+
+`0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
+waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
+the commands.
 
 ## Build one profile
 
@@ -100,6 +113,14 @@ sudo bash scripts/rgx1gen11-install-refind-root
 To go back, select the stock Arch entry. Uninstalling `linux` is not how to
 undo a bad linux-rg boot. The other profiles have no bootloader installer
 here: add a non-default entry for the linux-rg image and keep the stock one.
+
+## Install image profile
+
+`scripts/linux-rg-archiso-profile` prints `profile`, `kernel_profile`,
+`source`, and `detected` for an install image. `--profile NAME` selects
+`generic`, `rgx1gen11`, `rglat5340`, `surf`, or `rgam5terra`. With no
+argument it reads DMI and otherwise prints `generic`. `surf` is the
+Latitude 7430 overlay, whose kernel profile is `rgSURFLat`.
 
 ## Taking a new kernel version
 
@@ -147,6 +168,8 @@ delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
+- `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
 - `.github/workflows/boot.yml` -- the series in a virtual machine
+- `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine

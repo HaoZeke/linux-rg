@@ -50,6 +50,71 @@ unit_line 'CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN'
 if grep -qx 'ProtectKernelTunables=yes' "$unit"; then
 	fail "$unit must be able to write ASA sysfs"
 fi
+if grep -qx 'RuntimeDirectory=asa-router' "$unit"; then
+	fail "$unit must not own the sleep runtime directory"
+fi
+
+if [[ $unit == "$repo/asa-router.service" ]]; then
+	power_unit=$repo/asa-router-power.service
+	sleep_unit=$repo/asa-router-sleep.service
+	rules=$repo/80-linux-rg-asa.rules
+else
+	power_unit=$(dirname "$unit")/asa-router-power.service
+	sleep_unit=$(dirname "$unit")/asa-router-sleep.service
+	# /usr/lib/systemd/system -> /usr/lib/udev/rules.d
+	rules=$(cd "$(dirname "$unit")/../.." && pwd)/udev/rules.d/80-linux-rg-asa.rules
+fi
+[[ -f $power_unit ]] || fail "missing asa-router-power.service ($power_unit)"
+grep -qx 'ExecStart=/usr/bin/asa-router --power-source' "$power_unit" \
+	|| fail "$power_unit must run --power-source"
+grep -qx 'Type=oneshot' "$power_unit" || fail "$power_unit must be a oneshot"
+grep -qx 'StateDirectory=asa-router' "$power_unit" \
+	|| fail "$power_unit must keep the power class"
+grep -qx 'TimeoutStartSec=20' "$power_unit" \
+	|| fail "$power_unit must bound its start"
+grep -qx 'ConditionPathExists=!/run/asa-router/sleep' "$power_unit" \
+	|| fail "$power_unit must not run while the machine is asleep"
+[[ -f $sleep_unit ]] || fail "missing asa-router-sleep.service ($sleep_unit)"
+grep -qx 'ExecStart=/usr/bin/asa-router --sleep' "$sleep_unit" \
+	|| fail "$sleep_unit must stop sched_ext before sleep"
+grep -qx 'ExecStop=/usr/bin/asa-router --resume' "$sleep_unit" \
+	|| fail "$sleep_unit must restore the scheduler on resume"
+grep -qx 'Before=sleep.target' "$sleep_unit" \
+	|| fail "$sleep_unit must run before sleep"
+grep -qx 'WantedBy=sleep.target' "$sleep_unit" \
+	|| fail "$sleep_unit must be wanted by sleep"
+grep -qx 'RemainAfterExit=yes' "$sleep_unit" \
+	|| fail "$sleep_unit must stay active until resume"
+grep -qx 'RuntimeDirectoryPreserve=yes' "$sleep_unit" \
+	|| fail "$sleep_unit must keep the runtime directory"
+grep -qx 'StateDirectory=asa-router' "$sleep_unit" \
+	|| fail "$sleep_unit must record the power class"
+grep -qx 'TimeoutStopSec=30' "$sleep_unit" \
+	|| fail "$sleep_unit must bound resume"
+grep -qx 'KillMode=control-group' "$sleep_unit" \
+	|| fail "$sleep_unit must signal its loader"
+[[ -f $rules ]] || fail "missing 80-linux-rg-asa.rules ($rules)"
+grep -qF 'RUN+="/usr/bin/systemctl --no-block start asa-router-power.service"' "$rules" \
+	|| fail "$rules must start asa-router-power.service"
+grep -qF 'ENV{POWER_SUPPLY_ONLINE}=="[01]"' "$rules" \
+	|| fail "$rules must match a charger online value"
+grep -qF 'ENV{POWER_SUPPLY_TYPE}=="USB*"' "$rules" \
+	|| fail "$rules must match USB-C and USB-PD supplies"
+grep -qF 'ENV{POWER_SUPPLY_TYPE}=="Wireless"' "$rules" \
+	|| fail "$rules must match a wireless supply"
+grep -qF 'ATTR{docked}=="[01]"' "$rules" \
+	|| fail "$rules must match a dock"
+if grep -q 'SYSTEMD_WANTS' "$rules"; then
+	fail "$rules must not use SYSTEMD_WANTS for a change event"
+fi
+if grep -v '^[[:space:]]*#' "$rules" | grep -q 'SUBSYSTEM=="kernel"\|capacity'; then
+	fail "$rules matches more than a power source or a dock"
+fi
+if grep -v '^[[:space:]]*#' "$rules" | grep 'RUN+=' \
+	| grep -qvF 'RUN+="/usr/bin/systemctl --no-block start asa-router-power.service"'
+then
+	fail "$rules runs more than the power unit"
+fi
 # LINUX_RG_CHECK_ROOT prefixes installed paths so a test can stand in
 # for this machine. Empty is the real root.
 root=${LINUX_RG_CHECK_ROOT:-}
@@ -60,6 +125,8 @@ if [[ -n ${2:-} ]]; then
 	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
 	grep -q 'enable asa-router.service' "$preset" \
 		|| fail "$preset must enable asa-router.service"
+	grep -q 'enable asa-router-sleep.service' "$preset" \
+		|| fail "$preset must enable asa-router-sleep.service"
 elif [[ -f $profile_dir/rgam5terra.config \
 	&& ! -f $profile_dir/rgx1gen11.config \
 	&& ! -f $profile_dir/rglat5340.config \
@@ -70,6 +137,9 @@ elif [[ -f $profile_dir/rgam5terra.config \
 	if [[ -f $preset_path ]] && grep -q 'enable asa-router.service' "$preset_path"; then
 		fail "$preset_path must not enable asa-router.service"
 	fi
+	if [[ -f $preset_path ]] && grep -q 'enable asa-router-sleep.service' "$preset_path"; then
+		fail "$preset_path must not enable asa-router-sleep.service"
+	fi
 else
 	if [[ -f $preset_path ]]; then
 		preset=$preset_path
@@ -79,6 +149,8 @@ else
 	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
 	grep -q 'enable asa-router.service' "$preset" \
 		|| fail "$preset must enable asa-router.service"
+	grep -q 'enable asa-router-sleep.service' "$preset" \
+		|| fail "$preset must enable asa-router-sleep.service"
 fi
 
 router=/usr/bin/asa-router

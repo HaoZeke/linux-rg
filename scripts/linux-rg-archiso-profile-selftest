@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tool="$repo/scripts/linux-rg-archiso-profile"
+
+fail() {
+  printf 'fail: %s\n' "$1" >&2
+  exit 1
+}
+
+test -x "$tool" || fail "missing selector: $tool"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+run() {
+  set +e
+  "$@" >"$tmp/out" 2>"$tmp/err"
+  rc=$?
+  set -e
+}
+
+expect_lines() {
+  local want=$1
+  if ! cmp -s <(printf '%s\n' "$want") "$tmp/out"; then
+    printf 'want:\n%s\n--- got:\n' "$want" >&2
+    cat "$tmp/out" >&2
+    fail "output mismatch"
+  fi
+}
+
+write_dmi() {
+  local dir=$1
+  shift
+  mkdir -p "$dir"
+  while [[ $# -gt 0 ]]; do
+    printf '%s\n' "$2" >"$dir/$1"
+    shift 2
+  done
+}
+
+empty=$(mktemp -d "$tmp/empty.XXXX")
+x1=$(mktemp -d "$tmp/x1.XXXX")
+lat=$(mktemp -d "$tmp/lat.XXXX")
+surf=$(mktemp -d "$tmp/surf.XXXX")
+amd=$(mktemp -d "$tmp/amd.XXXX")
+gen10=$(mktemp -d "$tmp/gen10.XXXX")
+sku=$(mktemp -d "$tmp/sku.XXXX")
+
+write_dmi "$x1" \
+  sys_vendor LENOVO \
+  product_name 21HM002GUS \
+  product_version "ThinkPad X1 Carbon Gen 11" \
+  product_sku 21HM002GUS \
+  product_family "ThinkPad X1 Carbon Gen 11" \
+  board_vendor LENOVO \
+  board_name 21HM002GUS
+write_dmi "$lat" \
+  sys_vendor Dell \
+  product_name "Latitude 5340" \
+  product_version "Latitude 5340" \
+  board_vendor Dell \
+  board_name "0ABCDE"
+write_dmi "$surf" \
+  sys_vendor Dell \
+  product_name "Latitude 7430" \
+  product_version "Latitude 7430" \
+  board_vendor Dell \
+  board_name "0SURF"
+write_dmi "$amd" \
+  sys_vendor AuthenticAMD \
+  product_name "B650I Lightning WiFi" \
+  board_vendor ASRock \
+  board_name "B650I Lightning WiFi"
+write_dmi "$gen10" \
+  sys_vendor LENOVO \
+  product_name "ThinkPad X1 Carbon Gen 10" \
+  product_version "ThinkPad X1 Carbon Gen 10" \
+  product_sku 21CB0000US
+write_dmi "$sku" \
+  product_sku 21HM0099US
+
+check_profile() {
+  local name=$1 kernel=$2 source=$3 detected=$4
+  expect_lines "$(printf 'profile=%s\nkernel_profile=%s\nsource=%s\ndetected=%s' \
+    "$name" "$kernel" "$source" "$detected")"
+}
+
+for spec in \
+  'generic generic' \
+  'rgx1gen11 rgx1gen11' \
+  'rglat5340 rglat5340' \
+  'surf rgSURFLat' \
+  'rgam5terra rgam5terra'; do
+  read -r name kernel <<<"$spec"
+  run "$tool" --profile "$name" --dmi-dir "$empty"
+  [[ $rc -eq 0 ]] || fail "--profile $name exited $rc"
+  check_profile "$name" "$kernel" argument generic
+done
+
+run "$tool" --profile rgSURFLat --dmi-dir "$empty"
+[[ $rc -eq 0 ]] || fail "alias rgSURFLat exited $rc"
+check_profile surf rgSURFLat argument generic
+
+run "$tool" --profile SURF --dmi-dir "$x1"
+[[ $rc -eq 0 ]] || fail "upper-case profile exited $rc"
+check_profile surf rgSURFLat argument rgx1gen11
+
+run "$tool" --dmi-dir "$empty"
+[[ $rc -eq 0 ]] || fail "empty DMI exited $rc"
+check_profile generic generic fallback generic
+
+run "$tool" --dmi-dir "$x1"
+[[ $rc -eq 0 ]] || fail "x1 DMI exited $rc"
+check_profile rgx1gen11 rgx1gen11 dmi rgx1gen11
+
+run "$tool" --dmi-dir "$lat"
+[[ $rc -eq 0 ]] || fail "latitude 5340 DMI exited $rc"
+check_profile rglat5340 rglat5340 dmi rglat5340
+
+run "$tool" --dmi-dir "$surf"
+[[ $rc -eq 0 ]] || fail "latitude 7430 DMI exited $rc"
+check_profile surf rgSURFLat dmi surf
+
+run "$tool" --dmi-dir "$amd"
+[[ $rc -eq 0 ]] || fail "B650I DMI exited $rc"
+check_profile rgam5terra rgam5terra dmi rgam5terra
+
+run "$tool" --dmi-dir "$gen10"
+[[ $rc -eq 0 ]] || fail "gen 10 DMI exited $rc"
+check_profile generic generic fallback generic
+
+run "$tool" --dmi-dir "$sku"
+[[ $rc -eq 0 ]] || fail "sku DMI exited $rc"
+check_profile rgx1gen11 rgx1gen11 dmi rgx1gen11
+
+# Menu: number, name, alias, empty default, for every profile.
+i=1
+for name in generic rgx1gen11 rglat5340 surf rgam5terra; do
+  case $name in
+    surf) kernel=rgSURFLat ;;
+    *) kernel=$name ;;
+  esac
+  run "$tool" --interactive --dmi-dir "$empty" <<<"$i"
+  [[ $rc -eq 0 ]] || fail "menu number $i exited $rc"
+  check_profile "$name" "$kernel" menu generic
+  run "$tool" --interactive --dmi-dir "$empty" <<<"$name"
+  [[ $rc -eq 0 ]] || fail "menu name $name exited $rc"
+  check_profile "$name" "$kernel" menu generic
+  i=$((i + 1))
+done
+
+run "$tool" --interactive --dmi-dir "$x1" <<<"rgSURFLat"
+[[ $rc -eq 0 ]] || fail "menu alias exited $rc"
+check_profile surf rgSURFLat menu rgx1gen11
+
+run "$tool" --interactive --dmi-dir "$lat" <<<""
+[[ $rc -eq 0 ]] || fail "empty menu choice exited $rc"
+check_profile rglat5340 rglat5340 menu rglat5340
+
+run "$tool" --interactive --dmi-dir "$empty" <<<"nope"
+[[ $rc -eq 2 ]] || fail "bad menu choice on a pipe should exit 2, got $rc"
+rg -Fq 'unknown profile: nope' "$tmp/err" || fail "bad menu choice should name the profile"
+
+for huge in 18446744073709551617 18446744073709551620 999; do
+  run "$tool" --interactive --dmi-dir "$empty" <<<"$huge"
+  [[ $rc -eq 2 ]] || fail "menu index $huge should exit 2, got $rc"
+  [[ ! -s $tmp/out ]] || fail "menu index $huge should not print a profile"
+done
+
+dir_dmi=$(mktemp -d "$tmp/dirdmi.XXXX")
+mkdir -p "$dir_dmi/product_name"
+printf '%s\n' 'Latitude 5340' >"$dir_dmi/product_version"
+run "$tool" --dmi-dir "$dir_dmi"
+[[ $rc -eq 0 ]] || fail "a directory DMI field exited $rc"
+check_profile rglat5340 rglat5340 dmi rglat5340
+[[ ! -s $tmp/err ]] || fail "a directory DMI field should be silent"
+
+if printf '' | "$tool" --interactive --dmi-dir "$empty" >"$tmp/out" 2>"$tmp/err"; then
+  fail "EOF on the menu should fail"
+fi
+
+if "$tool" --profile nope --dmi-dir "$empty" >"$tmp/out" 2>"$tmp/err"; then
+  fail "an unknown profile should fail"
+fi
+rg -Fq 'unknown profile: nope' "$tmp/err" || fail "unknown profile should be named"
+
+if "$tool" --profile >"$tmp/out" 2>"$tmp/err"; then
+  fail "missing --profile argument should fail"
+fi
+if "$tool" --dmi-dir >"$tmp/out" 2>"$tmp/err"; then
+  fail "missing --dmi-dir argument should fail"
+fi
+if "$tool" --dmi-dir "$tmp/no-such-dmi" >"$tmp/out" 2>"$tmp/err"; then
+  fail "a missing DMI directory should fail"
+fi
+if "$tool" --profile generic --interactive --dmi-dir "$empty" >"$tmp/out" 2>"$tmp/err"; then
+  fail "--profile and --interactive together should fail"
+fi
+if "$tool" --nope >"$tmp/out" 2>"$tmp/err"; then
+  fail "an unknown option should fail"
+fi
+if "$tool" extra >"$tmp/out" 2>"$tmp/err"; then
+  fail "an extra argument should fail"
+fi
+if "$tool" --help >/dev/null; then
+  :
+else
+  fail "--help should succeed"
+fi
+
+printf 'ok\n'

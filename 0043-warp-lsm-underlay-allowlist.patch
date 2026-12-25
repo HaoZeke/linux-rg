@@ -1,0 +1,3355 @@
+From: Rohit Goswami <rgoswami@ieee.org>
+Subject: [PATCH 43/43] security: add Warp LSM, portal genl, and underlay TX allowlist
+
+Add the optional Warp Linux Security Module (CONFIG_SECURITY_WARP,
+LSM_ID_WARP = 114, LSM_ORDER_MUTABLE), a shared UAPI header
+(include/uapi/linux/warp.h), a bounded "warp" generic netlink portal
+family (version 1: WARP_PORTAL_GET=1, WARP_PORTAL_SUBMIT=2,
+WARP_PORTAL_STATUS=3), and a physical-device underlay TX allowlist gate
+in __netdev_start_xmit().
+
+Inert by default until boot orchestration activates underlay role U
+("underlay"), spawns interactive sessions inside sealed warp planes W
+("seal"), and activates the irreversible one-way global seal
+("global_seal") via /sys/kernel/security/warp/seal and
+/sys/kernel/security/warp/underlay.
+
+Security guarantees enforced:
+- Sealed plane (W): per-cred plane inheritance across fork/exec, locked
+  network namespace, pre-seal refusal (-EBUSY) for active io_uring,
+  disallowed pre-mapped VMAs (PACKET_RX_RING, raw devices, procfs/sysfs),
+  and disallowed open files (/proc/<pid>/mem, raw devices, underlay
+  control), post-seal enforcement on socket_sendmsg/recvmsg/setsockopt,
+  mmap_file (forbidding socket mmaps), file_permission (procfs/sysfs),
+  file_ioctl, file_receive, bidirectional AF_UNIX plane_id isolation,
+  inode-based positive char-device allowlist (hard-link immune), procfs
+  and sysfs hardware-identity suppression, and netlink_send enforcement
+  allowing only in-plane RTNL queries plus the "warp" genl family.
+- Portal genl ("warp" v1): strict role gating inside every handler so
+  unprivileged and non-plane callers are denied (-EPERM), W may call
+  GET/SUBMIT/STATUS without writing admin metadata or reading submitted
+  values, U may read submitted values and update portal/link status
+  without calling SUBMIT, and unset init_net CAP_NET_ADMIN callers lose
+  portal access once global_seal is active.
+- Underlay role (U) & global_seal: securityfs U role transition, A_U
+  socket registration (reg_sock <fd>, reg_kern_udp <port>, sk_free_security
+  cleanup), refusal to move marked underlay NICs across netns or attach
+  XDP programs on marked devices, and mutex-serialized irreversible
+  global_seal freezing underlay rules, U execve/ptrace-of-W/setns/mount/
+  module-load/proc-mem, non-kernel BPF, io_uring SQPOLL, and AF_XDP.
+- Underlay TX allowlist: single-u8 dev->warp_underlay flag outside
+  cacheline-asserted bitfield groups, __netdev_start_xmit() gate with
+  static_branch_unlikely, A_U socket ownership check (including kernel
+  UDP registration), strict non-Ethernet L3 protocol dispatch, bounded
+  802.1X EAPOL header validation on Ethernet AF_PACKET sockets, single
+  802.1Q VLAN parsing (fail closed on QinQ), bounded IPv6 extension
+  header walking (fail closed on fragments and routing headers), and
+  rejection of wildcard UDP allowlist rules.
+
+Signed-off-by: Rohit Goswami <rgoswami@ieee.org>
+---
+ include/linux/lsm_count.h     |    9 +-
+ include/linux/netdevice.h     |   13 +
+ include/linux/warp_lsm.h      |   22 +
+ include/uapi/linux/lsm.h      |    1 +
+ include/uapi/linux/warp.h     |   51 ++
+ net/core/dev.c                |   15 +
+ security/Kconfig              |    1 +
+ security/Makefile             |    1 +
+ security/warp/Kconfig         |   12 +
+ security/warp/Makefile        |    4 +
+ security/warp/warp_genl.c     |  335 ++++++++
+ security/warp/warp_internal.h |   70 ++
+ security/warp/warp_lsm.c      | 1689 +++++++++++++++++++++++++++++++++++++++++
+ security/warp/warp_underlay.c |  924 ++++++++++++++++++++++
+ 14 files changed, 3146 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/lsm_count.h b/include/linux/lsm_count.h
+index 16eb49761..60894a5d5 100644
+--- a/include/linux/lsm_count.h
++++ b/include/linux/lsm_count.h
+@@ -102,6 +102,12 @@
+ #define IPE_ENABLED
+ #endif
+ 
++#if IS_ENABLED(CONFIG_SECURITY_WARP)
++#define WARP_ENABLED 1,
++#else
++#define WARP_ENABLED
++#endif
++
+ /*
+  *  There is a trailing comma that we need to be accounted for. This is done by
+  *  using a skipped argument in __COUNT_LSMS
+@@ -124,7 +130,8 @@
+ 		LANDLOCK_ENABLED	\
+ 		IMA_ENABLED		\
+ 		EVM_ENABLED		\
+-		IPE_ENABLED)
++		IPE_ENABLED		\
++		WARP_ENABLED)
+ 
+ #else
+ 
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index 98522648b..fa0b1d12c 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -53,6 +53,7 @@
+ #include <net/net_debug.h>
+ #include <net/dropreason-core.h>
+ #include <net/neighbour_tables.h>
++#include <linux/warp_lsm.h>
+ 
+ struct netpoll_info;
+ struct device;
+@@ -2518,6 +2519,9 @@ struct net_device {
+ 	bool			proto_down;
+ 	bool			irq_affinity_auto;
+ 	bool			rx_cpu_rmap_auto;
++#ifdef CONFIG_SECURITY_WARP
++	u8			warp_underlay;
++#endif
+ 
+ 	/* priv_flags_slow, ungrouped to save space */
+ 	unsigned long		see_all_hwtstamp_requests:1;
+@@ -5456,6 +5460,15 @@ static inline netdev_tx_t __netdev_start_xmit(const struct net_device_ops *ops,
+ 					      struct sk_buff *skb, struct net_device *dev,
+ 					      bool more)
+ {
++#ifdef CONFIG_SECURITY_WARP
++	if (static_branch_unlikely(&warp_underlay_active_key) &&
++	    unlikely(READ_ONCE(dev->warp_underlay)) &&
++	    !warp_underlay_tx_allow(skb, dev)) {
++		dev_core_stats_tx_dropped_inc(dev);
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++#endif
+ 	netdev_xmit_set_more(more);
+ 	return ops->ndo_start_xmit(skb, dev);
+ }
+diff --git a/include/linux/warp_lsm.h b/include/linux/warp_lsm.h
+new file mode 100644
+index 000000000..91ef86a0d
+--- /dev/null
++++ b/include/linux/warp_lsm.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _LINUX_WARP_LSM_H
++#define _LINUX_WARP_LSM_H
++
++#include <linux/jump_label.h>
++#include <linux/types.h>
++
++struct net_device;
++struct sk_buff;
++
++#ifdef CONFIG_SECURITY_WARP
++DECLARE_STATIC_KEY_FALSE(warp_underlay_active_key);
++bool warp_underlay_tx_allow(struct sk_buff *skb, struct net_device *dev);
++#else
++static inline bool warp_underlay_tx_allow(struct sk_buff *skb,
++					  struct net_device *dev)
++{
++	return true;
++}
++#endif
++
++#endif /* _LINUX_WARP_LSM_H */
+diff --git a/include/uapi/linux/lsm.h b/include/uapi/linux/lsm.h
+index 938593dfd..9da4da6f4 100644
+--- a/include/uapi/linux/lsm.h
++++ b/include/uapi/linux/lsm.h
+@@ -65,6 +65,7 @@ struct lsm_ctx {
+ #define LSM_ID_IMA		111
+ #define LSM_ID_EVM		112
+ #define LSM_ID_IPE		113
++#define LSM_ID_WARP		114
+ 
+ /*
+  * LSM_ATTR_XXX definitions identify different LSM attributes
+diff --git a/include/uapi/linux/warp.h b/include/uapi/linux/warp.h
+new file mode 100644
+index 000000000..4f5502c50
+--- /dev/null
++++ b/include/uapi/linux/warp.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_WARP_H
++#define _UAPI_LINUX_WARP_H
++
++/* Generic netlink family for the bounded W <-> U portal channel */
++#define WARP_GENL_NAME		"warp"
++#define WARP_GENL_VERSION	1
++
++#define WARP_PORTAL_ORIGIN_MAX	256
++#define WARP_PORTAL_FIELDS_MAX	512
++#define WARP_PORTAL_SUBMIT_MAX	1024
++
++/* Securityfs control paths */
++#define WARP_SECFS_DIR		"/sys/kernel/security/warp"
++#define WARP_SECFS_SEAL		"/sys/kernel/security/warp/seal"
++#define WARP_SECFS_UNDERLAY	"/sys/kernel/security/warp/underlay"
++
++/* Portal generic netlink commands (validated in warp netlink_send hook) */
++enum warp_portal_cmd {
++	WARP_PORTAL_UNSPEC = 0,
++	WARP_PORTAL_GET = 1,
++	WARP_PORTAL_SUBMIT = 2,
++	WARP_PORTAL_STATUS = 3,
++	__WARP_PORTAL_CMD_MAX,
++};
++#define WARP_PORTAL_CMD_MAX	(__WARP_PORTAL_CMD_MAX - 1)
++
++/* Portal state reported by WARP_PORTAL_GET and WARP_PORTAL_STATUS */
++enum warp_portal_state {
++	WARP_PORTAL_STATE_NONE = 0,
++	WARP_PORTAL_STATE_REQUIRED = 1,
++	WARP_PORTAL_STATE_SUBMITTED = 2,
++	WARP_PORTAL_STATE_READY = 3,
++};
++
++/* Generic netlink attributes for the warp portal family */
++enum warp_portal_attr {
++	WARP_ATTR_UNSPEC = 0,
++	WARP_ATTR_PORTAL_STATE,		/* u32: enum warp_portal_state */
++	WARP_ATTR_PORTAL_ORIGIN,	/* NUL-terminated string, <= WARP_PORTAL_ORIGIN_MAX */
++	WARP_ATTR_PORTAL_FIELDS,	/* NUL-terminated field-name list, <= WARP_PORTAL_FIELDS_MAX */
++	WARP_ATTR_PORTAL_VALUES,	/* NUL-terminated submitted values, <= WARP_PORTAL_SUBMIT_MAX */
++	WARP_ATTR_ASSOCIATED,		/* u8: underlay link associated (0/1) */
++	WARP_ATTR_TUNNEL_UP,		/* u8: outer tunnel up (0/1) */
++	WARP_ATTR_SUBMIT_SEQ,		/* u64: monotonic submission sequence */
++	WARP_ATTR_PAD,			/* internal 64-bit alignment pad */
++	__WARP_ATTR_MAX,
++};
++#define WARP_ATTR_MAX		(__WARP_ATTR_MAX - 1)
++
++#endif /* _UAPI_LINUX_WARP_H */
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 7760c6e8d..288d3a492 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -10628,6 +10628,14 @@ static int dev_xdp_attach(struct net_device *dev, struct netlink_ext_ack *extack
+ 
+ 	ASSERT_RTNL();
+ 
++#ifdef CONFIG_SECURITY_WARP
++	if (READ_ONCE(dev->warp_underlay) && (link || new_prog)) {
++		NL_SET_ERR_MSG(extack,
++			       "Warp underlay device forbids XDP attachment");
++		return -EPERM;
++	}
++#endif
++
+ 	/* either link or prog attachment, never both */
+ 	if (link && (new_prog || old_prog))
+ 		return -EINVAL;
+@@ -12867,6 +12875,13 @@ int __dev_change_net_namespace(struct net_device *dev, struct net *net,
+ 		NL_SET_ERR_MSG(extack, "The interface netns is immutable");
+ 		goto out;
+ 	}
++#ifdef CONFIG_SECURITY_WARP
++	if (READ_ONCE(dev->warp_underlay)) {
++		err = -EPERM;
++		NL_SET_ERR_MSG(extack, "Warp underlay interface cannot change netns");
++		goto out;
++	}
++#endif
+ 
+ 	/* Ensure the device has been registered */
+ 	if (dev->reg_state != NETREG_REGISTERED) {
+diff --git a/security/Kconfig b/security/Kconfig
+index f7bf6cdc6..a26852e96 100644
+--- a/security/Kconfig
++++ b/security/Kconfig
+@@ -228,6 +228,7 @@ source "security/safesetid/Kconfig"
+ source "security/lockdown/Kconfig"
+ source "security/landlock/Kconfig"
+ source "security/ipe/Kconfig"
++source "security/warp/Kconfig"
+ 
+ source "security/integrity/Kconfig"
+ 
+diff --git a/security/Makefile b/security/Makefile
+index 4601230ba..6dae21a87 100644
+--- a/security/Makefile
++++ b/security/Makefile
+@@ -26,6 +26,7 @@ obj-$(CONFIG_CGROUPS)			+= device_cgroup.o
+ obj-$(CONFIG_BPF_LSM)			+= bpf/
+ obj-$(CONFIG_SECURITY_LANDLOCK)		+= landlock/
+ obj-$(CONFIG_SECURITY_IPE)		+= ipe/
++obj-$(CONFIG_SECURITY_WARP)		+= warp/
+ 
+ # Object integrity file lists
+ obj-$(CONFIG_INTEGRITY)			+= integrity/
+diff --git a/security/warp/Kconfig b/security/warp/Kconfig
+new file mode 100644
+index 000000000..e9812171a
+--- /dev/null
++++ b/security/warp/Kconfig
+@@ -0,0 +1,12 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++config SECURITY_WARP
++	bool "Warp plane LSM and underlay TX allowlist"
++	depends on SECURITY && SECURITY_NETWORK && SECURITYFS && NET
++	default n
++	help
++	  Provides an immutable per-credential warp plane LSM boundary and an
++	  opt-in per-device underlay TX allowlist enforced at ndo_start_xmit.
++
++	  This module stays inert until a privileged process seals a warp plane
++	  or marks an underlay network device through securityfs.
+diff --git a/security/warp/Makefile b/security/warp/Makefile
+new file mode 100644
+index 000000000..90442020e
+--- /dev/null
++++ b/security/warp/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-$(CONFIG_SECURITY_WARP) := warp.o
++warp-y := warp_lsm.o warp_underlay.o warp_genl.o
+diff --git a/security/warp/warp_genl.c b/security/warp/warp_genl.c
+new file mode 100644
+index 000000000..d30fa3ce5
+--- /dev/null
++++ b/security/warp/warp_genl.c
+@@ -0,0 +1,335 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bounded generic netlink portal channel ("warp", version 1) between
++ * underlay infrastructure (U) and sealed warp plane tasks (W).
++ *
++ * Exposes only WARP_PORTAL_GET (1), WARP_PORTAL_SUBMIT (2), and
++ * WARP_PORTAL_STATUS (3) with strict length-capped attributes. No HTML,
++ * scan lists, BSSIDs, gateway MACs, or outer endpoint addresses cross
++ * this interface.
++ */
++
++#define pr_fmt(fmt) "warp-genl: " fmt
++
++#include <linux/capability.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/netlink.h>
++#include <linux/nsproxy.h>
++#include <linux/skbuff.h>
++#include <linux/string.h>
++#include <net/genetlink.h>
++#include <net/net_namespace.h>
++#include <net/netlink.h>
++#include <uapi/linux/warp.h>
++
++#include "warp_internal.h"
++
++static DEFINE_MUTEX(warp_portal_mutex);
++
++static struct {
++	u32 state;
++	u8 associated;
++	u8 tunnel_up;
++	u64 submit_seq;
++	char origin[WARP_PORTAL_ORIGIN_MAX];
++	char fields[WARP_PORTAL_FIELDS_MAX];
++	char values[WARP_PORTAL_SUBMIT_MAX];
++} warp_portal_data;
++
++static const struct nla_policy warp_portal_policy[WARP_ATTR_MAX + 1] = {
++	[WARP_ATTR_PORTAL_STATE] = NLA_POLICY_MAX(NLA_U32, WARP_PORTAL_STATE_READY),
++	[WARP_ATTR_PORTAL_ORIGIN] = { .type = NLA_NUL_STRING,
++				      .len = WARP_PORTAL_ORIGIN_MAX - 1 },
++	[WARP_ATTR_PORTAL_FIELDS] = { .type = NLA_NUL_STRING,
++				      .len = WARP_PORTAL_FIELDS_MAX - 1 },
++	[WARP_ATTR_PORTAL_VALUES] = { .type = NLA_NUL_STRING,
++				      .len = WARP_PORTAL_SUBMIT_MAX - 1 },
++	[WARP_ATTR_ASSOCIATED] = NLA_POLICY_MAX(NLA_U8, 1),
++	[WARP_ATTR_TUNNEL_UP] = NLA_POLICY_MAX(NLA_U8, 1),
++	[WARP_ATTR_SUBMIT_SEQ] = { .type = NLA_U64 },
++};
++
++static struct genl_family warp_genl_family;
++
++static bool warp_caller_is_underlay_admin(void)
++{
++	enum warp_role role = warp_current_role();
++
++	if (!current->nsproxy || current->nsproxy->net_ns != &init_net)
++		return false;
++	if (role == WARP_ROLE_UNDERLAY)
++		return true;
++	/*
++	 * Before global_seal, boot orchestration in init_net with CAP_NET_ADMIN
++	 * may seed initial portal metadata. Once global_seal is set, only the
++	 * designated underlay role (U) holds portal admin privileges.
++	 */
++	if (!warp_is_global_sealed() && role == WARP_ROLE_UNSET &&
++	    ns_capable(&init_user_ns, CAP_NET_ADMIN))
++		return true;
++	return false;
++}
++
++static int warp_portal_do_get(struct sk_buff *skb, struct genl_info *info)
++{
++	bool is_plane = warp_current_role() == WARP_ROLE_PLANE;
++	bool is_admin = warp_caller_is_underlay_admin();
++	struct sk_buff *msg;
++	void *hdr;
++
++	if (!is_plane && !is_admin)
++		return -EPERM;
++
++	mutex_lock(&warp_portal_mutex);
++
++	/* Only underlay role (U) (or pre-global_seal init_net admin) may write metadata */
++	if (info->attrs[WARP_ATTR_PORTAL_STATE] ||
++	    info->attrs[WARP_ATTR_PORTAL_ORIGIN] ||
++	    info->attrs[WARP_ATTR_PORTAL_FIELDS]) {
++		if (!is_admin) {
++			mutex_unlock(&warp_portal_mutex);
++			return -EPERM;
++		}
++		if (info->attrs[WARP_ATTR_PORTAL_STATE])
++			warp_portal_data.state =
++				nla_get_u32(info->attrs[WARP_ATTR_PORTAL_STATE]);
++		if (info->attrs[WARP_ATTR_PORTAL_ORIGIN])
++			nla_strscpy(warp_portal_data.origin,
++				    info->attrs[WARP_ATTR_PORTAL_ORIGIN],
++				    sizeof(warp_portal_data.origin));
++		if (info->attrs[WARP_ATTR_PORTAL_FIELDS])
++			nla_strscpy(warp_portal_data.fields,
++				    info->attrs[WARP_ATTR_PORTAL_FIELDS],
++				    sizeof(warp_portal_data.fields));
++	}
++
++	msg = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
++	if (!msg) {
++		mutex_unlock(&warp_portal_mutex);
++		return -ENOMEM;
++	}
++
++	hdr = genlmsg_put_reply(msg, info, &warp_genl_family, 0,
++				WARP_PORTAL_GET);
++	if (!hdr) {
++		nlmsg_free(msg);
++		mutex_unlock(&warp_portal_mutex);
++		return -EMSGSIZE;
++	}
++
++	if (nla_put_u32(msg, WARP_ATTR_PORTAL_STATE, warp_portal_data.state) ||
++	    nla_put_string(msg, WARP_ATTR_PORTAL_ORIGIN,
++			   warp_portal_data.origin) ||
++	    nla_put_string(msg, WARP_ATTR_PORTAL_FIELDS,
++			   warp_portal_data.fields) ||
++	    nla_put_u64_64bit(msg, WARP_ATTR_SUBMIT_SEQ,
++			      warp_portal_data.submit_seq, WARP_ATTR_PAD) ||
++	    (is_admin && nla_put_string(msg, WARP_ATTR_PORTAL_VALUES,
++					warp_portal_data.values))) {
++		genlmsg_cancel(msg, hdr);
++		nlmsg_free(msg);
++		mutex_unlock(&warp_portal_mutex);
++		return -EMSGSIZE;
++	}
++
++	genlmsg_end(msg, hdr);
++	mutex_unlock(&warp_portal_mutex);
++
++	return genlmsg_reply(msg, info);
++}
++
++static int warp_portal_do_submit(struct sk_buff *skb, struct genl_info *info)
++{
++	struct sk_buff *msg;
++	void *hdr;
++
++	/* Strictly restricted to sealed warp plane (W) callers */
++	if (warp_current_role() != WARP_ROLE_PLANE)
++		return -EPERM;
++
++	if (!info->attrs[WARP_ATTR_PORTAL_VALUES])
++		return -EINVAL;
++
++	mutex_lock(&warp_portal_mutex);
++	nla_strscpy(warp_portal_data.values,
++		    info->attrs[WARP_ATTR_PORTAL_VALUES],
++		    sizeof(warp_portal_data.values));
++	warp_portal_data.submit_seq++;
++	if (warp_portal_data.state == WARP_PORTAL_STATE_REQUIRED ||
++	    warp_portal_data.state == WARP_PORTAL_STATE_NONE)
++		warp_portal_data.state = WARP_PORTAL_STATE_SUBMITTED;
++
++	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	if (!msg) {
++		mutex_unlock(&warp_portal_mutex);
++		return -ENOMEM;
++	}
++
++	hdr = genlmsg_put_reply(msg, info, &warp_genl_family, 0,
++				WARP_PORTAL_SUBMIT);
++	if (!hdr) {
++		nlmsg_free(msg);
++		mutex_unlock(&warp_portal_mutex);
++		return -EMSGSIZE;
++	}
++
++	if (nla_put_u32(msg, WARP_ATTR_PORTAL_STATE, warp_portal_data.state) ||
++	    nla_put_u64_64bit(msg, WARP_ATTR_SUBMIT_SEQ,
++			      warp_portal_data.submit_seq, WARP_ATTR_PAD)) {
++		genlmsg_cancel(msg, hdr);
++		nlmsg_free(msg);
++		mutex_unlock(&warp_portal_mutex);
++		return -EMSGSIZE;
++	}
++
++	genlmsg_end(msg, hdr);
++	mutex_unlock(&warp_portal_mutex);
++
++	return genlmsg_reply(msg, info);
++}
++
++static int warp_portal_do_status(struct sk_buff *skb, struct genl_info *info)
++{
++	bool is_plane = warp_current_role() == WARP_ROLE_PLANE;
++	bool is_admin = warp_caller_is_underlay_admin();
++	struct sk_buff *msg;
++	void *hdr;
++
++	if (!is_plane && !is_admin)
++		return -EPERM;
++
++	mutex_lock(&warp_portal_mutex);
++
++	if (info->attrs[WARP_ATTR_ASSOCIATED] ||
++	    info->attrs[WARP_ATTR_TUNNEL_UP] ||
++	    info->attrs[WARP_ATTR_PORTAL_STATE]) {
++		if (!is_admin) {
++			mutex_unlock(&warp_portal_mutex);
++			return -EPERM;
++		}
++		if (info->attrs[WARP_ATTR_ASSOCIATED])
++			warp_portal_data.associated =
++				nla_get_u8(info->attrs[WARP_ATTR_ASSOCIATED]);
++		if (info->attrs[WARP_ATTR_TUNNEL_UP])
++			warp_portal_data.tunnel_up =
++				nla_get_u8(info->attrs[WARP_ATTR_TUNNEL_UP]);
++		if (info->attrs[WARP_ATTR_PORTAL_STATE])
++			warp_portal_data.state =
++				nla_get_u32(info->attrs[WARP_ATTR_PORTAL_STATE]);
++	}
++
++	msg = genlmsg_new(NLMSG_DEFAULT_SIZE, GFP_KERNEL);
++	if (!msg) {
++		mutex_unlock(&warp_portal_mutex);
++		return -ENOMEM;
++	}
++
++	hdr = genlmsg_put_reply(msg, info, &warp_genl_family, 0,
++				WARP_PORTAL_STATUS);
++	if (!hdr) {
++		nlmsg_free(msg);
++		mutex_unlock(&warp_portal_mutex);
++		return -EMSGSIZE;
++	}
++
++	if (nla_put_u32(msg, WARP_ATTR_PORTAL_STATE, warp_portal_data.state) ||
++	    nla_put_u8(msg, WARP_ATTR_ASSOCIATED,
++		       warp_portal_data.associated) ||
++	    nla_put_u8(msg, WARP_ATTR_TUNNEL_UP,
++		       warp_portal_data.tunnel_up) ||
++	    nla_put_u64_64bit(msg, WARP_ATTR_SUBMIT_SEQ,
++			      warp_portal_data.submit_seq, WARP_ATTR_PAD)) {
++		genlmsg_cancel(msg, hdr);
++		nlmsg_free(msg);
++		mutex_unlock(&warp_portal_mutex);
++		return -EMSGSIZE;
++	}
++
++	genlmsg_end(msg, hdr);
++	mutex_unlock(&warp_portal_mutex);
++
++	return genlmsg_reply(msg, info);
++}
++
++static const struct genl_small_ops warp_genl_ops[] = {
++	{
++		.cmd = WARP_PORTAL_GET,
++		.doit = warp_portal_do_get,
++	},
++	{
++		.cmd = WARP_PORTAL_SUBMIT,
++		.doit = warp_portal_do_submit,
++	},
++	{
++		.cmd = WARP_PORTAL_STATUS,
++		.doit = warp_portal_do_status,
++	},
++};
++
++static struct genl_family warp_genl_family __ro_after_init = {
++	.name = WARP_GENL_NAME,
++	.version = WARP_GENL_VERSION,
++	.maxattr = WARP_ATTR_MAX,
++	.policy = warp_portal_policy,
++	.netnsok = 1,
++	.small_ops = warp_genl_ops,
++	.n_small_ops = ARRAY_SIZE(warp_genl_ops),
++};
++
++int warp_genl_family_id(void)
++{
++	return warp_genl_family.id;
++}
++
++bool warp_genl_msg_allowed(const struct nlmsghdr *nlh)
++{
++	const struct genlmsghdr *genlh;
++	const struct nlattr *nla;
++	int rem;
++
++	if (nlh->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN ||
++	    nlh->nlmsg_len > 2048)
++		return false;
++
++	genlh = nlmsg_data(nlh);
++
++	/*
++	 * Allow resolving only the "warp" family via GENL_ID_CTRL.
++	 * Any lookup for nl80211 or another family, or a family dump, is denied.
++	 */
++	if (nlh->nlmsg_type == GENL_ID_CTRL) {
++		bool found_warp = false;
++
++		if (genlh->cmd != CTRL_CMD_GETFAMILY ||
++		    (nlh->nlmsg_flags & NLM_F_DUMP))
++			return false;
++
++		nla_for_each_attr(nla, (const void *)genlh + GENL_HDRLEN,
++				  nlmsg_len(nlh) - GENL_HDRLEN, rem) {
++			if (nla_type(nla) != CTRL_ATTR_FAMILY_NAME)
++				return false;
++			if (nla_len(nla) == sizeof(WARP_GENL_NAME) &&
++			    memcmp(nla_data(nla), WARP_GENL_NAME,
++				   sizeof(WARP_GENL_NAME)) == 0)
++				found_warp = true;
++			else
++				return false;
++		}
++		return found_warp;
++	}
++
++	if (warp_genl_family.id > 0 && nlh->nlmsg_type == warp_genl_family.id) {
++		return genlh->cmd == WARP_PORTAL_GET ||
++		       genlh->cmd == WARP_PORTAL_SUBMIT ||
++		       genlh->cmd == WARP_PORTAL_STATUS;
++	}
++
++	return false;
++}
++
++int __init warp_genl_init(void)
++{
++	return genl_register_family(&warp_genl_family);
++}
+diff --git a/security/warp/warp_internal.h b/security/warp/warp_internal.h
+new file mode 100644
+index 000000000..98a792bca
+--- /dev/null
++++ b/security/warp/warp_internal.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _SECURITY_WARP_INTERNAL_H
++#define _SECURITY_WARP_INTERNAL_H
++
++#include <linux/cred.h>
++#include <linux/dcache.h>
++#include <linux/jump_label.h>
++#include <linux/lsm_hooks.h>
++#include <linux/refcount.h>
++#include <linux/types.h>
++#include <linux/workqueue.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++
++#define WARP_LSM_NAME "warp"
++
++enum warp_role {
++	WARP_ROLE_UNSET = 0,
++	WARP_ROLE_UNDERLAY = 1,
++	WARP_ROLE_PLANE = 2,
++};
++
++struct warp_plane {
++	refcount_t usage;
++	u64 id;
++	struct net *net;
++	struct work_struct free_work;
++};
++
++struct warp_cred_blob {
++	enum warp_role role;
++	struct warp_plane *plane;
++};
++
++struct warp_sock_blob {
++	u8 au_registered;
++	u64 plane_id;
++};
++
++extern struct lsm_blob_sizes warp_blob_sizes;
++extern struct static_key_false warp_plane_active_key;
++extern struct static_key_false warp_global_sealed_key;
++extern atomic_t warp_global_sealed;
++
++static inline struct warp_cred_blob *warp_cred(const struct cred *cred)
++{
++	return cred->security + warp_blob_sizes.lbs_cred;
++}
++
++static inline struct warp_sock_blob *warp_sock(const struct sock *sk)
++{
++	return sk->sk_security + warp_blob_sizes.lbs_sock;
++}
++
++static inline bool warp_is_global_sealed(void)
++{
++	return static_branch_unlikely(&warp_global_sealed_key);
++}
++
++bool warp_current_is_sealed(void);
++enum warp_role warp_current_role(void);
++struct nlmsghdr;
++void warp_au_sock_free(struct sock *sk);
++int warp_underlay_try_global_seal(void);
++int warp_underlay_secfs_init(struct dentry *dir);
++int warp_genl_init(void);
++int warp_genl_family_id(void);
++bool warp_genl_msg_allowed(const struct nlmsghdr *nlh);
++
++#endif /* _SECURITY_WARP_INTERNAL_H */
+diff --git a/security/warp/warp_lsm.c b/security/warp/warp_lsm.c
+new file mode 100644
+index 000000000..e94c5e321
+--- /dev/null
++++ b/security/warp/warp_lsm.c
+@@ -0,0 +1,1689 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Warp plane LSM: compiled-in immutable containment boundary for warp planes,
++ * underlay infrastructure role tracking, and one-way global seal.
++ *
++ * Boot / initramfs policy creates underlay services in role U ("underlay"),
++ * registers authorized underlay sockets (A_U), spawns interactive user
++ * sessions inside sealed warp planes (role W, "seal"), and finally activates
++ * the irreversible one-way global seal ("global_seal"). After global_seal:
++ *   - Underlay allowlist rules, A_U sockets, non-kernel BPF, io_uring SQPOLL,
++ *     AF_XDP, and kernel module loading are frozen.
++ *   - Role U is confined to its underlay networking role (wpa_supplicant,
++ *     dhcpcd, outer tunnel) and denied execve, ptrace against W, setns,
++ *     module loading, and mount.
++ *
++ * Inert behind static keys until a privileged task seals a warp plane via
++ * /sys/kernel/security/warp/seal or activates global seal, leaving ordinary
++ * boots unaffected.
++ */
++
++#define pr_fmt(fmt) "warp: " fmt
++
++#include <linux/atomic.h>
++#include <linux/binfmts.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/dcache.h>
++#include <linux/errno.h>
++#include <linux/fdtable.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/io_uring.h>
++#include <linux/kdev_t.h>
++#include <linux/kernel.h>
++#include <linux/lsm_hooks.h>
++#include <linux/magic.h>
++#include <linux/major.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/net.h>
++#include <linux/netdevice.h>
++#include <linux/netlink.h>
++#include <linux/nsproxy.h>
++#include <linux/pid.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/securebits.h>
++#include <linux/security.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/socket.h>
++#include <linux/sockios.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/wireless.h>
++#include <net/af_unix.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++#include <uapi/linux/lsm.h>
++#include <uapi/linux/netlink.h>
++#include <uapi/linux/rtnetlink.h>
++
++#include "warp_internal.h"
++
++static const struct lsm_id warp_lsmid = {
++	.name = WARP_LSM_NAME,
++	.id = LSM_ID_WARP,
++};
++
++struct lsm_blob_sizes warp_blob_sizes __ro_after_init = {
++	.lbs_cred = sizeof(struct warp_cred_blob),
++	.lbs_sock = sizeof(struct warp_sock_blob),
++};
++
++DEFINE_STATIC_KEY_FALSE(warp_plane_active_key);
++DEFINE_STATIC_KEY_FALSE(warp_global_sealed_key);
++
++static atomic64_t warp_next_plane_id = ATOMIC64_INIT(0);
++atomic_t warp_global_sealed = ATOMIC_INIT(0);
++
++static inline bool warp_underlay_confined(const struct cred *cred)
++{
++	return warp_is_global_sealed() &&
++	       warp_cred(cred)->role == WARP_ROLE_UNDERLAY;
++}
++
++static void warp_plane_free_work(struct work_struct *work)
++{
++	struct warp_plane *plane = container_of(work, struct warp_plane,
++						free_work);
++
++	put_net(plane->net);
++	static_branch_dec(&warp_plane_active_key);
++	kfree(plane);
++}
++
++static inline void warp_plane_get(struct warp_plane *plane)
++{
++	if (plane)
++		refcount_inc(&plane->usage);
++}
++
++static inline void warp_plane_put_deferred(struct warp_plane *plane)
++{
++	if (plane && refcount_dec_and_test(&plane->usage))
++		schedule_work(&plane->free_work);
++}
++
++static inline struct warp_plane *warp_current_plane(void)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return NULL;
++	return warp_cred(current_cred())->plane;
++}
++
++static inline struct warp_plane *warp_task_plane_rcu(struct task_struct *task)
++{
++	const struct cred *cred;
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return NULL;
++	cred = __task_cred(task);
++	return warp_cred(cred)->plane;
++}
++
++bool warp_current_is_sealed(void)
++{
++	return warp_current_plane() != NULL;
++}
++
++enum warp_role warp_current_role(void)
++{
++	return warp_cred(current_cred())->role;
++}
++
++static void warp_lock_cred_caps(struct cred *cred)
++{
++	cred->cap_inheritable = CAP_EMPTY_SET;
++	cred->cap_permitted = CAP_EMPTY_SET;
++	cred->cap_effective = CAP_EMPTY_SET;
++	cred->cap_bset = CAP_EMPTY_SET;
++	cred->cap_ambient = CAP_EMPTY_SET;
++	cred->securebits = SECBIT_NOROOT | SECBIT_NOROOT_LOCKED |
++			   SECBIT_NO_SETUID_FIXUP |
++			   SECBIT_NO_SETUID_FIXUP_LOCKED |
++			   SECBIT_KEEP_CAPS_LOCKED |
++			   SECBIT_NO_CAP_AMBIENT_RAISE |
++			   SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
++}
++
++static void warp_cred_copy(struct cred *new, const struct cred *old)
++{
++	struct warp_cred_blob *nb = warp_cred(new);
++	const struct warp_cred_blob *ob = warp_cred(old);
++	struct warp_plane *plane = ob->plane;
++
++	nb->role = ob->role;
++	if (nb->plane == plane)
++		return;
++
++	warp_plane_put_deferred(nb->plane);
++	warp_plane_get(plane);
++	nb->plane = plane;
++}
++
++static int warp_cred_prepare(struct cred *new, const struct cred *old,
++			     gfp_t gfp)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key) &&
++	    warp_cred(old)->role == WARP_ROLE_UNSET)
++		return 0;
++
++	warp_cred_copy(new, old);
++	return 0;
++}
++
++static void warp_cred_transfer(struct cred *new, const struct cred *old)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key) &&
++	    warp_cred(old)->role == WARP_ROLE_UNSET)
++		return;
++
++	warp_cred_copy(new, old);
++}
++
++static void warp_cred_free(struct cred *cred)
++{
++	struct warp_cred_blob *blob = warp_cred(cred);
++	struct warp_plane *plane = blob->plane;
++
++	blob->role = WARP_ROLE_UNSET;
++	if (!plane)
++		return;
++
++	blob->plane = NULL;
++	warp_plane_put_deferred(plane);
++}
++
++static int warp_sk_alloc_security(struct sock *sk, int family, gfp_t priority)
++{
++	struct warp_plane *plane;
++
++	if (!sk || !sk->sk_security)
++		return 0;
++
++	plane = warp_current_plane();
++	WRITE_ONCE(warp_sock(sk)->plane_id, plane ? plane->id : 0);
++	return 0;
++}
++
++static void warp_sk_free_security(struct sock *sk)
++{
++	warp_au_sock_free(sk);
++}
++
++static int warp_bprm_creds_for_exec(struct linux_binprm *bprm)
++{
++	if (warp_is_global_sealed() &&
++	    warp_cred(current_cred())->role == WARP_ROLE_UNDERLAY)
++		return -EPERM;
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (warp_cred(bprm->cred)->plane) {
++		warp_lock_cred_caps(bprm->cred);
++		bprm->unsafe |= LSM_UNSAFE_NO_NEW_PRIVS;
++	}
++	return 0;
++}
++
++static int warp_bprm_creds_from_file(struct linux_binprm *bprm,
++				     const struct file *file)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (warp_cred(bprm->cred)->plane)
++		warp_lock_cred_caps(bprm->cred);
++	return 0;
++}
++
++static int warp_task_fix_setuid(struct cred *new, const struct cred *old,
++				int flags)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (warp_cred(new)->plane)
++		warp_lock_cred_caps(new);
++	return 0;
++}
++
++static int warp_capset(struct cred *new, const struct cred *old,
++		       const kernel_cap_t *effective,
++		       const kernel_cap_t *inheritable,
++		       const kernel_cap_t *permitted)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (!warp_cred(old)->plane)
++		return 0;
++
++	if (!cap_isclear(*effective) || !cap_isclear(*inheritable) ||
++	    !cap_isclear(*permitted))
++		return -EPERM;
++
++	return 0;
++}
++
++static int warp_capable(const struct cred *cred, struct user_namespace *ns,
++			int cap, unsigned int opts)
++{
++	if (warp_underlay_confined(cred)) {
++		switch (cap) {
++		case CAP_SYS_ADMIN:
++		case CAP_SYS_MODULE:
++		case CAP_SYS_PTRACE:
++		case CAP_SYS_RAWIO:
++		case CAP_SYS_BOOT:
++		case CAP_BPF:
++		case CAP_PERFMON:
++		case CAP_MAC_ADMIN:
++		case CAP_MAC_OVERRIDE:
++		case CAP_CHECKPOINT_RESTORE:
++			return -EPERM;
++		default:
++			return 0;
++		}
++	}
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (!warp_cred(cred)->plane)
++		return 0;
++
++	switch (cap) {
++	case CAP_SYS_ADMIN:
++	case CAP_NET_ADMIN:
++	case CAP_NET_RAW:
++	case CAP_SYS_MODULE:
++	case CAP_SYS_RAWIO:
++	case CAP_SYS_PTRACE:
++	case CAP_SYS_BOOT:
++	case CAP_BPF:
++	case CAP_PERFMON:
++	case CAP_SYS_TIME:
++	case CAP_SYSLOG:
++	case CAP_MAC_ADMIN:
++	case CAP_MAC_OVERRIDE:
++	case CAP_SETPCAP:
++	case CAP_MKNOD:
++	case CAP_CHECKPOINT_RESTORE:
++	case CAP_AUDIT_WRITE:
++	case CAP_AUDIT_CONTROL:
++	case CAP_AUDIT_READ:
++		return -EPERM;
++	default:
++		return 0;
++	}
++}
++
++static int warp_userns_create(const struct cred *cred)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (warp_cred(cred)->plane)
++		return -EPERM;
++	return 0;
++}
++
++static bool warp_socket_family_allowed(int family, int type, int protocol)
++{
++	int sock_type = type & SOCK_TYPE_MASK;
++
++	switch (family) {
++	case AF_PACKET:
++	case AF_XDP:
++	case AF_BLUETOOTH:
++	case AF_CAN:
++	case AF_TIPC:
++	case AF_NFC:
++	case AF_VSOCK:
++	case AF_KEY:
++	case AF_ALG:
++	case AF_QIPCRTR:
++	case AF_RDS:
++	case AF_SMC:
++	case AF_MCTP:
++		return false;
++	case AF_NETLINK:
++		return protocol == NETLINK_ROUTE ||
++		       protocol == NETLINK_GENERIC;
++	case AF_UNIX:
++		return sock_type == SOCK_STREAM ||
++		       sock_type == SOCK_DGRAM ||
++		       sock_type == SOCK_SEQPACKET;
++	case AF_INET:
++	case AF_INET6:
++		return sock_type == SOCK_STREAM ||
++		       sock_type == SOCK_DGRAM ||
++		       sock_type == SOCK_SEQPACKET;
++	default:
++		return false;
++	}
++}
++
++static int warp_socket_create(int family, int type, int protocol, int kern)
++{
++	if (kern)
++		return 0;
++
++	if (warp_is_global_sealed() && family == AF_XDP)
++		return -EPERM;
++
++	if (!warp_current_plane())
++		return 0;
++
++	if (!warp_socket_family_allowed(family, type, protocol))
++		return -EPERM;
++
++	return 0;
++}
++
++static int warp_check_socket_allowed(struct warp_plane *plane,
++				     struct socket *sock)
++{
++	struct sock *sk;
++
++	if (!sock || !sock->sk)
++		return -EPERM;
++
++	sk = sock->sk;
++	if (!warp_socket_family_allowed(sk->sk_family, sock->type,
++					sk->sk_protocol))
++		return -EPERM;
++
++	if (sk->sk_family == AF_UNIX) {
++		if (sock_net(sk) != plane->net)
++			return -EPERM;
++		if (!sk->sk_security ||
++		    READ_ONCE(warp_sock(sk)->plane_id) != plane->id)
++			return -EPERM;
++		return 0;
++	}
++
++	if ((sk->sk_family == AF_INET || sk->sk_family == AF_INET6 ||
++	     sk->sk_family == AF_NETLINK) &&
++	    sock_net(sk) != plane->net)
++		return -EPERM;
++
++	return 0;
++}
++
++static int warp_socket_bind(struct socket *sock, struct sockaddr *addr,
++			    int addrlen)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (!plane)
++		return 0;
++	return warp_check_socket_allowed(plane, sock);
++}
++
++static int warp_socket_connect(struct socket *sock,
++			       struct sockaddr *addr, int addrlen)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (!plane)
++		return 0;
++	return warp_check_socket_allowed(plane, sock);
++}
++
++static int warp_socket_listen(struct socket *sock, int backlog)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (!plane)
++		return 0;
++	return warp_check_socket_allowed(plane, sock);
++}
++
++static int warp_socket_accept(struct socket *sock, struct socket *newsock)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (!plane)
++		return 0;
++	return warp_check_socket_allowed(plane, sock);
++}
++
++static int warp_socket_sendmsg(struct socket *sock, struct msghdr *msg,
++			       int size)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (!plane)
++		return 0;
++	return warp_check_socket_allowed(plane, sock);
++}
++
++static int warp_socket_recvmsg(struct socket *sock, struct msghdr *msg,
++			       int size, int flags)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (!plane)
++		return 0;
++	return warp_check_socket_allowed(plane, sock);
++}
++
++static int warp_socket_setsockopt(struct socket *sock, int level, int optname)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (!plane)
++		return 0;
++	return warp_check_socket_allowed(plane, sock);
++}
++
++static bool warp_rtnl_type_allowed(u16 nlmsg_type)
++{
++	switch (nlmsg_type) {
++	case RTM_GETLINK:
++	case RTM_GETADDR:
++	case RTM_GETROUTE:
++	case RTM_GETNEIGH:
++	case RTM_GETRULE:
++	case RTM_GETQDISC:
++	case RTM_GETTCLASS:
++	case RTM_GETTFILTER:
++	case RTM_GETMULTICAST:
++	case RTM_GETANYCAST:
++	case RTM_GETNETCONF:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static int warp_netlink_send(struct sock *sk, struct sk_buff *skb)
++{
++	struct warp_plane *plane = warp_current_plane();
++	unsigned int offset = 0;
++
++	if (!plane)
++		return 0;
++
++	if (sock_net(sk) != plane->net)
++		return -EPERM;
++
++	if (sk->sk_protocol != NETLINK_ROUTE &&
++	    sk->sk_protocol != NETLINK_GENERIC)
++		return -EPERM;
++
++	if (skb->len < NLMSG_HDRLEN || skb_is_nonlinear(skb))
++		return -EPERM;
++
++	while (offset < skb->len) {
++		const struct nlmsghdr *nlh;
++		unsigned int aligned;
++
++		if (skb->len - offset < NLMSG_HDRLEN)
++			return -EPERM;
++
++		nlh = (const struct nlmsghdr *)(skb->data + offset);
++		if (nlh->nlmsg_len < NLMSG_HDRLEN ||
++		    nlh->nlmsg_len > skb->len - offset)
++			return -EPERM;
++
++		if (sk->sk_protocol == NETLINK_ROUTE) {
++			if (!warp_rtnl_type_allowed(nlh->nlmsg_type))
++				return -EPERM;
++		} else {
++			if (!warp_genl_msg_allowed(nlh))
++				return -EPERM;
++		}
++
++		aligned = NLMSG_ALIGN(nlh->nlmsg_len);
++		if (aligned > skb->len - offset)
++			break;
++		offset += aligned;
++	}
++
++	return 0;
++}
++
++static int warp_tun_dev_create(void)
++{
++	if (warp_current_plane())
++		return -EPERM;
++	return 0;
++}
++
++static int warp_unix_stream_connect(struct sock *sock, struct sock *other,
++				    struct sock *newsk)
++{
++	struct warp_plane *plane = warp_current_plane();
++	u64 cur_pid = plane ? plane->id : 0;
++	u64 other_pid = (other && other->sk_security) ?
++			READ_ONCE(warp_sock(other)->plane_id) : 0;
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (cur_pid != other_pid)
++		return -EPERM;
++
++	if (plane && other && sock_net(other) != plane->net)
++		return -EPERM;
++
++	if (newsk && newsk->sk_security)
++		WRITE_ONCE(warp_sock(newsk)->plane_id, cur_pid);
++
++	return 0;
++}
++
++static int warp_unix_may_send(struct socket *sock, struct socket *other)
++{
++	struct warp_plane *plane = warp_current_plane();
++	struct sock *osk = other ? other->sk : NULL;
++	u64 cur_pid = plane ? plane->id : 0;
++	u64 other_pid = (osk && osk->sk_security) ?
++			READ_ONCE(warp_sock(osk)->plane_id) : 0;
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (cur_pid != other_pid)
++		return -EPERM;
++
++	if (plane && osk && sock_net(osk) != plane->net)
++		return -EPERM;
++
++	return 0;
++}
++
++#ifdef CONFIG_SECURITY_PATH
++static int warp_unix_find(const struct path *path, struct sock *other,
++			  int flags)
++{
++	struct warp_plane *plane = warp_current_plane();
++	u64 cur_pid = plane ? plane->id : 0;
++	u64 other_pid = (other && other->sk_security) ?
++			READ_ONCE(warp_sock(other)->plane_id) : 0;
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	if (cur_pid != other_pid)
++		return -EPERM;
++
++	if (plane && other && sock_net(other) != plane->net)
++		return -EPERM;
++
++	return 0;
++}
++#endif
++
++static bool warp_path_has_prefix(const char *path, const char *prefix)
++{
++	size_t len = strlen(prefix);
++
++	if (strncmp(path, prefix, len) != 0)
++		return false;
++	return path[len] == '\0' || path[len] == '/';
++}
++
++/*
++ * Strict inode-based positive allowlist for character devices.
++ * Never depends on d_path() or mount namespace paths, closing hard-link
++ * and bind-mount bypasses on VFIO, RTC, PTP, USB, vhost, TPM, mem, etc.
++ */
++static bool warp_is_allowed_char_rdev(dev_t rdev)
++{
++	unsigned int maj = MAJOR(rdev);
++	unsigned int min = MINOR(rdev);
++
++	switch (maj) {
++	case MEM_MAJOR:
++		/* Only null, zero, full, random, urandom */
++		return min == 3 || min == 5 || min == 7 ||
++		       min == 8 || min == 9;
++	case TTYAUX_MAJOR:
++		/* /dev/tty, /dev/console, /dev/ptmx */
++		return min == 0 || min == 1 || min == 2;
++	default:
++		if (maj >= UNIX98_PTY_MASTER_MAJOR &&
++		    maj < UNIX98_PTY_MASTER_MAJOR + UNIX98_PTY_MAJOR_COUNT)
++			return true;
++		if (maj >= UNIX98_PTY_SLAVE_MAJOR &&
++		    maj < UNIX98_PTY_SLAVE_MAJOR + UNIX98_PTY_MAJOR_COUNT)
++			return true;
++		return false;
++	}
++}
++
++static int warp_check_file_inode_fast(struct file *file, bool is_write)
++{
++	struct inode *inode = file_inode(file);
++	unsigned long magic;
++
++	if (!inode)
++		return -EPERM;
++
++	if (S_ISBLK(inode->i_mode))
++		return -EPERM;
++
++	if (S_ISCHR(inode->i_mode) &&
++	    !warp_is_allowed_char_rdev(inode->i_rdev))
++		return -EPERM;
++
++	magic = inode->i_sb ? inode->i_sb->s_magic : 0;
++	switch (magic) {
++	case DEBUGFS_MAGIC:
++	case TRACEFS_MAGIC:
++	case BPF_FS_MAGIC:
++	case EFIVARFS_MAGIC:
++	case NSFS_MAGIC:
++		return -EPERM;
++	case SECURITYFS_MAGIC:
++	case SYSFS_MAGIC:
++		if (is_write)
++			return -EPERM;
++		break;
++	default:
++		break;
++	}
++
++	return 0;
++}
++
++static int warp_check_sysfs_open(struct warp_plane *plane, struct file *file,
++				 char *buf, int buflen)
++{
++	static const char *const denied[] = {
++		"/firmware",
++		"/devices/virtual/dmi",
++		"/class/dmi",
++		"/bus",
++		"/block",
++		"/class/ieee80211",
++		"/class/rfkill",
++		"/class/bluetooth",
++		"/class/thermal",
++		"/class/power_supply",
++		"/class/hwmon",
++		"/class/drm",
++		"/class/block",
++		"/class/input",
++		"/class/sound",
++		"/class/leds",
++		"/class/backlight",
++		"/class/rtc",
++		"/class/ptp",
++		"/class/tpm",
++		"/class/mei",
++		"/class/hidraw",
++		"/class/usb",
++		"/devices/system",
++		"/devices/platform",
++		"/devices/pnp",
++		"/devices/LNXSYSTM",
++		"/module",
++		"/kernel/btf",
++		"/kernel/debug",
++		"/kernel/tracing",
++		"/kernel/security",
++	};
++	const char *p, *ifstart;
++	char ifname[IFNAMSIZ];
++	size_t i, iflen;
++	bool in_plane;
++
++	if (file->f_mode & FMODE_WRITE)
++		return -EPERM;
++
++	p = dentry_path_raw(file->f_path.dentry, buf, buflen);
++	if (IS_ERR(p))
++		return -EPERM;
++
++	for (i = 0; i < ARRAY_SIZE(denied); i++) {
++		if (warp_path_has_prefix(p, denied[i]))
++			return -EPERM;
++	}
++	if (strncmp(p, "/devices/pci", 12) == 0 ||
++	    strncmp(p, "/kernel/kexec", 13) == 0)
++		return -EPERM;
++
++	/* Prevent enumerating host physical interface names via /sys/class/net */
++	if (strcmp(p, "/class/net") == 0 ||
++	    strcmp(p, "/devices/virtual/net") == 0)
++		return -EPERM;
++
++	ifstart = NULL;
++	if (strncmp(p, "/class/net/", 11) == 0)
++		ifstart = p + 11;
++	else if (strncmp(p, "/devices/virtual/net/", 21) == 0)
++		ifstart = p + 21;
++
++	if (ifstart && *ifstart != '\0') {
++		const char *slash = strchr(ifstart, '/');
++
++		iflen = slash ? (size_t)(slash - ifstart) : strlen(ifstart);
++		if (iflen == 0 || iflen >= IFNAMSIZ)
++			return -EPERM;
++		memcpy(ifname, ifstart, iflen);
++		ifname[iflen] = '\0';
++
++		rcu_read_lock();
++		in_plane = dev_get_by_name_rcu(plane->net, ifname) != NULL;
++		rcu_read_unlock();
++		if (!in_plane)
++			return -EPERM;
++	}
++
++	return 0;
++}
++
++static int warp_check_procfs_open(struct warp_plane *plane, struct file *file,
++				  char *buf, int buflen)
++{
++	static const char *const denied[] = {
++		"/kcore",
++		"/kmsg",
++		"/kallsyms",
++		"/modules",
++		"/iomem",
++		"/ioports",
++		"/vmallocinfo",
++		"/slabinfo",
++		"/keys",
++		"/key-users",
++		"/sysrq-trigger",
++	};
++	const char *p;
++	size_t i;
++
++	p = dentry_path_raw(file->f_path.dentry, buf, buflen);
++	if (IS_ERR(p))
++		return -EPERM;
++
++	for (i = 0; i < ARRAY_SIZE(denied); i++) {
++		if (warp_path_has_prefix(p, denied[i]))
++			return -EPERM;
++	}
++
++	if ((file->f_mode & FMODE_WRITE) && warp_path_has_prefix(p, "/sys"))
++		return -EPERM;
++
++	/* Deny all /proc/<pid> entries for tasks outside this plane */
++	if (p[0] == '/' && p[1] >= '1' && p[1] <= '9') {
++		const char *rest = p + 1;
++		unsigned int pid_val = 0;
++		struct task_struct *task;
++		bool same_plane;
++
++		while (*rest >= '0' && *rest <= '9') {
++			if (pid_val > (UINT_MAX - 9) / 10)
++				return -EPERM;
++			pid_val = pid_val * 10 + (*rest - '0');
++			rest++;
++		}
++		if (*rest == '\0' || *rest == '/') {
++			rcu_read_lock();
++			task = find_task_by_vpid((pid_t)pid_val);
++			same_plane = task &&
++				     warp_task_plane_rcu(task) == plane;
++			rcu_read_unlock();
++			if (!same_plane)
++				return -EPERM;
++		}
++	}
++
++	return 0;
++}
++
++static int warp_check_securityfs_open(struct file *file, char *buf, int buflen)
++{
++	const char *p;
++
++	if (file->f_mode & FMODE_WRITE)
++		return -EPERM;
++
++	p = dentry_path_raw(file->f_path.dentry, buf, buflen);
++	if (IS_ERR(p))
++		return -EPERM;
++
++	if (strcmp(p, "/lsm") == 0 || strcmp(p, "/warp/seal") == 0)
++		return 0;
++
++	return -EPERM;
++}
++
++static int warp_check_file_full(struct warp_plane *plane, struct file *file)
++{
++	struct inode *inode = file_inode(file);
++	unsigned long magic;
++	char *buf;
++	int ret;
++
++	ret = warp_check_file_inode_fast(file,
++					 (file->f_mode & FMODE_WRITE) != 0);
++	if (ret)
++		return ret;
++
++	magic = inode->i_sb ? inode->i_sb->s_magic : 0;
++	if (magic != SYSFS_MAGIC && magic != PROC_SUPER_MAGIC &&
++	    magic != SECURITYFS_MAGIC)
++		return 0;
++
++	buf = kmalloc(PATH_MAX, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	if (magic == SYSFS_MAGIC)
++		ret = warp_check_sysfs_open(plane, file, buf, PATH_MAX);
++	else if (magic == PROC_SUPER_MAGIC)
++		ret = warp_check_procfs_open(plane, file, buf, PATH_MAX);
++	else
++		ret = warp_check_securityfs_open(file, buf, PATH_MAX);
++
++	kfree(buf);
++	return ret;
++}
++
++static int warp_check_underlay_procfs_access(struct file *file)
++{
++	struct inode *inode = file_inode(file);
++	char *buf;
++	const char *p, *rest;
++	unsigned int pid_val = 0;
++	struct task_struct *task;
++	bool target_in_plane;
++
++	if (!inode->i_sb || inode->i_sb->s_magic != PROC_SUPER_MAGIC)
++		return 0;
++
++	buf = kmalloc(PATH_MAX, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	p = dentry_path_raw(file->f_path.dentry, buf, PATH_MAX);
++	if (IS_ERR(p)) {
++		kfree(buf);
++		return -EPERM;
++	}
++
++	if (p[0] == '/' && p[1] >= '1' && p[1] <= '9') {
++		rest = p + 1;
++		while (*rest >= '0' && *rest <= '9') {
++			if (pid_val > (UINT_MAX - 9) / 10) {
++				kfree(buf);
++				return -EPERM;
++			}
++			pid_val = pid_val * 10 + (*rest - '0');
++			rest++;
++		}
++		if (warp_path_has_prefix(rest, "/mem") ||
++		    warp_path_has_prefix(rest, "/ns")) {
++			rcu_read_lock();
++			task = find_task_by_vpid((pid_t)pid_val);
++			target_in_plane = task &&
++					  warp_task_plane_rcu(task) != NULL;
++			rcu_read_unlock();
++			if (target_in_plane) {
++				kfree(buf);
++				return -EPERM;
++			}
++		}
++	}
++
++	kfree(buf);
++	return 0;
++}
++
++static int warp_file_open(struct file *file)
++{
++	struct warp_plane *plane = warp_current_plane();
++
++	if (plane)
++		return warp_check_file_full(plane, file);
++
++	if (warp_underlay_confined(current_cred()))
++		return warp_check_underlay_procfs_access(file);
++
++	return 0;
++}
++
++static int warp_file_permission(struct file *file, int mask)
++{
++	struct warp_plane *plane = warp_current_plane();
++	struct inode *inode;
++	unsigned long magic;
++	int ret;
++
++	if (!plane) {
++		if (warp_underlay_confined(current_cred()))
++			return warp_check_underlay_procfs_access(file);
++		return 0;
++	}
++
++	ret = warp_check_file_inode_fast(file, (mask & MAY_WRITE) != 0);
++	if (ret)
++		return ret;
++
++	inode = file_inode(file);
++	magic = inode->i_sb ? inode->i_sb->s_magic : 0;
++	if (magic == PROC_SUPER_MAGIC || magic == SYSFS_MAGIC ||
++	    magic == SECURITYFS_MAGIC)
++		return warp_check_file_full(plane, file);
++
++	return 0;
++}
++
++static int warp_mmap_file(struct file *file, unsigned long reqprot,
++			  unsigned long prot, unsigned long flags)
++{
++	struct warp_plane *plane = warp_current_plane();
++	struct inode *inode;
++	unsigned long magic;
++	int ret;
++
++	if (!plane || !file)
++		return 0;
++
++	inode = file_inode(file);
++	/* Forbid mmap of any socket (e.g. PACKET_RX_RING / AF_XDP umem) */
++	if (S_ISSOCK(inode->i_mode))
++		return -EPERM;
++
++	ret = warp_check_file_inode_fast(file, (prot & PROT_WRITE) != 0);
++	if (ret)
++		return ret;
++
++	magic = inode->i_sb ? inode->i_sb->s_magic : 0;
++	if (magic == PROC_SUPER_MAGIC || magic == SYSFS_MAGIC ||
++	    magic == SECURITYFS_MAGIC)
++		return warp_check_file_full(plane, file);
++
++	return 0;
++}
++
++static int warp_file_receive(struct file *file)
++{
++	struct warp_plane *plane = warp_current_plane();
++	struct socket *sock;
++	int err;
++
++	if (!plane)
++		return 0;
++
++	if (io_is_uring_fops(file))
++		return -EPERM;
++
++	sock = sock_from_file(file);
++	if (sock) {
++		err = warp_check_socket_allowed(plane, sock);
++		if (err)
++			return err;
++	}
++
++	return warp_check_file_full(plane, file);
++}
++
++static int warp_file_ioctl(struct file *file, unsigned int cmd,
++			   unsigned long arg)
++{
++	struct warp_plane *plane = warp_current_plane();
++	struct socket *sock;
++	int ret;
++
++	if (!plane)
++		return 0;
++
++	sock = sock_from_file(file);
++	if (sock) {
++		ret = warp_check_socket_allowed(plane, sock);
++		if (ret)
++			return ret;
++	}
++
++	ret = warp_check_file_inode_fast(file, false);
++	if (ret)
++		return ret;
++
++	if (cmd >= SIOCIWFIRST && cmd <= SIOCIWLAST)
++		return -EPERM;
++
++	return 0;
++}
++
++static int warp_sb_mount(const char *dev_name, const struct path *path,
++			 const char *type, unsigned long flags, void *data)
++{
++	if (warp_current_plane() || warp_underlay_confined(current_cred()))
++		return -EPERM;
++	return 0;
++}
++
++static int warp_sb_umount(struct vfsmount *mnt, int flags)
++{
++	if (warp_current_plane() || warp_underlay_confined(current_cred()))
++		return -EPERM;
++	return 0;
++}
++
++static int warp_sb_pivotroot(const struct path *old_path,
++			     const struct path *new_path)
++{
++	if (warp_current_plane() || warp_underlay_confined(current_cred()))
++		return -EPERM;
++	return 0;
++}
++
++static int warp_move_mount(const struct path *from_path,
++			   const struct path *to_path)
++{
++	if (warp_current_plane() || warp_underlay_confined(current_cred()))
++		return -EPERM;
++	return 0;
++}
++
++static int warp_ptrace_access_check(struct task_struct *child,
++				    unsigned int mode)
++{
++	struct warp_plane *caller_plane = warp_current_plane();
++	struct warp_plane *child_plane;
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	rcu_read_lock();
++	child_plane = warp_task_plane_rcu(child);
++	rcu_read_unlock();
++
++	if (caller_plane)
++		return child_plane == caller_plane ? 0 : -EPERM;
++
++	/* Underlay role (U) and post-global_seal non-plane tasks cannot ptrace W */
++	if (child_plane &&
++	    (warp_current_role() == WARP_ROLE_UNDERLAY ||
++	     warp_is_global_sealed()))
++		return -EPERM;
++
++	return 0;
++}
++
++static int warp_ptrace_traceme(struct task_struct *parent)
++{
++	struct warp_plane *plane = warp_current_plane();
++	struct warp_plane *parent_plane;
++	enum warp_role parent_role;
++
++	if (!plane)
++		return 0;
++
++	rcu_read_lock();
++	parent_plane = warp_task_plane_rcu(parent);
++	parent_role = warp_cred(__task_cred(parent))->role;
++	rcu_read_unlock();
++
++	if (parent_plane != plane &&
++	    (parent_plane != NULL || parent_role == WARP_ROLE_UNDERLAY ||
++	     warp_is_global_sealed()))
++		return -EPERM;
++
++	return 0;
++}
++
++static int warp_task_kill(struct task_struct *p, struct kernel_siginfo *info,
++			  int sig, const struct cred *cred)
++{
++	struct warp_plane *src_plane;
++	bool same_plane;
++
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++
++	src_plane = cred ? warp_cred(cred)->plane : warp_current_plane();
++	if (!src_plane)
++		return 0;
++
++	rcu_read_lock();
++	same_plane = warp_task_plane_rcu(p) == src_plane;
++	rcu_read_unlock();
++
++	return same_plane ? 0 : -EPERM;
++}
++
++static int warp_kernel_module_request(char *kmod_name)
++{
++	if (warp_current_plane() || warp_is_global_sealed() ||
++	    warp_current_role() == WARP_ROLE_UNDERLAY)
++		return -EPERM;
++	return 0;
++}
++
++static int warp_kernel_read_file(struct file *file,
++				 enum kernel_read_file_id id, bool contents)
++{
++	if (warp_current_plane())
++		return -EPERM;
++
++	if (warp_is_global_sealed() ||
++	    warp_current_role() == WARP_ROLE_UNDERLAY) {
++		switch (id) {
++		case READING_MODULE:
++		case READING_KEXEC_IMAGE:
++		case READING_KEXEC_INITRAMFS:
++		case READING_POLICY:
++			return -EPERM;
++		default:
++			break;
++		}
++	}
++	return 0;
++}
++
++static int warp_kernel_load_data(enum kernel_load_data_id id, bool contents)
++{
++	if (warp_current_plane())
++		return -EPERM;
++
++	if (warp_is_global_sealed() ||
++	    warp_current_role() == WARP_ROLE_UNDERLAY) {
++		switch (id) {
++		case LOADING_MODULE:
++		case LOADING_KEXEC_IMAGE:
++		case LOADING_KEXEC_INITRAMFS:
++		case LOADING_POLICY:
++			return -EPERM;
++		default:
++			break;
++		}
++	}
++	return 0;
++}
++
++static int warp_settime(const struct timespec64 *ts, const struct timezone *tz)
++{
++	if (warp_current_plane())
++		return -EPERM;
++	return 0;
++}
++
++static int warp_syslog(int type)
++{
++	if (warp_current_plane())
++		return -EPERM;
++	return 0;
++}
++
++#ifdef CONFIG_KEYS
++static int warp_key_alloc(struct key *key, const struct cred *cred,
++			  unsigned long flags)
++{
++	if (!static_branch_unlikely(&warp_plane_active_key))
++		return 0;
++	if (warp_cred(cred)->plane)
++		return -EPERM;
++	return 0;
++}
++#endif
++
++#ifdef CONFIG_BPF_SYSCALL
++static int warp_bpf(int cmd, union bpf_attr *attr, unsigned int size,
++		    bool kernel)
++{
++	if (!kernel && (warp_is_global_sealed() || warp_current_plane()))
++		return -EPERM;
++	return 0;
++}
++
++static int warp_bpf_prog_load(struct bpf_prog *prog, union bpf_attr *attr,
++			      struct bpf_token *token, bool kernel)
++{
++	if (!kernel && (warp_is_global_sealed() || warp_current_plane()))
++		return -EPERM;
++	return 0;
++}
++
++static int warp_bpf_map_create(struct bpf_map *map, union bpf_attr *attr,
++			       struct bpf_token *token, bool kernel)
++{
++	if (!kernel && (warp_is_global_sealed() || warp_current_plane()))
++		return -EPERM;
++	return 0;
++}
++
++static int warp_bpf_token_create(struct bpf_token *token, union bpf_attr *attr,
++				 const struct path *path)
++{
++	if (warp_is_global_sealed() || warp_current_plane())
++		return -EPERM;
++	return 0;
++}
++#endif
++
++#ifdef CONFIG_PERF_EVENTS
++static int warp_perf_event_open(int type)
++{
++	if (warp_current_plane())
++		return -EPERM;
++	return 0;
++}
++#endif
++
++#ifdef CONFIG_IO_URING
++static int warp_uring_override_creds(const struct cred *new)
++{
++	const struct warp_cred_blob *cur_b;
++	const struct warp_cred_blob *new_b;
++
++	if (!static_branch_unlikely(&warp_plane_active_key) &&
++	    !warp_is_global_sealed())
++		return 0;
++
++	cur_b = warp_cred(current_cred());
++	new_b = warp_cred(new);
++	if (cur_b->role != new_b->role || cur_b->plane != new_b->plane)
++		return -EPERM;
++	return 0;
++}
++
++static int warp_uring_sqpoll(void)
++{
++	if (warp_is_global_sealed() || warp_current_plane())
++		return -EPERM;
++	return 0;
++}
++
++static int warp_uring_cmd(struct io_uring_cmd *ioucmd)
++{
++	if (warp_current_plane())
++		return -EPERM;
++	return 0;
++}
++#endif
++
++static int warp_check_preseal_procfs(struct file *file, char *buf, int buflen)
++{
++	static const char *const denied[] = {
++		"/kcore",
++		"/kmsg",
++		"/kallsyms",
++		"/modules",
++		"/iomem",
++		"/ioports",
++		"/vmallocinfo",
++		"/slabinfo",
++		"/keys",
++		"/key-users",
++		"/sysrq-trigger",
++	};
++	const char *p, *rest;
++	unsigned int pid_val = 0;
++	size_t i;
++
++	p = dentry_path_raw(file->f_path.dentry, buf, buflen);
++	if (IS_ERR(p))
++		return -EBUSY;
++
++	for (i = 0; i < ARRAY_SIZE(denied); i++) {
++		if (warp_path_has_prefix(p, denied[i]))
++			return -EBUSY;
++	}
++
++	if (p[0] == '/' && p[1] >= '1' && p[1] <= '9') {
++		rest = p + 1;
++		while (*rest >= '0' && *rest <= '9') {
++			if (pid_val > (UINT_MAX - 9) / 10)
++				return -EBUSY;
++			pid_val = pid_val * 10 + (*rest - '0');
++			rest++;
++		}
++		if (*rest == '\0' || *rest == '/') {
++			if ((pid_t)pid_val != task_pid_vnr(current))
++				return -EBUSY;
++			if (warp_path_has_prefix(rest, "/mem"))
++				return -EBUSY;
++		}
++	}
++
++	return 0;
++}
++
++static int warp_check_preseal_files_and_mm(struct file *seal_file)
++{
++	struct mm_struct *mm = current->mm;
++	struct warp_plane tmp_plane = { .net = current->nsproxy->net_ns };
++	unsigned int fd, max_fds;
++	char *buf;
++	int ret = 0;
++
++#ifdef CONFIG_IO_URING
++	if (current->io_uring)
++		return -EBUSY;
++#endif
++
++	if (atomic_read(&current->files->count) > 1)
++		return -EBUSY;
++
++	buf = kmalloc(PATH_MAX, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	rcu_read_lock();
++	max_fds = files_fdtable(current->files)->max_fds;
++	rcu_read_unlock();
++
++	for (fd = 0; fd < max_fds; fd++) {
++		struct file *f = fget_raw(fd);
++		struct inode *inode;
++		unsigned long magic;
++
++		if (!f)
++			continue;
++		if (f == seal_file) {
++			fput(f);
++			continue;
++		}
++
++		if (io_is_uring_fops(f)) {
++			fput(f);
++			ret = -EBUSY;
++			goto out_free;
++		}
++
++		inode = file_inode(f);
++		magic = inode->i_sb ? inode->i_sb->s_magic : 0;
++
++		if (magic != NSFS_MAGIC &&
++		    warp_check_file_inode_fast(f, (f->f_mode & FMODE_WRITE) != 0)) {
++			fput(f);
++			ret = -EBUSY;
++			goto out_free;
++		}
++
++		if (magic == PROC_SUPER_MAGIC &&
++		    warp_check_preseal_procfs(f, buf, PATH_MAX)) {
++			fput(f);
++			ret = -EBUSY;
++			goto out_free;
++		}
++
++		if (magic == SYSFS_MAGIC &&
++		    warp_check_sysfs_open(&tmp_plane, f, buf, PATH_MAX)) {
++			fput(f);
++			ret = -EBUSY;
++			goto out_free;
++		}
++
++		fput(f);
++	}
++
++	if (mm) {
++		struct vm_area_struct *vma;
++		VMA_ITERATOR(vmi, mm, 0);
++
++		mmap_read_lock(mm);
++		for_each_vma(vmi, vma) {
++			struct file *f = vma->vm_file;
++			struct inode *inode;
++			unsigned long magic;
++
++			if (!f)
++				continue;
++
++			inode = file_inode(f);
++			magic = inode->i_sb ? inode->i_sb->s_magic : 0;
++
++			if (io_is_uring_fops(f) ||
++			    S_ISSOCK(inode->i_mode) ||
++			    warp_check_file_inode_fast(f, false) ||
++			    magic == PROC_SUPER_MAGIC ||
++			    magic == SYSFS_MAGIC) {
++				ret = -EBUSY;
++				break;
++			}
++		}
++		mmap_read_unlock(mm);
++	}
++
++out_free:
++	kfree(buf);
++	return ret;
++}
++
++static ssize_t warp_seal_read(struct file *filp, char __user *buf,
++			      size_t count, loff_t *ppos)
++{
++	const struct warp_cred_blob *blob = warp_cred(current_cred());
++	int gsealed = warp_is_global_sealed() ? 1 : 0;
++	char msg[96];
++	int len;
++
++	if (blob->role == WARP_ROLE_PLANE && blob->plane)
++		len = scnprintf(msg, sizeof(msg),
++				"sealed id=%llu netns=%u global=%d\n",
++				blob->plane->id, blob->plane->net->ns.inum,
++				gsealed);
++	else if (blob->role == WARP_ROLE_UNDERLAY)
++		len = scnprintf(msg, sizeof(msg), "underlay global=%d\n",
++				gsealed);
++	else
++		len = scnprintf(msg, sizeof(msg), "unsealed global=%d\n",
++				gsealed);
++
++	return simple_read_from_buffer(buf, count, ppos, msg, len);
++}
++
++static ssize_t warp_seal_write(struct file *filp, const char __user *ubuf,
++			       size_t count, loff_t *ppos)
++{
++	const struct warp_cred_blob *cur_blob = warp_cred(current_cred());
++	struct warp_plane *plane;
++	struct cred *new;
++	char cmd[32];
++	size_t len;
++	int ret;
++
++	if (cur_blob->role == WARP_ROLE_PLANE)
++		return -EPERM;
++
++	if (count == 0 || count >= sizeof(cmd))
++		return -EINVAL;
++
++	if (copy_from_user(cmd, ubuf, count))
++		return -EFAULT;
++	cmd[count] = '\0';
++
++	len = count;
++	while (len > 0 && (cmd[len - 1] == '\n' || cmd[len - 1] == '\r'))
++		cmd[--len] = '\0';
++
++	if (strcmp(cmd, "global_seal") == 0) {
++		if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
++			return -EPERM;
++		if (!current->nsproxy || current->nsproxy->net_ns != &init_net)
++			return -EPERM;
++		ret = warp_underlay_try_global_seal();
++		return ret ? ret : count;
++	}
++
++	if (strcmp(cmd, "underlay") == 0) {
++		if (warp_is_global_sealed())
++			return -EPERM;
++		if (cur_blob->role != WARP_ROLE_UNSET)
++			return -EPERM;
++		if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
++			return -EPERM;
++		if (!current->nsproxy || current->nsproxy->net_ns != &init_net)
++			return -EINVAL;
++		if (!current_is_single_threaded())
++			return -EBUSY;
++
++		new = prepare_creds();
++		if (!new)
++			return -ENOMEM;
++
++		warp_cred(new)->role = WARP_ROLE_UNDERLAY;
++		commit_creds(new);
++		return count;
++	}
++
++	if (strcmp(cmd, "seal") != 0)
++		return -EINVAL;
++
++	if (cur_blob->role != WARP_ROLE_UNSET)
++		return -EPERM;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	if (!current_is_single_threaded())
++		return -EBUSY;
++
++	if (!current->nsproxy || !current->nsproxy->net_ns ||
++	    current->nsproxy->net_ns == &init_net)
++		return -EINVAL;
++
++	ret = warp_check_preseal_files_and_mm(filp);
++	if (ret)
++		return ret;
++
++	plane = kzalloc(sizeof(*plane), GFP_KERNEL);
++	if (!plane)
++		return -ENOMEM;
++
++	refcount_set(&plane->usage, 1);
++	plane->id = (u64)atomic64_inc_return(&warp_next_plane_id);
++	plane->net = get_net(current->nsproxy->net_ns);
++	INIT_WORK(&plane->free_work, warp_plane_free_work);
++
++	new = prepare_creds();
++	if (!new) {
++		put_net(plane->net);
++		kfree(plane);
++		return -ENOMEM;
++	}
++
++	warp_cred(new)->role = WARP_ROLE_PLANE;
++	warp_cred(new)->plane = plane;
++	warp_lock_cred_caps(new);
++	task_set_no_new_privs(current);
++
++	static_branch_inc(&warp_plane_active_key);
++	commit_creds(new);
++	return count;
++}
++
++static const struct file_operations warp_seal_ops = {
++	.read = warp_seal_read,
++	.write = warp_seal_write,
++};
++
++static struct security_hook_list warp_hooks[] __ro_after_init = {
++	LSM_HOOK_INIT(cred_prepare, warp_cred_prepare),
++	LSM_HOOK_INIT(cred_transfer, warp_cred_transfer),
++	LSM_HOOK_INIT(cred_free, warp_cred_free),
++	LSM_HOOK_INIT(sk_alloc_security, warp_sk_alloc_security),
++	LSM_HOOK_INIT(sk_free_security, warp_sk_free_security),
++	LSM_HOOK_INIT(bprm_creds_for_exec, warp_bprm_creds_for_exec),
++	LSM_HOOK_INIT(bprm_creds_from_file, warp_bprm_creds_from_file),
++	LSM_HOOK_INIT(task_fix_setuid, warp_task_fix_setuid),
++	LSM_HOOK_INIT(capset, warp_capset),
++	LSM_HOOK_INIT(capable, warp_capable),
++	LSM_HOOK_INIT(userns_create, warp_userns_create),
++	LSM_HOOK_INIT(socket_create, warp_socket_create),
++	LSM_HOOK_INIT(socket_bind, warp_socket_bind),
++	LSM_HOOK_INIT(socket_connect, warp_socket_connect),
++	LSM_HOOK_INIT(socket_listen, warp_socket_listen),
++	LSM_HOOK_INIT(socket_accept, warp_socket_accept),
++	LSM_HOOK_INIT(socket_sendmsg, warp_socket_sendmsg),
++	LSM_HOOK_INIT(socket_recvmsg, warp_socket_recvmsg),
++	LSM_HOOK_INIT(socket_setsockopt, warp_socket_setsockopt),
++	LSM_HOOK_INIT(netlink_send, warp_netlink_send),
++	LSM_HOOK_INIT(tun_dev_create, warp_tun_dev_create),
++	LSM_HOOK_INIT(unix_stream_connect, warp_unix_stream_connect),
++	LSM_HOOK_INIT(unix_may_send, warp_unix_may_send),
++#ifdef CONFIG_SECURITY_PATH
++	LSM_HOOK_INIT(unix_find, warp_unix_find),
++#endif
++	LSM_HOOK_INIT(file_open, warp_file_open),
++	LSM_HOOK_INIT(file_permission, warp_file_permission),
++	LSM_HOOK_INIT(mmap_file, warp_mmap_file),
++	LSM_HOOK_INIT(file_receive, warp_file_receive),
++	LSM_HOOK_INIT(file_ioctl, warp_file_ioctl),
++	LSM_HOOK_INIT(file_ioctl_compat, warp_file_ioctl),
++	LSM_HOOK_INIT(sb_mount, warp_sb_mount),
++	LSM_HOOK_INIT(sb_umount, warp_sb_umount),
++	LSM_HOOK_INIT(sb_pivotroot, warp_sb_pivotroot),
++	LSM_HOOK_INIT(move_mount, warp_move_mount),
++	LSM_HOOK_INIT(ptrace_access_check, warp_ptrace_access_check),
++	LSM_HOOK_INIT(ptrace_traceme, warp_ptrace_traceme),
++	LSM_HOOK_INIT(task_kill, warp_task_kill),
++	LSM_HOOK_INIT(kernel_module_request, warp_kernel_module_request),
++	LSM_HOOK_INIT(kernel_read_file, warp_kernel_read_file),
++	LSM_HOOK_INIT(kernel_load_data, warp_kernel_load_data),
++	LSM_HOOK_INIT(settime, warp_settime),
++	LSM_HOOK_INIT(syslog, warp_syslog),
++#ifdef CONFIG_KEYS
++	LSM_HOOK_INIT(key_alloc, warp_key_alloc),
++#endif
++#ifdef CONFIG_BPF_SYSCALL
++	LSM_HOOK_INIT(bpf, warp_bpf),
++	LSM_HOOK_INIT(bpf_prog_load, warp_bpf_prog_load),
++	LSM_HOOK_INIT(bpf_map_create, warp_bpf_map_create),
++	LSM_HOOK_INIT(bpf_token_create, warp_bpf_token_create),
++#endif
++#ifdef CONFIG_PERF_EVENTS
++	LSM_HOOK_INIT(perf_event_open, warp_perf_event_open),
++#endif
++#ifdef CONFIG_IO_URING
++	LSM_HOOK_INIT(uring_override_creds, warp_uring_override_creds),
++	LSM_HOOK_INIT(uring_sqpoll, warp_uring_sqpoll),
++	LSM_HOOK_INIT(uring_cmd, warp_uring_cmd),
++#endif
++};
++
++static int __init warp_lsm_init(void)
++{
++	security_add_hooks(warp_hooks, ARRAY_SIZE(warp_hooks), &warp_lsmid);
++	pr_info("initialized\n");
++	return 0;
++}
++
++static int __init warp_secfs_init(void)
++{
++	struct dentry *dir, *seal;
++	int ret;
++
++	dir = securityfs_create_dir(WARP_LSM_NAME, NULL);
++	if (IS_ERR(dir))
++		return PTR_ERR(dir);
++
++	seal = securityfs_create_file("seal", 0644, dir, NULL, &warp_seal_ops);
++	if (IS_ERR(seal)) {
++		securityfs_remove(dir);
++		return PTR_ERR(seal);
++	}
++
++	ret = warp_underlay_secfs_init(dir);
++	if (ret) {
++		securityfs_remove(seal);
++		securityfs_remove(dir);
++		return ret;
++	}
++
++	ret = warp_genl_init();
++	if (ret)
++		pr_warn("genl portal family init failed: %d\n", ret);
++
++	return 0;
++}
++
++DEFINE_LSM(warp) = {
++	.id = &warp_lsmid,
++	.order = LSM_ORDER_MUTABLE,
++	.init = warp_lsm_init,
++	.initcall_fs = warp_secfs_init,
++	.blobs = &warp_blob_sizes,
++};
+diff --git a/security/warp/warp_underlay.c b/security/warp/warp_underlay.c
+new file mode 100644
+index 000000000..e62b50ad3
+--- /dev/null
++++ b/security/warp/warp_underlay.c
+@@ -0,0 +1,924 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Opt-in physical-device underlay TX allowlist (A_U) enforced at
++ * __netdev_start_xmit().
++ *
++ * When a net_device in init_net is marked via /sys/kernel/security/warp/underlay,
++ * only explicitly allowlisted underlay frames from authorized sockets (or
++ * kernel ARP / IPv6 ND when skb->sk is NULL or init_net's ndisc_sk) are
++ * permitted:
++ *   - Ethernet ARP (only on ARPHRD_ETHER devices with ETH_P_ARP)
++ *   - Ethernet EAPOL / 802.1X (only on ARPHRD_ETHER from a userspace AF_PACKET
++ *     socket authorized under A_U, with a validated 4-byte IEEE 802.1X header)
++ *   - IPv4/IPv6 DHCP (UDP ports 67/68 and 546/547, with an authorized socket)
++ *   - ICMPv6 Neighbor Discovery (types 133..136: RS/RA/NS/NA)
++ *   - Configured non-wildcard outer UDP tunnel endpoints (e.g. WireGuard)
++ *
++ * Single 802.1Q VLAN tags (offloaded or in-band) and bounded non-fragmented
++ * IPv6 extension header chains (HOP, DEST, AUTH; max 4) are parsed cleanly;
++ * stacked QinQ tags, IPv4/IPv6 fragments, and IPv6 routing headers fail closed.
++ *
++ * Non-Ethernet devices (dev->type != ARPHRD_ETHER) dispatch directly on
++ * skb->protocol at offset 0 and never interpret L3 bytes as Ethernet/ARP.
++ *
++ * Once global_seal is activated, /sys/kernel/security/warp/underlay becomes
++ * read-only until reboot and no further rules, device toggles, or socket
++ * registrations are permitted.
++ */
++
++#define pr_fmt(fmt) "warp-underlay: " fmt
++
++#include <linux/atomic.h>
++#include <linux/capability.h>
++#include <linux/errno.h>
++#include <linux/etherdevice.h>
++#include <linux/icmpv6.h>
++#include <linux/if_arp.h>
++#include <linux/if_ether.h>
++#include <linux/if_vlan.h>
++#include <linux/in.h>
++#include <linux/in6.h>
++#include <linux/inet.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/jump_label.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/net.h>
++#include <linux/netdevice.h>
++#include <linux/nsproxy.h>
++#include <linux/rcupdate.h>
++#include <linux/rtnetlink.h>
++#include <linux/security.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/udp.h>
++#include <linux/warp_lsm.h>
++#include <linux/workqueue.h>
++#include <net/inet_sock.h>
++#include <net/ip.h>
++#include <net/ipv6.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++
++#include "warp_internal.h"
++
++#define WARP_MAX_UDP_RULES	16
++#define WARP_MAX_KERN_UDP_PORTS	8
++#define WARP_MAX_IPV6_EXTHDRS	4
++#define WARP_MAX_EAPOL_LEN	1500
++
++struct warp_udp_rule {
++	u8 family;
++	__be16 dport;
++	union {
++		__be32 v4;
++		struct in6_addr v6;
++	} dst;
++};
++
++struct warp_underlay_rules {
++	struct rcu_head rcu;
++	unsigned int count;
++	struct warp_udp_rule rules[WARP_MAX_UDP_RULES];
++	unsigned int kern_port_count;
++	__be16 kern_sports[WARP_MAX_KERN_UDP_PORTS];
++};
++
++DEFINE_STATIC_KEY_FALSE(warp_underlay_active_key);
++EXPORT_SYMBOL_GPL(warp_underlay_active_key);
++
++static DEFINE_MUTEX(warp_underlay_mutex);
++static struct warp_underlay_rules __rcu *warp_rules;
++static unsigned int warp_marked_devs;
++static atomic_t warp_pending_key_decs = ATOMIC_INIT(0);
++static atomic_t warp_au_sock_count = ATOMIC_INIT(0);
++static atomic64_t warp_underlay_allowed = ATOMIC64_INIT(0);
++static atomic64_t warp_underlay_dropped = ATOMIC64_INIT(0);
++
++static void warp_key_dec_work_fn(struct work_struct *work)
++{
++	while (atomic_dec_if_positive(&warp_pending_key_decs) >= 0)
++		static_branch_dec(&warp_underlay_active_key);
++}
++
++static DECLARE_WORK(warp_key_dec_work, warp_key_dec_work_fn);
++
++void warp_au_sock_free(struct sock *sk)
++{
++	if (!sk || !sk->sk_security)
++		return;
++	if (xchg(&warp_sock(sk)->au_registered, 0))
++		atomic_dec(&warp_au_sock_count);
++}
++
++static bool warp_udp_endpoint_allowed(u8 family, const void *daddr,
++				      __be16 dport)
++{
++	struct warp_underlay_rules *rules;
++	unsigned int i;
++	bool matched = false;
++
++	rcu_read_lock();
++	rules = rcu_dereference(warp_rules);
++	if (rules) {
++		for (i = 0; i < rules->count; i++) {
++			const struct warp_udp_rule *r = &rules->rules[i];
++
++			if (r->family != family || r->dport != dport)
++				continue;
++			if (family == AF_INET) {
++				__be32 ip4 = *(__be32 *)daddr;
++
++				if (r->dst.v4 == ip4) {
++					matched = true;
++					break;
++				}
++			} else if (family == AF_INET6) {
++				const struct in6_addr *ip6 = daddr;
++
++				if (ipv6_addr_equal(&r->dst.v6, ip6)) {
++					matched = true;
++					break;
++				}
++			}
++		}
++	}
++	rcu_read_unlock();
++	return matched;
++}
++
++static bool warp_is_dhcpv4_port(__be16 sport, __be16 dport)
++{
++	u16 s = ntohs(sport);
++	u16 d = ntohs(dport);
++
++	return (s == 68 && d == 67) || (s == 67 && d == 68);
++}
++
++static bool warp_is_dhcpv6_port(__be16 sport, __be16 dport)
++{
++	u16 s = ntohs(sport);
++	u16 d = ntohs(dport);
++
++	return (s == 546 && d == 547) || (s == 547 && d == 546);
++}
++
++static bool warp_kern_udp_sport_allowed(__be16 sport)
++{
++	struct warp_underlay_rules *rules;
++	unsigned int i;
++	bool allowed = false;
++
++	if (!sport)
++		return false;
++
++	rcu_read_lock();
++	rules = rcu_dereference(warp_rules);
++	if (rules) {
++		for (i = 0; i < rules->kern_port_count; i++) {
++			if (rules->kern_sports[i] == sport) {
++				allowed = true;
++				break;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return allowed;
++}
++
++static bool warp_allow_ipv4(const struct sk_buff *skb, unsigned int l3_off,
++			    bool allow_udp_only, bool require_kern_sport)
++{
++	struct iphdr _iph;
++	const struct iphdr *iph;
++	struct udphdr _uh;
++	const struct udphdr *uh;
++	unsigned int ihl;
++
++	iph = skb_header_pointer(skb, l3_off, sizeof(_iph), &_iph);
++	if (!iph || iph->version != 4 || iph->ihl < 5)
++		return false;
++
++	/* Fail closed on IPv4 fragments: L4 ports cannot be validated safely */
++	if (iph->frag_off & htons(IP_MF | IP_OFFSET))
++		return false;
++
++	if (iph->protocol != IPPROTO_UDP)
++		return false;
++
++	ihl = (unsigned int)iph->ihl * 4;
++	uh = skb_header_pointer(skb, l3_off + ihl, sizeof(_uh), &_uh);
++	if (!uh)
++		return false;
++
++	if (require_kern_sport) {
++		if (!warp_kern_udp_sport_allowed(uh->source))
++			return false;
++		return warp_udp_endpoint_allowed(AF_INET, &iph->daddr,
++						 uh->dest);
++	}
++
++	if (!allow_udp_only && warp_is_dhcpv4_port(uh->source, uh->dest))
++		return true;
++
++	return warp_udp_endpoint_allowed(AF_INET, &iph->daddr, uh->dest);
++}
++
++static bool warp_allow_ipv6(const struct sk_buff *skb, unsigned int l3_off,
++			    bool allow_nd, bool allow_udp, bool allow_dhcp,
++			    bool require_kern_sport)
++{
++	struct ipv6hdr _ip6h;
++	const struct ipv6hdr *ip6h;
++	unsigned int off;
++	u8 nexthdr;
++	int depth;
++
++	ip6h = skb_header_pointer(skb, l3_off, sizeof(_ip6h), &_ip6h);
++	if (!ip6h || ip6h->version != 6)
++		return false;
++
++	nexthdr = ip6h->nexthdr;
++	off = l3_off + sizeof(*ip6h);
++
++	/*
++	 * Walk a strictly bounded chain of non-fragmentation, non-routing IPv6
++	 * extension headers. Fragment and routing headers explicitly fail closed
++	 * so an attacker cannot bypass the outer destination allowlist via a
++	 * routing header.
++	 */
++	for (depth = 0; depth < WARP_MAX_IPV6_EXTHDRS; depth++) {
++		struct ipv6_opt_hdr _ext;
++		const struct ipv6_opt_hdr *ext;
++		unsigned int hdrlen;
++
++		if (nexthdr == IPPROTO_ICMPV6 || nexthdr == IPPROTO_UDP)
++			break;
++
++		if (nexthdr == NEXTHDR_FRAGMENT || nexthdr == NEXTHDR_ROUTING)
++			return false;
++
++		if (nexthdr != NEXTHDR_HOP && nexthdr != NEXTHDR_DEST &&
++		    nexthdr != NEXTHDR_AUTH)
++			return false;
++
++		ext = skb_header_pointer(skb, off, sizeof(_ext), &_ext);
++		if (!ext)
++			return false;
++
++		if (nexthdr == NEXTHDR_AUTH)
++			hdrlen = ((unsigned int)ext->hdrlen + 2) << 2;
++		else
++			hdrlen = ((unsigned int)ext->hdrlen + 1) << 3;
++
++		if (hdrlen < sizeof(_ext) || off + hdrlen > skb->len)
++			return false;
++
++		nexthdr = ext->nexthdr;
++		off += hdrlen;
++	}
++
++	if (nexthdr == IPPROTO_ICMPV6) {
++		struct icmp6hdr _icmp6;
++		const struct icmp6hdr *icmp6;
++
++		if (!allow_nd)
++			return false;
++
++		icmp6 = skb_header_pointer(skb, off, sizeof(_icmp6), &_icmp6);
++		if (!icmp6)
++			return false;
++
++		return icmp6->icmp6_type == NDISC_ROUTER_SOLICITATION ||
++		       icmp6->icmp6_type == NDISC_ROUTER_ADVERTISEMENT ||
++		       icmp6->icmp6_type == NDISC_NEIGHBOUR_SOLICITATION ||
++		       icmp6->icmp6_type == NDISC_NEIGHBOUR_ADVERTISEMENT;
++	}
++
++	if (nexthdr == IPPROTO_UDP) {
++		struct udphdr _uh;
++		const struct udphdr *uh;
++
++		if (!allow_udp)
++			return false;
++
++		uh = skb_header_pointer(skb, off, sizeof(_uh), &_uh);
++		if (!uh)
++			return false;
++
++		if (require_kern_sport) {
++			if (!warp_kern_udp_sport_allowed(uh->source))
++				return false;
++			return warp_udp_endpoint_allowed(AF_INET6,
++							 &ip6h->daddr,
++							 uh->dest);
++		}
++
++		if (allow_dhcp && warp_is_dhcpv6_port(uh->source, uh->dest))
++			return true;
++
++		return warp_udp_endpoint_allowed(AF_INET6, &ip6h->daddr,
++						 uh->dest);
++	}
++
++	return false;
++}
++
++/*
++ * Validate an IEEE 802.1X EAPOL frame (EtherType 0x888E) emitted by an
++ * authorized userspace AF_PACKET socket (e.g. wpa_supplicant).
++ * Header layout: [version:u8 (1..3)][type:u8 (0..4)][body_len:be16].
++ * Require exact length match so trailing payload cannot be smuggled past
++ * body_len.
++ */
++static bool warp_eapol_frame_valid(struct sk_buff *skb, unsigned int l3_off)
++{
++	u8 hdr[4];
++	const u8 *p;
++	u16 body_len;
++
++	if (skb->len < l3_off + sizeof(hdr) ||
++	    skb->len > l3_off + WARP_MAX_EAPOL_LEN)
++		return false;
++
++	p = skb_header_pointer(skb, l3_off, sizeof(hdr), hdr);
++	if (!p)
++		return false;
++
++	if (p[0] < 1 || p[0] > 3 || p[1] > 4)
++		return false;
++
++	body_len = ((u16)p[2] << 8) | p[3];
++	return l3_off + sizeof(hdr) + body_len == skb->len;
++}
++
++bool warp_underlay_tx_allow(struct sk_buff *skb, struct net_device *dev)
++{
++	struct sock *sk = skb->sk;
++	bool require_au = warp_is_global_sealed() ||
++			  atomic_read(&warp_au_sock_count) > 0;
++	bool sk_null = (sk == NULL);
++	bool sk_ndisc = false;
++	bool sk_kern_udp = false;
++	bool allow = false;
++	unsigned int l3_off = 0;
++	__be16 proto;
++
++	if (sk) {
++		bool sk_au = sk->sk_security &&
++			     READ_ONCE(warp_sock(sk)->au_registered);
++
++		/* Never transmit packets owned by non-init_net sockets */
++		if (sock_net(sk) != &init_net)
++			goto out;
++
++#if IS_ENABLED(CONFIG_IPV6)
++		if (sk == init_net.ipv6.ndisc_sk) {
++			sk_ndisc = true;
++		} else
++#endif
++		if (sk->sk_kern_sock) {
++			if (sk->sk_protocol != IPPROTO_UDP)
++				goto out;
++			/*
++			 * Do not blindly exempt arbitrary kernel UDP sockets
++			 * from A_U: require explicit socket registration or a
++			 * registered kernel UDP source port once A_U is active,
++			 * and still enforce the pinned outer UDP allowlist.
++			 */
++			if (require_au && !sk_au &&
++			    !warp_kern_udp_sport_allowed(inet_sk(sk)->inet_sport))
++				goto out;
++			sk_kern_udp = true;
++		} else if (require_au && !sk_au) {
++			/* Unregistered userspace socket denied under A_U */
++			goto out;
++		}
++	}
++
++	if (dev->type == ARPHRD_ETHER) {
++		struct ethhdr _eth;
++		const struct ethhdr *eth;
++
++		eth = skb_header_pointer(skb, 0, sizeof(_eth), &_eth);
++		if (!eth)
++			goto out;
++
++		proto = eth->h_proto;
++		l3_off = ETH_HLEN;
++
++		/*
++		 * Allow at most one 802.1Q VLAN tag (either hardware-offloaded
++		 * via skb->vlan_tci or a single in-band ETH_P_8021Q header).
++		 * Stacked QinQ (802.1AD or double 802.1Q) fails closed.
++		 */
++		if (skb_vlan_tag_present(skb)) {
++			if (skb->vlan_proto != htons(ETH_P_8021Q) ||
++			    proto == htons(ETH_P_8021Q) ||
++			    proto == htons(ETH_P_8021AD))
++				goto out;
++		} else if (proto == htons(ETH_P_8021Q)) {
++			struct vlan_hdr _vhdr;
++			const struct vlan_hdr *vhdr;
++
++			vhdr = skb_header_pointer(skb, l3_off, sizeof(_vhdr),
++						  &_vhdr);
++			if (!vhdr)
++				goto out;
++			proto = vhdr->h_vlan_encapsulated_proto;
++			l3_off += VLAN_HLEN;
++			if (proto == htons(ETH_P_8021Q) ||
++			    proto == htons(ETH_P_8021AD))
++				goto out;
++		}
++
++		if (proto == htons(ETH_P_ARP)) {
++			if (!sk_kern_udp &&
++			    (skb->protocol == htons(ETH_P_ARP) ||
++			     skb->protocol == htons(ETH_P_8021Q)) &&
++			    skb->len >= l3_off + sizeof(struct arphdr))
++				allow = true;
++			goto out;
++		}
++
++		if (proto == htons(ETH_P_PAE)) {
++			if (sk && !sk_ndisc && !sk_kern_udp &&
++			    sk->sk_family == AF_PACKET &&
++			    warp_eapol_frame_valid(skb, l3_off))
++				allow = true;
++			goto out;
++		}
++	} else {
++		/*
++		 * Non-Ethernet device (e.g. L3 TUN/WireGuard): never read an
++		 * Ethernet header or treat L3 payload bytes as ARP/EAPOL.
++		 */
++		proto = skb->protocol;
++		l3_off = 0;
++	}
++
++	switch (proto) {
++	case htons(ETH_P_IP):
++		if (!sk_null && !sk_ndisc) {
++			allow = warp_allow_ipv4(skb, l3_off, sk_kern_udp,
++						false);
++		} else if (sk_null && skb->skb_iif == 0) {
++			/*
++			 * Kernel UDP tunnels (e.g. WireGuard via
++			 * udp_tunnel_xmit_skb/iptunnel_xmit) orphan skb->sk
++			 * with skb_iif == 0. Allow only when source port is
++			 * registered via reg_kern_udp and dst matches add_udp.
++			 */
++			allow = warp_allow_ipv4(skb, l3_off, true, true);
++		}
++		break;
++	case htons(ETH_P_IPV6):
++		allow = warp_allow_ipv6(skb, l3_off,
++					!sk_kern_udp,
++					(!sk_null && !sk_ndisc) ||
++					(sk_null && skb->skb_iif == 0),
++					!sk_null && !sk_ndisc && !sk_kern_udp,
++					sk_null);
++		break;
++	default:
++		allow = false;
++		break;
++	}
++
++out:
++	if (allow)
++		atomic64_inc(&warp_underlay_allowed);
++	else
++		atomic64_inc(&warp_underlay_dropped);
++	return allow;
++}
++EXPORT_SYMBOL_GPL(warp_underlay_tx_allow);
++
++int warp_underlay_try_global_seal(void)
++{
++	mutex_lock(&warp_underlay_mutex);
++	if (atomic_cmpxchg(&warp_global_sealed, 0, 1) != 0) {
++		mutex_unlock(&warp_underlay_mutex);
++		return -EPERM;
++	}
++	static_branch_inc(&warp_global_sealed_key);
++	mutex_unlock(&warp_underlay_mutex);
++	return 0;
++}
++
++static int warp_underlay_set_dev(const char *ifname, bool enable)
++{
++	struct net_device *dev;
++	bool inc_key = false;
++	bool dec_key = false;
++	int ret = 0;
++
++	if (enable) {
++		static_branch_inc(&warp_underlay_active_key);
++		inc_key = true;
++	}
++
++	rtnl_lock();
++	mutex_lock(&warp_underlay_mutex);
++
++	if (atomic_read(&warp_global_sealed)) {
++		ret = -EPERM;
++		goto unlock;
++	}
++
++	dev = __dev_get_by_name(&init_net, ifname);
++	if (!dev) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++
++	if (enable) {
++		if (dev_xdp_prog_count(dev) > 0) {
++			ret = -EBUSY;
++			goto unlock;
++		}
++		if (!READ_ONCE(dev->warp_underlay)) {
++			WRITE_ONCE(dev->warp_underlay, 1);
++			warp_marked_devs++;
++			inc_key = false;
++		}
++	} else {
++		if (READ_ONCE(dev->warp_underlay)) {
++			WRITE_ONCE(dev->warp_underlay, 0);
++			if (warp_marked_devs > 0)
++				warp_marked_devs--;
++			dec_key = true;
++		}
++	}
++
++unlock:
++	mutex_unlock(&warp_underlay_mutex);
++	rtnl_unlock();
++
++	if (inc_key || dec_key)
++		static_branch_dec(&warp_underlay_active_key);
++
++	return ret;
++}
++
++static int warp_underlay_add_udp(const char *ip_str, const char *port_str)
++{
++	struct warp_underlay_rules *old_rules, *new_rules;
++	struct warp_udp_rule rule = {};
++	const char *end;
++	u16 port;
++	unsigned int i;
++	int ret;
++
++	ret = kstrtou16(port_str, 10, &port);
++	if (ret || port == 0)
++		return -EINVAL;
++
++	if (in4_pton(ip_str, -1, (u8 *)&rule.dst.v4, -1, &end) && *end == '\0') {
++		if (rule.dst.v4 == 0)
++			return -EINVAL;
++		rule.family = AF_INET;
++	} else if (in6_pton(ip_str, -1, rule.dst.v6.s6_addr, -1, &end) &&
++		   *end == '\0') {
++		if (ipv6_addr_any(&rule.dst.v6))
++			return -EINVAL;
++		rule.family = AF_INET6;
++	} else {
++		return -EINVAL;
++	}
++	rule.dport = htons(port);
++
++	mutex_lock(&warp_underlay_mutex);
++	if (atomic_read(&warp_global_sealed)) {
++		mutex_unlock(&warp_underlay_mutex);
++		return -EPERM;
++	}
++	old_rules = rcu_dereference_protected(warp_rules,
++					      lockdep_is_held(&warp_underlay_mutex));
++
++	if (old_rules) {
++		for (i = 0; i < old_rules->count; i++) {
++			const struct warp_udp_rule *r = &old_rules->rules[i];
++
++			if (r->family == rule.family &&
++			    r->dport == rule.dport &&
++			    ((rule.family == AF_INET &&
++			      r->dst.v4 == rule.dst.v4) ||
++			     (rule.family == AF_INET6 &&
++			      ipv6_addr_equal(&r->dst.v6, &rule.dst.v6)))) {
++				mutex_unlock(&warp_underlay_mutex);
++				return 0;
++			}
++		}
++		if (old_rules->count >= WARP_MAX_UDP_RULES) {
++			mutex_unlock(&warp_underlay_mutex);
++			return -ENOSPC;
++		}
++	}
++
++	new_rules = kzalloc(sizeof(*new_rules), GFP_KERNEL);
++	if (!new_rules) {
++		mutex_unlock(&warp_underlay_mutex);
++		return -ENOMEM;
++	}
++
++	if (old_rules) {
++		*new_rules = *old_rules;
++		memset(&new_rules->rcu, 0, sizeof(new_rules->rcu));
++	}
++	new_rules->rules[new_rules->count++] = rule;
++
++	rcu_assign_pointer(warp_rules, new_rules);
++	mutex_unlock(&warp_underlay_mutex);
++
++	if (old_rules)
++		kfree_rcu(old_rules, rcu);
++	return 0;
++}
++
++static int warp_underlay_reg_kern_udp(const char *port_str)
++{
++	struct warp_underlay_rules *old_rules, *new_rules;
++	u16 port;
++	__be16 sport;
++	unsigned int i;
++	int ret;
++
++	ret = kstrtou16(port_str, 10, &port);
++	if (ret || port == 0)
++		return -EINVAL;
++	sport = htons(port);
++
++	mutex_lock(&warp_underlay_mutex);
++	if (atomic_read(&warp_global_sealed)) {
++		mutex_unlock(&warp_underlay_mutex);
++		return -EPERM;
++	}
++	old_rules = rcu_dereference_protected(warp_rules,
++					      lockdep_is_held(&warp_underlay_mutex));
++	if (old_rules) {
++		for (i = 0; i < old_rules->kern_port_count; i++) {
++			if (old_rules->kern_sports[i] == sport) {
++				mutex_unlock(&warp_underlay_mutex);
++				return 0;
++			}
++		}
++		if (old_rules->kern_port_count >= WARP_MAX_KERN_UDP_PORTS) {
++			mutex_unlock(&warp_underlay_mutex);
++			return -ENOSPC;
++		}
++	}
++
++	new_rules = kzalloc(sizeof(*new_rules), GFP_KERNEL);
++	if (!new_rules) {
++		mutex_unlock(&warp_underlay_mutex);
++		return -ENOMEM;
++	}
++	if (old_rules) {
++		*new_rules = *old_rules;
++		memset(&new_rules->rcu, 0, sizeof(new_rules->rcu));
++	}
++	new_rules->kern_sports[new_rules->kern_port_count++] = sport;
++
++	rcu_assign_pointer(warp_rules, new_rules);
++	mutex_unlock(&warp_underlay_mutex);
++
++	if (old_rules)
++		kfree_rcu(old_rules, rcu);
++	return 0;
++}
++
++static int warp_underlay_clear_udp(void)
++{
++	struct warp_underlay_rules *old_rules;
++
++	mutex_lock(&warp_underlay_mutex);
++	if (atomic_read(&warp_global_sealed)) {
++		mutex_unlock(&warp_underlay_mutex);
++		return -EPERM;
++	}
++	old_rules = rcu_dereference_protected(warp_rules,
++					      lockdep_is_held(&warp_underlay_mutex));
++	rcu_assign_pointer(warp_rules, NULL);
++	mutex_unlock(&warp_underlay_mutex);
++
++	if (old_rules)
++		kfree_rcu(old_rules, rcu);
++	return 0;
++}
++
++static int warp_underlay_reg_sock(const char *fd_str)
++{
++	struct socket *sock;
++	struct sock *sk;
++	unsigned int fd;
++	int err;
++
++	err = kstrtouint(fd_str, 10, &fd);
++	if (err)
++		return -EINVAL;
++
++	sock = sockfd_lookup(fd, &err);
++	if (!sock)
++		return err;
++
++	sk = sock->sk;
++	if (!sk || !sk->sk_security || sock_net(sk) != &init_net) {
++		sockfd_put(sock);
++		return -EINVAL;
++	}
++
++	if (sk->sk_family != AF_INET && sk->sk_family != AF_INET6 &&
++	    sk->sk_family != AF_PACKET) {
++		sockfd_put(sock);
++		return -EINVAL;
++	}
++
++	mutex_lock(&warp_underlay_mutex);
++	if (atomic_read(&warp_global_sealed)) {
++		mutex_unlock(&warp_underlay_mutex);
++		sockfd_put(sock);
++		return -EPERM;
++	}
++	if (cmpxchg(&warp_sock(sk)->au_registered, 0, 1) == 0)
++		atomic_inc(&warp_au_sock_count);
++	mutex_unlock(&warp_underlay_mutex);
++
++	sockfd_put(sock);
++	return 0;
++}
++
++static int warp_netdev_event(struct notifier_block *nb, unsigned long event,
++			     void *ptr)
++{
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++
++	if (event != NETDEV_UNREGISTER)
++		return NOTIFY_DONE;
++
++	mutex_lock(&warp_underlay_mutex);
++	if (READ_ONCE(dev->warp_underlay)) {
++		WRITE_ONCE(dev->warp_underlay, 0);
++		if (warp_marked_devs > 0)
++			warp_marked_devs--;
++		atomic_inc(&warp_pending_key_decs);
++		schedule_work(&warp_key_dec_work);
++	}
++	mutex_unlock(&warp_underlay_mutex);
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block warp_netdev_notifier = {
++	.notifier_call = warp_netdev_event,
++};
++
++static ssize_t warp_underlay_read(struct file *filp, char __user *ubuf,
++				  size_t count, loff_t *ppos)
++{
++	struct warp_underlay_rules *rules;
++	struct net_device *dev;
++	char *buf;
++	int len = 0;
++	unsigned int i;
++	ssize_t ret;
++
++	if (warp_current_is_sealed())
++		return -EPERM;
++
++	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	rtnl_lock();
++	mutex_lock(&warp_underlay_mutex);
++
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "global_sealed=%d\nmarked_devs=%u\nregistered_socks=%d\n"
++			 "allowed_packets=%lld\ndropped_packets=%lld\n",
++			 warp_is_global_sealed() ? 1 : 0,
++			 warp_marked_devs,
++			 atomic_read(&warp_au_sock_count),
++			 atomic64_read(&warp_underlay_allowed),
++			 atomic64_read(&warp_underlay_dropped));
++
++	for_each_netdev(&init_net, dev) {
++		if (READ_ONCE(dev->warp_underlay))
++			len += scnprintf(buf + len, PAGE_SIZE - len,
++					 "dev=%s\n", dev->name);
++	}
++
++	rules = rcu_dereference_protected(warp_rules,
++					  lockdep_is_held(&warp_underlay_mutex));
++	if (rules) {
++		for (i = 0; i < rules->count; i++) {
++			const struct warp_udp_rule *r = &rules->rules[i];
++
++			if (r->family == AF_INET)
++				len += scnprintf(buf + len, PAGE_SIZE - len,
++						 "udp=%pI4:%u\n",
++						 &r->dst.v4, ntohs(r->dport));
++			else if (r->family == AF_INET6)
++				len += scnprintf(buf + len, PAGE_SIZE - len,
++						 "udp=[%pI6c]:%u\n",
++						 &r->dst.v6, ntohs(r->dport));
++		}
++	}
++
++	mutex_unlock(&warp_underlay_mutex);
++	rtnl_unlock();
++
++	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
++	kfree(buf);
++	return ret;
++}
++
++static ssize_t warp_underlay_write(struct file *filp, const char __user *ubuf,
++				   size_t count, loff_t *ppos)
++{
++	char cmd[128], *p, *op, *arg1, *arg2;
++	int ret;
++
++	if (warp_is_global_sealed())
++		return -EPERM;
++
++	if (warp_current_is_sealed())
++		return -EPERM;
++
++	if (!ns_capable(&init_user_ns, CAP_NET_ADMIN))
++		return -EPERM;
++
++	if (!current->nsproxy || current->nsproxy->net_ns != &init_net)
++		return -EPERM;
++
++	if (count == 0 || count >= sizeof(cmd))
++		return -EINVAL;
++
++	if (copy_from_user(cmd, ubuf, count))
++		return -EFAULT;
++	cmd[count] = '\0';
++
++	p = strim(cmd);
++	op = strsep(&p, " \t");
++	if (!op || !*op)
++		return -EINVAL;
++
++	if (strcmp(op, "enable") == 0 || strcmp(op, "disable") == 0) {
++		arg1 = p ? strim(p) : NULL;
++		if (!arg1 || !*arg1 || strlen(arg1) >= IFNAMSIZ)
++			return -EINVAL;
++		ret = warp_underlay_set_dev(arg1, strcmp(op, "enable") == 0);
++	} else if (strcmp(op, "add_udp") == 0) {
++		if (!p)
++			return -EINVAL;
++		p = skip_spaces(p);
++		arg1 = strsep(&p, " \t");
++		arg2 = p ? strim(p) : NULL;
++		if (!arg1 || !*arg1 || !arg2 || !*arg2)
++			return -EINVAL;
++		ret = warp_underlay_add_udp(arg1, arg2);
++	} else if (strcmp(op, "clear_udp") == 0) {
++		ret = warp_underlay_clear_udp();
++	} else if (strcmp(op, "reg_sock") == 0) {
++		arg1 = p ? strim(p) : NULL;
++		if (!arg1 || !*arg1)
++			return -EINVAL;
++		ret = warp_underlay_reg_sock(arg1);
++	} else if (strcmp(op, "reg_kern_udp") == 0) {
++		arg1 = p ? strim(p) : NULL;
++		if (!arg1 || !*arg1)
++			return -EINVAL;
++		ret = warp_underlay_reg_kern_udp(arg1);
++	} else {
++		ret = -EINVAL;
++	}
++
++	return ret ? ret : count;
++}
++
++static const struct file_operations warp_underlay_ops = {
++	.read = warp_underlay_read,
++	.write = warp_underlay_write,
++};
++
++int __init warp_underlay_secfs_init(struct dentry *dir)
++{
++	struct dentry *node;
++	int ret;
++
++	ret = register_netdevice_notifier(&warp_netdev_notifier);
++	if (ret)
++		return ret;
++
++	node = securityfs_create_file("underlay", 0600, dir, NULL,
++				      &warp_underlay_ops);
++	if (IS_ERR(node)) {
++		unregister_netdevice_notifier(&warp_netdev_notifier);
++		return PTR_ERR(node);
++	}
++
++	return 0;
++}

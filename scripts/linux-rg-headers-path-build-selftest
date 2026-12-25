@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+build="$repo/scripts/linux-rg-headers-path-build"
+
+fail() {
+  printf 'fail: %s\n' "$1" >&2
+  exit 1
+}
+
+test -x "$build" || fail "missing build script: $build"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+if ! "$build" --help >/dev/null; then
+  fail "--help should succeed"
+fi
+if "$build" >/dev/null 2>&1; then
+  fail "no tree should fail"
+fi
+if "$build" /no/such/tree >/dev/null 2>&1; then
+  fail "a missing tree should fail"
+fi
+if "$build" "$build" >/dev/null 2>&1; then
+  fail "a file is not a kernel tree"
+fi
+if "$build" --scan-file >/dev/null 2>&1; then
+  fail "--scan-file without a file should fail"
+fi
+
+# Larger than a pipe buffer. The leak is first, so a pipe into grep -q
+# closes before strings finishes and pipefail can report the file clean.
+leaky="$tmpdir/leaky.bin"
+cleanf="$tmpdir/clean.bin"
+{
+  printf '%s\n' '/var/tmp/headers-leak-dir/rust/lib.rs'
+  dd if=/dev/zero bs=1024 count=256 status=none
+} >"$leaky"
+{
+  printf '%s\n' './rust/lib.rs'
+  dd if=/dev/zero bs=1024 count=256 status=none
+} >"$cleanf"
+test "$(wc -c <"$leaky")" -gt 131072 || fail "the leaky file should exceed 128 KiB"
+
+set +e
+leak_out=$("$build" --scan-file "$leaky" /var/tmp/not-the-dir /var/tmp/headers-leak-dir)
+leak_rc=$?
+clean_out=$("$build" --scan-file "$cleanf" /var/tmp/headers-leak-dir)
+clean_rc=$?
+miss_out=$("$build" --scan-file "$tmpdir/absent.bin" /var/tmp/headers-leak-dir)
+miss_rc=$?
+set -e
+[[ $leak_rc -eq 1 ]] || fail "--scan-file should fail when the directory is present, got $leak_rc"
+[[ $leak_out == 'LEAK leaky.bin' ]] || fail "a large file should be reported as LEAK, got: $leak_out"
+[[ $leak_out != *clean* ]] || fail "a leak must not be reported as clean"
+[[ $clean_rc -eq 0 ]] || fail "a file without the directory should pass, got $clean_rc"
+[[ $clean_out == 'clean clean.bin' ]] || fail "a clean file should be reported as clean, got: $clean_out"
+[[ $miss_rc -eq 1 ]] || fail "a missing file should fail"
+[[ $miss_out == 'missing absent.bin' ]] || fail "a missing file should be named, got: $miss_out"
+
+rg -Fq -- '-e IA32_EMULATION' "$build" || fail "the build should enable IA32_EMULATION"
+rg -Fq -- '-e X86_X32_ABI' "$build" || fail "the build should enable X86_X32_ABI"
+if rg -Fq -- '-d IA32_EMULATION' "$build" || rg -Fq -- '-d X86_X32_ABI' "$build"; then
+  fail "the build should not disable the 32-bit vDSO configs"
+fi
+rg -Fq 'vdso32.so.dbg' "$build" || fail "the build should require vdso32.so.dbg"
+rg -Fq 'vdsox32.so.dbg' "$build" || fail "the build should require vdsox32.so.dbg"
+
+printf 'ok\n'

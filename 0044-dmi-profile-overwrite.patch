@@ -1,0 +1,580 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] firmware: dmi: add opt-in boot-time DMI/SMBIOS profile overwrite
+
+Add opt-in early boot kernel command-line parameters (dmi_profile=<name>
+and dmi_warp=1|0|<name>) that replace dmi_ident[] and the exposed SMBIOS
+table with a valid, checksummed synthetic SMBIOS 3.0 table before sysfs
+and kernel DMI consumers run.
+
+When neither parameter is passed (the default), dmi_setup(), dmi_init(),
+dmi_walk(), and all DMI/SMBIOS paths execute identically to stock Linux
+7.3.11 with zero effect on vendor DMI quirk matching or normal boots.
+
+When activated (e.g., dmi_profile=generic, dmi_profile=pc, or dmi_warp=1):
+- Construct a valid SMBIOS 3.0 (64-bit) entry point ("_SM3_", 24 bytes,
+  verified checksum, structure table address 0) and a synthetic table
+  containing Types 0 (BIOS), 1 (System), 2 (Baseboard), 3 (Chassis), and
+  127 (End-of-Table) in a __ro_after_init buffer with strict bounds
+  checking and zero dynamic allocations.
+- Populate dmi_ident[] through the stock dmi_decode_table() parser so
+  /sys/class/dmi/id/*, /sys/firmware/dmi/tables/smbios_entry_point,
+  /sys/firmware/dmi/tables/DMI, /sys/firmware/dmi/entries/*,
+  dmi_get_system_info(), dmi_walk(), and dump_stack_set_arch_desc() all
+  report the selected synthetic profile rather than host DMI strings.
+- Because the synthetic table is installed during dmi_setup() before DMI
+  consumers run, kernel DMI match tables, dmi_get_bios_year() thresholds
+  (date 01/01/2025: PCI E820 _CRS clipping >= 2023, S3 NVS >= 2012, PCI
+  bridge D3 >= 2015, RTC alarm >= 2015/2021, MMCONFIG/ECAM, i8237A DMA
+  >= 2017), desktop chassis_type 3 (atkbd portable detection), empty
+  dmi_memdev (EDAC slot names), and skipped firmware add_device_randomness
+  all follow the synthetic profile while active. EFI systab and kexec
+  retain the firmware SMBIOS physical addresses (older dmidecode skipping
+  _SM3_ and falling back to /dev/mem requires lockdown to block access).
+  These tradeoffs are documented in
+  Documentation/admin-guide/kernel-parameters.txt.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+--- a/Documentation/admin-guide/kernel-parameters.txt	2026-12-23 09:45:48.000000000 +0000
++++ b/Documentation/admin-guide/kernel-parameters.txt	2026-12-25 02:10:11.966425028 +0000
+@@ -1323,6 +1323,54 @@
+ 			The filter can be disabled or changed to another
+ 			driver later using sysfs.
+ 
++	dmi_profile=	[KNL,EARLY]
++			Format: { generic | pc | off | none }
++			Default: off (firmware DMI/SMBIOS is used unchanged)
++			Opt-in boot-time DMI/SMBIOS profile overwrite. When
++			enabled, dmi_setup() builds a valid, checksummed
++			synthetic SMBIOS 3.0 ("_SM3_") table (Types 0, 1, 2, 3,
++			and 127) and populates dmi_ident[], /sys/class/dmi/id/*,
++			/sys/firmware/dmi/tables/smbios_entry_point,
++			/sys/firmware/dmi/tables/DMI, /sys/firmware/dmi/entries/*,
++			dmi_get_system_info(), and dmi_walk() from the selected
++			built-in profile instead of host firmware tables.
++			Interaction with early DMI quirks and thresholds: because
++			replacement occurs inside dmi_setup() before DMI consumers
++			run, early and late kernel DMI match tables (ACPI OSI and
++			blacklists, i8042, PCI, thermal, platform, GPU, and audio
++			quirks) match against the synthetic profile rather than
++			host firmware DMI. In addition, the built-in profiles use
++			BIOS date 01/01/2025 (dmi_get_bios_year() == 2025) and
++			desktop chassis type 3, which affect year-threshold checks
++			such as PCI host-bridge E820 _CRS clipping (year >= 2023),
++			ACPI S3 NVS nosave (year >= 2012), PCI bridge runtime D3
++			(year >= 2015), ACPI RTC alarm quirks (year >= 2015/2021),
++			MMCONFIG E820 reservation (year < 2016) and >4GB ECAM
++			acceptance (year >= 2010), legacy i8237A DMA init
++			(year >= 2017), and portable AT keyboard detection
++			(atkbd_is_portable_device() treats type 3 as desktop).
++			Because no Type 16/17 memory structures are emitted,
++			dmi_memdev_*() reports zero DIMM slots (omitting EDAC
++			slot names) and firmware SMBIOS bytes are not fed into
++			add_device_randomness(). Keep this parameter unset on
++			bare-metal hardware that relies on vendor DMI quirks or
++			firmware BIOS-year thresholds.
++			Scope note: EFI systab (/sys/firmware/efi/systab) and
++			kexec still retain the firmware efi.smbios / efi.smbios3
++			physical addresses; legacy userspace tools that ignore
++			the sysfs _SM3_ entry point and fall back to /dev/mem
++			would read the firmware table unless /dev/mem is blocked
++			(for example via lockdown=confidentiality).
++
++	dmi_warp=	[KNL,EARLY]
++			Format: { 0 | 1 | off | on | none | generic | pc }
++			Default: 0 (disabled)
++			Alias for dmi_profile=. Setting dmi_warp=1 or dmi_warp=on
++			selects the built-in "generic" profile; 0, off, or none
++			disables profile overwrite and restores stock firmware DMI.
++			When both dmi_profile= and dmi_warp= appear on the command
++			line, the last valid setting wins.
++
+ 	reg_file_data_sampling=
+ 			[X86] Controls mitigation for Register File Data
+ 			Sampling (RFDS) vulnerability. RFDS is a CPU
+diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
+--- a/drivers/firmware/dmi_scan.c	2026-12-23 09:45:48.000000000 +0000
++++ b/drivers/firmware/dmi_scan.c	2026-12-25 01:39:54.796931114 +0000
+@@ -2,6 +2,7 @@
+ 
+ #define pr_fmt(fmt) "DMI: " fmt
+ 
++#include <linux/bits.h>
+ #include <linux/types.h>
+ #include <linux/string.h>
+ #include <linux/init.h>
+@@ -89,11 +90,11 @@
+  *	We have to be cautious here. We have seen BIOSes with DMI pointers
+  *	pointing to completely the wrong place for example
+  */
+-static void dmi_decode_table(u8 *buf,
++static void dmi_decode_table(const u8 *buf,
+ 			     void (*decode)(const struct dmi_header *, void *),
+ 			     void *private_data)
+ {
+-	u8 *data = buf;
++	const u8 *data = buf;
+ 	int i = 0;
+ 
+ 	/*
+@@ -148,6 +149,97 @@
+ 		dmi_len = data - buf;
+ }
+ 
++#define DMI_SYNTH_MAX_LEN	1024
++
++struct dmi_warp_profile {
++	const char *name;
++	const char *bios_vendor;
++	const char *bios_version;
++	const char *bios_date;
++	u8 bios_major;
++	u8 bios_minor;
++	const char *sys_vendor;
++	const char *product_name;
++	const char *product_version;
++	const char *product_serial;
++	u8 product_uuid[16];
++	const char *product_sku;
++	const char *product_family;
++	const char *board_vendor;
++	const char *board_name;
++	const char *board_version;
++	const char *board_serial;
++	const char *board_asset_tag;
++	const char *chassis_vendor;
++	u8 chassis_type;
++	const char *chassis_version;
++	const char *chassis_serial;
++	const char *chassis_asset_tag;
++};
++
++static const struct dmi_warp_profile dmi_warp_profiles[] __initconst = {
++	{
++		.name = "generic",
++		.bios_vendor = "Generic BIOS",
++		.bios_version = "1.0.0",
++		.bios_date = "01/01/2025",
++		.bios_major = 1,
++		.bios_minor = 0,
++		.sys_vendor = "Generic",
++		.product_name = "Generic System",
++		.product_version = "1.0",
++		.product_serial = "00000000",
++		.product_uuid = {
++			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
++			0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
++		},
++		.product_sku = "GENERIC-01",
++		.product_family = "Generic",
++		.board_vendor = "Generic",
++		.board_name = "Generic Board",
++		.board_version = "1.0",
++		.board_serial = "00000000",
++		.board_asset_tag = "None",
++		.chassis_vendor = "Generic",
++		.chassis_type = 3,
++		.chassis_version = "1.0",
++		.chassis_serial = "00000000",
++		.chassis_asset_tag = "None",
++	},
++	{
++		.name = "pc",
++		.bios_vendor = "PC Firmware",
++		.bios_version = "1.0.0",
++		.bios_date = "01/01/2025",
++		.bios_major = 1,
++		.bios_minor = 0,
++		.sys_vendor = "Generic PC",
++		.product_name = "Desktop PC",
++		.product_version = "1.0",
++		.product_serial = "PC000000",
++		.product_uuid = {
++			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
++			0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
++		},
++		.product_sku = "PC-DESKTOP-01",
++		.product_family = "Desktop",
++		.board_vendor = "Generic PC",
++		.board_name = "Desktop Mainboard",
++		.board_version = "1.0",
++		.board_serial = "MB000000",
++		.board_asset_tag = "None",
++		.chassis_vendor = "Generic PC",
++		.chassis_type = 3,
++		.chassis_version = "1.0",
++		.chassis_serial = "CH000000",
++		.chassis_asset_tag = "None",
++	},
++};
++
++static int dmi_warp_profile_idx __initdata = -1;
++static u8 dmi_synthetic_table[DMI_SYNTH_MAX_LEN] __ro_after_init;
++static bool dmi_synthetic_active __ro_after_init;
++
+ static phys_addr_t dmi_base;
+ 
+ static int __init dmi_walk_early(void (*decode)(const struct dmi_header *,
+@@ -156,6 +248,11 @@
+ 	u8 *buf;
+ 	u32 orig_dmi_len = dmi_len;
+ 
++	if (dmi_synthetic_active) {
++		dmi_decode_table(dmi_synthetic_table, decode, NULL);
++		return 0;
++	}
++
+ 	buf = dmi_early_remap(dmi_base, orig_dmi_len);
+ 	if (buf == NULL)
+ 		return -ENOMEM;
+@@ -674,11 +771,307 @@
+ 	return 1;
+ }
+ 
++struct dmi_synth_builder {
++	u8 *buf;
++	size_t cap;
++	size_t len;
++	bool overflow;
++};
++
++static int __init dmi_find_warp_profile(const char *name)
++{
++	int i;
++
++	for (i = 0; i < (int)ARRAY_SIZE(dmi_warp_profiles); i++) {
++		if (!strcmp(dmi_warp_profiles[i].name, name))
++			return i;
++	}
++	return -1;
++}
++
++static int __init dmi_profile_setup(char *arg)
++{
++	int idx;
++
++	if (!arg || !*arg) {
++		pr_warn("dmi_profile requires a profile name\n");
++		return -EINVAL;
++	}
++
++	if (!strcmp(arg, "off") || !strcmp(arg, "none")) {
++		dmi_warp_profile_idx = -1;
++		return 0;
++	}
++
++	idx = dmi_find_warp_profile(arg);
++	if (idx < 0) {
++		pr_warn("unknown dmi_profile '%s', ignoring\n", arg);
++		return -EINVAL;
++	}
++
++	dmi_warp_profile_idx = idx;
++	return 0;
++}
++early_param("dmi_profile", dmi_profile_setup);
++
++static int __init dmi_warp_setup(char *arg)
++{
++	int idx;
++
++	if (!arg || !*arg) {
++		pr_warn("dmi_warp requires a value (0, 1, or profile name)\n");
++		return -EINVAL;
++	}
++
++	if (!strcmp(arg, "0") || !strcmp(arg, "off") || !strcmp(arg, "none")) {
++		dmi_warp_profile_idx = -1;
++		return 0;
++	}
++
++	if (!strcmp(arg, "1") || !strcmp(arg, "on")) {
++		dmi_warp_profile_idx = 0;
++		return 0;
++	}
++
++	idx = dmi_find_warp_profile(arg);
++	if (idx < 0) {
++		pr_warn("unknown dmi_warp '%s', ignoring\n", arg);
++		return -EINVAL;
++	}
++
++	dmi_warp_profile_idx = idx;
++	return 0;
++}
++early_param("dmi_warp", dmi_warp_setup);
++
++static void __init dmi_synth_put_bytes(struct dmi_synth_builder *b,
++				       const void *data, size_t n)
++{
++	if (b->overflow || n > b->cap - b->len) {
++		b->overflow = true;
++		return;
++	}
++	memcpy(b->buf + b->len, data, n);
++	b->len += n;
++}
++
++static void __init dmi_synth_put_u8(struct dmi_synth_builder *b, u8 val)
++{
++	dmi_synth_put_bytes(b, &val, sizeof(val));
++}
++
++static u8 __init dmi_synth_str_idx(const char **strs, size_t *nr,
++				   size_t max_strs, const char *s)
++{
++	if (!s || !s[0] || *nr >= max_strs)
++		return 0;
++	strs[*nr] = s;
++	(*nr)++;
++	return (u8)*nr;
++}
++
++static void __init dmi_synth_put_strings(struct dmi_synth_builder *b,
++					 const char * const *strs, size_t count)
++{
++	size_t i;
++	bool any = false;
++
++	for (i = 0; i < count; i++) {
++		if (!strs[i] || !strs[i][0])
++			continue;
++		dmi_synth_put_bytes(b, strs[i], strlen(strs[i]) + 1);
++		any = true;
++	}
++
++	if (any) {
++		dmi_synth_put_u8(b, 0);
++	} else {
++		dmi_synth_put_u8(b, 0);
++		dmi_synth_put_u8(b, 0);
++	}
++}
++
++static void __init dmi_synth_emit_bios(struct dmi_synth_builder *b,
++				       const struct dmi_warp_profile *p)
++{
++	const char *strs[3];
++	size_t nr = 0;
++	u8 hdr[24];
++
++	memset(hdr, 0, sizeof(hdr));
++	hdr[0] = DMI_ENTRY_BIOS;
++	hdr[1] = sizeof(hdr);
++	put_unaligned_le16(0x0000, hdr + 2);
++	hdr[4] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->bios_vendor);
++	hdr[5] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->bios_version);
++	put_unaligned_le16(0xE800, hdr + 6);
++	hdr[8] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->bios_date);
++	hdr[9] = 0x00;
++	put_unaligned_le64(BIT_ULL(3), hdr + 10);
++	hdr[20] = p->bios_major;
++	hdr[21] = p->bios_minor;
++	hdr[22] = 0xFF;
++	hdr[23] = 0xFF;
++	dmi_synth_put_bytes(b, hdr, sizeof(hdr));
++	dmi_synth_put_strings(b, strs, nr);
++}
++
++static void __init dmi_synth_emit_system(struct dmi_synth_builder *b,
++					 const struct dmi_warp_profile *p)
++{
++	const char *strs[6];
++	size_t nr = 0;
++	u8 hdr[27];
++
++	memset(hdr, 0, sizeof(hdr));
++	hdr[0] = DMI_ENTRY_SYSTEM;
++	hdr[1] = sizeof(hdr);
++	put_unaligned_le16(0x0001, hdr + 2);
++	hdr[4] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->sys_vendor);
++	hdr[5] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->product_name);
++	hdr[6] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->product_version);
++	hdr[7] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->product_serial);
++	memcpy(hdr + 8, p->product_uuid, sizeof(p->product_uuid));
++	hdr[24] = 0x06;
++	hdr[25] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->product_sku);
++	hdr[26] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				    p->product_family);
++	dmi_synth_put_bytes(b, hdr, sizeof(hdr));
++	dmi_synth_put_strings(b, strs, nr);
++}
++
++static void __init dmi_synth_emit_baseboard(struct dmi_synth_builder *b,
++					    const struct dmi_warp_profile *p)
++{
++	const char *strs[5];
++	size_t nr = 0;
++	u8 hdr[15];
++
++	memset(hdr, 0, sizeof(hdr));
++	hdr[0] = DMI_ENTRY_BASEBOARD;
++	hdr[1] = sizeof(hdr);
++	put_unaligned_le16(0x0002, hdr + 2);
++	hdr[4] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->board_vendor);
++	hdr[5] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->board_name);
++	hdr[6] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->board_version);
++	hdr[7] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs), p->board_serial);
++	hdr[8] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->board_asset_tag);
++	hdr[9] = 0x09;
++	put_unaligned_le16(0x0003, hdr + 11);
++	hdr[13] = 0x0A;
++	dmi_synth_put_bytes(b, hdr, sizeof(hdr));
++	dmi_synth_put_strings(b, strs, nr);
++}
++
++static void __init dmi_synth_emit_chassis(struct dmi_synth_builder *b,
++					  const struct dmi_warp_profile *p)
++{
++	const char *strs[4];
++	size_t nr = 0;
++	u8 hdr[21];
++
++	memset(hdr, 0, sizeof(hdr));
++	hdr[0] = DMI_ENTRY_CHASSIS;
++	hdr[1] = sizeof(hdr);
++	put_unaligned_le16(0x0003, hdr + 2);
++	hdr[4] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->chassis_vendor);
++	hdr[5] = p->chassis_type & 0x7F;
++	hdr[6] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->chassis_version);
++	hdr[7] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->chassis_serial);
++	hdr[8] = dmi_synth_str_idx(strs, &nr, ARRAY_SIZE(strs),
++				   p->chassis_asset_tag);
++	hdr[9] = 0x03;
++	hdr[10] = 0x03;
++	hdr[11] = 0x03;
++	hdr[12] = 0x03;
++	hdr[18] = 0x01;
++	dmi_synth_put_bytes(b, hdr, sizeof(hdr));
++	dmi_synth_put_strings(b, strs, nr);
++}
++
++static void __init dmi_synth_emit_end(struct dmi_synth_builder *b)
++{
++	u8 hdr[4];
++
++	hdr[0] = DMI_ENTRY_END_OF_TABLE;
++	hdr[1] = sizeof(hdr);
++	put_unaligned_le16(0x007F, hdr + 2);
++	dmi_synth_put_bytes(b, hdr, sizeof(hdr));
++	dmi_synth_put_strings(b, NULL, 0);
++}
++
++static int __init dmi_apply_warp_profile(const struct dmi_warp_profile *p)
++{
++	struct dmi_synth_builder b = {
++		.buf = dmi_synthetic_table,
++		.cap = sizeof(dmi_synthetic_table),
++	};
++	u8 sum = 0;
++	int i;
++
++	memset(dmi_synthetic_table, 0, sizeof(dmi_synthetic_table));
++
++	dmi_synth_emit_bios(&b, p);
++	dmi_synth_emit_system(&b, p);
++	dmi_synth_emit_baseboard(&b, p);
++	dmi_synth_emit_chassis(&b, p);
++	dmi_synth_emit_end(&b);
++
++	if (b.overflow || !b.len || b.len > sizeof(dmi_synthetic_table)) {
++		pr_err("failed to build synthetic SMBIOS table for profile '%s'\n",
++		       p->name);
++		return -ENOSPC;
++	}
++
++	dmi_ver = 0x030000;
++	dmi_num = 0;
++	dmi_len = b.len;
++	dmi_base = 0;
++
++	memset(smbios_entry_point, 0, sizeof(smbios_entry_point));
++	memcpy(smbios_entry_point, "_SM3_", 5);
++	smbios_entry_point[6] = 24;
++	smbios_entry_point[7] = 3;
++	smbios_entry_point[8] = 0;
++	smbios_entry_point[9] = 0;
++	smbios_entry_point[10] = 1;
++	put_unaligned_le32(dmi_len, smbios_entry_point + 12);
++	put_unaligned_le64(0, smbios_entry_point + 16);
++	for (i = 0; i < 24; i++)
++		sum += smbios_entry_point[i];
++	smbios_entry_point[5] = (u8)(-sum);
++	smbios_entry_point_size = 24;
++
++	dmi_synthetic_active = true;
++	dmi_decode_table(dmi_synthetic_table, dmi_decode, NULL);
++
++	pr_info("SMBIOS 3.0.0 present (profile '%s').\n", p->name);
++	dmi_format_ids(dmi_ids_string, sizeof(dmi_ids_string));
++	pr_info("%s\n", dmi_ids_string);
++	return 0;
++}
++
+ static void __init dmi_scan_machine(void)
+ {
+ 	char __iomem *p, *q;
+ 	char buf[32];
+ 
++	if (dmi_warp_profile_idx >= 0 &&
++	    dmi_warp_profile_idx < (int)ARRAY_SIZE(dmi_warp_profiles)) {
++		if (!dmi_apply_warp_profile(&dmi_warp_profiles[dmi_warp_profile_idx])) {
++			dmi_available = 1;
++			return;
++		}
++		pr_warn("falling back to firmware DMI\n");
++	}
++
+ 	if (efi_enabled(EFI_CONFIG_TABLES)) {
+ 		/*
+ 		 * According to the DMTF SMBIOS reference spec v3.0.0, it is
+@@ -790,9 +1183,13 @@
+ 	if (!tables_kobj)
+ 		goto err;
+ 
+-	dmi_table = dmi_remap(dmi_base, dmi_len);
+-	if (!dmi_table)
+-		goto err_tables;
++	if (dmi_synthetic_active) {
++		dmi_table = dmi_synthetic_table;
++	} else {
++		dmi_table = dmi_remap(dmi_base, dmi_len);
++		if (!dmi_table)
++			goto err_tables;
++	}
+ 
+ 	bin_attr_smbios_entry_point.size = smbios_entry_point_size;
+ 	bin_attr_smbios_entry_point.private = smbios_entry_point;
+@@ -809,7 +1206,8 @@
+ 	sysfs_remove_bin_file(tables_kobj,
+ 			      &bin_attr_smbios_entry_point);
+  err_unmap:
+-	dmi_unmap(dmi_table);
++	if (!dmi_synthetic_active)
++		dmi_unmap(dmi_table);
+  err_tables:
+ 	kobject_del(tables_kobj);
+ 	kobject_put(tables_kobj);
+@@ -1125,6 +1523,11 @@
+ 	if (!dmi_available)
+ 		return -ENXIO;
+ 
++	if (dmi_synthetic_active) {
++		dmi_decode_table(dmi_synthetic_table, decode, private_data);
++		return 0;
++	}
++
+ 	buf = dmi_remap(dmi_base, dmi_len);
+ 	if (buf == NULL)
+ 		return -ENOMEM;

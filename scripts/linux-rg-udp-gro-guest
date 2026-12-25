@@ -1,0 +1,351 @@
+#!/bin/sh
+# What the boot guest checks for forwarded UDP.
+# ip, tc, ethtool, wg, guest-helper, and linux-rg-tailscale-gro are on PATH.
+# The sysctl files of the package are in /sysctl.
+set -eu
+
+# busybox prefers its own ip and tc, which know neither veth nor netem.
+ip() { /bin/ip "$@"; }
+tc() { /bin/tc "$@"; }
+
+fail() {
+	echo "reason: $*" >&2
+	exit 1
+}
+
+old_fwd=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || true)
+old_fwd6=$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null || true)
+old_rp_all=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true)
+old_rp_def=$(cat /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true)
+old_qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || true)
+shim=
+uplink=
+
+cleanup() {
+	ip netns del gro-src 2>/dev/null || true
+	ip netns del gro-dst 2>/dev/null || true
+	ip netns del gro-left 2>/dev/null || true
+	ip netns del gro-right 2>/dev/null || true
+	ip netns del gro-virt 2>/dev/null || true
+	ip netns del gro-ga 2>/dev/null || true
+	ip netns del gro-gb 2>/dev/null || true
+	for dev in groa unsup0 cod0 fq0 gro-r0 gro-r1 gro-v0 gro-g0; do
+		ip link del "$dev" 2>/dev/null || true
+	done
+	if [ -n "$uplink" ]; then
+		ip addr del 203.0.113.1/24 dev "$uplink" 2>/dev/null || true
+		ip route del default via 203.0.113.2 dev "$uplink" 2>/dev/null || true
+	fi
+	if [ -n "$shim" ]; then
+		rm -rf "$shim"
+	fi
+	rm -f /tmp/gro-udp /tmp/gro-wg /tmp/gro-gso \
+		/tmp/gro-left.key /tmp/gro-right.key \
+		/tmp/gro-left.pub /tmp/gro-right.pub
+	if [ -n "$old_fwd" ]; then
+		printf '%s\n' "$old_fwd" >/proc/sys/net/ipv4/ip_forward || true
+	fi
+	if [ -n "$old_fwd6" ]; then
+		printf '%s\n' "$old_fwd6" >/proc/sys/net/ipv6/conf/all/forwarding || true
+	fi
+	if [ -n "$old_rp_all" ]; then
+		printf '%s\n' "$old_rp_all" >/proc/sys/net/ipv4/conf/all/rp_filter || true
+	fi
+	if [ -n "$old_rp_def" ]; then
+		printf '%s\n' "$old_rp_def" >/proc/sys/net/ipv4/conf/default/rp_filter || true
+	fi
+	if [ -n "$old_qdisc" ]; then
+		printf '%s\n' "$old_qdisc" >/proc/sys/net/core/default_qdisc || true
+	fi
+}
+trap cleanup EXIT
+
+feature() {
+	ethtool -k "$1" | awk -v key="$2:" '$1 == key { print; exit }'
+}
+
+require_on() {
+	line=$(feature "$1" rx-udp-gro-forwarding)
+	echo "gro $2: $line"
+	case $line in
+	'rx-udp-gro-forwarding: on'*) ;;
+	*) fail "$2 forwarding is not on: ${line:-missing}" ;;
+	esac
+	line=$(feature "$1" rx-gro-list)
+	echo "gro $2: $line"
+	case $line in
+	'rx-gro-list: off'*) ;;
+	*) fail "$2 list offload is not off: ${line:-missing}" ;;
+	esac
+}
+
+await_udp() {
+	ns_listen=$1
+	ns_send=$2
+	addr=$3
+	port=$4
+	payload=$5
+	out=$6
+	rm -f "$out"
+	ip netns exec "$ns_listen" timeout 15 guest-helper udp-listen "$port" >"$out" &
+	pid=$!
+	i=0
+	while [ "$i" -lt 100 ]; do
+		printf '%s\n' "$payload" | ip netns exec "$ns_send" guest-helper udp-send "$addr" "$port" || true
+		if grep -qx "$payload" "$out" 2>/dev/null; then
+			break
+		fi
+		usleep 100000
+		i=$((i + 1))
+	done
+	wait "$pid" || fail "$payload did not arrive"
+	grep -qx "$payload" "$out" || fail "$payload mismatch"
+	echo "gro payload: $(cat "$out")"
+}
+
+# A veth can change both settings. Turn them the wrong way, then correct them.
+ip link add groa type veth peer name grob
+ip link set groa up
+ip link set grob up
+ethtool -K groa rx-udp-gro-forwarding off rx-gro-list on
+out=$(linux-rg-tailscale-gro --iface groa)
+echo "gro helper: $out"
+case $out in
+'ok groa rx-udp-gro-forwarding on rx-gro-list off') ;;
+*) fail "helper on a capable link: $out" ;;
+esac
+require_on groa capable
+
+# This kernel can change the setting on every device it can create. The
+# second link is reported as fixed so the skip path runs on a real name.
+ip link add unsup0 type veth peer name unsup1
+shim=$(mktemp -d)
+cat >"$shim/ethtool" <<'EOF'
+#!/bin/sh
+for arg in "$@"; do
+	if [ "$arg" = unsup0 ]; then
+		if [ "$1" = -k ]; then
+			echo 'rx-udp-gro-forwarding: off [fixed]'
+			echo 'rx-gro-list: on [fixed]'
+			exit 0
+		fi
+		echo 'features are fixed' >&2
+		exit 1
+	fi
+done
+exec /bin/ethtool "$@"
+EOF
+chmod +x "$shim/ethtool"
+out=$(PATH="$shim:$PATH" linux-rg-tailscale-gro --iface unsup0)
+echo "gro skip: $out"
+case $out in
+'skip unsup0 rx-udp-gro-forwarding is fixed off') ;;
+*) fail "unsupported link was not skipped: $out" ;;
+esac
+
+# A tap takes the default queue. fq_codel is what systemd would set.
+# fq is what the BBRv3 profiles pin. Kernel WireGuard does not take it.
+if [ ! -e /dev/net/tun ]; then
+	mkdir -p /dev/net
+	mknod /dev/net/tun c 10 200 || fail "no tun device node"
+fi
+echo fq_codel >/proc/sys/net/core/default_qdisc || fail "fq_codel queue is not available"
+ip tuntap add mode tap name cod0
+ip link set cod0 up
+q=$(tc qdisc show dev cod0)
+echo "gro qdisc before: $q"
+case $q in
+*'qdisc fq_codel '*) ;;
+*) fail "a new device did not take fq_codel: $q" ;;
+esac
+echo fq >/proc/sys/net/core/default_qdisc || fail "fq queue is not available"
+ip tuntap add mode tap name fq0
+ip link set fq0 up
+q=$(tc qdisc show dev fq0)
+echo "gro qdisc after: $q"
+case $q in
+*'qdisc fq '*) ;;
+*) fail "a new device did not take fq: $q" ;;
+esac
+grep -qx 'net.core.default_qdisc = fq' /sysctl/51-linux-rg-net-rgam5terra.conf ||
+	fail "wired profile does not pin fq"
+grep -qx 'net.core.default_qdisc = fq' /sysctl/51-linux-rg-net-rgSURFLat.conf ||
+	fail "BBRv3 profile does not pin fq"
+if grep -q '^net.core.default_qdisc' /sysctl/51-linux-rg-net-rglat5340.conf; then
+	fail "cubic profile pins a queue"
+fi
+
+# No --iface, and forwarding is off: leave every device alone.
+echo 0 >/proc/sys/net/ipv4/ip_forward
+if [ -e /proc/sys/net/ipv6/conf/all/forwarding ]; then
+	echo 0 >/proc/sys/net/ipv6/conf/all/forwarding
+fi
+out=$(linux-rg-tailscale-gro)
+echo "gro forward off: $out"
+case $out in
+'note forwarding is off') ;;
+*) fail "forwarding off was not skipped: $out" ;;
+esac
+
+# The virtio NIC is a physical uplink. Discover it from the default route.
+for dir in /sys/class/net/*; do
+	name=${dir##*/}
+	if [ "$name" = lo ]; then
+		continue
+	fi
+	dest=$(readlink -f "$dir" 2>/dev/null || true)
+	case $dest in
+	*/devices/virtual/* | '') continue ;;
+	esac
+	if [ ! -e "$dir/device" ]; then
+		continue
+	fi
+	uplink=$name
+	break
+done
+[ -n "$uplink" ] || fail "no physical uplink"
+ip link set "$uplink" up
+ip addr replace 203.0.113.1/24 dev "$uplink"
+ip route replace default via 203.0.113.2 dev "$uplink"
+ethtool -K "$uplink" rx-udp-gro-forwarding off rx-gro-list on
+echo 1 >/proc/sys/net/ipv4/ip_forward
+out=$(linux-rg-tailscale-gro)
+echo "gro auto: $out"
+printf '%s\n' "$out" | grep -qx "ok $uplink rx-udp-gro-forwarding on rx-gro-list off" ||
+	fail "auto discovery: $out"
+require_on "$uplink" auto
+
+# A virtual default route is not an uplink, even when forwarding is on.
+ip netns add gro-virt
+ip link add gro-v0 type veth peer name gro-v1
+ip link set gro-v0 netns gro-virt
+ip -n gro-virt addr add 203.0.113.10/24 dev gro-v0
+ip -n gro-virt link set gro-v0 up
+ip -n gro-virt link set lo up
+ip -n gro-virt route add default via 203.0.113.11
+ip netns exec gro-virt sh -c 'echo 1 >/proc/sys/net/ipv4/ip_forward'
+out=$(ip netns exec gro-virt linux-rg-tailscale-gro)
+echo "gro virtual: $out"
+case $out in
+'note no uplink') ;;
+*) fail "virtual uplink was not skipped: $out" ;;
+esac
+
+# One datagram forwarded across the host, with GRO and the receive offload on.
+echo 0 >/proc/sys/net/ipv4/conf/all/rp_filter || true
+echo 0 >/proc/sys/net/ipv4/conf/default/rp_filter || true
+ip netns add gro-src
+ip netns add gro-dst
+ip link add gro-r0 type veth peer name gro-s0
+ip link set gro-s0 netns gro-src
+ip link add gro-r1 type veth peer name gro-d0
+ip link set gro-d0 netns gro-dst
+ip addr add 192.0.2.1/24 dev gro-r0
+ip link set gro-r0 up
+ip addr add 198.51.100.1/24 dev gro-r1
+ip link set gro-r1 up
+ip -n gro-src addr add 192.0.2.2/24 dev gro-s0
+ip -n gro-src link set gro-s0 up
+ip -n gro-src link set lo up
+ip -n gro-src route add default via 192.0.2.1
+ip -n gro-dst addr add 198.51.100.2/24 dev gro-d0
+ip -n gro-dst link set gro-d0 up
+ip -n gro-dst link set lo up
+ip -n gro-dst route add default via 198.51.100.1
+ethtool -K gro-r0 gro on rx-udp-gro-forwarding off rx-gro-list on
+out=$(linux-rg-tailscale-gro --iface gro-r0)
+echo "gro forward helper: $out"
+case $out in
+'ok gro-r0 rx-udp-gro-forwarding on rx-gro-list off') ;;
+*) fail "helper on the forwarding link: $out" ;;
+esac
+require_on gro-r0 forward
+line=$(feature gro-r0 generic-receive-offload)
+echo "gro forward gro: $line"
+case $line in
+'generic-receive-offload: on'*) ;;
+*) fail "forwarding link has no gro: ${line:-missing}" ;;
+esac
+await_udp gro-dst gro-src 198.51.100.2 9000 forwarded-udp /tmp/gro-udp
+
+# UDP_SEGMENT into a GRO socket, several MSS on one read.
+ip netns add gro-ga
+ip netns add gro-gb
+ip link add gro-g0 type veth peer name gro-g1
+ip link set gro-g0 netns gro-ga
+ip link set gro-g1 netns gro-gb
+ip -n gro-ga addr add 10.1.0.1/24 dev gro-g0
+ip -n gro-ga link set gro-g0 up
+ip -n gro-ga link set lo up
+ip -n gro-gb addr add 10.1.0.2/24 dev gro-g1
+ip -n gro-gb link set gro-g1 up
+ip -n gro-gb link set lo up
+ip netns exec gro-ga ethtool -K gro-g0 gro on
+ip netns exec gro-gb ethtool -K gro-g1 gro on rx-udp-gro-forwarding on rx-gro-list off
+line=$(ip netns exec gro-gb ethtool -k gro-g1 | awk -v key='generic-receive-offload:' '$1 == key { print; exit }')
+echo "gro gso device: $line"
+case $line in
+'generic-receive-offload: on'*) ;;
+*) fail "gso link has no gro: ${line:-missing}" ;;
+esac
+rm -f /tmp/gro-gso
+ip netns exec gro-gb timeout 20 guest-helper udp-gro-listen 9002 3600 >/tmp/gro-gso &
+pid=$!
+i=0
+while [ "$i" -lt 100 ]; do
+	ip netns exec gro-ga guest-helper udp-gso-send 10.1.0.2 9002 1200 3600 || true
+	if grep -qx 'gso=1200 len=3600' /tmp/gro-gso 2>/dev/null; then
+		break
+	fi
+	usleep 100000
+	i=$((i + 1))
+done
+wait "$pid" || fail "udp gro did not coalesce: $(cat /tmp/gro-gso 2>/dev/null || true)"
+grep -qx 'gso=1200 len=3600' /tmp/gro-gso ||
+	fail "udp gro read: $(cat /tmp/gro-gso 2>/dev/null || true)"
+echo "gro gso: $(cat /tmp/gro-gso)"
+
+# Kernel WireGuard sets IFF_NO_QUEUE, so it does not take default_qdisc.
+# tc attaches fq, then one datagram crosses the tunnel.
+ip netns add gro-left
+ip netns add gro-right
+ip link add gro-ol type veth peer name gro-or
+ip link set gro-ol netns gro-left
+ip link set gro-or netns gro-right
+ip -n gro-left addr add 10.0.0.1/24 dev gro-ol
+ip -n gro-left link set gro-ol up
+ip -n gro-left link set lo up
+ip -n gro-right addr add 10.0.0.2/24 dev gro-or
+ip -n gro-right link set gro-or up
+ip -n gro-right link set lo up
+umask 077
+wg genkey >/tmp/gro-left.key
+wg genkey >/tmp/gro-right.key
+umask 022
+wg pubkey </tmp/gro-left.key >/tmp/gro-left.pub
+wg pubkey </tmp/gro-right.key >/tmp/gro-right.pub
+left_pub=$(tr -d '\n' </tmp/gro-left.pub)
+right_pub=$(tr -d '\n' </tmp/gro-right.pub)
+# The UDP socket is bound in the namespace where the device is created.
+ip -n gro-left link add gro-wl type wireguard
+ip -n gro-right link add gro-wr type wireguard
+ip netns exec gro-left wg set gro-wl listen-port 51820 private-key /tmp/gro-left.key \
+	peer "$right_pub" allowed-ips 192.0.2.2/32 endpoint 10.0.0.2:51820
+ip netns exec gro-right wg set gro-wr listen-port 51820 private-key /tmp/gro-right.key \
+	peer "$left_pub" allowed-ips 192.0.2.1/32 endpoint 10.0.0.1:51820
+ip -n gro-left addr add 192.0.2.1/24 dev gro-wl
+ip -n gro-left link set gro-wl up
+ip -n gro-right addr add 192.0.2.2/24 dev gro-wr
+ip -n gro-right link set gro-wr up
+if ! ip netns exec gro-left tc qdisc replace dev gro-wl root fq; then
+	fail "could not set fq on the tunnel"
+fi
+q=$(ip netns exec gro-left tc qdisc show dev gro-wl)
+echo "gro wireguard qdisc: $q"
+case $q in
+*'qdisc fq '*) ;;
+*) fail "the tunnel did not take fq: $q" ;;
+esac
+await_udp gro-right gro-left 192.0.2.2 9001 wireguard-udp /tmp/gro-wg
+
+echo 'ok gro checks'

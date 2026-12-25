@@ -3,11 +3,15 @@
 # sit next to that config, on those files.
 # A three-symbol fixture has no TCP default, so routing and hardware stay
 # unchecked. Sysctl files are read only from the config's directory.
-# --live reads the running kernel. --profile names that kernel. With no
-# --profile, one installed profile is that name, and rgx1gen11 remains
-# the name when the install is missing or not unique. The command name
-# stays, so an existing caller still finds it. The temp copy's file name
-# is not the profile name.
+# A profile also pins BPF LSM and the type information of the main kernel
+# image. A full configuration keeps bpf in its LSM list. Module type
+# information is not required.
+# --live reads the running kernel, including the active LSM list and the
+# BTF file, because a boot argument can drop bpf. --profile names that
+# kernel. With no --profile, one installed profile is that name, and
+# rgx1gen11 remains the name when the install is missing or not unique.
+# The command name stays, so an existing caller still finds it. The temp
+# copy's file name is not the profile name.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -23,9 +27,15 @@ fi
 source "$lib"
 
 repo=$(cd -- "$here/.." && pwd)
+guard=$here/linux-rg-bpf-lsm-guard
+if [[ ! -x $guard && -x $repo/scripts/linux-rg-bpf-lsm-guard ]]; then
+  guard=$repo/scripts/linux-rg-bpf-lsm-guard
+fi
 live=0
 module_root=
 proc_root=/proc
+sys_root=
+sys_root_set=0
 profile=
 profiles_dir=/usr/share/linux-rg/profiles
 configs=()
@@ -42,10 +52,13 @@ Options:
   --profiles-dir DIR Installed profiles (default: /usr/share/linux-rg/profiles)
   --modules DIR      Require nft_socket.ko under DIR
   --proc-root PATH   procfs root for the running kernel config (default: /proc)
+  --sys-root PATH    sysfs root for the LSM list and the BTF file
   -h, --help         Show this help
 
 With no --profile, --live uses the one installed profile. It uses
 rgx1gen11 when that directory is missing or holds more than one.
+--live reads the LSM list and the BTF file. Without --sys-root, that
+root is /sys only when the proc root is /proc.
 USAGE
 }
 
@@ -56,6 +69,7 @@ while [[ $# -gt 0 ]]; do
     --profiles-dir) profiles_dir=${2:?--profiles-dir requires a directory}; shift 2 ;;
     --modules) module_root=${2:?--modules requires a directory}; shift 2 ;;
     --proc-root) proc_root=$2; shift 2 ;;
+    --sys-root) sys_root=${2:?--sys-root requires a directory}; sys_root_set=1; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --)
       shift
@@ -102,6 +116,9 @@ installed_seat_profile() {
 if [[ ${#configs[@]} -eq 0 && $live -eq 0 ]]; then
   if [[ -r $repo/generic.config ]]; then
     configs=("$repo"/*.config)
+    if [[ -r $repo/config.x86_64 ]]; then
+      configs+=("$repo/config.x86_64")
+    fi
   else
     configs=(/usr/share/linux-rg/profiles/*.config)
   fi
@@ -135,6 +152,37 @@ routing_symbols=(
   TCP_CONG_BBR
   TCP_CONG_BBR3
 )
+
+# The helper prints tab-separated lines. A short fixture makes it print
+# nothing. This records each line with the shared result format.
+run_guard() {
+  local out rc status name found expected saw_fail
+  if [[ ! -x $guard ]]; then
+    result FAIL bpf-guard "missing" "linux-rg-bpf-lsm-guard"
+    return
+  fi
+  set +e
+  out=$("$guard" "$@")
+  rc=$?
+  set -e
+  if [[ $rc -eq 2 ]]; then
+    result FAIL bpf-guard "usage" "linux-rg-bpf-lsm-guard"
+    return
+  fi
+  saw_fail=0
+  if [[ -n $out ]]; then
+    while IFS=$'\t' read -r status name found expected; do
+      [[ -n ${status:-} ]] || continue
+      if [[ $status == FAIL ]]; then
+        saw_fail=1
+      fi
+      result "$status" "$name" "$found" "$expected"
+    done <<<"$out"
+  fi
+  if [[ $rc -ne 0 && $saw_fail -eq 0 ]]; then
+    result FAIL bpf-guard "exit-$rc" "0"
+  fi
+}
 
 require_line() {
   local config=$1
@@ -288,12 +336,24 @@ check_config() {
     return
   fi
   result ok "config-source-${base}" "$config" "$slug"
+  # The base configuration is not a profile overlay. It must name the
+  # LSM list. Arch ships VRF as a module; the guard allows that label only.
+  if [[ $base == config.x86_64 ]]; then
+    config_label=x86_64
+    run_guard --config "$config" --label "config-x86_64" --require-lsm
+    return
+  fi
   # The path stays the label, and the caller finds sysctl files beside it.
   body=$tmp/lines
   config_lines "$config" >"$body"
   require_line "$body" CONFIG_SOCK_CGROUP_DATA 'CONFIG_SOCK_CGROUP_DATA=y'
   require_enabled "$body" CONFIG_NFT_SOCKET
   require_enabled "$body" CONFIG_NETFILTER_XT_MATCH_CGROUP
+  if [[ $kind == running ]]; then
+    run_guard --config "$body" --label "config-${config_label}" --require-lsm
+  else
+    run_guard --config "$body" --label "config-${config_label}"
+  fi
   if grep -q '^CONFIG_DEFAULT_TCP_CONG=' "$body"; then
     check_routing "$body" "$slug" "$kind"
     check_hardware "$body" "$slug"
@@ -314,7 +374,7 @@ file_has_word() {
 
 check_one_sysctl() {
   local path=$1
-  local base
+  local base qdisc
   base=$(basename "$path")
   if [[ ! -e $path ]]; then
     result FAIL "sysctl-${base}" "missing" "present"
@@ -348,10 +408,13 @@ check_one_sysctl() {
       else
         result FAIL sysctl-rgSURFLat-lowat "missing" "131072"
       fi
-      if grep -q '^net.core.default_qdisc' "$path"; then
-        result FAIL sysctl-rgSURFLat-qdisc "set" "unset"
+      # BBRv3 paces with fq. systemd would set fq_codel, so the file
+      # has to pin the queue. Kernel WireGuard stays noqueue until tc.
+      qdisc=$(grep '^net.core.default_qdisc' "$path" || true)
+      if [[ $qdisc == 'net.core.default_qdisc = fq' ]]; then
+        result ok sysctl-rgSURFLat-qdisc "fq" "fq"
       else
-        result ok sysctl-rgSURFLat-qdisc "unset" "unset"
+        result FAIL sysctl-rgSURFLat-qdisc "${qdisc:-missing}" "fq"
       fi
       ;;
     51-linux-rg-net-rgam5terra.conf)
@@ -365,6 +428,29 @@ check_one_sysctl() {
       else
         result ok sysctl-rgam5terra-lowat "unset" "unset"
       fi
+      qdisc=$(grep '^net.core.default_qdisc' "$path" || true)
+      if [[ $qdisc == 'net.core.default_qdisc = fq' ]]; then
+        result ok sysctl-rgam5terra-qdisc "fq" "fq"
+      else
+        result FAIL sysctl-rgam5terra-qdisc "${qdisc:-missing}" "fq"
+      fi
+      ;;
+    51-linux-rg-net-rgx1gen11.conf)
+      if grep -qx 'net.ipv4.tcp_notsent_lowat = 131072' "$path"; then
+        result ok sysctl-rgx1gen11-lowat "131072" "131072"
+      else
+        result FAIL sysctl-rgx1gen11-lowat "missing" "131072"
+      fi
+      if grep -qx 'net.core.default_qdisc = fq' "$path"; then
+        result ok sysctl-rgx1gen11-qdisc "fq" "fq"
+      else
+        result FAIL sysctl-rgx1gen11-qdisc "missing" "fq"
+      fi
+      if grep -qx 'net.ipv4.tcp_congestion_control = bbr3' "$path"; then
+        result ok sysctl-rgx1gen11-cong "bbr3" "bbr3"
+      else
+        result FAIL sysctl-rgx1gen11-cong "missing" "bbr3"
+      fi
       ;;
   esac
 }
@@ -372,7 +458,7 @@ check_one_sysctl() {
 check_sysctl_dir() {
   local dir=$1
   local name
-  for name in 51-linux-rg-net-rglat5340.conf 51-linux-rg-net-rgSURFLat.conf 51-linux-rg-net-rgam5terra.conf; do
+  for name in 51-linux-rg-net-rglat5340.conf 51-linux-rg-net-rgSURFLat.conf 51-linux-rg-net-rgam5terra.conf 51-linux-rg-net-rgx1gen11.conf; do
     check_one_sysctl "$dir/$name"
   done
 }
@@ -382,7 +468,8 @@ note_sysctl_dir() {
   local lat=$dir/51-linux-rg-net-rglat5340.conf
   local surf=$dir/51-linux-rg-net-rgSURFLat.conf
   local terra=$dir/51-linux-rg-net-rgam5terra.conf
-  [[ -e $lat || -e $surf || -e $terra ]] || return 0
+  local x1=$dir/51-linux-rg-net-rgx1gen11.conf
+  [[ -e $lat || -e $surf || -e $terra || -e $x1 ]] || return 0
   case " $sysctl_seen " in
     *" $dir "*) return 0 ;;
   esac
@@ -433,6 +520,13 @@ if [[ -n $module_root ]]; then
       result FAIL nft-socket "missing" "nft_socket.ko"
     fi
   fi
+fi
+
+if [[ $sys_root_set -eq 1 || ( $live -eq 1 && $proc_root == /proc ) ]]; then
+  if [[ $sys_root_set -eq 0 ]]; then
+    sys_root=/sys
+  fi
+  run_guard --sys-root "$sys_root"
 fi
 
 finish

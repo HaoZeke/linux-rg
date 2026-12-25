@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# The unit of the radio fence: systemd accepts it, the radio daemons need it,
+# and nothing in it takes the fence away again.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+unit=$here/linux-rg-fence.service
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# values KEY: what the unit sets KEY to
+values() { sed -n "s/^$1=//p" "$unit"; }
+
+# systemd-analyze wants the program to exist.
+sed 's|/usr/bin/linux-rg-fence|/bin/true|' "$unit" >"$tmp/linux-rg-fence.service"
+said=$(systemd-analyze verify --man=no "$tmp/linux-rg-fence.service" 2>&1) || fail "$said"
+[[ $said != *linux-rg-fence.service* ]] || fail "$said"
+
+daemons='NetworkManager.service iwd.service wpa_supplicant.service bluetooth.service'
+[[ $(values RequiredBy) == "$daemons" ]] || fail "the radio daemons start without the fence"
+values Before | grep -qxF "$daemons" || fail "the radio daemons start before the fence"
+[[ $(values RequiresMountsFor) == '/sys/fs/bpf /sys/kernel/security' ]] ||
+  fail "the loader can start before its file systems are mounted"
+[[ $(values RemainAfterExit) == yes ]] || fail "the unit is not active after the load"
+! grep -E '^(ExecStop|ExecStopPost|RuntimeMaxSec|Restart)=' "$unit" || fail "the unit ends the fence"
+[[ $(values ExecStart) == "$(values ExecReload)" ]] || fail "a reload loads something else"
+! grep -E 'unload|--audit' <(values 'Exec.*'; values Environment) || fail "the unit does not enforce"
+
+echo 'net-fence unit selftest: pass'

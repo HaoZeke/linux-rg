@@ -24,14 +24,23 @@ make_headers_pkg() {
     "$root/usr/lib/modules/9.9.9-rg/vdso"
   printf '%s\n' "$payload" >"$root/usr/lib/modules/9.9.9-rg/build/rust/libkernel.rmeta"
   printf '%s\n' "$payload" >"$root/usr/lib/modules/9.9.9-rg/build/rust/libmacros.so"
+  printf '%s\n' "$payload" >"$root/usr/lib/modules/9.9.9-rg/build/rust/libproc_macro2.rlib"
+  printf '%s\n' "$payload" >"$root/usr/lib/modules/9.9.9-rg/build/rust/core.d"
   printf '%s\n' "$payload" >"$root/usr/lib/modules/9.9.9-rg/vdso/vdso64.so"
+  printf '%s\n' "$payload" >"$root/usr/lib/modules/9.9.9-rg/vdso/vdso64.so.dbg"
   bsdtar --zstd -cf "$pkg" -C "$root" usr
 }
 
+leak_text='/home/builder/.kernel-build/linux-rg-build/linux-rg/src/linux-7.3.10/rust/kernel/lib.rs'
+safe_text='./rust/kernel/lib.rs'
+other_text='/var/tmp/work/src/linux-7.3.11/rust/kernel/lib.rs'
+
 leaky_pkg="$tmpdir/linux-rg-headers-leaky.pkg.tar.zst"
 safe_pkg="$tmpdir/linux-rg-headers-safe.pkg.tar.zst"
-make_headers_pkg "$leaky_pkg" '/home/builder/.kernel-build/linux-rg-build/linux-rg/src/linux-7.3.10/rust/kernel/lib.rs'
-make_headers_pkg "$safe_pkg" './rust/kernel/lib.rs'
+other_pkg="$tmpdir/linux-rg-headers-other.pkg.tar.zst"
+make_headers_pkg "$leaky_pkg" "$leak_text"
+make_headers_pkg "$safe_pkg" "$safe_text"
+make_headers_pkg "$other_pkg" "$other_text"
 
 leaky_out="$tmpdir/leaky.out"
 if "$checker" "$leaky_pkg" >"$leaky_out" 2>&1; then
@@ -39,12 +48,78 @@ if "$checker" "$leaky_pkg" >"$leaky_out" 2>&1; then
 fi
 rg -Fq 'leaked source/build path:' "$leaky_out" \
   || fail "checker should print the leaked path"
-rg -Fq 'usr/lib/modules/9.9.9-rg/build/rust/libkernel.rmeta' "$leaky_out" \
-  || fail "checker should name the leaky Rust metadata file"
+for name in libkernel.rmeta libmacros.so libproc_macro2.rlib core.d vdso64.so vdso64.so.dbg; do
+  rg -Fq "$name" "$leaky_out" || fail "checker should name $name"
+done
 
 safe_out="$tmpdir/safe.out"
 "$checker" "$safe_pkg" >"$safe_out"
 rg -Fq 'ok: linux-rg headers package source paths are remapped' "$safe_out" \
   || fail "checker should pass remapped Rust and VDSO package payloads"
+
+# A build directory outside the legacy patterns is invisible until named.
+if ! "$checker" "$other_pkg" >"$tmpdir/other-plain.out" 2>"$tmpdir/other-plain.err"; then
+  fail "an unlisted build directory should pass until --build-dir names it"
+fi
+other_out="$tmpdir/other.out"
+if "$checker" --build-dir /var/tmp/work/src/linux-7.3.11 "$other_pkg" >"$other_out" 2>&1; then
+  fail "checker should reject the directory given with --build-dir"
+fi
+rg -Fq '/var/tmp/work/src/linux-7.3.11' "$other_out" \
+  || fail "checker should print the named build directory"
+rg -Fq 'libkernel.rmeta' "$other_out" || fail "checker should name the Rust metadata"
+rg -Fq 'vdso64.so.dbg' "$other_out" || fail "checker should name the vDSO debug payload"
+
+"$checker" --build-dir /var/tmp/work/src/linux-7.3.11 "$safe_pkg" >"$tmpdir/safe-dir.out"
+rg -Fq 'ok: linux-rg headers package source paths are remapped' "$tmpdir/safe-dir.out" \
+  || fail "a remapped package should pass with --build-dir"
+
+slash_text='/var/tmp/mybuild'
+slash_pkg="$tmpdir/linux-rg-headers-slash.pkg.tar.zst"
+make_headers_pkg "$slash_pkg" "$slash_text"
+slash_out="$tmpdir/slash.out"
+if "$checker" --build-dir /var/tmp/mybuild/ "$slash_pkg" >"$slash_out" 2>&1; then
+  fail "a trailing slash on --build-dir should still match the directory"
+fi
+rg -Fq '/var/tmp/mybuild' "$slash_out" \
+  || fail "the stripped build directory should be printed"
+
+cp -- "$safe_pkg" "$tmpdir/-dash.pkg.tar.zst"
+(
+  cd -- "$tmpdir"
+  "$checker" -- -dash.pkg.tar.zst >"$tmpdir/dash.out"
+)
+rg -Fq 'ok: linux-rg headers package source paths are remapped' "$tmpdir/dash.out" \
+  || fail "a package name that starts with a dash should be accepted after --"
+if (
+  cd -- "$tmpdir"
+  "$checker" -- -dash.pkg.tar.zst extra >"$tmpdir/dash-extra.out" 2>&1
+); then
+  fail "two packages after -- should fail"
+fi
+
+if "$checker" --build-dir relative "$safe_pkg" >"$tmpdir/rel.out" 2>&1; then
+  fail "a relative build directory should be rejected"
+fi
+rg -Fq 'must be absolute' "$tmpdir/rel.out" \
+  || fail "a relative build directory should say it must be absolute"
+
+if "$checker" >"$tmpdir/none.out" 2>&1; then
+  fail "no package argument should fail"
+fi
+if "$checker" "$tmpdir/missing.pkg.tar.zst" >"$tmpdir/miss.out" 2>&1; then
+  fail "a missing package should fail"
+fi
+if "$checker" --nope "$safe_pkg" >"$tmpdir/opt.out" 2>&1; then
+  fail "an unknown option should fail"
+fi
+
+rust_only="$tmpdir/rust-only"
+mkdir -p "$rust_only/usr/lib/modules/9.9.9-rg/build/rust"
+printf '%s\n' "$safe_text" >"$rust_only/usr/lib/modules/9.9.9-rg/build/rust/libkernel.rmeta"
+bsdtar --zstd -cf "$tmpdir/rust-only.pkg.tar.zst" -C "$rust_only" usr
+if "$checker" "$tmpdir/rust-only.pkg.tar.zst" >"$tmpdir/rust-only.out" 2>&1; then
+  fail "a package with no vDSO payload should fail"
+fi
 
 printf 'ok\n'

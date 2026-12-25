@@ -61,11 +61,21 @@ come from Arch's configuration.
 stock probe above still showed =menu=.
 
 =rgx1gen11-iwlwifi.conf= sets =bt_coex_active=1= for the CNVi plus USB
-Bluetooth combo. There is no =51-linux-rg-net-rgx1gen11.conf=; =PKGBUILD=
-installs a network sysctl only for the other three profiles. The built-in
-TCP default on this overlay is =bbr3=. =bbr= and =bbrrg= are modules. The
-kernel's default queue is =fq=, but systemd sets =fq_codel= at boot, so =fq=
-needs =net.core.default_qdisc = fq= in a file in =/etc/sysctl.d=.
+Bluetooth combo. =51-linux-rg-net-rgx1gen11.conf= is the network sysctl.
+The built-in TCP default on this overlay is =bbr3=. =bbr= and =bbrrg= are
+modules. The kernel's default queue is =fq=, and systemd sets =fq_codel= at
+boot, so the file puts =fq= back. It sets:
+
+| Key | Value |
+| =net.ipv4.tcp_notsent_lowat= | 131072 |
+| =net.ipv4.tcp_slow_start_after_idle= | 0 |
+| =net.core.netdev_budget= | 300 |
+| =net.core.netdev_budget_usecs= | 2000 |
+| =net.core.default_qdisc= | =fq= |
+| =net.ipv4.tcp_congestion_control= | =bbr3= |
+
+=rgx1gen11-net-check= reads that file. =--live= reads the installed
+drop-in and the proc values.
 
 zstd compress and decompress are built in (=CONFIG_ZSTD_COMPRESS=y=), not
 modules. zswap defaults on, with the zstd compressor and the shrinker.
@@ -95,11 +105,16 @@ Checks that ship for this machine: =rgx1gen11-ax211-check=,
 =rgx1gen11-memory-check=, =rgx1gen11-pstore-check=, =rgx1gen11-idle-check=,
 =rgx1gen11-gpu-check=, =rgx1gen11-sof-check=, =rgx1gen11-nvme-check=,
 =rgx1gen11-hibernate-check=, =rgx1gen11-hibernate-image-size=,
-=rgx1gen11-boot-check=, =rgx1gen11-live-check=, =rgx1gen11-s0ix-preflight=,
+=rgx1gen11-boot-check=, =rgx1gen11-net-check=, =rgx1gen11-live-check=,
+=rgx1gen11-s0ix-preflight=,
 =rgx1gen11-s0ix-tool-sync=, and =scripts/rgx1gen11-network-policy-check=.
-That check covers every seat profile. =--live= follows =--profile=, or the
-one installed profile, and still defaults to this machine when the install
-is missing or not unique. The command name is unchanged.
+That check covers every seat profile. It requires BPF LSM, cgroup BPF,
+Landlock, egress netfilter, VRF, and the type information of the main
+kernel image. With =--live= it also reads the active LSM list and
+=/sys/kernel/btf/vmlinux=, because a boot argument can drop bpf.
+=--live= follows =--profile=, or the one installed profile, and still defaults
+to this machine when the install is missing or not unique. The command name
+is unchanged.
 
 With =--require-boot-log= the graphics and the sound check look for kernel
 messages of this boot, first in the system journal and then in the journal

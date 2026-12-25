@@ -7,6 +7,14 @@ set -euo pipefail
 
 unit=cvmfs-software.eessi.io.automount
 address=/etc/cvmfs/config.d/software.eessi.io.local
+sysctl_file=/usr/lib/sysctl.d/50-linux-rg-eessi-fuse.conf
+knob=/proc/sys/fs/fuse/passthrough_unpriv_ro
+
+# The drop-in is applied at boot. Apply it again here so a knob that
+# appeared after that service ran is 1 before the check reads it.
+if [[ -e $knob ]]; then
+  sysctl -p "$sysctl_file"
+fi
 
 # fault TEXT: the check finds a fault and its answer contains TEXT.
 fault() {
@@ -39,7 +47,15 @@ runuser -l user -c '
   module load GROMACS/2026.2-foss-2025b
   gmx --version'
 echo "== $SECONDS s from an empty cache to gmx --version"
-runuser -u user linux-rg-eessi-check
+if [[ -e $knob ]]; then
+  printf '0\n' >"$knob"
+  sysctl -p "$sysctl_file"
+  grep -qx 1 "$knob"
+  echo 'passthrough sysctl applied'
+fi
+answer=$(runuser -u user linux-rg-eessi-check)
+printf '%s\n' "$answer"
+grep -q 'fs.fuse.passthrough_unpriv_ro=1' <<<"$answer"
 
 echo '== taken off again'
 systemctl disable --now "$unit"

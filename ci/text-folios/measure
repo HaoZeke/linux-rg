@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Folios behind program text, and what they change, for one boot, as root.
+
+  measure guest SIDE OUT         mounts the disks of run.sh and measures on both
+  measure host SIDE FOLDER OUT   measures in FOLDER, which run.sh fill has filled
+
+SIDE is base or patched. Adds one JSON line for each result to OUT/records.jsonl:
+  boot     kernel, processor, and whether 0037 applies to the processor
+  disk     read-ahead of the file system
+  folios   what text inspect finds behind mapped text after a cold start
+  walk     cold first pass, or warm calls to one function on each page
+  clang    cold or warm compilation of one file, and the text left in the cache
+The table of the first boot of each side is in OUT/folios-SIDE.txt.
+
+inspect looks at a process of its own. A library of less than 2 MiB can be at
+another address, with another alignment, in the processes that are timed.
+"""
+
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from statistics import median
+
+COLD = 5
+WARM = 15
+CALLS = 1 << 24
+PAGES = (256, 2048, 8192)
+COUNTERS = ("instructions", "itlb_loads", "itlb_load_misses", "cycles", "branch_misses")
+# The first family that the kernel marks as Zen.
+ZEN_VENDORS = {"AuthenticAMD": 0x17, "HygonGenuine": 0}
+BTRFS_IOC_FS_INFO = 0x8400941F
+
+
+def processor_time():
+    """All ticks since boot, and ticks that the host took."""
+    ticks = [int(n) for n in Path("/proc/stat").read_text().split("\n")[0].split()[1:9]]
+    return sum(ticks), ticks[7]
+
+
+def cpuinfo():
+    fields = {}
+    for line in Path("/proc/cpuinfo").read_text().split("\n\n")[0].splitlines():
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+    return fields
+
+
+def read_ahead_kb(folder):
+    """The read-ahead of the file system, or None when the kernel does not say."""
+    device = os.stat(folder).st_dev
+    bdi = Path(f"/sys/class/bdi/{os.major(device)}:{os.minor(device)}")
+    if not bdi.exists():
+        # btrfs gives each subvolume a device number that is not in sysfs.
+        info = bytearray(1024)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.ioctl(fd, BTRFS_IOC_FS_INFO, info)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        bdi = Path(f"/sys/fs/btrfs/{uuid.UUID(bytes=bytes(info[16:32]))}/bdi")
+    try:
+        return int((bdi / "read_ahead_kb").read_text())
+    except OSError:
+        return None
+
+
+def middle(samples):
+    """The median of each field. A counter that is missing once stays out."""
+    return {
+        key: median(s[key] for s in samples)
+        for key in samples[0]
+        if all(s[key] is not None for s in samples)
+    }
+
+
+class Machine:
+    def __init__(self, side, out):
+        self.side, self.out = side, out
+        self.table = out / f"folios-{side}.txt"
+        self.first = not self.table.exists()
+
+    def record(self, kind, values, before=None):
+        steal = 0.0
+        if before:
+            now = processor_time()
+            steal = (now[1] - before[1]) / max(1, now[0] - before[0])
+        line = {"side": self.side, "kind": kind, "steal": steal, "values": values}
+        with open(self.out / "records.jsonl", "a") as file:
+            print(json.dumps(line), file=file)
+        print(json.dumps(line), file=sys.stderr, flush=True)
+
+
+class Programs:
+    """The programs of run.sh fill in one folder."""
+
+    def __init__(self, folder):
+        self.folder = folder
+        self.text = str(folder / "bin/text")
+        # Only the measured programs load the libraries of the folder.
+        self.system_env = {
+            k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LIBRARIES")
+        }
+        self.env = {**self.system_env, "LIBRARIES": str(folder / "lib")}
+        self.clang = [
+            str(folder / "bin/clang"), "-cc1", "-triple", "x86_64-pc-linux-gnu", "-O2",
+            "-emit-obj", "-x", "cpp-output", "-o", "/dev/null", str(folder / "input.i"),
+        ]  # fmt: skip
+
+    def library(self, pages):
+        return str(self.folder / f"lib/pages-{pages}.so")
+
+    def call(self, *args, stderr=None):
+        done = subprocess.run(
+            [self.text, *args], env=self.env, check=True, stdout=subprocess.PIPE,
+            stderr=stderr, text=True,
+        )  # fmt: skip
+        # A walk under inspect prints its own line first.
+        return json.loads(done.stdout.splitlines()[-1]), done.stderr
+
+    def forget(self):
+        """Empty the page cache, then load the helper and the libraries of the system."""
+        os.sync()
+        Path("/proc/sys/vm/drop_caches").write_text("3\n")
+        subprocess.run(["true"], env=self.system_env, check=True)
+        subprocess.run(
+            [self.text, "run", "true"], env=self.system_env, check=True,
+            stdout=subprocess.DEVNULL,
+        )  # fmt: skip
+
+    def cached_mb(self):
+        """Page cache of the libraries that clang loads."""
+        files = [
+            str(f) for f in (self.folder / "lib").iterdir() if not f.name.startswith("pages-")
+        ]
+        return self.call("cached", *files)[0]["pages"] / 256
+
+
+def measure(machine, programs, fs):
+    machine.record("disk", {"fs": fs, "read_ahead_kb": read_ahead_kb(programs.folder)})
+    with open(machine.table, "a") if machine.first else open(os.devnull, "w") as table:
+        commands = {f"pages-{n}": ["walk", programs.library(n), "1"] for n in PAGES}
+        found = {}
+        for name, command in {**commands, "clang": None}.items():
+            command = [programs.text, *command] if command else programs.clang
+            programs.forget()
+            mappings, seen = programs.call(
+                "inspect", str(programs.folder), *command, stderr=subprocess.PIPE
+            )
+            # The walk is itself in the folder, and only its library counts.
+            if name != "clang":
+                mappings = [m for m in mappings if m["file"] == f"{name}.so"]
+            if not mappings:
+                sys.exit(f"{name} maps no text of {programs.folder}")
+            pages = sum(m["pages"] for m in mappings)
+            large = sum(n for m in mappings for order, n in m["orders"].items() if int(order) >= 2)
+            found[name] = {
+                "pages": pages,
+                "large_percent": 100 * large / pages,
+                "mergeable_percent": 100 * sum(m["mergeable"] for m in mappings) / pages,
+            }
+            shown = shlex.join([programs.text, "inspect", str(programs.folder), *command])
+            print(f"$ LIBRARIES={programs.env['LIBRARIES']} {shown}\n{seen}", file=table)
+    for name, values in found.items():
+        machine.record("folios", {"fs": fs, "of": name, **values})
+
+    for pages in PAGES:
+        library = programs.library(pages)
+        of = {"fs": fs, "of": f"pages-{pages}"}
+        before = processor_time()
+        cold = []
+        for _ in range(COLD):
+            programs.forget()
+            cold.append(programs.call("walk", library, "1")[0]["first_pass_ms"])
+        machine.record("walk", {**of, "cold_ms": median(cold)}, before)
+        before = processor_time()
+        warm = [
+            programs.call("walk", library, str(max(1, CALLS // pages)))[0] for _ in range(COLD)
+        ]
+        values = middle(warm)
+        for counter in COUNTERS:
+            if counter in values:
+                values[f"{counter}_per_call"] = values.pop(counter) / values["calls"]
+        machine.record("walk", {**of, **values}, before)
+
+    before = processor_time()
+    cold = []
+    for _ in range(COLD):
+        programs.forget()
+        cold.append(programs.call("run", *programs.clang)[0])
+    cached = programs.cached_mb()
+    values = {f"cold_{k}": v for k, v in middle(cold).items()}
+    machine.record("clang", {"fs": fs, "of": "cold", "cached_mb": cached, **values}, before)
+    before = processor_time()
+    warm = [programs.call("run", *programs.clang)[0] for _ in range(WARM)]
+    values = {f"warm_{k}": v for k, v in middle(warm).items()}
+    machine.record("clang", {"fs": fs, "of": "warm", **values}, before)
+
+
+def main():
+    where, side = (sys.argv[1:3] + ["", ""])[:2]
+    arguments = {"guest": 4, "host": 5}.get(where)
+    if len(sys.argv) != arguments or side not in ("base", "patched"):
+        sys.exit(__doc__)
+    if where == "host" and not (Path(sys.argv[3]) / "bin/text").exists():
+        sys.exit(f"{sys.argv[3]} is not a folder that run.sh fill has filled")
+    if where == "host" and os.environ.get("LD_LIBRARY_PATH"):
+        # This program would map libraries of the folder, and mapped pages stay cached.
+        sys.exit("unset LD_LIBRARY_PATH first")
+    if os.geteuid():
+        sys.exit("measure needs root")
+    out = Path(sys.argv[-1])
+    out.mkdir(parents=True, exist_ok=True)
+    machine = Machine(side, out)
+    cpu = cpuinfo()
+    family = int(cpu["cpu family"])
+    zen = family >= ZEN_VENDORS.get(cpu["vendor_id"], 1 << 16)
+    boot = {
+        "kernel": os.uname().release,
+        "processor": cpu["model name"],
+        "family": family,
+        "zen": zen,
+    }
+    machine.record("boot", boot)
+    if machine.first:
+        with open(machine.table, "a") as table:
+            for command in (["uname", "-r"], ["grep", "-m1", "model name", "/proc/cpuinfo"]):
+                printed = subprocess.run(command, check=True, capture_output=True, text=True)
+                print(f"$ {shlex.join(command)}\n{printed.stdout}", file=table)
+
+    if where == "host":
+        folder = Path(sys.argv[3]).resolve()
+        fs = subprocess.run(
+            ["stat", "--file-system", "--format=%T", str(folder)],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+        measure(machine, Programs(folder), fs)
+    else:
+        for fs in ("ext4", "btrfs"):
+            disk = next(
+                d for d in Path("/sys/block").iterdir()
+                if (d / "serial").exists() and (d / "serial").read_text().strip() == fs
+            )  # fmt: skip
+            # The default of the kernel for a disk. The disks of the guest come up with
+            # 8192, and then ext4 reads a small library whole when its data is touched.
+            # btrfs sets its own value.
+            (disk / "queue/read_ahead_kb").write_text("128\n")
+            folder = Path(f"/run/text-{fs}")
+            folder.mkdir()
+            subprocess.run(
+                ["mount", "-t", fs, "-o", "ro", f"/dev/{disk.name}", str(folder)], check=True
+            )
+            measure(machine, Programs(folder), fs)
+    machine.record("done", {})
+
+
+if __name__ == "__main__":
+    main()

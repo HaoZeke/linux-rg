@@ -1,0 +1,158 @@
+#+TITLE: Network fences
+#+DATE: [2026-12-24 Thu]
+
+A program without privilege can find out where a machine is in two ways that a
+VPN does not close: it reads what the radios hear, or it sends a packet past the
+tunnel. =net-fence/= holds BPF programs against both and =linux-rg-fence=, which
+loads them. The kernel needs no patch, and =CONFIG_CFG80211_WEXT=y= stays: root
+and =iwconfig= work as before.
+
+The packages do not hold these files yet.
+
+* Build
+
+=net-fence/build OUT TREE VMLINUX= takes a kernel tree and its =vmlinux= with
+BTF. It builds bpftool and libbpf from that tree, then =OUT/linux-rg-fence=. It
+needs clang, llvm, libelf and zlib.
+
+The kernel has to have =CONFIG_BPF_LSM=y=, =CONFIG_CGROUP_BPF=y=, BTF, and =bpf=
+in =CONFIG_LSM= or =lsm==. =config.x86_64= has all of them. The loader fails when
+=bpf= is not in =/sys/kernel/security/lsm=, because the programs would attach
+there and never run.
+
+* The radio fence
+
+=linux-rg-fence radio [--audit] [--exempt-uid UID]...=
+
+It holds for the whole machine. These get =EPERM=, or do not see the message:
+
+| What | Hook |
+|------+------|
+| nl80211 requests, in any message of a buffer | =netlink_send= |
+| nl80211 answers and multicast events | =socket_sock_rcv_skb= |
+| =IFLA_WIRELESS= in =RTM_NEWLINK=, the events of the wireless extensions | =socket_sock_rcv_skb= |
+| ioctls =0x8b00= to =0x8bff= on sockets, 64-bit and 32-bit | =file_ioctl=, =file_ioctl_compat= |
+| raw Bluetooth HCI sockets | =socket_create= |
+| packet sockets, also in a user namespace | =socket_create= |
+
+Privileged is who has =CAP_NET_ADMIN= in the initial user namespace, or whose
+effective user is one of =--exempt-uid=. For the last two rows =CAP_NET_RAW= is enough. Root in a
+user namespace of its own is not privileged.
+
+nl80211 gets another family number each time cfg80211 loads. A program on
+=genl_register_family= follows that, so the fence holds after a reload.
+
+=net-fence/linux-rg-fence.service= loads it at boot. The radio daemons require
+the unit: they do not start when it fails. Use =systemctl reload= for new
+options, because a restart also restarts the daemons. Options go in a drop-in:
+
+#+begin_src conf
+[Service]
+Environment="FENCE_OPTIONS=--exempt-uid 1000"
+#+end_src
+
+* The egress pin
+
+=linux-rg-fence egress --name NAME --cgroup DIR [--allow INTERFACE]... [--bind INTERFACE] [--audit]=
+
+A packet of this cgroup, or of one below it, leaves by an interface of =--allow=
+or not at all. How the program chose the interface does not matter: by route,
+=SO_BINDTODEVICE=, =IP_UNICAST_IF=, =IP_PKTINFO=, =IP_MULTICAST_IF= or a scope.
+Loopback also has to be named: =--allow lo=. With =--bind=, each new socket is
+bound to that interface. It has to exist and to be on the list, or the load fails
+and an older pin stays.
+
+The pin also binds root. In the cgroup it refuses:
+
+- sockets of all families but UNIX, IPv4, IPv6 and netlink. Packet and XDP
+  sockets write to the device and do not pass the pin.
+- multicast joins, also on the tunnel. The kernel sends the report of a join by
+  a socket of its own, on an interface that the caller chooses.
+
+An interface is known by its index in the network namespace of the loader. When
+it is down or gone, nothing leaves. A new interface of the same name has a new
+index: load the pin again. A name in =--allow= that does not exist gives a
+warning, and the pin loads without it.
+
+A pin goes away with its cgroup, and systemd removes the cgroup of a service
+that stops. Load it at each start. The =+= runs the loader with full privilege:
+
+#+begin_src conf
+[Service]
+ExecStartPre=+/usr/bin/linux-rg-fence egress --name app --cgroup /sys/fs/cgroup/system.slice/app.service --allow wg0
+#+end_src
+
+If a user can move processes between cgroups, pin the cgroup above all of
+those.
+
+** IPv6 when a link comes up
+
+The kernel sends duplicate address detection, router solicitations and group
+reports from sockets of its own. For the initial network namespace these are in
+the root cgroup, so only a pin on =/sys/fs/cgroup= stops them. Such a pin holds
+for everything: the packets that carry the tunnel, DHCP, and packet sockets of
+root as well. A tunnel of the same machine then has no way out, unless the
+interface below it is allowed too, and that also lets the chatter out. On such a
+machine, pin the cgroups of the programs and set =disable_ipv6= on that
+interface.
+
+* No lease
+
+The links are pinned below =/sys/fs/bpf/linux-rg-fence=, which only root can
+enter. They have no time limit and no process that keeps them. When the loader
+or the unit stops, fails or is killed, the fences stay. A second load attaches
+the new programs before it removes the old ones. If it fails, the old ones stay.
+
+=linux-rg-fence unload NAME= is the only command that removes a fence, and a
+reboot does. The mode and the lists are in read-only memory of the programs:
+another mode needs another load.
+
+=linux-rg-fence status= prints each fence, its mode, what it met and who ran
+into it. It exits 1 when no fence is loaded, or when one has lost a link, as a
+pin does when its cgroup is removed.
+
+=--audit= counts and allows everything. The default is to enforce.
+
+The command returns when the old programs are gone. It exits 1 when they are
+still there after ten seconds, or when it cannot tell. The new fence then holds
+all the same, next to the old one.
+
+* What is still open
+
+- =/proc/net/wireless= tells the signal level to everyone, and the ethtool
+  statistics of mac80211 the signal and the channel. Neither has an address.
+- NetworkManager, iwd and BlueZ answer over D-Bus. Their own policy decides who
+  may ask.
+- A privileged program can pass an open socket to another one. A raw HCI socket
+  from before the load stays usable.
+- What the kernel put into the queue of a netlink socket before the load can
+  still be read after it. The rest of a dump that began before passes
+  =socket_sock_rcv_skb= and does not arrive.
+- Bluetooth sockets that are not HCI still work. The radio fence does not hide
+  the files of Bluetooth in =/proc/net=.
+- A socket belongs to the cgroup in which it was made. One from before the pin,
+  or from a process outside, is not pinned.
+- ARP is not IP. The kernel still asks for and announces addresses on a link that
+  is up, and no pin stops that.
+- A server in a pinned cgroup answers a SYN from another interface with a
+  SYN-ACK, which the pin drops. During a SYN flood, or always with
+  =net.ipv4.tcp_syncookies=2=, that answer is a SYN cookie. It belongs to no
+  socket, so it leaves, for IPv4 and IPv6, and tells that the port is open.
+  With =--bind= the server does not get the SYN.
+- Answers that the kernel sends by itself, such as a TCP reset or an ICMP error,
+  come from sockets of the kernel. Only a pin on the root cgroup sees them.
+- A process outside the cgroup that sends for the program, such as
+  systemd-resolved for its names, is not pinned.
+- The cost of the hooks is not measured.
+
+* Test
+
+=ci/net-fence/run.sh TREE WORKDIR= builds a kernel, boots it under KVM and runs
+each attack before and after the load. The radios are mac80211_hwsim and a
+virtual Bluetooth controller, the wire and the tunnel are veth pairs with
+tcpdump at the other end. =.github/workflows/net-fence.yml= runs it on a plain
+kernel and on one with KASAN.
+=ci/tailscale/run.sh TREE WORKDIR= builds the same egress fence beside the
+policy rules a Tailscale client installs, and checks that traffic for the
+tunnel still leaves by the tun. =docs/tailscale.org= has the rules and what
+happens when the exit route is removed.

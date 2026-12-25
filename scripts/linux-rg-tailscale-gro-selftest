@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# linux-rg-tailscale-gro against a stand-in for ethtool and ip.
+# No root and no real device.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tool=$repo/scripts/linux-rg-tailscale-gro
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+test -x "$tool" || fail "missing linux-rg-tailscale-gro"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat >"$tmp/ethtool" <<EOF
+#!/bin/sh
+state=$tmp/state
+log=$tmp/ethtool.log
+printf '%s\n' "\$*" >>"\$log"
+cmd=\$1
+shift
+case \$cmd in
+  -k)
+    iface=\$1
+    if [ ! -d "\$state/\$iface" ]; then
+      echo 'netlink error: No such device' >&2
+      exit 1
+    fi
+    if [ -f "\$state/\$iface/k-fail" ]; then
+      echo 'operation not supported' >&2
+      exit 1
+    fi
+    cat "\$state/\$iface/k"
+    ;;
+  -K)
+    iface=\$1
+    shift
+    if [ -f "\$state/\$iface/k-fail-set" ]; then
+      echo 'could not change device features' >&2
+      exit 1
+    fi
+    mkdir -p "\$state/\$iface"
+    printf '%s\n' "\$*" >"\$state/\$iface/last-set"
+    # A successful set leaves both settings where the command put them.
+    {
+      echo 'rx-udp-gro-forwarding: on'
+      echo 'rx-gro-list: off'
+    } >"\$state/\$iface/k"
+    ;;
+  *)
+    echo "unexpected ethtool \$cmd" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$tmp/ethtool"
+
+cat >"$tmp/ip" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>$tmp/ip.log
+if [ "\$1" = -o ] && [ "\$2" = -6 ]; then
+  cat $tmp/route6
+  exit 0
+fi
+if [ "\$1" = -o ]; then
+  cat $tmp/route4
+  exit 0
+fi
+echo "unexpected ip \$*" >&2
+exit 1
+EOF
+chmod +x "$tmp/ip"
+
+: >"$tmp/route4"
+: >"$tmp/route6"
+: >"$tmp/ip.log"
+printf '0\n' >"$tmp/fwd4"
+printf '0\n' >"$tmp/fwd6"
+mkdir -p "$tmp/sys/class/net"
+
+run() {
+	env PATH="$tmp:$PATH" \
+		LINUX_RG_IP="$tmp/ip" \
+		LINUX_RG_SYSFS="$tmp/sys" \
+		LINUX_RG_IPV4_FORWARD="$tmp/fwd4" \
+		LINUX_RG_IPV6_FORWARD="$tmp/fwd6" \
+		"$tool" "$@" >"$tmp/out" 2>"$tmp/err"
+}
+
+make_phys() {
+	local dev=$1
+	mkdir -p "$tmp/sys/devices/pci0/$dev/device"
+	ln -sfn "../../devices/pci0/$dev" "$tmp/sys/class/net/$dev"
+}
+
+make_virt() {
+	local dev=$1
+	mkdir -p "$tmp/sys/devices/virtual/net/$dev"
+	ln -sfn "../../devices/virtual/net/$dev" "$tmp/sys/class/net/$dev"
+}
+
+expect_rc() {
+	local want=$1
+	shift
+	set +e
+	run "$@"
+	local rc=$?
+	set -e
+	[ "$rc" -eq "$want" ] || fail "exit $rc want $want for [$*]: $(cat "$tmp/out" "$tmp/err")"
+}
+
+put() {
+	local iface=$1
+	mkdir -p "$tmp/state/$iface"
+	cat >"$tmp/state/$iface/k"
+}
+
+# Help and refusals.
+expect_rc 0 -h
+grep -q -- '--iface' "$tmp/out" || fail "help does not mention --iface"
+expect_rc 2 --nope
+grep -q 'unknown option' "$tmp/err" || fail "unknown option was quiet"
+expect_rc 2 --iface
+expect_rc 2 --iface '../eth0'
+expect_rc 2 --iface 'bad name'
+expect_rc 2 --iface -eth0
+
+# A link that can change both settings.
+put groa <<'EOF'
+rx-udp-gro-forwarding: off
+rx-gro-list: on
+EOF
+: >"$tmp/ethtool.log"
+expect_rc 0 --dry-run --iface groa
+grep -qx 'dry-run groa ethtool -K groa rx-udp-gro-forwarding on rx-gro-list off' "$tmp/out" \
+	|| fail "dry-run command: $(cat "$tmp/out")"
+grep -q ' -K ' "$tmp/ethtool.log" && fail "dry-run changed the link" || true
+grep -qx 'rx-udp-gro-forwarding: off' "$tmp/state/groa/k" || fail "dry-run rewrote the state"
+
+expect_rc 1 --check --iface groa
+grep -qx 'need groa rx-udp-gro-forwarding off rx-gro-list on' "$tmp/out" \
+	|| fail "check line: $(cat "$tmp/out")"
+[ ! -f "$tmp/state/groa/last-set" ] || fail "check changed the link"
+
+expect_rc 1 --check --dry-run --iface groa
+grep -q '^dry-run groa ethtool -K groa rx-udp-gro-forwarding on rx-gro-list off$' "$tmp/out" \
+	|| fail "check dry-run: $(cat "$tmp/out")"
+grep -q '^need groa ' "$tmp/out" || fail "check dry-run dropped need"
+
+: >"$tmp/ethtool.log"
+expect_rc 0 --iface groa
+grep -qx 'ok groa rx-udp-gro-forwarding on rx-gro-list off' "$tmp/out" \
+	|| fail "apply line: $(cat "$tmp/out")"
+grep -qx 'rx-udp-gro-forwarding on rx-gro-list off' "$tmp/state/groa/last-set" \
+	|| fail "set arguments: $(cat "$tmp/state/groa/last-set")"
+: >"$tmp/ethtool.log"
+expect_rc 0 --iface groa
+grep -qx 'ok groa rx-udp-gro-forwarding on rx-gro-list off' "$tmp/out" \
+	|| fail "second apply: $(cat "$tmp/out")"
+# The second run reads and does not set.
+[ "$(grep -c '^-K' "$tmp/ethtool.log")" -eq 0 ] || fail "second run called -K: $(cat "$tmp/ethtool.log")"
+
+# Fixed, absent, and a command that the kernel refuses.
+put fixed <<'EOF'
+rx-udp-gro-forwarding: off [fixed]
+rx-gro-list: off
+EOF
+expect_rc 0 --iface fixed
+grep -qx 'skip fixed rx-udp-gro-forwarding is fixed off' "$tmp/out" \
+	|| fail "fixed skip: $(cat "$tmp/out")"
+
+put listfixed <<'EOF'
+rx-udp-gro-forwarding: on
+rx-gro-list: on [fixed]
+EOF
+expect_rc 0 --iface listfixed
+grep -qx 'skip listfixed rx-gro-list is fixed on' "$tmp/out" \
+	|| fail "list fixed skip: $(cat "$tmp/out")"
+
+put already <<'EOF'
+rx-udp-gro-forwarding: on [fixed]
+rx-gro-list: off [fixed]
+EOF
+expect_rc 0 --iface already
+grep -qx 'ok already rx-udp-gro-forwarding on rx-gro-list off' "$tmp/out" \
+	|| fail "already fixed: $(cat "$tmp/out")"
+
+put absent <<'EOF'
+generic-receive-offload: on
+EOF
+expect_rc 0 --iface absent
+grep -qx 'skip absent rx-udp-gro-forwarding is absent' "$tmp/out" \
+	|| fail "absent skip: $(cat "$tmp/out")"
+
+put broken <<'EOF'
+rx-udp-gro-forwarding: off
+rx-gro-list: on
+EOF
+: >"$tmp/state/broken/k-fail-set"
+expect_rc 1 --iface broken
+grep -q '^FAIL broken ethtool -K broken rx-udp-gro-forwarding on rx-gro-list off$' "$tmp/out" \
+	|| fail "refused set: $(cat "$tmp/out")"
+
+expect_rc 1 --iface missing
+grep -qx 'FAIL missing no such device' "$tmp/out" || fail "missing device: $(cat "$tmp/out")"
+
+mkdir -p "$tmp/state/noethtool"
+echo 1 >"$tmp/state/noethtool/k-fail"
+expect_rc 0 --iface noethtool
+grep -q '^skip noethtool ethtool failed:' "$tmp/out" || fail "ethtool failure: $(cat "$tmp/out")"
+
+# A driver that already asked for the wanted value, and one that holds the other.
+put asked <<'EOF'
+rx-udp-gro-forwarding: on [requested on]
+rx-gro-list: off [requested off]
+EOF
+: >"$tmp/ethtool.log"
+expect_rc 0 --iface asked
+grep -qx 'ok asked rx-udp-gro-forwarding on rx-gro-list off' "$tmp/out" \
+	|| fail "requested match: $(cat "$tmp/out")"
+[ "$(grep -c '^-K' "$tmp/ethtool.log")" -eq 0 ] || fail "requested match called -K"
+
+put heldfwd <<'EOF'
+rx-udp-gro-forwarding: off [requested on]
+rx-gro-list: off
+EOF
+expect_rc 0 --iface heldfwd
+grep -qx 'skip heldfwd rx-udp-gro-forwarding is held off' "$tmp/out" \
+	|| fail "held forwarding: $(cat "$tmp/out")"
+
+put heldlist <<'EOF'
+rx-udp-gro-forwarding: on
+rx-gro-list: on [requested off]
+EOF
+expect_rc 0 --iface heldlist
+grep -qx 'skip heldlist rx-gro-list is held on' "$tmp/out" \
+	|| fail "held list: $(cat "$tmp/out")"
+
+# ethtool is not on this PATH. An empty directory is required: a host
+# that installs ethtool in /usr/bin would otherwise run the real program.
+mkdir -p "$tmp/empty"
+env PATH="$tmp/empty" /bin/sh "$tool" --iface groa >"$tmp/out" 2>"$tmp/err"
+rc=$?
+[ "$rc" -eq 0 ] || fail "missing ethtool exit $rc: $(cat "$tmp/out" "$tmp/err")"
+grep -qx 'skip ethtool is not installed' "$tmp/out" || fail "missing ethtool: $(cat "$tmp/out")"
+
+# Default routes: the physical uplink, not a tunnel or a virtual device.
+printf '1\n' >"$tmp/fwd4"
+printf '%s\n' 'default via 192.0.2.1 dev eth0 proto dhcp metric 100' \
+	'default via 192.0.2.9 dev wg0 metric 50' \
+	'default via 192.0.2.8 dev dock0 metric 40' >"$tmp/route4"
+printf '%s\n' 'default via fe80::1 dev eth0 proto ra metric 100' \
+	'default via fe80::2 dev tailscale0 metric 10' >"$tmp/route6"
+make_phys eth0
+make_virt dock0
+put eth0 <<'EOF'
+rx-udp-gro-forwarding: off
+rx-gro-list: off
+EOF
+expect_rc 0
+grep -qx 'ok eth0 rx-udp-gro-forwarding on rx-gro-list off' "$tmp/out" \
+	|| fail "uplink apply: $(cat "$tmp/out")"
+grep -q wg0 "$tmp/out" && fail "tunnel was configured" || true
+grep -q tailscale0 "$tmp/out" && fail "tailscale device was configured" || true
+grep -q dock0 "$tmp/out" && fail "virtual device was configured" || true
+
+# The same route while forwarding is off changes nothing.
+printf '0\n' >"$tmp/fwd4"
+printf '0\n' >"$tmp/fwd6"
+: >"$tmp/ethtool.log"
+: >"$tmp/ip.log"
+expect_rc 0
+grep -qx 'note forwarding is off' "$tmp/out" || fail "forwarding off: $(cat "$tmp/out")"
+[ "$(grep -c '^-K' "$tmp/ethtool.log")" -eq 0 ] || fail "forwarding off called -K"
+[ ! -s "$tmp/ip.log" ] || fail "forwarding off read a route: $(cat "$tmp/ip.log")"
+
+printf '1\n' >"$tmp/fwd4"
+: >"$tmp/route4"
+: >"$tmp/route6"
+expect_rc 0
+grep -qx 'note no default route' "$tmp/out" || fail "empty routes: $(cat "$tmp/out")"
+
+printf '%s\n' 'default via 192.0.2.1 dev wg0' >"$tmp/route4"
+expect_rc 0
+grep -qx 'note no uplink' "$tmp/out" || fail "tunnel-only route: $(cat "$tmp/out")"
+
+# Auto mode skips a device that vanished, and a driver that refuses -K.
+printf '%s\n' 'default via 192.0.2.1 dev eth0' >"$tmp/route4"
+rm -rf "$tmp/state/eth0"
+expect_rc 0
+grep -qx 'skip eth0 no such device' "$tmp/out" || fail "auto missing: $(cat "$tmp/out")"
+
+put eth0 <<'EOF'
+rx-udp-gro-forwarding: off
+rx-gro-list: on
+EOF
+: >"$tmp/state/eth0/k-fail-set"
+expect_rc 0
+grep -qx 'skip eth0 ethtool -K refused' "$tmp/out" || fail "auto refused: $(cat "$tmp/out")"
+rm -f "$tmp/state/eth0/k-fail-set"
+printf '0\n' >"$tmp/fwd4"
+
+# An explicit tunnel name is still attempted.
+put wg0 <<'EOF'
+rx-udp-gro-forwarding: off
+rx-gro-list: on
+EOF
+expect_rc 0 --iface wg0
+grep -qx 'ok wg0 rx-udp-gro-forwarding on rx-gro-list off' "$tmp/out" \
+	|| fail "explicit tunnel: $(cat "$tmp/out")"
+
+# The unit is opt-in. The udev rule appends, and only for a physical device.
+grep -qx 'ExecStart=/usr/bin/linux-rg-tailscale-gro' "$repo/linux-rg-tailscale-gro.service" \
+	|| fail "unit does not run the helper"
+grep -qx 'ConditionFileIsExecutable=/usr/bin/ethtool' "$repo/linux-rg-tailscale-gro.service" \
+	|| fail "unit does not require ethtool"
+grep -qx 'ConditionPathExists=/etc/linux-rg/udp-gro-forwarding' "$repo/linux-rg-tailscale-gro.service" \
+	|| fail "unit is not opt-in"
+grep -qx 'StartLimitIntervalSec=0' "$repo/linux-rg-tailscale-gro.service" \
+	|| fail "unit keeps the start limit"
+grep -q 'ENV{SYSTEMD_WANTS}+="linux-rg-tailscale-gro.service"' "$repo/99-linux-rg-tailscale-gro.rules" \
+	|| fail "udev rule does not append the unit"
+grep -q 'DEVPATH!="/devices/virtual/net/\*"' "$repo/99-linux-rg-tailscale-gro.rules" \
+	|| fail "udev rule does not skip a virtual device"
+test ! -e "$repo/81-linux-rg-tailscale-gro.preset" || fail "preset enables the unit"
+grep -q '/etc/linux-rg/udp-gro-forwarding' "$repo/linux-rg-tailscale-gro-up" \
+	|| fail "dispatcher is not opt-in"
+grep -qx 'exec /usr/bin/linux-rg-tailscale-gro' "$repo/linux-rg-tailscale-gro-up" \
+	|| fail "dispatcher does not run the helper"
+grep -q 'ethtool: enable UDP GRO forwarding on uplinks' "$repo/PKGBUILD" \
+	|| fail "PKGBUILD does not name ethtool"
+grep -q '99-linux-rg-tailscale-gro.rules' "$repo/PKGBUILD" || fail "PKGBUILD does not install the rule"
+
+echo ok

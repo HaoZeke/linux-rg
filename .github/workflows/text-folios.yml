@@ -1,0 +1,111 @@
+name: text-folios
+
+# Boot this kernel with and without 0037 in KVM guests. Check the folios behind
+# mapped program text, then measure instruction TLB misses, library calls and
+# clang. PKGBUILD does not apply 0037, so this adds it for one of the kernels.
+# Four machines measure at the same time, because GitHub gives out processors by
+# chance and 0037 is for Zen only. Started by hand. The tables are in the run
+# summary, and the records are uploaded as artifacts.
+on:
+  workflow_dispatch:
+    inputs:
+      boots:
+        description: Boots of each kernel on each machine
+        default: 8
+        type: number
+
+permissions:
+  contents: read
+
+env:
+  BOOTS: ${{ inputs.boots || 8 }}
+
+jobs:
+  kernel:
+    name: kernel (${{ matrix.side }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        side: [base, patched]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: text-folios-${{ matrix.side }}-${{ hashFiles('*.patch', 'generic.config', 'config.x86_64', 'ci/text-folios/guest.config') }}
+          restore-keys: text-folios-${{ matrix.side }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves zstd cpio ccache
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay-work
+      - name: Compile
+        run: |
+          PATH=/usr/lib/ccache:$PATH \
+            ci/text-folios/run.sh kernel ${{ matrix.side }} ~/replay-work/linux-* ~/out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kernel-${{ matrix.side }}
+          path: ~/out/${{ matrix.side }}.bzImage
+
+  machine:
+    name: machine ${{ matrix.machine }}
+    needs: kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: kernel-*
+          merge-multiple: true
+          path: out
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 virtme-ng virtiofsd clang-18 btrfs-progs
+          # A mode set by hand does not last, because udev sets its own again.
+          echo 'KERNEL=="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --settle --name-match=kvm
+      - name: Collect the programs
+        run: CLANG=clang-18 ci/text-folios/run.sh disks "$PWD/out"
+      - name: Boot by turns
+        run: ci/text-folios/run.sh boots "$BOOTS" "$PWD/out"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: machine-${{ matrix.machine }}
+          path: |
+            out/records.jsonl
+            out/folios-*.txt
+
+  tables:
+    needs: machine
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: machine-*
+          path: records
+      - name: Tables
+        run: |
+          set -o pipefail
+          ci/text-folios/report.py records "$BOOTS" | sed 's/^### Machine machine-/### Machine /' |
+            tee -a "$GITHUB_STEP_SUMMARY"

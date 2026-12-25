@@ -1,0 +1,57 @@
+From: linux-rg <linux-rg@local>
+Date: Thu, 24 Dec 2026 00:00:00 +0000
+Subject: [PATCH] x86/mm: read program text in 16K folios on Zen
+
+A fault in an executable mapping asks exec_folio_order() for the folio
+size of the readahead. arm64 answers 64K. x86 has no answer, so the text
+of programs and shared libraries is read in 4K folios.
+
+Since Zen 2 the processor can join four 4K pages in one TLB entry when
+they are contiguous, the virtual and the physical address are aligned to
+16K, and the attributes match. Zen 1 needs eight pages for that. A 16K
+folio gives the physical half. The virtual half depends on where the
+library is mapped: thp_get_unmapped_area() aligns one with at least 2M, a
+smaller one has the alignment of its ELF segments.
+
+Fewer TLB misses are the aim and are not measured yet. In KVM guests on
+Zen, which cannot count them, the kernel maps and unmaps text faster and
+reads it with fewer faults. The time of user code did not fall, and on
+Zen 5 random calls over 8M of text took 6 to 7% longer.
+
+Only faults in executable mappings ask. A fault in a data segment reads
+4K folios around it, and text within that window stays in them. The window
+is 128K on most disks, but 4M on btrfs, so there a library of less than
+about 2M gains nothing.
+
+Other processors keep the order of 0. File systems without large folios
+keep 4K folios as well.
+---
+diff --git a/arch/x86/include/asm/pgtable.h b/arch/x86/include/asm/pgtable.h
+index d551120..899695c 100644
+--- a/arch/x86/include/asm/pgtable.h
++++ b/arch/x86/include/asm/pgtable.h
+@@ -935,6 +935,7 @@ static inline pgd_t pti_set_user_pgtbl(pgd_t *pgdp, pgd_t pgd)
+ #include <linux/mm_types.h>
+ #include <linux/mmdebug.h>
+ #include <linux/log2.h>
++#include <linux/sizes.h>
+ #include <asm/fixmap.h>
+ 
+ static inline int pte_none(pte_t pte)
+@@ -1741,6 +1742,16 @@ bool arch_is_platform_page(u64 paddr);
+ 	WARN_ON_ONCE(pgd_present(*pgdp) && !pgd_same(*pgdp, pgd)); \
+ 	set_pgd(pgdp, pgd); \
+ })
++
++/*
++ * Zen 2 and later can map four aligned, contiguous 4K pages with one TLB
++ * entry when their attributes match, so ask readahead for 16K folios of text.
++ */
++static inline unsigned int exec_folio_order(void)
++{
++	return cpu_feature_enabled(X86_FEATURE_ZEN) ? ilog2(SZ_16K >> PAGE_SHIFT) : 0;
++}
++#define exec_folio_order exec_folio_order
+ #endif	/* __ASSEMBLER__ */
+ 
+ #endif /* _ASM_X86_PGTABLE_H */

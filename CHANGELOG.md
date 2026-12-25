@@ -3,6 +3,161 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## 7.3.11.arch1-4
+
+### Kernel
+
+- `0038` makes an IPv4 routing rule hold for a program that names the output
+  device. With `SO_BINDTODEVICE`, `IP_UNICAST_IF` or `IP_PKTINFO` any program
+  could send past `ip rule add ... unreachable`, also past the kill switch of a
+  VPN. It is a fix of mainline after 7.4. Multicast with an output device still
+  passes such a rule.
+- `0039` holds an IPv4 socket to the device or VRF that it is bound to.
+  `IP_PKTINFO` could name any other device, also for a program without
+  privilege, and gets `EINVAL` now as in IPv6. The patch is written for mainline.
+  `docs/patches.org` says which programs it can break.
+- `0040` isolates `cfg80211` regulatory domain queries, per-namespace synthetic
+  overrides (`net.cfg80211.regdom` and `NL80211_CMD_REQ_SET_REG`), and
+  regulatory multicast notifications by network namespace so non-initial
+  namespaces see `"00"` or their own configured alpha2 instead of the host
+  country code. Global regulatory events go to `init_net` and wiphy events go
+  to `wiphy_net()`, keeping host Wi-Fi operation in `init_net` intact while
+  physical `wiphy` radios continue to enforce the global hardware regulatory
+  domain (or their own private domain) for RF safety.
+- `0041` adds `CLOCK_REALTIME` and `CLOCK_REALTIME_COARSE` offsets for one
+  time namespace in `/proc/PID/timens_offsets`, and keeps `CLOCK_TAI` aligned
+  across the syscall, the vDSO and absolute timers. Userspace `stat`, `statx`
+  and `utimes` take that offset. A task outside the initial time namespace
+  cannot set the host clock. `net.ipv4.tcp_ts_warp_ppm` (default 0) warps TCP
+  timestamps on the wire for one network namespace, and only an administrator
+  can set it.
+- `0042` refuses a network-domain `request_key()` upcall, including
+  `dns_resolver`, when the key domain is not `init_net`. A cached key for
+  that namespace still resolves. `kernel.keys.net_domain_upcall_init_net`
+  stays 0 unless an administrator sets it. Bluetooth HCI devices and `vhci`
+  controllers belong to one network namespace. Other Bluetooth sockets stay
+  unavailable outside `init_net`.
+- `0043` adds a compiled-in immutable warp plane LSM (`CONFIG_SECURITY_WARP`,
+  named in `CONFIG_LSM`) and an opt-in physical-device underlay TX allowlist
+  enforced at `__netdev_start_xmit()`. Both stay inert behind static keys until
+  a task seals a warp plane or underlay role via `/sys/kernel/security/warp/seal`
+  or marks an underlay device via `/sys/kernel/security/warp/underlay`, leaving
+  ordinary boots unaffected.
+- `0044` adds opt-in boot-time DMI/SMBIOS profile overwrite via `dmi_profile=`
+  and `dmi_warp=` (`generic`, `pc`, or `off`/`0`). It is off by default so
+  stock hardware DMI and vendor quirk matching are unchanged. When enabled at
+  early boot, `dmi_setup()` builds a valid, checksummed synthetic SMBIOS 3.0
+  table (Types 0, 1, 2, 3, and 127) and populates `dmi_ident[]`,
+  `/sys/class/dmi/id/*`, `/sys/firmware/dmi/tables/*`, `/sys/firmware/dmi/entries/*`,
+  `dmi_get_system_info()`, and `dmi_walk()` from the selected profile instead
+  of host DMI strings. Built-in profiles use BIOS date `01/01/2025` and desktop
+  chassis type `3` (affecting kernel DMI match tables, `dmi_get_bios_year()`
+  thresholds, portable AT keyboard probing, and EDAC DIMM slot names while
+  enabled); EFI systab and kexec retain firmware SMBIOS addresses.
+- `0045` closes the remaining wall-clock and NTP side channels in a time
+  namespace other than the initial one, and changes nothing in `init_time_ns`.
+  `adjtimex` there is read-only and hides the host NTP fields. Software
+  timestamps on sockets, `/dev/rtc` and the RTC sysfs and proc nodes take the
+  namespace offset, and a write to the RTC is refused.
+- `0046` copies `--remap-path-prefix` onto the commands that build Rust
+  proc-macro crates. Those commands do not take `KRUSTFLAGS`, so the headers
+  package kept the build directory in their metadata. `--remap-path-scope` is
+  not copied: an out-of-tree build sets `scope=macro`, and rustc accepts that
+  option only once.
+
+### Package
+
+- `80-linux-rg-asa.rules` starts the power unit with
+  `systemctl --no-block` when mains, USB (including USB-C and USB-PD) or
+  a wireless supply changes `online`, or when a dock changes. A battery
+  percentage does not match. The same power class twice does not reload a
+  scheduler, and a class is recorded only after that load succeeds.
+- `asa-router-sleep.service` returns to the fair class before suspend and
+  waits until sched_ext is disabled. On resume it loads the allowlisted
+  scheduler that was running, including the name `scxctl get` prints.
+  The router does not load while that is in progress. The sleep unit
+  keeps `/run/asa-router` when it stops, and the router does not remove it.
+  It has a state directory, so resume can record the power class.
+- Scheduler changes go through `scx_loader`. `scxctl` is the client. The
+  system bus is used when that client is missing and `org.scx.Loader` is
+  on the bus. That loader is queried with `current`. A missing service
+  leaves the fair class in place when sched_ext is already disabled. A
+  failed switch does too. `scx_bpfland` and `scx_p2dq` are the schedulers
+  the router is built to switch; `scx_lavd` and `scx_rusty` stay allowed.
+  On exit the router returns to the fair class and waits until sched_ext
+  says disabled.
+- `rgam5terra` and `rgSURFLat` set `net.core.default_qdisc` to `fq`, so
+  systemd's `fq_codel` does not replace that queue on a wired NIC, a
+  dock, or a TUN device. Kernel WireGuard is `noqueue` until `tc`
+  attaches `fq`. `rglat5340` stays on cubic and does not pin the queue.
+- The EESSI client sets `fs.fuse.passthrough_unpriv_ro=1` in
+  `/usr/lib/sysctl.d/50-linux-rg-eessi-fuse.conf`, so CernVM-FS can hand the
+  kernel files it has open for reading. The line begins with a dash, and
+  sysctl ignores it when `0036` is absent. `linux-rg-eessi-check` requires 1
+  when the knob exists.
+- The headers build rewrites the build directory to `.` in `KCPPFLAGS`,
+  `KCFLAGS`, `KAFLAGS` and `KRUSTFLAGS`, shortest prefix first. `0046` does
+  the same for proc-macro crates. `linux-rg-headers-path-check` rejects a
+  package that still carries that directory in Rust metadata or a vDSO.
+- `rg-terra-power` prints the rgam5terra power profiles and, with `--apply`,
+  writes the package power limit, the GPU cap and the CPU energy-performance
+  preference. A dry run is the default.
+
+### Tools
+
+- `ci/text-folios` compares the kernel with and without `0037`, which reads
+  program text in 16K folios on AMD Zen. `0037` is not in the package. In KVM
+  guests clang compiled a file in 6 to 13% less time with an empty page cache,
+  because the kernel worked less; its own code did not run faster. Random calls
+  over 8 MiB of text took 6 to 7% longer on Zen 5. TLB misses are not measured
+  yet.
+- `linux-rg-fence` loads BPF programs that keep what the radios hear from
+  programs without privilege, and pin the traffic of a cgroup to an interface.
+  `CONFIG_CFG80211_WEXT` stays on. `docs/net-fence.org` describes both. The
+  packages do not hold it yet.
+- The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
+  without privilege and fails when a frame reaches the other end of the link.
+- The boot test runs `dmi_warp` across default, `dmi_profile=generic`,
+  `dmi_profile=pc`, `dmi_warp=1`, `dmi_warp=0` override, and unknown-profile
+  (`dmi_profile=nonexistent`) boots, checking sysfs attributes, raw SMBIOS 3.0
+  checksum and structure, `dmi-sysfs` entries, and absence of host DMI strings.
+- `ci/tailscale` boots a guest with those rules, table 52 and the egress fence.
+  Personal prefixes, MagicDNS and marked UDP keep working. After the exit route
+  is removed, unmarked traffic still follows main, and the fence drops it.
+  Rule 5250 then fails closed for a marked socket, including one that names a
+  device, which is what `0038` changes. `0039` is the bound-device check:
+  `IP_PKTINFO` may not name a device other than the one the socket is bound
+  to, and that send gets `EINVAL`. The guest reports the running kernel open
+  or closed, and either result passes.
+- `scripts/linux-rg-tailscale-check` reads the options a Tailscale tunnel needs
+  from each machine config, and with `--live` the `tailscale0` device, policy
+  rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS, the tun MTU
+  and UDP segmentation on the tunnel. UDP GRO forwarding is reported on the
+  physical underlay and is not required. `--selftest` checks those paths
+  without a tunnel.
+- `linux-rg-tailscale-gro` turns on `rx-udp-gro-forwarding` and turns off
+  `rx-gro-list` on a physical uplink, and only when forwarding is on.
+  A link that cannot is skipped. The unit is not enabled until
+  `/etc/linux-rg/udp-gro-forwarding` exists. `ethtool` is optional.
+- The boot guest checks those settings on a virtio uplink, skips a
+  virtual route, forwards one UDP datagram, coalesces a segmented UDP
+  payload, carries another through WireGuard, and checks that a new
+  device takes the `fq` queue.
+- `rgam5terra-boot-check` checks the install: the stock kernel stays, `nvme`
+  is in the initramfs, `i915` is not, and `amd-ucode` is in the image. The
+  NVIDIA modprobe file enables modeset. `--live` refuses the laptop `i915`
+  argument and powersave ASPM.
+- `rglat5340-machine-check` and `rgSURFLat-machine-check` read the overlay,
+  the modprobe file and the network sysctl. The 5340 check also reads the
+  ELAN udev rule. `--live` reads proc and sysfs. A different CPU is a skip,
+  and a matching CPU with the wrong device fails.
+- `rgx1gen11-net-check` reads the network sysctl for that laptop: the Wi-Fi
+  lowat, `fq` and BBRv3.
+- `scripts/linux-rg-archiso-profile` names the profile of an install image.
+  `--profile` selects `generic`, `rgx1gen11`, `rglat5340`, `surf` or
+  `rgam5terra`. `surf` uses the kernel profile `rgSURFLat`. With no argument
+  it reads DMI, and a machine that matches none is `generic`.
+
 ## 7.3.11.arch1-3
 
 ### Kernel

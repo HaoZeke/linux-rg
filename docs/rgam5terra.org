@@ -32,9 +32,15 @@ on the assembled machine, with the driver that is bound.
 | SATA of the chipset | PCI 1022:43f6 | =ahci= |
 | Sound of the board | PCI 1022:15e3 | =snd_hda_intel= |
 
-The cooler is a low-profile L9a mounted on AM5. =rg-terra-power= prints a
-PPT note and does not write PPT; firmware or =ryzenadj= still owns that
-limit. No temperature from inside this case is stored in the tree.
+The cooler is a low-profile L9a mounted on AM5. =rg-terra-power= prints
+the profile by default. =--apply= writes the CPU EPP node, the GPU power
+limit when =nvidia-smi= exists, and the package long-term powercap limit.
+The package limit is checked before those other writes. A missing or
+read-only limit is a warning and the other writes still happen;
+=--require-ppt= stops before any write. A max of 0 is not a ceiling. A
+disabled zone is enabled when the limit is written. Accepted PPT values
+are 65 W to 120 W. A DRAM or core zone is left alone.
+No temperature from inside this case is stored in the tree.
 
 * Drivers and overlay
 
@@ -68,8 +74,12 @@ Bluetooth part of the same card; =btusb= matches it by vendor and interface
 class. =51-linux-rg-net-rgam5terra.conf= does not set
 =tcp_notsent_lowat=. It sets =tcp_slow_start_after_idle=0=,
 =netdev_budget=600=, =netdev_budget_usecs=4000=, and
-=netdev_max_backlog=2000=. The overlay's TCP default is =bbr3=. The
-kernel's default queue is =fq=, and systemd sets =fq_codel= at boot.
+=netdev_max_backlog=2000=, and =net.core.default_qdisc=fq=. The overlay's
+TCP default is =bbr3=. The kernel queue is =fq=. The sysctl pins that
+queue so systemd's =fq_codel= does not replace it on the wired NIC or
+on a TUN device such as tailscale0. Kernel WireGuard sets
+IFF_NO_QUEUE, so a wg device stays noqueue until tc attaches fq.
+Wi-Fi stays on mac80211's queue.
 
 =CONFIG_PCIEASPM=y= and =CONFIG_PCIEASPM_POWER_SUPERSAVE= is not set. Do not
 copy the laptop =powersave= ASPM cmdline onto this box without a resume
@@ -87,12 +97,16 @@ install =80-linux-rg.preset=, so this host does not enable that unit. A
 sched_ext scheduler ignores the cgroup weights of the build. The ratio
 defaults in the overlay are anon 1, clean low 15, clean min 4. Checks:
 =rgam5terra-memory-check=, =rgam5terra-nvme-check=,
-=rgam5terra-thermal-check=, =rg-terra-power=.
+=rgam5terra-thermal-check=, =rgam5terra-boot-check=, =rg-terra-power=.
 
-=rg-terra-power= defaults to a dry run. =--apply= writes the EPP sysfs node
-and, when =nvidia-smi= exists, the GPU power limit. PPT is only printed.
+=rg-terra-power= defaults to a dry run. =--apply= writes the EPP sysfs node,
+the GPU power limit when =nvidia-smi= exists, and the package long-term
+PPT. The package node is resolved first. =intel_rapl_msr= on this board
+exposes energy counters and may not have a writable package limit; that
+case warns and continues unless =--require-ppt= is set. =--dry-run= prints
+the writes and does not perform them.
 
-| Profile | EPP | GPU power limit | PPT note |
+| Profile | EPP | GPU power limit | PPT |
 | daily | =balance_performance= | 200 W | 95 W |
 | build | =performance= | 180 W | 120 W |
 | gaming | =balance_performance= | 220 W | 105 W |
@@ -112,9 +126,18 @@ SN850X says otherwise. zram sizing for 48 GiB is not fixed in the package.
 Keep the distribution =linux= package and boot it by default until display
 and resume have been tried. There is no rEFInd installer for this profile,
 and the X1 initramfs list (=nvme= plus =i915=) is the wrong GPU. =nvme=
-stays modular, matching Arch. NVIDIA early KMS, if the root unlock needs a
-picture, is =nvidia=, =nvidia_modeset=, and =nvidia_drm=, plus
-=nvidia-drm.modeset=1=, which the modprobe file already sets.
+stays modular, matching Arch. =rgam5terra-boot-check= reads that contract:
+=nvme= is in the initramfs module list, =i915= is not, the image carries
+=amd-ucode=, the boot kernel matches the module tree, and the running
+command line does not copy =i915= or =pcie_aspm.policy=powersave=.
+Installed mode reads the config from the module tree, then the packaged
+profile. Live mode reads the running kernel unless =--config= is set.
+The initramfs config is =/etc/mkinitcpio-linux-rg.conf= when that file
+exists, and =/etc/mkinitcpio.conf= otherwise.
+NVIDIA early KMS, if the root unlock needs a picture, is =nvidia=,
+=nvidia_modeset=, and =nvidia_drm=, plus =nvidia-drm.modeset=1=, which the
+modprobe file already sets. The checker rejects
+=NVreg_UsePageAttributeTable= on an options line.
 
 =CONFIG_HIBERNATION=y= is on. No resume offset is shipped for this machine.
 =amd-ucode= belongs in the initramfs. Rollback is the stock menu entry.

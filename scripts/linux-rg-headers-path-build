@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# Build the Rust and vDSO files the headers package ships and reject any
+# that still name this build directory.
+#
+#   linux-rg-headers-path-build TREE
+#   linux-rg-headers-path-build --scan-file FILE DIR [DIR...]
+#
+# TREE is a kernel tree with this package's patches already applied.
+# The build is in-tree, the same way makepkg builds. An out-of-tree
+# build sets rustc --remap-path-scope=macro, which leaves the directory
+# in crate metadata.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+checker="$repo/scripts/linux-rg-headers-path-check"
+
+usage() {
+  cat <<'EOF'
+Usage: linux-rg-headers-path-build TREE
+       linux-rg-headers-path-build --scan-file FILE DIR [DIR...]
+
+Build Rust and VDSO header artifacts in TREE and fail if a build directory
+remains in them. --scan-file checks one file and prints LEAK or clean.
+EOF
+}
+
+# Search the strings of one file. Write them to a file first: a pipe into
+# grep -q closes early, strings then dies with SIGPIPE, and pipefail
+# reports a match as a miss.
+report_file() {
+  local label=$1 file=$2 dir
+  if [[ ! -f $file ]]; then
+    printf 'missing %s\n' "$label"
+    status=1
+    return
+  fi
+  strings -a -- "$file" >"$work/strings"
+  for dir in "${map_dirs[@]}"; do
+    if grep -F -q -- "$dir" "$work/strings"; then
+      printf 'LEAK %s\n' "$label"
+      status=1
+      return
+    fi
+  done
+  printf 'clean %s\n' "$label"
+}
+
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  usage
+  exit 0
+fi
+if [[ ${1:-} == --scan-file ]]; then
+  if [[ $# -lt 3 ]]; then
+    printf 'error: --scan-file needs a file and a directory\n' >&2
+    exit 2
+  fi
+  scan_file=$2
+  shift 2
+  map_dirs=("$@")
+  for dir in "${map_dirs[@]}"; do
+    if [[ $dir != /* ]]; then
+      printf 'error: build directory must be absolute: %s\n' "$dir" >&2
+      exit 2
+    fi
+  done
+  status=0
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  report_file "$(basename -- "$scan_file")" "$scan_file"
+  if (( status != 0 )); then
+    exit 1
+  fi
+  exit 0
+fi
+if [[ $# -ne 1 || -z ${1:-} ]]; then
+  usage >&2
+  exit 2
+fi
+tree=$1
+if [[ ! -d $tree || ! -f $tree/Makefile ]]; then
+  printf 'error: not a kernel tree: %s\n' "$tree" >&2
+  exit 2
+fi
+tree=$(cd -- "$tree" && pwd)
+
+command -v rustc >/dev/null || { printf 'error: rustc is not on PATH\n' >&2; exit 1; }
+command -v bindgen >/dev/null || { printf 'error: bindgen is not on PATH\n' >&2; exit 1; }
+
+cd -- "$tree"
+startdir=$repo
+srcdir=$(dirname -- "$tree")
+# shellcheck disable=SC1091
+source "$repo/PKGBUILD"
+_linux_rg_apply_path_remap
+
+jobs=$(nproc)
+(( jobs > 4 )) && jobs=4
+rust_jobs=$jobs
+(( rust_jobs > 2 )) && rust_jobs=2
+
+{
+  printf 'KCFLAGS=%s\n' "${KCFLAGS:-}"
+  printf 'KAFLAGS=%s\n' "${KAFLAGS:-}"
+  printf 'KRUSTFLAGS=%s\n' "${KRUSTFLAGS:-}"
+} >&2
+
+make -j"$jobs" defconfig >&2
+./scripts/config --file .config \
+  -e DEBUG_INFO \
+  -e DEBUG_INFO_DWARF5 \
+  -d DEBUG_INFO_NONE \
+  -d DEBUG_INFO_REDUCED \
+  -d DEBUG_INFO_COMPRESSED_ZLIB \
+  -d DEBUG_INFO_COMPRESSED_ZSTD \
+  -e DEBUG_INFO_COMPRESSED_NONE \
+  -d DEBUG_INFO_BTF \
+  -d DEBUG_INFO_BTF_MODULES \
+  -e IA32_EMULATION \
+  -e X86_X32_ABI
+make -j"$jobs" olddefconfig >&2
+
+make -j"$jobs" rustavailable >&2
+./scripts/config --file .config -e RUST
+make -j"$jobs" olddefconfig >&2
+grep -q '^CONFIG_RUST=y' .config || {
+  printf 'error: CONFIG_RUST did not stay enabled\n' >&2
+  exit 1
+}
+grep -q '^CONFIG_IA32_EMULATION=y' .config || {
+  printf 'error: CONFIG_IA32_EMULATION did not stay enabled\n' >&2
+  exit 1
+}
+grep -q '^CONFIG_X86_X32_ABI=y' .config || {
+  printf 'error: CONFIG_X86_X32_ABI did not stay enabled\n' >&2
+  exit 1
+}
+
+make -j"$jobs" arch/x86/entry/vdso/ >&2
+make -j"$rust_jobs" rust/ >&2
+
+shopt -s nullglob
+dbg=(arch/x86/entry/vdso/vdso64/*.so.dbg arch/x86/entry/vdso/vdso32/*.so.dbg)
+rmeta=(rust/*.rmeta)
+procso=(rust/*.so)
+((${#dbg[@]} > 0)) || { printf 'error: no vDSO debug payload\n' >&2; exit 1; }
+((${#rmeta[@]} > 0)) || { printf 'error: no Rust metadata\n' >&2; exit 1; }
+((${#procso[@]} > 0)) || { printf 'error: no Rust proc-macro shared objects\n' >&2; exit 1; }
+for need in vdso64.so.dbg vdso32.so.dbg vdsox32.so.dbg; do
+  found=0
+  for payload in "${dbg[@]}"; do
+    [[ $(basename -- "$payload") == "$need" ]] && found=1
+  done
+  if (( found == 0 )); then
+    printf 'error: missing %s\n' "$need" >&2
+    exit 1
+  fi
+done
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mod="$work/root/usr/lib/modules/0.0.0-rg"
+mkdir -p "$mod/build/rust" "$mod/vdso"
+cp -- "${rmeta[@]}" "${procso[@]}" "$mod/build/rust/"
+for payload in "${dbg[@]}"; do
+  base=$(basename -- "$payload")
+  cp -- "$payload" "$mod/vdso/$base"
+  cp -- "$payload" "$mod/vdso/${base%.dbg}"
+done
+pkg="$work/linux-rg-headers.pkg.tar.zst"
+bsdtar --zstd -cf "$pkg" -C "$work/root" usr
+
+map_dirs=("$tree" "$srcdir" "$startdir")
+real_tree=$(realpath -m -- "$tree")
+real_src=$(realpath -m -- "$srcdir")
+real_start=$(realpath -m -- "$startdir")
+for extra in "$real_tree" "$real_src" "$real_start"; do
+  [[ $extra == "$tree" || $extra == "$srcdir" || $extra == "$startdir" ]] && continue
+  map_dirs+=("$extra")
+done
+
+status=0
+for payload in "${dbg[@]}"; do
+  report_file "$(basename -- "$payload")" "$payload"
+done
+for obj in arch/x86/entry/vdso/vdso64/*.o arch/x86/entry/vdso/vdso32/*.o; do
+  [[ -f $obj ]] || continue
+  report_file "obj ${obj#arch/x86/entry/vdso/}" "$obj"
+done
+for f in rust/host/*.rlib rust/*.rmeta rust/*.so; do
+  [[ -f $f ]] || continue
+  report_file "rust $(basename -- "$f")" "$f"
+done
+
+check_args=()
+for dir in "${map_dirs[@]}"; do
+  check_args+=(--build-dir "$dir")
+done
+if ! "$checker" "${check_args[@]}" "$pkg"; then
+  status=1
+fi
+
+if (( status != 0 )); then
+  exit 1
+fi

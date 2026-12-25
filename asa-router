@@ -14,11 +14,296 @@ if [[ -z ${ASA_SYSFS:-} ]]; then
 	fi
 fi
 
-# SCX_LOADER overrides the client of scx_loader (path or argv string).
-if [[ -n ${SCX_LOADER:-} ]]; then
-	read -r -a SCX_CMD <<< "$SCX_LOADER"
-else
-	SCX_CMD=(scxctl)
+# scxctl is the client of the scx_loader service. SCX_LOADER replaces it
+# (path or argv). SCX_PROTO=loader makes that client speak the loader
+# verbs: current, start NAME, switch NAME, stop. With no scxctl,
+# SCX_BUSCTL is that client. Otherwise busctl is used only when
+# org.scx.Loader is on the system bus. busctl ships with systemd, so its
+# path alone is not the loader.
+# SCX_CMD is what --fair runs. It is a function: get and stop still work
+# when the service is missing and sched_ext is already disabled.
+SCX_REAL=()
+loader_mode=absent
+
+# True when sched_ext is not running a scheduler. A missing state file
+# has nothing to stop.
+sched_ext_quiet() {
+	local got
+	[[ -f $SCX_STATE ]] || return 0
+	got=$(<"$SCX_STATE") || return 1
+	[[ $got == disabled ]]
+}
+
+# org.scx.Loader running or activatable. A failed list means it is not.
+bus_loader_present() {
+	local line
+	while IFS= read -r line; do
+		[[ $line == org.scx.Loader || $line == org.scx.Loader\ * ]] && return 0
+	done < <(busctl --system --timeout="${SCX_BUS_TIMEOUT:-5s}" --no-pager --no-legend list 2>/dev/null)
+	return 1
+}
+
+resolve_loader() {
+	loader_mode=scxctl
+	SCX_REAL=()
+	if [[ -n ${SCX_LOADER:-} ]]; then
+		read -r -a SCX_REAL <<< "$SCX_LOADER"
+		if [[ ${SCX_PROTO:-scxctl} == loader ]]; then
+			loader_mode=loader
+		fi
+		return
+	fi
+	if command -v scxctl >/dev/null 2>&1; then
+		SCX_REAL=(scxctl)
+		return
+	fi
+	if [[ -n ${SCX_BUSCTL:-} ]]; then
+		read -r -a SCX_REAL <<< "$SCX_BUSCTL"
+		loader_mode=loader
+		return
+	fi
+	if command -v busctl >/dev/null 2>&1 && bus_loader_present; then
+		SCX_REAL=(busctl)
+		loader_mode=bus
+		return
+	fi
+	loader_mode=absent
+}
+
+scx_is_idle() {
+	local out=$1
+	[[ $out == *"no scx scheduler"* || $out == *"not running"* || $out == unknown || $out == none ]]
+}
+
+# scxctl get prints "running Bpfland in Auto mode". The allowlist is the
+# lower-case scx_ name.
+normalize_scheduler() {
+	local name=${1,,}
+	[[ $name == scx_* ]] || name=scx_$name
+	printf '%s' "$name"
+}
+
+# A foreground command hides SIGTERM until it exits. wait does not, so a
+# kill during --sleep can restore sampling instead of leaving it off.
+loader_pid=
+capture_file=
+CAPTURED=
+run_capture() {
+	local rc=0
+	# mktemp is O_EXCL. The caller is often a command substitution, which
+	# does not keep this shell's traps, so the cleanup has to live here.
+	capture_file=$(mktemp "${TMPDIR:-/tmp}/asa-router.XXXXXX") || return 1
+	if [[ $BASHPID -ne $$ ]]; then
+		trap 'rm -f -- "${capture_file:-}"; capture_file=' EXIT
+		trap 'rm -f -- "${capture_file:-}"; capture_file=; exit 130' INT
+		trap 'rm -f -- "${capture_file:-}"; capture_file=; exit 143' TERM
+	fi
+	"$@" >"$capture_file" 2>&1 &
+	loader_pid=$!
+	wait "$loader_pid" || rc=$?
+	loader_pid=
+	CAPTURED=$(<"$capture_file") || true
+	rm -f -- "$capture_file"
+	capture_file=
+	if [[ $BASHPID -ne $$ ]]; then
+		trap - EXIT INT TERM
+	fi
+	return "$rc"
+}
+
+# A failed get or stop while sched_ext is already disabled is the fair class.
+# start and switch keep the real error so a refused load is not a success.
+client_forward() {
+	local rc=0
+	if [[ ${#SCX_REAL[@]} -eq 0 ]] || ! command -v "${SCX_REAL[0]}" >/dev/null 2>&1; then
+		if sched_ext_quiet; then
+			echo "no scx scheduler running"
+			return 0
+		fi
+		echo "scx_loader absent" >&2
+		return 1
+	fi
+	run_capture "${SCX_REAL[@]}" "$@" || rc=$?
+	if [[ $rc -eq 0 ]]; then
+		printf '%s\n' "$CAPTURED"
+		return 0
+	fi
+	if [[ $1 == get || $1 == stop || $1 == current ]] && sched_ext_quiet; then
+		echo "no scx scheduler running"
+		return 0
+	fi
+	printf '%s\n' "$CAPTURED" >&2
+	return "$rc"
+}
+
+busctl_exec() {
+	local rc=0
+	run_capture busctl --system --timeout="${SCX_BUS_TIMEOUT:-5s}" "$@" || rc=$?
+	if [[ $rc -eq 0 ]]; then
+		printf '%s\n' "$CAPTURED"
+		return 0
+	fi
+	printf '%s\n' "$CAPTURED" >&2
+	return "$rc"
+}
+
+# Property CurrentScheduler is 's "name"' or 's "unknown"'.
+bus_current() {
+	local line name
+	line=$(busctl_exec get-property org.scx.Loader /org/scx/Loader org.scx.Loader CurrentScheduler) || return 1
+	name=${line#*\"}
+	name=${name%%\"*}
+	if [[ -z $name || $name == unknown ]]; then
+		printf 'no scx scheduler running\n'
+	else
+		printf 'running %s\n' "$name"
+	fi
+}
+
+bus_query() {
+	local out
+	if out=$(bus_current 2>&1); then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	if sched_ext_quiet; then
+		echo "no scx scheduler running"
+		return 0
+	fi
+	printf '%s\n' "$out" >&2
+	return 1
+}
+
+# Interface and method are two arguments. Mode 0 is the loader's auto mode.
+bus_call() {
+	local verb=$1 name=${2:-}
+	case $verb in
+	stop)
+		busctl_exec call org.scx.Loader /org/scx/Loader org.scx.Loader StopScheduler
+		;;
+	start)
+		busctl_exec call org.scx.Loader /org/scx/Loader org.scx.Loader StartScheduler su "$name" 0
+		;;
+	switch)
+		busctl_exec call org.scx.Loader /org/scx/Loader org.scx.Loader SwitchScheduler su "$name" 0
+		;;
+	*) return 1 ;;
+	esac
+}
+
+bus_stop() {
+	local out rc=0
+	out=$(bus_call stop 2>&1) || rc=$?
+	if [[ $rc -eq 0 ]]; then
+		printf '%s\n' "$out"
+		return 0
+	fi
+	if sched_ext_quiet; then
+		echo "no scx scheduler running"
+		return 0
+	fi
+	printf '%s\n' "$out" >&2
+	return "$rc"
+}
+
+asa_client() {
+	case $loader_mode in
+	scxctl) client_forward "$@" ;;
+	# restore_fair asks for get. The loader verb for that query is current.
+	loader)
+		if [[ ${1:-} == get ]]; then
+			client_forward current
+		else
+			client_forward "$@"
+		fi
+		;;
+	bus)
+		case $1 in
+		get) bus_query ;;
+		stop) bus_stop ;;
+		*) printf 'bad verb %s\n' "$1" >&2; return 1 ;;
+		esac
+		;;
+	*)
+		if sched_ext_quiet; then
+			echo "no scx scheduler running"
+			return 0
+		fi
+		echo "scx_loader absent" >&2
+		return 1
+		;;
+	esac
+}
+
+loader_query() {
+	case $loader_mode in
+	scxctl) client_forward get ;;
+	loader) client_forward current ;;
+	bus) bus_query ;;
+	*) asa_client get ;;
+	esac
+}
+
+loader_exec() {
+	local verb=$1 name=${2:-} out rc
+	case $loader_mode in
+	scxctl)
+		if [[ $verb == stop ]]; then
+			client_forward stop
+		else
+			client_forward "$verb" -s "$name"
+		fi
+		;;
+	loader)
+		if [[ $verb == stop ]]; then
+			client_forward stop
+		else
+			client_forward "$verb" "$name"
+		fi
+		;;
+	bus)
+		rc=0
+		out=$(bus_call "$verb" "$name" 2>&1) || rc=$?
+		if [[ $rc -eq 0 ]]; then
+			printf '%s\n' "$out"
+			return 0
+		fi
+		if [[ $verb == stop ]] && sched_ext_quiet; then
+			echo "no scx scheduler running"
+			return 0
+		fi
+		printf '%s\n' "$out" >&2
+		return "$rc"
+		;;
+	*)
+		echo "scx_loader absent" >&2
+		return 1
+		;;
+	esac
+}
+
+# SCX_STATE overrides the kernel's sched_ext state file (mock selftest).
+: "${SCX_STATE:=/sys/kernel/sched_ext/state}"
+resolve_loader
+SCX_CMD=(asa_client)
+
+# ASA_POWER_ROOT is the sysfs root of power supplies and docks (mock selftest).
+# ASA_POWER_STATE is the last class that was acted on.
+: "${ASA_POWER_ROOT:=/sys}"
+if [[ -z ${ASA_POWER_STATE:-} ]]; then
+	if [[ -n ${STATE_DIRECTORY:-} ]]; then
+		ASA_POWER_STATE=$STATE_DIRECTORY/power-source
+	else
+		ASA_POWER_STATE=/var/lib/asa-router/power-source
+	fi
+fi
+# ASA_RUN holds the sleep flag. systemd sets RUNTIME_DIRECTORY for the unit.
+if [[ -z ${ASA_RUN:-} ]]; then
+	if [[ -n ${RUNTIME_DIRECTORY:-} ]]; then
+		ASA_RUN=$RUNTIME_DIRECTORY
+	else
+		ASA_RUN=/run/asa-router
+	fi
 fi
 
 # Schedulers this program may load. A path, a flag, or any other name is
@@ -33,7 +318,8 @@ ASA_SCHEDULERS=(
 usage() {
 	cat <<'EOF'
 Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
-                  [--once] [--probe] [--fair]
+                  [--once] [--probe] [--fair] [--power-source]
+                  [--sleep] [--resume]
 
   --enable         Sample while asa-router runs (with --once: from now on)
   --dry-run        Print recommendations; write nothing and load nothing
@@ -42,6 +328,10 @@ Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
   --once           Apply the current recommendation and exit
   --probe          Print resolved ASA_SYSFS / SCX_LOADER and exit
   --fair           Stop sched_ext and return to the fair class
+  --power-source   Apply the recommendation when the AC, battery or dock
+                   class changed. The same class again loads nothing.
+  --sleep          Stop sched_ext before suspend and wait until it is disabled
+  --resume         Load the allowlisted scheduler that was running before sleep
 
 Only scx_bpfland, scx_lavd, scx_p2dq, and scx_rusty may be loaded. The
 daemon returns to the fair class when it exits. --once leaves the
@@ -91,6 +381,21 @@ validate_mapping() {
 	done <"$file"
 }
 
+# scxctl stop returns when the loader has accepted the request. The
+# scheduler process can still be exiting, and the kernel can still say
+# enabled, until struct_ops teardown finishes. Wait for that.
+wait_sched_ext_disabled() {
+	local i got
+	[[ -f $SCX_STATE ]] || return 0
+	for ((i = 0; i < 150; i++)); do
+		got=$(<"$SCX_STATE") || true
+		[[ $got == disabled ]] && return 0
+		sleep 0.1
+	done
+	printf 'ASA: sched_ext still %s\n' "${got:-missing}" >&2
+	return 1
+}
+
 # scxctl stop returns tasks to the fair class (EEVDF). A second call is
 # a no-op when get already reports that no scheduler is running.
 restore_fair() {
@@ -103,19 +408,274 @@ restore_fair() {
 		return 1
 	fi
 	if out=$("${SCX_CMD[@]}" get 2>&1) && [[ $out == *"no scx scheduler running"* ]]; then
+		wait_sched_ext_disabled || return 1
 		printf 'ASA: fair class\n'
 		return 0
 	fi
 	if out=$("${SCX_CMD[@]}" stop 2>&1); then
+		wait_sched_ext_disabled || return 1
 		printf 'ASA: fair class\n'
 		return 0
 	fi
 	if [[ $out == *"no scx scheduler"* || $out == *"not running"* ]]; then
+		wait_sched_ext_disabled || return 1
 		printf 'ASA: fair class\n'
 		return 0
 	fi
 	printf 'ASA: fair class not restored: %s\n' "$out" >&2
 	return 1
+}
+
+# start the first scheduler, switch after that. Both go through scx_loader.
+load() {
+	local name=$1 have verb
+	if [[ $loader_mode == absent ]]; then
+		echo 'scx_loader absent' >&2
+		return 1
+	fi
+	if ! have=$(running_name); then
+		return 1
+	fi
+	if [[ -z $have ]]; then
+		verb=start
+	elif [[ $have == "$name" ]]; then
+		return 0
+	else
+		verb=switch
+	fi
+	loader_exec "$verb" "$name"
+}
+
+current=
+refused=
+apply_scheduler() {
+	local sched=$1 out
+	sched=$(trim "$sched")
+	[[ -z $sched || $sched == none || $sched == "$current" ]] && return 0
+	if ! scheduler_allowed "$sched"; then
+		printf 'ASA: scheduler refused: %s\n' "$sched" >&2
+		return 2
+	fi
+	if [[ $dry_run -eq 1 ]]; then
+		echo "[dry-run] would load $sched"
+	else
+		# The flag is set before the scheduler is stopped. A resume in
+		# this process sets ASA_FORCE_LOAD so it can load while the
+		# daemon still sees the flag and does not load as well.
+		if [[ -f $ASA_RUN/sleep && ${ASA_FORCE_LOAD:-0} != 1 ]]; then
+			return 0
+		fi
+		if ! out=$(load "$sched" 2>&1); then
+			# One message per name, not one per try.
+			[[ $sched == "$refused" ]] || echo "ASA: $sched not loaded: $out" >&2
+			refused=$sched
+			return 1
+		fi
+		echo "ASA: loaded $sched"
+	fi
+	current=$sched
+	refused=
+}
+
+# dock beats AC, and AC beats battery. A battery capacity file is not read:
+# it changes while the class stays battery.
+power_class() {
+	local d online type docked ac=0 dock=0
+	for d in "$ASA_POWER_ROOT"/devices/platform/dock* \
+		"$ASA_POWER_ROOT"/bus/platform/devices/dock*; do
+		[[ -d $d && -f $d/docked ]] || continue
+		docked=$(<"$d/docked") || continue
+		docked=$(trim "$docked")
+		[[ $docked == 1 ]] && dock=1
+	done
+	for d in "$ASA_POWER_ROOT"/class/power_supply/*; do
+		[[ -d $d ]] || continue
+		type=
+		if [[ -f $d/type ]]; then
+			type=$(<"$d/type") || continue
+			type=$(trim "$type")
+		fi
+		# A battery that also exposes online must not look like a charger.
+		[[ $type == Battery ]] && continue
+		[[ -f $d/online ]] || continue
+		online=$(<"$d/online") || continue
+		online=$(trim "$online")
+		[[ $online == 1 ]] && ac=1
+	done
+	if [[ $dock -eq 1 ]]; then
+		printf dock
+	elif [[ $ac -eq 1 ]]; then
+		printf ac
+	else
+		printf battery
+	fi
+}
+
+# The class file is replaced in one rename, and only after a load that
+# was required has succeeded. A sleep flag means the event is dropped
+# here; resume reads sysfs again.
+remember_power() {
+	local dir tmp
+	dir=$(dirname -- "$ASA_POWER_STATE")
+	mkdir -p -- "$dir" || return 1
+	tmp=$(mktemp "$dir/.power-source.XXXXXX") || return 1
+	if ! printf '%s\n' "$1" >"$tmp"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+	if ! mv -f -- "$tmp" "$ASA_POWER_STATE"; then
+		rm -f -- "$tmp"
+		return 1
+	fi
+}
+
+apply_power_source() {
+	local class prev enabled=0 sched
+	class=$(power_class)
+	prev=
+	[[ -f $ASA_POWER_STATE ]] && prev=$(trim "$(<"$ASA_POWER_STATE")")
+	if [[ $class == "$prev" ]]; then
+		printf 'ASA: power unchanged\n'
+		return 0
+	fi
+	# Suspend owns the scheduler until --resume. Do not record the class:
+	# the oneshot does not run while the flag exists, and a write here
+	# would hide the edge that resume still has to apply.
+	if [[ -f $ASA_RUN/sleep ]]; then
+		printf 'ASA: power deferred\n'
+		return 0
+	fi
+	if [[ -f ${ASA_SYSFS:-}/enabled ]]; then
+		enabled=$(<"$ASA_SYSFS/enabled") || enabled=0
+	fi
+	# Sampling stays off until the router is enabled, including on a
+	# headless machine whose preset does not start it.
+	if [[ $enabled == 1 && -f $ASA_SYSFS/recommended_scheduler ]]; then
+		sched=$(<"$ASA_SYSFS/recommended_scheduler") || return 1
+		apply_scheduler "$sched" || return 1
+	fi
+	remember_power "$class" || return 1
+	printf 'ASA: power %s\n' "$class"
+}
+
+# Prints the running scheduler, or nothing when none is running.
+running_name() {
+	local out token
+	if ! out=$(loader_query 2>&1); then
+		if sched_ext_quiet; then
+			return 0
+		fi
+		printf '%s\n' "$out" >&2
+		return 1
+	fi
+	if scx_is_idle "$out"; then
+		return 0
+	fi
+	if [[ $out == running\ * ]]; then
+		out=${out#running }
+		token=$(normalize_scheduler "${out%% *}")
+		printf '%s' "$token"
+		return 0
+	fi
+	if [[ $out =~ ^scx_[A-Za-z0-9_]+$ ]]; then
+		printf '%s' "$out"
+	fi
+}
+
+# The flag is written before the stop, so the daemon cannot load a scheduler
+# in the window after the stop returns and before the machine freezes.
+# systemd kills --sleep at TimeoutStartSec. ExecStop does not run then,
+# so the trap puts sampling back and drops the flag.
+on_sleep_term() {
+	if [[ -n ${loader_pid:-} ]]; then
+		kill "$loader_pid" 2>/dev/null || true
+	fi
+	if [[ -n ${capture_file:-} ]]; then
+		rm -f -- "$capture_file"
+	fi
+	sleep_abort
+	exit 1
+}
+
+enter_sleep() {
+	local name got
+	trap on_sleep_term TERM INT
+	mkdir -p -- "$ASA_RUN"
+	if ! name=$(running_name); then
+		trap - TERM INT
+		return 1
+	fi
+	[[ -n $name ]] || name=none
+	if [[ $name != none ]]; then
+		name=$(normalize_scheduler "$name")
+	fi
+	if [[ -f ${ASA_SYSFS:-}/enabled && $(<"$ASA_SYSFS/enabled") == 1 ]]; then
+		printf '1\n' >"$ASA_RUN/enabled-was"
+	fi
+	printf '%s\n' "$name" >"$ASA_RUN/sleep"
+	if ! restore_fair; then
+		sleep_abort
+		trap - TERM INT
+		return 1
+	fi
+	# The daemon can pass the flag check and load before the flag exists.
+	# Stop once more if the kernel is still not disabled.
+	got=
+	if [[ -f $SCX_STATE ]]; then
+		got=$(<"$SCX_STATE") || got=
+	fi
+	if [[ -n $got && $got != disabled ]]; then
+		if ! restore_fair; then
+			sleep_abort
+			trap - TERM INT
+			return 1
+		fi
+	fi
+	trap - TERM INT
+}
+
+sleep_abort() {
+	if [[ -f $ASA_RUN/enabled-was && -f ${ASA_SYSFS:-}/enabled ]]; then
+		echo 1 >"$ASA_SYSFS/enabled" || true
+	fi
+	rm -f "$ASA_RUN/sleep" "$ASA_RUN/enabled-was"
+}
+
+leave_sleep() {
+	local name rc=0
+	if [[ ! -f $ASA_RUN/sleep ]]; then
+		printf 'ASA: fair class\n'
+		return 0
+	fi
+	name=$(trim "$(<"$ASA_RUN/sleep")")
+	if [[ -n $name && $name != none ]]; then
+		name=$(normalize_scheduler "$name")
+	fi
+	if [[ -f $ASA_RUN/enabled-was && -f ${ASA_SYSFS:-}/enabled ]]; then
+		echo 1 >"$ASA_SYSFS/enabled" || true
+	fi
+	rm -f "$ASA_RUN/enabled-was"
+	if scheduler_allowed "$name"; then
+		ASA_FORCE_LOAD=1
+		if apply_scheduler "$name"; then
+			printf 'ASA: resumed %s\n' "$name"
+		else
+			rc=1
+		fi
+		ASA_FORCE_LOAD=0
+	elif [[ -z $name || $name == none ]]; then
+		printf 'ASA: fair class\n'
+	else
+		printf 'ASA: scheduler refused: %s\n' "$name" >&2
+		rc=2
+	fi
+	rm -f "$ASA_RUN/sleep"
+	# A charger edge during sleep never started the power unit. Apply the
+	# class now, after the flag is gone, when resume itself succeeded.
+	if [[ $rc -eq 0 ]]; then
+		apply_power_source || rc=$?
+	fi
+	return "$rc"
 }
 
 on_exit() {
@@ -131,6 +691,9 @@ dry_run=0
 once=0
 probe=0
 fair=0
+power=0
+sleep_mode=0
+resume=0
 daemon=0
 mapping_file=
 seat_cgroup=auto
@@ -142,6 +705,9 @@ while [[ $# -gt 0 ]]; do
 	--once) once=1 ;;
 	--probe) probe=1 ;;
 	--fair) fair=1 ;;
+	--power-source) power=1 ;;
+	--sleep) sleep_mode=1 ;;
+	--resume) resume=1 ;;
 	--mapping | --seat-cgroup)
 		if [[ -z ${2:-} ]]; then
 			usage >&2
@@ -156,15 +722,47 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 
+exclusive=0
+[[ $probe -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $fair -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $power -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $sleep_mode -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $resume -eq 1 ]] && exclusive=$((exclusive + 1))
+if [[ $exclusive -gt 1 ]] || [[ $exclusive -eq 1 && $once -eq 1 ]]; then
+	echo "pass only one action" >&2
+	usage >&2
+	exit 1
+fi
+
 if [[ $probe -eq 1 ]]; then
 	printf 'ASA_SYSFS=%s\n' "$ASA_SYSFS"
-	printf 'SCX_LOADER=%s\n' "${SCX_CMD[*]}"
+	if [[ $loader_mode == absent ]]; then
+		printf 'SCX_LOADER=absent\n'
+	else
+		printf 'SCX_LOADER=%s\n' "${SCX_REAL[*]}"
+	fi
+	printf 'SCX_PROTO=%s\n' "$loader_mode"
 	[[ -d $ASA_SYSFS ]]
 	exit
 fi
 
 if [[ $fair -eq 1 ]]; then
 	restore_fair
+	exit
+fi
+
+if [[ $power -eq 1 ]]; then
+	apply_power_source
+	exit
+fi
+
+if [[ $sleep_mode -eq 1 ]]; then
+	enter_sleep
+	exit
+fi
+
+if [[ $resume -eq 1 ]]; then
+	leave_sleep
 	exit
 fi
 
@@ -199,37 +797,6 @@ if [[ $dry_run -eq 0 ]]; then
 		echo 1 >"$ASA_SYSFS/enabled"
 	fi
 fi
-
-# scxctl has one verb for the first scheduler and one for the next.
-load() {
-	local verb=switch
-	[[ $("${SCX_CMD[@]}" get) != *"no scx scheduler running"* ]] || verb=start
-	"${SCX_CMD[@]}" "$verb" -s "$1"
-}
-
-current=
-refused=
-apply_scheduler() {
-	local sched=$1 out
-	sched=$(trim "$sched")
-	[[ -z $sched || $sched == none || $sched == "$current" ]] && return 0
-	if ! scheduler_allowed "$sched"; then
-		printf 'ASA: scheduler refused: %s\n' "$sched" >&2
-		return 2
-	fi
-	if [[ $dry_run -eq 1 ]]; then
-		echo "[dry-run] would load $sched"
-	elif out=$(load "$sched" 2>&1); then
-		echo "ASA: loaded $sched"
-	else
-		# One message per name, not one per try.
-		[[ $sched == "$refused" ]] || echo "ASA: $sched not loaded: $out" >&2
-		refused=$sched
-		return 1
-	fi
-	current=$sched
-	refused=
-}
 
 if [[ $once -eq 1 ]]; then
 	apply_scheduler "$(cat "$ASA_SYSFS/recommended_scheduler")"
@@ -268,6 +835,12 @@ PY
 
 daemon=1
 while IFS= read -r sched; do
+	# --sleep sets the flag before it stops the scheduler. Skip loads
+	# until --resume removes it, including a recommendation that arrives
+	# while the machine is suspended.
+	if [[ -f $ASA_RUN/sleep ]]; then
+		continue
+	fi
 	apply_scheduler "$sched" || {
 		status=$?
 		if [[ $status -eq 2 ]]; then

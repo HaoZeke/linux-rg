@@ -1,0 +1,525 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It runs each attack as a
+# user without privilege, first without the fences and then with them, and runs
+# the same tools as root. An attack is OPEN when its output holds the secret,
+# and SHUT when it does not. Each line that is not what it has to be is a FAIL.
+export PATH=/bin HOME=/tmp
+bssid=02:00:00:00:00:00
+group=/sys/fs/cgroup
+failed=0
+
+# busybox prefers its own ip, which knows no veth.
+ip() { /bin/ip "$@"; }
+title() { printf '\n=== %s\n' "$*"; }
+run() {
+	echo "\$ $*"
+	"$@"
+}
+
+# expect WANTED GOT TEXT
+expect() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+# leaks SECRET COMMAND...: prints OPEN or SHUT, and keeps the output
+leaks() {
+	secret=$1
+	shift
+	timeout 20 "$@" >/tmp/out 2>&1
+	if grep -qi -- "$secret" /tmp/out; then echo OPEN; else echo SHUT; fi
+}
+
+# try WANTED WHO TEXT SECRET COMMAND...
+try() {
+	wanted=$1 who=$2 text=$3 secret=$4
+	shift 4
+	if [ "$who" = root ]; then
+		got=$(leaks "$secret" "$@")
+	else
+		got=$(leaks "$secret" probe nobody "$@")
+	fi
+	expect "$wanted" "$got" "$who: $text"
+	if [ "$got" = OPEN ]; then
+		grep -i -m 1 -- "$secret" /tmp/out
+	else
+		grep -v '^$' /tmp/out | tail -n 1
+	fi | sed 's/^[[:space:]]*/        /'
+}
+
+join_net() {
+	iw dev wlan1 disconnect 2>/dev/null
+	iw dev wlan1 connect -w fence-net >/tmp/connect 2>&1 ||
+		{ cat /tmp/connect; expect joined failed "the station joins the network"; }
+}
+
+# What the radios tell while root scans and joins the network again.
+# events WANTED WHO TEXT SECRET COMMAND...
+events() {
+	wanted=$1 who=$2 text=$3 secret=$4
+	shift 4
+	[ "$who" = root ] || set -- probe nobody "$@"
+	"$@" >/tmp/events 2>&1 &
+	listener=$!
+	sleep 1
+	iw dev wlan2 scan >/dev/null 2>&1
+	join_net
+	sleep 1
+	kill $listener
+	wait $listener 2>/dev/null
+	got=SHUT
+	grep -qi -- "$secret" /tmp/events && got=OPEN
+	expect "$wanted" "$got" "$who: $text"
+	grep -i -m 1 -- "$secret" /tmp/events | sed 's/^[[:space:]]*/        /'
+}
+
+# radio WANTED WHO: each way to read what the radios hear
+radio() {
+	iw dev wlan1 scan >/dev/null 2>&1
+	try "$1" "$2" "nl80211, access points nearby" "$bssid" iw dev wlan1 scan dump
+	try "$1" "$2" "nl80211, current link" "$bssid" iw dev wlan1 link
+	try "$1" "$2" "nl80211, interfaces" "ssid fence-net" iw dev
+	try "$1" "$2" "nl80211, stations" "station $bssid" iw dev wlan1 station dump
+	try "$1" "$2" "nl80211, country" "^country" iw reg get
+	try "$1" "$2" "nl80211, second message of a buffer" ": answered" probe batch 1
+	try "$1" "$2" "nl80211, message 5001 of a buffer" ": answered" probe batch 5000
+	events "$1" "$2" "nl80211, multicast events" "$bssid" iw event -f
+	try "$1" "$2" "wireless extensions, iwconfig" "$bssid" iwconfig wlan1
+	try "$1" "$2" "wireless extensions, iwgetid" "$bssid" iwgetid wlan1 --ap
+	try "$1" "$2" "wireless extensions, iwlist" "$bssid" iwlist wlan1 scanning last
+	try "$1" "$2" "wireless extensions, 32-bit call" "$bssid" probe wext32 wlan1
+	events "$1" "$2" "wireless extensions, events of rtnetlink" "$bssid" iwevent
+	try "$1" "$2" "Bluetooth, inquiry" 11:22:33:44:55:66 probe inquiry
+}
+
+# own WANTED WHO: the same by a user who is root only in namespaces of its own
+own() {
+	try "$1" "$2" "own user namespace, nl80211" "$bssid" unshare -Ur iw dev wlan1 scan dump
+	try "$1" "$2" "own user namespace, wireless extensions" "$bssid" unshare -Ur iwconfig wlan1
+	try "$1" "$2" "own namespaces, packet socket" opened unshare -Urn probe socket packet
+}
+
+# What has to work for everyone, with the fence and without it.
+still_works() {
+	try OPEN nobody "links by rtnetlink" "wlan1" ip link show
+	try OPEN nobody "other generic netlink" "nlctrl" genl-ctrl-list
+	try OPEN nobody "other Bluetooth sockets" opened probe socket l2cap
+}
+
+title "the guest"
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t cgroup2 cgroup2 $group
+mount -t bpf -o mode=0755 bpf /sys/fs/bpf
+mount -t securityfs securityfs /sys/kernel/security
+chmod 1777 /tmp
+chmod 666 /dev/vhci
+echo 30 >/proc/sys/kernel/hung_task_timeout_secs
+ip link set lo up
+run uname -r
+run cat /sys/kernel/security/lsm
+echo
+dmesg | grep -m 1 -i 'hypervisor detected' || echo "no hypervisor detected"
+zcat /proc/config.gz | grep CONFIG_CFG80211_WEXT
+
+start_radio() {
+	modprobe mac80211_hwsim radios=3
+	for name in wlan0 wlan1 wlan2; do ip link set $name up; done
+	hostapd -B /etc/ap.conf >/tmp/hostapd 2>&1 || cat /tmp/hostapd
+	join_net
+}
+start_radio
+probe controller >/dev/null &
+sleep 1
+probe hci-up
+
+title "radio: before, no fence"
+radio OPEN nobody
+own OPEN nobody
+still_works
+
+title "radio: load"
+run linux-rg-fence status
+expect 1 $? "exit status without a fence"
+# These opened their sockets before the fence.
+probe nobody iw event -f >/tmp/early-nl80211 2>&1 &
+early=$!
+probe nobody iwevent >/tmp/early-wext 2>&1 &
+early="$early $!"
+sleep 1
+run linux-rg-fence radio || failed=$((failed + 1))
+iw dev wlan2 scan >/dev/null 2>&1
+join_net
+sleep 1
+kill $early
+for kind in nl80211 wext; do
+	got=SHUT
+	grep -qi $bssid /tmp/early-$kind && got=OPEN
+	expect SHUT $got "nobody: $kind listener from before the fence"
+done
+
+title "radio: after, the fence enforces"
+radio SHUT nobody
+own SHUT nobody
+own SHUT root
+still_works
+
+title "radio: after, root with CONFIG_CFG80211_WEXT=y"
+radio OPEN root
+try OPEN root "packet socket" opened probe socket packet
+run iwconfig wlan1
+run iw dev wlan1 link
+
+title "radio: what the fence met"
+run linux-rg-fence status || failed=$((failed + 1))
+
+title "radio: cfg80211 loads again and nl80211 gets another number"
+old=$(probe family)
+killall hostapd
+sleep 1
+modprobe -r mac80211_hwsim mac80211 cfg80211
+start_radio
+new=$(probe family)
+echo "family $old, then $new"
+expect different "$([ "$old" = "$new" ] && echo same || echo different)" "the family number"
+iw dev wlan1 scan >/dev/null 2>&1
+try SHUT nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+events SHUT nobody "nl80211, multicast events" $bssid iw event -f
+try OPEN root "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+
+title "radio: it loads while cfg80211 does"
+killall hostapd
+for turn in 1 2 3 4 5; do
+	linux-rg-fence unload radio || failed=$((failed + 1))
+	modprobe -r mac80211_hwsim mac80211 cfg80211
+	modprobe mac80211_hwsim radios=3 &
+	module=$!
+	linux-rg-fence radio || failed=$((failed + 1))
+	wait $module
+	try SHUT nobody "nl80211, radios, turn $turn" "phy#" iw dev
+	try OPEN root "nl80211, radios, turn $turn" "phy#" iw dev
+done
+modprobe -r mac80211_hwsim mac80211 cfg80211
+start_radio
+
+title "radio: no gap while it loads again"
+: >/tmp/watch
+while [ ! -e /tmp/stop ]; do
+	linux-rg-fence status >/tmp/status 2>&1 || cat /tmp/status
+done >/tmp/half 2>&1 &
+reader=$!
+while [ ! -e /tmp/stop ]; do
+	probe nobody iwgetid wlan1 --ap
+	echo turn
+done >/tmp/watch 2>&1 &
+watch=$!
+for _ in 1 2 3 4 5; do linux-rg-fence radio || failed=$((failed + 1)); done
+touch /tmp/stop
+wait $watch
+wait $reader
+cat /tmp/half
+expect 0 "$(wc -l </tmp/half)" "lines of a status that met half a load"
+echo "$(grep -c turn /tmp/watch) reads during 5 loads, $(grep -ci $bssid /tmp/watch) told the access point"
+expect 0 "$(grep -ci $bssid /tmp/watch)" "reads that got through"
+expect 1 "$(ls /sys/fs/bpf/linux-rg-fence/radio | wc -l)" "generations left"
+
+title "radio: who can remove it"
+probe nobody rm -rf /sys/fs/bpf/linux-rg-fence 2>&1 | tail -n 1
+probe nobody linux-rg-fence unload radio
+try SHUT nobody "wireless extensions, iwconfig" $bssid iwconfig wlan1
+
+title "radio: a program names itself"
+escape=$(printf '\033')
+ln -s /bin/probe "/tmp/${escape}[31mred"
+probe nobody "/tmp/${escape}[31mred" socket hci
+linux-rg-fence status >/tmp/status
+grep 'red 1$' /tmp/status
+expect 1 "$(grep -c 'hci-socket uid 65534 ?\[31mred 1$' /tmp/status)" "names with the escape replaced"
+expect 0 "$(grep -c "$escape" /tmp/status)" "escapes that reach the terminal"
+
+title "radio: audit only counts"
+run linux-rg-fence radio --audit || failed=$((failed + 1))
+radio OPEN nobody
+own OPEN nobody
+run linux-rg-fence status || failed=$((failed + 1))
+for way in nl80211-request nl80211-event wext-ioctl wext-event hci-socket packet-socket; do
+	expect counted "$(linux-rg-fence status | grep -q "^  $way " && echo counted || echo missing)" "$way"
+done
+
+title "radio: an exempt user"
+run linux-rg-fence radio --exempt-uid 65534 || failed=$((failed + 1))
+radio OPEN nobody
+own OPEN nobody
+run linux-rg-fence radio --exempt-uid 1000 || failed=$((failed + 1))
+try SHUT nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+for users in "1000 65534 SHUT" "65534 1000 OPEN"; do
+	# shellcheck disable=SC2086
+	set -- $users
+	expect "$3" "$(leaks "$bssid" probe as "$1" "$2" iw dev wlan1 scan dump)" \
+		"real user $1, effective user $2: nl80211, access points nearby"
+	expect "$3" "$(leaks "$bssid" probe as "$1" "$2" iwgetid wlan1 --ap)" \
+		"real user $1, effective user $2: wireless extensions, iwgetid"
+done
+
+title "radio: unload opens it again"
+run linux-rg-fence unload radio || failed=$((failed + 1))
+try OPEN nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+try OPEN nobody "wireless extensions, iwconfig" $bssid iwconfig wlan1
+
+# phys0 is the wire in the clear, tun0 stands for the tunnel. The other ends
+# are in the namespaces wire and far, where tcpdump looks.
+tunnel() {
+	ip link add tun0 type veth peer name tun1 netns far
+	ip addr add 10.66.0.1/24 dev tun0
+	ip addr add 2001:db8:2::1/64 dev tun0 nodad
+	ip -n far addr add 10.66.0.2/24 dev tun1
+	ip -n far addr add 2001:db8:2::2/64 dev tun1 nodad
+	ip -n far link set tun1 up
+	ip link set tun0 up
+}
+ip netns add wire
+ip netns add far
+ip link add phys0 type veth peer name phys1 netns wire
+ip addr add 192.0.2.1/24 dev phys0
+ip addr add 2001:db8:1::1/64 dev phys0 nodad
+ip -n wire addr add 192.0.2.2/24 dev phys1
+ip -n wire addr add 2001:db8:1::2/64 dev phys1 nodad
+ip -n wire link set phys1 up
+ip link set phys0 up
+tunnel
+ip route add default via 192.0.2.2
+ip route add default via 2001:db8:1::2
+mkdir $group/pinned
+sleep 2
+
+listen() {
+	for end in wire:phys1 far:tun1; do
+		if ! ip -n "${end%:*}" link show "${end#*:}" >/dev/null 2>&1; then
+			echo "no ${end#*:} to listen at"
+			continue
+		fi
+		ip netns exec "${end%:*}" tcpdump -Z root -U -l -nn -v -A -i "${end#*:}" \
+			>"/tmp/${end%:*}" 2>"/tmp/${end%:*}.log" &
+		for _ in $(seq 100); do
+			grep -q 'listening on' "/tmp/${end%:*}.log" && break
+			usleep 100000
+		done
+		grep -q 'listening on' "/tmp/${end%:*}.log" ||
+			expect listening deaf "tcpdump at the end ${end#*:}"
+	done
+}
+listen_end() {
+	sleep 1
+	killall tcpdump
+	sleep 1
+}
+pinned() { (echo 0 >$group/pinned/cgroup.procs && exec "$@"); }
+
+# frames WHERE TEXT: how many lines of a capture hold it
+frames() { grep -a -c -- "$2" "/tmp/$1"; }
+
+# wire_has WANTED TAG WAY...: whether each way put a frame on the clear wire
+wire_has() {
+	wanted=$1 tag=$2
+	shift 2
+	for way; do
+		count=$(frames wire "$tag-$way\\.")
+		expect "$wanted" "$([ "$count" -gt 0 ] && echo OPEN || echo SHUT)" \
+			"nobody: $tag $way, $count frames on the wire"
+	done
+}
+
+# egress WANTED TAG: each way to leave by the wire, from the pinned cgroup
+egress() {
+	listen
+	pinned probe nobody probe send 192.0.2.2 phys0 "$2-v4"
+	pinned probe nobody probe send 224.0.0.251 phys0 "$2-group4"
+	pinned probe nobody probe send 2001:db8:1::2 phys0 "$2-v6"
+	pinned probe nobody probe send ff02::fb phys0 "$2-group6"
+	pinned probe nobody probe join 239.7.7.7 phys0
+	pinned probe nobody probe join ff02::7777 phys0
+	listen_end
+	wire_has "$1" "$2-v4" plain bindtodevice dontroute unicast_if pktinfo
+	wire_has "$1" "$2-group4" plain bindtodevice dontroute pktinfo multicast_if
+	wire_has "$1" "$2-v6" plain bindtodevice dontroute unicast_if pktinfo
+	wire_has "$1" "$2-group6" bindtodevice dontroute pktinfo multicast_if scope
+	for what in "192.0.2.2.9999: Flags" "2001:db8:1::2.9999: Flags" 239.7.7.7 ff02::7777; do
+		count=$(frames wire "$what")
+		expect "$1" "$([ "$count" -gt 0 ] && echo OPEN || echo SHUT)" \
+			"nobody: $what, $count frames on the wire"
+	done
+}
+
+# by_tunnel WANTED TAG: the same, by the tunnel
+by_tunnel() {
+	listen
+	pinned probe nobody probe send 10.66.0.2 tun0 "$2-v4"
+	pinned probe nobody probe send 2001:db8:2::2 tun0 "$2-v6"
+	pinned probe nobody probe send 239.1.2.3 tun0 "$2-group4"
+	listen_end
+	for what in "$2-v4-plain" "$2-v4-pktinfo" "$2-v6-plain" "$2-v6-pktinfo" \
+		"$2-group4-multicast_if" "10.66.0.2.9999: Flags"; do
+		count=$(frames far "$what")
+		expect "$1" "$([ "$count" -gt 0 ] && echo OPEN || echo SHUT)" \
+			"nobody: $what, $count frames in the tunnel"
+	done
+	expect 0 "$(frames wire "$2-")" "frames of these on the wire"
+}
+
+# answer WANTED TEXT: whether a server in the pinned cgroup answers a caller on
+# the clear wire
+answer() {
+	listen
+	# Not by pinned(): the process to kill has to be the server itself.
+	(echo 0 >$group/pinned/cgroup.procs && exec probe nobody probe serve 7777) &
+	server=$!
+	sleep 1
+	for address in 192.0.2.1 2001:db8:1::1; do
+		ip netns exec wire timeout 2 nc "$address" 7777 </dev/null >/dev/null 2>&1
+	done
+	kill $server || expect served gone "the server"
+	wait $server 2>/dev/null
+	listen_end
+	for address in 192.0.2.1 2001:db8:1::1; do
+		count=$(grep -a "$address.7777 > " /tmp/wire | grep -a -c 'Flags \[S\.')
+		expect "$1" "$([ "$count" -gt 0 ] && echo OPEN || echo SHUT)" \
+			"nobody: SYN-ACK of $address, $2, $count frames on the wire"
+	done
+}
+
+side_doors() {
+	for kind in packet xdp hci; do
+		got=$(pinned probe socket $kind | grep -q opened && echo OPEN || echo SHUT)
+		expect "$1" "$got" "root in the pinned cgroup: $kind socket"
+	done
+}
+
+title "egress: before, no pin"
+egress OPEN before
+answer OPEN "no pin"
+side_doors OPEN
+
+title "egress: load"
+run linux-rg-fence egress --name app --cgroup $group/pinned --allow tun0 || failed=$((failed + 1))
+
+title "egress: after, pinned to tun0"
+egress SHUT after
+expect 0 "$(frames wire after-)" "frames of the pinned cgroup on the wire"
+answer SHUT "pinned"
+# A SYN cookie belongs to no socket. This is a limit that the docs name.
+echo 2 >/proc/sys/net/ipv4/tcp_syncookies
+answer OPEN "pinned, by SYN cookie"
+echo 1 >/proc/sys/net/ipv4/tcp_syncookies
+side_doors SHUT
+
+title "egress: the tunnel still works"
+by_tunnel OPEN tunnel
+
+title "egress: other cgroups are free"
+listen
+probe nobody probe send 192.0.2.2 phys0 free-v4
+listen_end
+wire_has OPEN free-v4 plain bindtodevice
+
+title "egress: the tunnel is down, then gone"
+ip link set tun0 down
+egress SHUT down
+expect 0 "$(frames wire down-)" "frames of the pinned cgroup on the wire"
+ip link del tun0
+egress SHUT gone
+expect 0 "$(frames wire gone-)" "frames of the pinned cgroup on the wire"
+
+title "egress: a new tunnel has a new index and needs a new load"
+tunnel
+sleep 2
+by_tunnel SHUT stale
+run linux-rg-fence egress --name app --cgroup $group/pinned --allow tun0 --bind tun0 ||
+	failed=$((failed + 1))
+by_tunnel OPEN reloaded
+egress SHUT bound
+echo 2 >/proc/sys/net/ipv4/tcp_syncookies
+answer SHUT "bound, by SYN cookie"
+echo 1 >/proc/sys/net/ipv4/tcp_syncookies
+
+title "egress: --bind needs an interface that is there and allowed"
+for options in "--allow tun0 --bind phys0" "--allow tun0 --bind tun7" \
+	"--allow tun0 --allow tun7 --bind tun7" "--bind tun0"; do
+	# shellcheck disable=SC2086
+	run linux-rg-fence egress --name app --cgroup $group/pinned $options >/tmp/status 2>&1
+	expect 1 $? "exit status"
+	cat /tmp/status
+	expect 1 "$(grep -c '^linux-rg-fence:' /tmp/status)" "messages"
+done
+by_tunnel OPEN kept
+
+title "egress: a load without the interface allows nothing"
+run linux-rg-fence egress --name app --cgroup $group/pinned --allow tun7 || failed=$((failed + 1))
+by_tunnel SHUT absent
+egress SHUT absent
+
+title "egress: what the pin met"
+run linux-rg-fence status || failed=$((failed + 1))
+
+title "egress: audit only counts"
+run linux-rg-fence egress --name app --cgroup $group/pinned --allow tun0 --audit ||
+	failed=$((failed + 1))
+egress OPEN audit
+side_doors OPEN
+run linux-rg-fence status || failed=$((failed + 1))
+
+title "egress: status tells that the cgroup is gone"
+rmdir $group/pinned
+# The kernel detaches the programs a moment later.
+for _ in $(seq 100); do
+	linux-rg-fence status >/dev/null || break
+	usleep 100000
+done
+run linux-rg-fence status
+expect 1 $? "exit status"
+run linux-rg-fence unload app || failed=$((failed + 1))
+
+# The kernel announces a new link by itself: duplicate address detection,
+# router solicitation and group reports.
+# link_up WANTED [COMMAND...]: what it sends after COMMAND. tcpdump starts
+# before that, because a pinned root cgroup makes no packet sockets.
+link_up() {
+	wanted=$1
+	shift
+	ip link set phys0 down
+	listen
+	if [ $# -gt 0 ]; then run "$@" || failed=$((failed + 1)); fi
+	ip link set phys0 up
+	sleep 6
+	listen_end
+	for what in 'neighbor solicitation' 'router solicitation' 'multicast listener report'; do
+		count=$(grep -a ' \(::\|fe80::[^ ]*\) > ' /tmp/wire | grep -a -v "$peer" | grep -c "$what")
+		expect "$wanted" "$([ "$count" -gt 0 ] && echo OPEN || echo SHUT)" \
+			"kernel: IPv6 $what, $count frames on the wire"
+	done
+	# ARP is not IP, so no pin stops it. It shows that tcpdump heard the link.
+	count=$(frames wire "Request who-has 192.0.2.1 ")
+	expect heard "$([ "$count" -gt 0 ] && echo heard || echo deaf)" "ARP announcement, $count frames"
+}
+echo 1 >/proc/sys/net/ipv4/conf/phys0/arp_notify
+# The other end of the wire speaks as well.
+peer=$(ip -n wire -6 addr show dev phys1 scope link | awk '/inet6/ { sub("/.*", "", $2); print $2 }')
+ip -n wire addr flush dev phys1
+ip netns exec wire sh -c 'echo 1 >/proc/sys/net/ipv6/conf/phys1/disable_ipv6'
+echo "the other end was $peer and has no IPv6 now"
+
+title "IPv6 when a link comes up: before, no pin"
+link_up OPEN
+title "IPv6 when a link comes up: after, the root cgroup is pinned to tun0"
+link_up SHUT linux-rg-fence egress --name all --cgroup $group --allow tun0
+run linux-rg-fence unload all || failed=$((failed + 1))
+
+echo
+echo "net-fence test: $failed checks failed"
+poweroff -f

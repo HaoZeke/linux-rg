@@ -3,7 +3,7 @@
 
 pkgbase=linux-rg
 pkgver=7.3.11.arch1
-pkgrel=3
+pkgrel=4
 pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
@@ -52,6 +52,16 @@ _patches=(
   0018-cachy-mm-ratios.patch
   0035-tcp-bbrrg.patch
   0036-fuse-passthrough-unpriv-ro.patch
+  0038-ipv4-onlink-fallback.patch
+  0039-ipv4-pktinfo-l3scope.patch
+  0040-cfg80211-netns-regdom.patch
+  0041-timens-realtime-tcp-ts-warp.patch
+  0042-netns-request-key-bt-vhci.patch
+  0043-warp-lsm-underlay-allowlist.patch
+  0044-dmi-profile-overwrite.patch
+  0045-timens-rtc-tai-sock-ts-shield.patch
+  0046-rust-remap-proc-macro-paths.patch
+
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
@@ -97,18 +107,38 @@ _linux_rg_builds() {
   grep -qE "^CONFIG_$1=[ym]$" .config
 }
 
+# Rewrite the build directory out of the files the headers package ships.
+# KCFLAGS covers vDSO C objects. KAFLAGS covers vDSO assembly, which does
+# not inherit KCFLAGS. KRUSTFLAGS covers Rust library crates. Proc-macro
+# crates take the same prefix from KBUILD_RUSTFLAGS.
 _linux_rg_apply_path_remap() {
-  local map_path
-  local map_paths=(
-    "$PWD"
-    "$srcdir"
-    "$startdir"
-  )
-  for map_path in "${map_paths[@]}"; do
+  local map_path real candidate seen
+  local -a map_paths=()
+  if [[ -n ${_linux_rg_path_remap:-} ]]; then
+    return 0
+  fi
+  _linux_rg_path_remap=1
+  seen=" "
+  for map_path in "$PWD" "${srcdir:-}" "${startdir:-}"; do
     [[ -n $map_path ]] || continue
-    export KCPPFLAGS="${KCPPFLAGS:+$KCPPFLAGS }-fmacro-prefix-map=$map_path=."
-    export KCFLAGS="${KCFLAGS:+$KCFLAGS }-fdebug-prefix-map=$map_path=. -ffile-prefix-map=$map_path=. -fmacro-prefix-map=$map_path=."
-    export KRUSTFLAGS="${KRUSTFLAGS:+$KRUSTFLAGS }--remap-path-prefix=$map_path=."
+    real=$(realpath -m -- "$map_path" 2>/dev/null || true)
+    for candidate in "$map_path" "$real"; do
+      [[ -n $candidate ]] || continue
+      [[ $seen == *" $candidate "* ]] && continue
+      seen+="$candidate "
+      map_paths+=("$candidate")
+    done
+  done
+  # Shortest prefix first. rustc keeps the last matching prefix, and GCC
+  # keeps the longest, so the build directory itself wins for both.
+  if ((${#map_paths[@]} > 1)); then
+    mapfile -t map_paths < <(printf '%s\n' "${map_paths[@]}" | LC_ALL=C sort)
+  fi
+  for map_path in "${map_paths[@]}"; do
+    export KCPPFLAGS="${KCPPFLAGS:+$KCPPFLAGS }-fmacro-prefix-map=${map_path}=."
+    export KCFLAGS="${KCFLAGS:+$KCFLAGS }-fdebug-prefix-map=${map_path}=. -ffile-prefix-map=${map_path}=. -fmacro-prefix-map=${map_path}=."
+    export KAFLAGS="${KAFLAGS:+$KAFLAGS }-fdebug-prefix-map=${map_path}=. -ffile-prefix-map=${map_path}=. -fmacro-prefix-map=${map_path}=."
+    export KRUSTFLAGS="${KRUSTFLAGS:+$KRUSTFLAGS }--remap-path-prefix=${map_path}=."
   done
 }
 
@@ -169,6 +199,7 @@ _package() {
     "$pkgbase-headers: headers and scripts for building modules"
     'ddcutil: userspace DDC/CI monitor controls'
     'dkms: build external modules for linux-rg'
+    'ethtool: enable UDP GRO forwarding on uplinks'
     'python: linux-rg-bench'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
@@ -226,9 +257,22 @@ _package() {
   echo "Installing the programs..."
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
-    "$startdir/scripts/linux-rg-sysrq-check"
+    "$startdir/scripts/linux-rg-sysrq-check" \
+    "$startdir/scripts/linux-rg-tailscale-gro"
+  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
+    "$startdir/linux-rg-tailscale-gro.service"
+  install -Dm644 "$startdir/99-linux-rg-tailscale-gro.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/99-linux-rg-tailscale-gro.rules"
+  install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
+    "$pkgdir/usr/lib/networkd-dispatcher/routable.d/50-linux-rg-tailscale-gro"
+  install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
+    "$pkgdir/usr/lib/NetworkManager/dispatcher.d/50-linux-rg-tailscale-gro"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
-  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
+  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
+    "$startdir/asa-router.service" "$startdir/asa-router-power.service" \
+    "$startdir/asa-router-sleep.service"
+  install -Dm644 "$startdir/80-linux-rg-asa.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-asa.rules"
   install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"
   install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
   install -d "$pkgdir/usr/share/linux-rg/profiles"
@@ -253,6 +297,8 @@ _package() {
       "$startdir/scripts/linux-rg-grokos-seat-check" \
       "$startdir/scripts/linux-rg-grokos-sessiond-check" \
       "$startdir/scripts/linux-rg-grokos-tune-check" \
+      "$startdir/scripts/linux-rg-bpf-lsm-guard" \
+      "$startdir/scripts/linux-rg-tailscale-check" \
       "$startdir/scripts/rgx1gen11-network-policy-check"
   fi
 
