@@ -45,6 +45,17 @@ nm -u "$work/caller.o" | grep -qw rg_lease_active \
 added drivers/misc/rg_lease_export.c | grep -qx 'EXPORT_SYMBOL_GPL(rg_lease_active);' \
 	|| fail "the symbol is not exported"
 
+# open() and ioctl() each have to ask, and for the initial user namespace.
+driver=$(added drivers/misc/rg_lease.rs)
+grep -q 'bindings::capable(bindings::CAP_SYS_ADMIN ' <<<"$driver" \
+	|| fail "the driver does not check CAP_SYS_ADMIN"
+! grep -q 'ns_capable' <<<"$driver" \
+	|| fail "the driver accepts a capability of another user namespace"
+for function in open ioctl; do
+	sed -n "/^    fn $function(/,/^    }/p" <<<"$driver" | grep -qx '        require_admin()?;' \
+		|| fail "$function() does not check the capability"
+done
+
 # The numbers are ABI. A 32-bit program has to get the same ones.
 cat >"$work/abi.c" <<'ABI'
 #include <linux/rg_lease.h>

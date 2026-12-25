@@ -61,6 +61,8 @@ reason for each patch.
 - `0072` adds `/dev/rg_lease`, a Rust driver for capability leases. A lease
   lets one cgroup hold one capability bit until a deadline, and it ends at
   once when the process that minted it closes the device, exits or is killed.
+  Opening the device and each ioctl need `CAP_SYS_ADMIN` in the initial user
+  namespace, also through a file that another process opened.
   `rg_lease.max_ttl_ms` caps the lifetime at 5 minutes. Kernel code asks
   `rg_lease_active()`. No patch calls it yet, so a lease changes nothing by
   itself. `config.x86_64` sets `CONFIG_RG_AGENT_LEASE=y`. A build with
@@ -107,7 +109,7 @@ reason for each patch.
   `kernel.perf_event_paranoid` to 3 for a machine that copies it to
   `/etc/sysctl.d/`.
 - `ci/rg-lease` boots the patched kernel with lock debugging and checks when a
-  lease ends.
+  lease ends and who is refused.
 
 - `ci/rust-lsm` checks `rg_rust_lsm` in a KVM guest, with the oldest `rustc`
   and `bindgen` that Linux 7.4 accepts and with those of `config.x86_64`, and

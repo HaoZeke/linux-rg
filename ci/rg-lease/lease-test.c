@@ -11,16 +11,21 @@
  * lease and waits. For the others each line of output is ok or FAIL, and the
  * last one counts the failures.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <linux/rg_lease.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -294,6 +299,152 @@ static void refusals(unsigned long long cgroup, unsigned int max_ttl)
 	      "one close ends all of them");
 }
 
+/*
+ * Whether this process has CAP_SYS_ADMIN in its own user namespace. With DROP
+ * it gives the capability up first.
+ */
+static int has_admin(int drop)
+{
+	struct __user_cap_header_struct head = {
+		.version = _LINUX_CAPABILITY_VERSION_3,
+	};
+	struct __user_cap_data_struct caps[2];
+	const int i = CAP_TO_INDEX(CAP_SYS_ADMIN);
+	const unsigned int bit = CAP_TO_MASK(CAP_SYS_ADMIN);
+
+	if (syscall(SYS_capget, &head, caps))
+		exit(1);
+	if (drop) {
+		caps[i].effective &= ~bit;
+		caps[i].permitted &= ~bit;
+		caps[i].inheritable &= ~bit;
+		if (syscall(SYS_capset, &head, caps) ||
+		    syscall(SYS_capget, &head, caps))
+			exit(1);
+	}
+	return !!(caps[i].effective & bit);
+}
+
+/* FD is a file of the device that a process with the capability opened. */
+static void check_refused(const char *what, int fd, unsigned long long cgroup)
+{
+	int error, got;
+
+	error = mint(fd, cgroup, 10, 60000);
+	check(error == EPERM, "%s, mint: %s", what, strerrorname_np(error));
+	watch = fd;
+	got = query(cgroup, 8, NULL);
+	check(got == -EPERM, "%s, query: %s", what,
+	      got < 0 ? strerrorname_np(-got) : "answered");
+}
+
+/* The file mode lets uid 0 in, so only the capability can refuse it. */
+static void check_open_refused(void)
+{
+	int fd = open(DEVICE, O_RDWR | O_CLOEXEC), error = fd < 0 ? errno : 0;
+
+	check(error == EPERM, "open: %s", strerrorname_np(error));
+	if (fd >= 0)
+		close(fd);
+}
+
+/* A socket message with one descriptor. Returns it on the receiving side. */
+static int pass(int socket, int fd)
+{
+	union {
+		char space[CMSG_SPACE(sizeof(int))];
+		struct cmsghdr align;
+	} control = { 0 };
+	char byte = 0;
+	struct iovec data = { &byte, 1 };
+	struct msghdr message = {
+		.msg_iov = &data, .msg_iovlen = 1,
+		.msg_control = &control, .msg_controllen = sizeof(control),
+	};
+	struct cmsghdr *head = CMSG_FIRSTHDR(&message);
+
+	if (fd < 0) {
+		if (recvmsg(socket, &message, 0) != 1)
+			exit(1);
+		head = CMSG_FIRSTHDR(&message);
+		if (!head || head->cmsg_type != SCM_RIGHTS)
+			exit(1);
+		memcpy(&fd, CMSG_DATA(head), sizeof(fd));
+		return fd;
+	}
+	head->cmsg_level = SOL_SOCKET;
+	head->cmsg_type = SCM_RIGHTS;
+	head->cmsg_len = CMSG_LEN(sizeof(fd));
+	memcpy(CMSG_DATA(head), &fd, sizeof(fd));
+	if (sendmsg(socket, &message, 0) != 1)
+		exit(1);
+	return fd;
+}
+
+static void drop_capability(int inherited, unsigned long long cgroup)
+{
+	int own = open_device();
+
+	check(has_admin(0) && !mint(own, cgroup, 7, 60000),
+	      "uid %d with CAP_SYS_ADMIN mints cap 7", geteuid());
+	check(!has_admin(1) && !geteuid(), "uid %d drops CAP_SYS_ADMIN",
+	      geteuid());
+	check_open_refused();
+	check_refused("inherited file", inherited, cgroup);
+	check_refused("own file from before the drop", own, cgroup);
+	check(!strcmp(probe(cgroup, 7), "1 1"),
+	      "rg_lease_active() %s: its lease goes on", probe(cgroup, 7));
+}
+
+static void enter_namespace(int socket, unsigned long long cgroup)
+{
+	int map, mapped, uid;
+
+	if (unshare(CLONE_NEWUSER)) {
+		check(0, "unshare(CLONE_NEWUSER): %s", strerrorname_np(errno));
+		return;
+	}
+	map = open("/proc/self/uid_map", O_WRONLY);
+	mapped = write(map, "0 0 1", 5) == 5;
+	uid = geteuid();
+	check(mapped && !uid && has_admin(0),
+	      "uid %d has CAP_SYS_ADMIN in a new user namespace", uid);
+	check_open_refused();
+	check_refused("file passed over a socket", pass(socket, -1), cgroup);
+}
+
+static void privilege(unsigned long long cgroup)
+{
+	int fd = open_device(), sockets[2], status, i;
+
+	check(!mint(fd, cgroup, 8, 60000), "mint cap 8 for 60000 ms");
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets))
+		exit(1);
+	pass(sockets[0], fd);
+	for (i = 0; i < 2; i++) {
+		fflush(stdout);
+		if (!fork()) {
+			failed = 0;
+			if (i)
+				enter_namespace(sockets[1], cgroup);
+			else
+				drop_capability(fd, cgroup);
+			_exit(failed);
+		}
+		if (wait(&status) < 0 || !WIFEXITED(status))
+			failed++;
+		else
+			failed += WEXITSTATUS(status);
+	}
+	close(sockets[0]);
+	close(sockets[1]);
+	check_answer(0, cgroup, 7, "the process without the capability is gone");
+	check_answer(0, cgroup, 10, "no refused mint left a lease");
+	check_answer(1, cgroup, 8, "the holder with the capability keeps its own");
+	close(fd);
+	check_answer(0, cgroup, 8, "and has closed");
+}
+
 /* Opens, mints, asks and closes from several processes at once. */
 static void stress(unsigned long long cgroup)
 {
@@ -368,6 +519,8 @@ int main(int argc, char **argv)
 		scope(cgroup, cgroup_of(argv[3]), cgroup_of(argv[4]));
 		printf("\n--- what the broker refuses\n");
 		refusals(cgroup, strtoul(argv[5], NULL, 10));
+		printf("\n--- the device needs CAP_SYS_ADMIN in the initial user namespace\n");
+		privilege(cgroup);
 		printf("\n");
 	} else {
 		stress(cgroup);

@@ -7,7 +7,10 @@ A supervisor that lifts a restriction for a cgroup for a short time has to
 put it back itself, and it never does when it crashes, is killed or is
 stopped. Let the kernel end the grant.
 
-/dev/rg_lease is a Rust misc device with mode 0600. Its open file mints
+/dev/rg_lease is a Rust misc device with mode 0600. open() and every ioctl
+also need CAP_SYS_ADMIN in the initial user namespace, or fail with EPERM:
+the mode lets in a root process without capabilities, and an open file can
+be inherited by or passed to a process that has none. Its open file mints
 leases, and each one lets one cgroup hold one of 64 capability bits for a
 bounded time. Kernel code asks rg_lease_active(cgroup_id, cap_bit) before a
 privileged action. Two things end a lease:
@@ -38,15 +41,15 @@ cancel delayed work. The symbol is exported from a C file, because only the
 crates under rust/ get their exports generated.
 ---
  Documentation/userspace-api/ioctl/ioctl-number.rst |    1
- drivers/misc/Kconfig                               |   18
+ drivers/misc/Kconfig                               |   20
  drivers/misc/Makefile                              |    1
- drivers/misc/rg_lease.rs                           |  539 +++++++++++++++++++++
+ drivers/misc/rg_lease.rs                           |  559 +++++++++++++++++++++
  drivers/misc/rg_lease_export.c                     |    9
- include/linux/rg_lease.h                           |   26 +
- include/uapi/linux/rg_lease.h                      |   62 ++
+ include/linux/rg_lease.h                           |   26
+ include/uapi/linux/rg_lease.h                      |   67 ++
  rust/bindings/bindings_helper.h                    |    5
  rust/uapi/uapi_helper.h                            |    1
- 9 files changed, 662 insertions(+)
+ 9 files changed, 689 insertions(+)
 
 diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/userspace-api/ioctl/ioctl-number.rst
 --- a/Documentation/userspace-api/ioctl/ioctl-number.rst
@@ -62,18 +65,20 @@ diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
-@@ -583,6 +583,24 @@ config TC9564_PCI
+@@ -583,6 +583,26 @@ config TC9564_PCI
  	  quirk causes the ranges property in the endpoint's devicetree
  	  node to be updated dynamically.
  
 +config RG_AGENT_LEASE
 +	bool "Capability leases with a deadline and a deadman switch"
 +	depends on RUST
++	depends on MULTIUSER
 +	help
 +	  This adds /dev/rg_lease. A supervisor opens it and mints leases,
 +	  each of which lets one cgroup hold one capability bit for a
 +	  bounded time. A lease ends at its deadline, or at once when the
-+	  supervisor closes the file, exits, or is killed.
++	  supervisor closes the file, exits, or is killed. The device needs
++	  CAP_SYS_ADMIN in the initial user namespace.
 +
 +	  Kernel code asks rg_lease_active() before a privileged action. A
 +	  lease by itself grants nothing.
@@ -99,7 +104,7 @@ diff --git a/drivers/misc/rg_lease.rs b/drivers/misc/rg_lease.rs
 new file mode 100644
 --- /dev/null
 +++ b/drivers/misc/rg_lease.rs
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,559 @@
 +// SPDX-License-Identifier: GPL-2.0
 +
 +//! Capability leases that end by themselves.
@@ -114,6 +119,10 @@ new file mode 100644
 +//! - The end of the open file that minted it. [`MiscDevice::release()`] removes its leases when
 +//!   the supervisor closes the file, exits, or is killed.
 +//!
++//! Opening the device and every ioctl need `CAP_SYS_ADMIN` in the initial user namespace. The mode
++//! of the device alone would let in a root process that has dropped its capabilities, and an open
++//! file can reach a process that never had them.
++//!
 +//! The driver is built in only. The Rust workqueue API cannot cancel delayed work, so the sweep
 +//! could outlive a module.
 +//!
@@ -121,7 +130,7 @@ new file mode 100644
 +//! [`include/uapi/linux/rg_lease.h`](srctree/include/uapi/linux/rg_lease.h)
 +
 +use kernel::{
-+    debugfs, fmt,
++    bindings, debugfs, fmt,
 +    fs::File,
 +    impl_has_delayed_work,
 +    ioctl::{
@@ -535,6 +544,17 @@ new file mode 100644
 +    }
 +}
 +
++/// Fails unless the current task has `CAP_SYS_ADMIN` in the initial user namespace.
++fn require_admin() -> Result {
++    // SAFETY: `capable()` works on the current task, which is in process context here, and the
++    // number is a capability that it knows.
++    if unsafe { bindings::capable(bindings::CAP_SYS_ADMIN as c_int) } {
++        Ok(())
++    } else {
++        Err(EPERM)
++    }
++}
++
 +/// One open file of the device. Its leases end with it.
 +struct Holder {
 +    id: u64,
@@ -548,6 +568,8 @@ new file mode 100644
 +    type File = KBox<Holder>;
 +
 +    fn open(_file: &File, _misc: &MiscDeviceRegistration<Self>) -> Result<Self::File> {
++        require_admin()?;
++
 +        let broker = BROKER.as_ref().ok_or(ENODEV)?.clone();
 +        let id = broker.next_holder.fetch_add(1, Relaxed);
 +
@@ -559,6 +581,9 @@ new file mode 100644
 +    }
 +
 +    fn ioctl(holder: &Holder, _file: &File, cmd: u32, arg: usize) -> Result<isize> {
++        // The file may have come from a process with more privilege than this one.
++        require_admin()?;
++
 +        let arg = UserPtr::from_addr(arg);
 +
 +        match cmd {
@@ -688,7 +713,7 @@ diff --git a/include/uapi/linux/rg_lease.h b/include/uapi/linux/rg_lease.h
 new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/rg_lease.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,67 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +/*
 + * Capability leases that end by themselves: /dev/rg_lease.
@@ -700,6 +725,11 @@ new file mode 100644
 + *
 + * A descriptor that is duplicated or inherited keeps the open file, and so
 + * the leases, alive. Open the device with O_CLOEXEC.
++ *
++ * open() and every ioctl fail with EPERM unless the caller has CAP_SYS_ADMIN
++ * in the initial user namespace. The check is for the caller and not for the
++ * opener, so a process that drops the capability can no longer mint, renew
++ * or ask. Leases that it already has stay until they end as above.
 + */
 +#ifndef _UAPI_LINUX_RG_LEASE_H
 +#define _UAPI_LINUX_RG_LEASE_H
@@ -754,7 +784,7 @@ new file mode 100644
 diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
 --- a/rust/bindings/bindings_helper.h
 +++ b/rust/bindings/bindings_helper.h
-@@ -121,6 +121,11 @@
+@@ -123,6 +123,11 @@
  #include <linux/rg_hid_guard.h>
  #endif
  
