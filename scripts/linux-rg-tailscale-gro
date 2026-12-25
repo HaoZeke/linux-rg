@@ -1,0 +1,296 @@
+#!/bin/sh
+# Turn on receive UDP GRO for forwarded datagrams.
+#
+# An exit node or a subnet router does not coalesce forwarded UDP until
+# rx-udp-gro-forwarding is on and rx-gro-list is off. This sets both on
+# each uplink that carries a default route, when the link can change
+# them. A link that cannot is skipped.
+#
+#   linux-rg-tailscale-gro [--check] [--dry-run] [--iface DEV]...
+#
+# --check changes nothing and exits 1 when a link still needs a change.
+# --dry-run prints the ethtool command and changes nothing.
+# With no --iface, every default-route device is used, except lo and a
+# tunnel (tailscale, WireGuard, tun).
+set -eu
+# Interface names are not globs.
+set -f
+
+g_check=0
+g_dry=0
+g_ifaces=
+
+usage() {
+	printf '%s\n' 'usage: linux-rg-tailscale-gro [--check] [--dry-run] [--iface DEV]...'
+}
+
+valid_iface() {
+	case $1 in
+	'' | . | .. | .* | -* | *[!A-Za-z0-9_.:-]* | *..*)
+		return 1
+		;;
+	esac
+	# IFNAMSIZ is 16, including the trailing NUL.
+	[ "${#1}" -le 15 ]
+}
+
+feature_line() {
+	# The first matching line of ethtool -k, or nothing.
+	printf '%s\n' "$1" | awk -v key="$2:" '$1 == key { print; exit }'
+}
+
+feature_state() {
+	line=$1
+	if [ -z "$line" ]; then
+		printf 'absent\n'
+		return
+	fi
+	val=$(printf '%s\n' "$line" | awk '{ print $2 }')
+	case $val in
+	on | off) ;;
+	*)
+		printf 'bad\n'
+		return
+		;;
+	esac
+	case $line in
+	*'[fixed]'*) printf 'fixed-%s\n' "$val" ;;
+	*) printf '%s\n' "$val" ;;
+	esac
+}
+
+plain_state() {
+	case $1 in
+	fixed-on) printf 'on\n' ;;
+	fixed-off) printf 'off\n' ;;
+	*) printf '%s\n' "$1" ;;
+	esac
+}
+
+apply_ethtool() {
+	iface=$1
+	fwd_arg=$2
+	list_arg=$3
+	if [ "$fwd_arg" -eq 1 ] && [ "$list_arg" -eq 1 ]; then
+		ethtool -K "$iface" rx-udp-gro-forwarding on rx-gro-list off
+	elif [ "$fwd_arg" -eq 1 ]; then
+		ethtool -K "$iface" rx-udp-gro-forwarding on
+	else
+		ethtool -K "$iface" rx-gro-list off
+	fi
+}
+
+command_words() {
+	iface=$1
+	fwd_arg=$2
+	list_arg=$3
+	if [ "$fwd_arg" -eq 1 ] && [ "$list_arg" -eq 1 ]; then
+		printf 'ethtool -K %s rx-udp-gro-forwarding on rx-gro-list off' "$iface"
+	elif [ "$fwd_arg" -eq 1 ]; then
+		printf 'ethtool -K %s rx-udp-gro-forwarding on' "$iface"
+	else
+		printf 'ethtool -K %s rx-gro-list off' "$iface"
+	fi
+}
+
+one() {
+	iface=$1
+	err=$(mktemp)
+	# A failing probe is a result, not an exit of this script.
+	if out=$(ethtool -k "$iface" 2>"$err"); then
+		et=0
+	else
+		et=$?
+	fi
+	if [ "$et" -ne 0 ]; then
+		msg=$(tr '\n' ' ' <"$err" | sed 's/[[:space:]]*$//')
+		rm -f "$err"
+		case $msg in
+		*'No such device'* | *'no device matches'*)
+			printf 'FAIL %s no such device\n' "$iface"
+			return 1
+			;;
+		esac
+		printf 'skip %s ethtool failed: %s\n' "$iface" "$msg"
+		return 0
+	fi
+	rm -f "$err"
+
+	fwd=$(feature_state "$(feature_line "$out" rx-udp-gro-forwarding)")
+	list=$(feature_state "$(feature_line "$out" rx-gro-list)")
+	case $fwd in
+	absent)
+		printf 'skip %s rx-udp-gro-forwarding is absent\n' "$iface"
+		return 0
+		;;
+	fixed-off)
+		printf 'skip %s rx-udp-gro-forwarding is fixed off\n' "$iface"
+		return 0
+		;;
+	bad)
+		printf 'skip %s rx-udp-gro-forwarding is unreadable\n' "$iface"
+		return 0
+		;;
+	esac
+	case $list in
+	absent)
+		printf 'skip %s rx-gro-list is absent\n' "$iface"
+		return 0
+		;;
+	fixed-on)
+		printf 'skip %s rx-gro-list is fixed on\n' "$iface"
+		return 0
+		;;
+	bad)
+		printf 'skip %s rx-gro-list is unreadable\n' "$iface"
+		return 0
+		;;
+	esac
+
+	need=0
+	fwd_arg=0
+	list_arg=0
+	case $fwd in
+	off)
+		need=1
+		fwd_arg=1
+		;;
+	on) fwd_arg=1 ;;
+	esac
+	case $list in
+	on)
+		need=1
+		list_arg=1
+		;;
+	off) list_arg=1 ;;
+	esac
+	if [ "$need" -eq 0 ]; then
+		printf 'ok %s rx-udp-gro-forwarding on rx-gro-list off\n' "$iface"
+		return 0
+	fi
+
+	words=$(command_words "$iface" "$fwd_arg" "$list_arg")
+	if [ "$g_dry" -eq 1 ]; then
+		printf 'dry-run %s %s\n' "$iface" "$words"
+	fi
+	if [ "$g_check" -eq 1 ]; then
+		printf 'need %s rx-udp-gro-forwarding %s rx-gro-list %s\n' \
+			"$iface" "$(plain_state "$fwd")" "$(plain_state "$list")"
+		return 1
+	fi
+	if [ "$g_dry" -eq 1 ]; then
+		return 0
+	fi
+
+	if ! apply_ethtool "$iface" "$fwd_arg" "$list_arg"; then
+		printf 'FAIL %s %s\n' "$iface" "$words"
+		return 1
+	fi
+	if out=$(ethtool -k "$iface" 2>/dev/null); then
+		:
+	else
+		printf 'FAIL %s settings were not readable after the change\n' "$iface"
+		return 1
+	fi
+	fwd=$(feature_state "$(feature_line "$out" rx-udp-gro-forwarding)")
+	list=$(feature_state "$(feature_line "$out" rx-gro-list)")
+	case $fwd in
+	on | fixed-on) ;;
+	*)
+		printf 'FAIL %s rx-udp-gro-forwarding is %s\n' "$iface" "$fwd"
+		return 1
+		;;
+	esac
+	case $list in
+	off | fixed-off) ;;
+	*)
+		printf 'FAIL %s rx-gro-list is %s\n' "$iface" "$list"
+		return 1
+		;;
+	esac
+	printf 'ok %s rx-udp-gro-forwarding on rx-gro-list off\n' "$iface"
+	return 0
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--check)
+		g_check=1
+		shift
+		;;
+	--dry-run)
+		g_dry=1
+		shift
+		;;
+	--iface)
+		if [ $# -lt 2 ]; then
+			printf 'missing interface\n' >&2
+			usage >&2
+			exit 2
+		fi
+		if ! valid_iface "$2"; then
+			printf 'invalid interface: %s\n' "$2" >&2
+			exit 2
+		fi
+		g_ifaces="$g_ifaces $2"
+		shift 2
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	*)
+		printf 'unknown option: %s\n' "$1" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+
+if ! command -v ethtool >/dev/null 2>&1; then
+	printf 'FAIL ethtool is not installed\n' >&2
+	exit 1
+fi
+
+if [ -z "$g_ifaces" ]; then
+	if ! command -v ip >/dev/null 2>&1; then
+		printf 'FAIL ip is not installed\n' >&2
+		exit 1
+	fi
+	routes=$(ip -o route show default 2>/dev/null || true)
+	routes6=$(ip -o -6 route show default 2>/dev/null || true)
+	if [ -z "$routes" ] && [ -z "$routes6" ]; then
+		printf 'note no default route\n'
+		exit 0
+	fi
+	devs=$(printf '%s\n%s\n' "$routes" "$routes6" | awk '{
+		for (i = 1; i <= NF; i++)
+			if ($i == "dev" && i < NF)
+				print $(i + 1)
+	}')
+	kept=
+	for dev in $devs; do
+		case $dev in
+		'' | lo | tailscale* | wg* | tun* | wireguard*)
+			continue
+			;;
+		esac
+		case " $kept " in
+		*" $dev "*) continue ;;
+		esac
+		kept="$kept $dev"
+	done
+	if [ -z "$kept" ]; then
+		printf 'note no uplink\n'
+		exit 0
+	fi
+	g_ifaces=$kept
+fi
+
+status=0
+for iface in $g_ifaces; do
+	if ! one "$iface"; then
+		status=1
+	fi
+done
+exit "$status"

@@ -256,7 +256,18 @@ _package() {
   echo "Installing the programs..."
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
-    "$startdir/scripts/linux-rg-sysrq-check"
+    "$startdir/scripts/linux-rg-sysrq-check" \
+    "$startdir/scripts/linux-rg-tailscale-gro"
+  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
+    "$startdir/linux-rg-tailscale-gro.service"
+  install -Dm644 "$startdir/linux-rg-tailscale-gro.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/linux-rg-tailscale-gro.rules"
+  install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 \
+    "$startdir/81-linux-rg-tailscale-gro.preset"
+  install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
+    "$pkgdir/usr/lib/networkd-dispatcher/routable.d/50-linux-rg-tailscale-gro"
+  install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
+    "$pkgdir/usr/lib/NetworkManager/dispatcher.d/50-linux-rg-tailscale-gro"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/asa-router.service" "$startdir/asa-router-power.service" \

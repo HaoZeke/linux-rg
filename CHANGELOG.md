@@ -98,6 +98,9 @@ reason for each patch.
   and UDP segmentation on the tunnel. UDP GRO forwarding is reported on the
   physical underlay and is not required. `--selftest` checks those paths
   without a tunnel.
+- `linux-rg-tailscale-gro` turns on `rx-udp-gro-forwarding` and turns off
+  `rx-gro-list` on an uplink that can change both. A link that cannot is
+  skipped. udev, networkd, and NetworkManager run that program.
 
 ## 7.3.11.arch1-3
 
