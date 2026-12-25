@@ -100,8 +100,9 @@ reason for each patch.
   physical underlay and is not required. `--selftest` checks those paths
   without a tunnel.
 - `linux-rg-tailscale-gro` turns on `rx-udp-gro-forwarding` and turns off
-  `rx-gro-list` on an uplink that can change both. A link that cannot is
-  skipped. udev, networkd, and NetworkManager run that program.
+  `rx-gro-list` on a physical uplink, and only when forwarding is on.
+  A link that cannot is skipped. The unit is not enabled until
+  `/etc/linux-rg/udp-gro-forwarding` exists. `ethtool` is optional.
 - The boot guest checks those settings, forwards one UDP datagram, carries
   another through WireGuard, and checks that a new device takes the `fq`
   queue.
