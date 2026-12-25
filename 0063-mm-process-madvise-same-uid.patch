@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm/madvise: allow remote cold and pageout hints to a ptrace-capable caller
+
+process_madvise() on another process needs CAP_SYS_NICE for every hint. A
+session manager without privilege cannot page out an idle child of the same
+user, although it could attach to that child with ptrace and make it call
+madvise() itself.
+
+Add the sysctl vm.process_madvise_same_uid. While it is 1, the default, a
+caller without CAP_SYS_NICE can use MADV_COLD and MADV_PAGEOUT when it passes
+PTRACE_MODE_ATTACH_FSCREDS for the target. That check needs equal user and
+group IDs and a dumpable target, or CAP_SYS_PTRACE over it, and it asks the
+security modules. With kernel.yama.ptrace_scope=1 the target has to be a
+descendant of the caller, so a program cannot page out the unrelated programs
+of the same user. With ptrace_scope=0 it can.
+
+The existing PTRACE_MODE_READ_FSCREDS check stays first and does not go
+through the relational check of Yama, so it is not enough here. The second
+mm_access() repeats the lookup under exec_update_lock and compares the mm,
+because the target can call execve() between the two checks.
+
+MADV_WILLNEED and MADV_COLLAPSE still need the capability. All other hints
+are refused for a remote process with EINVAL, as before. 0 restores the
+behavior of 7.4.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/sysctl/vm.rst b/Documentation/admin-guide/sysctl/vm.rst
+index 3cb0138..8c1acba 100644
+--- a/Documentation/admin-guide/sysctl/vm.rst
++++ b/Documentation/admin-guide/sysctl/vm.rst
+@@ -66,6 +66,7 @@ Currently, these files are in /proc/sys/vm:
+ - panic_on_oom
+ - panic_on_unrecoverable_memory_failure
+ - percpu_pagelist_high_fraction
++- process_madvise_same_uid
+ - stat_interval
+ - stat_refresh
+ - numa_stat
+@@ -1029,6 +1030,28 @@ online CPUs.  If the user writes '0' to this sysctl, it will revert to
+ this default behavior.
+ 
+ 
++process_madvise_same_uid
++========================
++
++This controls whether process_madvise(2) with MADV_COLD or MADV_PAGEOUT on
++another process always needs CAP_SYS_NICE.
++
++= =====================================================================
++0 The caller needs CAP_SYS_NICE for every behavior.
++1 A caller without CAP_SYS_NICE can use MADV_COLD and MADV_PAGEOUT when
++  it could attach to the target with ptrace. MADV_WILLNEED and
++  MADV_COLLAPSE still need the capability.
++= =====================================================================
++
++The ptrace check (PTRACE_MODE_ATTACH_FSCREDS) needs equal user and group IDs
++and a dumpable target, or CAP_SYS_PTRACE in the user namespace of the target.
++The security modules can refuse it. With kernel.yama.ptrace_scope = 1 the
++target has to be a descendant of the caller or name it with PR_SET_PTRACER.
++With kernel.yama.ptrace_scope = 0 it can be any process of the same user.
++
++The default value is 1.
++
++
+ stat_interval
+ =============
+ 
+diff --git a/mm/madvise.c b/mm/madvise.c
+index ebb4ce7..dd94747 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -33,6 +33,7 @@
+ #include <linux/shmem_fs.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/swap_ops.h>
++#include <linux/sysctl.h>
+ 
+ #include <asm/tlb.h>
+ 
+@@ -2115,6 +2116,63 @@ static ssize_t vector_madvise(struct mm_struct *mm, struct iov_iter *iter,
+ 	return ret;
+ }
+ 
++static int sysctl_process_madvise_same_uid __read_mostly = 1;
++
++#ifdef CONFIG_SYSCTL
++static const struct ctl_table madvise_sysctl_table[] = {
++	{
++		.procname	= "process_madvise_same_uid",
++		.data		= &sysctl_process_madvise_same_uid,
++		.maxlen		= sizeof(sysctl_process_madvise_same_uid),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++};
++
++static int __init madvise_sysctl_init(void)
++{
++	register_sysctl_init("vm", madvise_sysctl_table);
++	return 0;
++}
++subsys_initcall(madvise_sysctl_init);
++#endif
++
++/*
++ * May the caller reclaim the memory of @task without CAP_SYS_NICE?
++ *
++ * A caller that may attach to @task with ptrace can already make it call
++ * madvise() itself, so MADV_COLD and MADV_PAGEOUT give it no new power. The
++ * attach check covers the credentials, dumpability and the LSMs, so Yama with
++ * ptrace_scope 1 limits this to descendants. Every other behavior keeps
++ * needing the capability.
++ */
++static bool process_madvise_may_reclaim(struct task_struct *task,
++		struct mm_struct *mm, int behavior)
++{
++	struct mm_struct *attach_mm;
++	bool same;
++
++	if (!READ_ONCE(sysctl_process_madvise_same_uid))
++		return false;
++	if (behavior != MADV_COLD && behavior != MADV_PAGEOUT)
++		return false;
++
++	/*
++	 * @task can have called execve() since @mm was taken. mm_access() does
++	 * the check and takes the mm under exec_update_lock, so an equal mm
++	 * means that the check was for the credentials that go with @mm.
++	 */
++	attach_mm = mm_access(task, PTRACE_MODE_ATTACH_FSCREDS);
++	if (IS_ERR(attach_mm))
++		return false;
++	same = attach_mm == mm;
++	mmput(attach_mm);
++
++	return same;
++}
++
+ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
+ 		size_t, vlen, int, behavior, unsigned int, flags)
+ {
+@@ -2165,9 +2223,11 @@ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
+ 	/*
+ 	 * Require CAP_SYS_NICE for influencing process performance. Note that
+ 	 * only non-destructive hints are currently supported for remote
+-	 * processes.
++	 * processes. vm.process_madvise_same_uid lets a caller that may ptrace
++	 * the target reclaim its memory without the capability.
+ 	 */
+-	if (mm != current->mm && !capable(CAP_SYS_NICE)) {
++	if (mm != current->mm && !capable(CAP_SYS_NICE) &&
++	    !process_madvise_may_reclaim(task, mm, behavior)) {
+ 		ret = -EPERM;
+ 		goto release_mm;
+ 	}

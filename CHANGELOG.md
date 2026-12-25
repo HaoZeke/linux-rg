@@ -5,6 +5,15 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0063` adds the sysctl `vm.process_madvise_same_uid`, which is 1 by
+  default. A program without `CAP_SYS_NICE` can use `MADV_COLD` and
+  `MADV_PAGEOUT` of `process_madvise` on a process that it could attach to
+  with ptrace. With `kernel.yama.ptrace_scope=1` these are its own
+  descendants. Every other hint is refused as before. Set the sysctl to 0
+  for the behavior of Linux 7.4.
+
 ### Machines
 
 - `80-linux-rg-ethernet-fq.rules` sets the root queue of an Ethernet
