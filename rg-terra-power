@@ -10,6 +10,7 @@ gpu_power_limit=
 ppt_watts=
 ppt_path=
 ppt_block=
+amd_fallback=0
 
 usage() {
   cat <<'USAGE'
@@ -18,11 +19,20 @@ usage: rg-terra-power [options] [profile]
 Apply or print rgam5terra power profiles for the Fractal Terra build.
 
 Profiles:
-  daily     EPP balance_performance, GPU 200 W, PPT 95 W
-  build     EPP performance, GPU 180 W, PPT 120 W
-  gaming    EPP balance_performance, GPU 220 W, PPT 105 W
-  quiet     EPP power, GPU 175 W, PPT 80 W
-  stress    EPP performance, no GPU power cap change, PPT 120 W
+  daily     EPP balance_performance, governor powersave, GPU 200 W, PPT 95 W
+  build     EPP performance, governor performance, GPU 180 W, PPT 120 W
+  gaming    EPP balance_performance, governor powersave, GPU 220 W, PPT 105 W
+  quiet     EPP power, governor powersave, GPU 175 W, PPT 80 W
+  stress    EPP performance, governor performance, no GPU power cap change, PPT 120 W
+
+amd-pstate-epp accepts only powersave and performance. A non-performance
+EPP is written after powersave, because the driver returns EBUSY while
+the governor is performance. performance is set only for that EPP.
+Zen 5 RAPL has no package power limit. That case is reported, and the
+note names a BIOS PPT cap for the 65 W NH-L9a. Quiet sets boost=0 and
+a 50 percent frequency cap. Daily and gaming keep boost and cap the
+frequency at 65 and 75 percent. Build and stress keep full boost and
+cpuinfo_max_freq. --sys-root points the writes at another sysfs tree.
 
 Options:
   --apply             Write sysfs values and run nvidia-smi when available
@@ -156,23 +166,149 @@ write_file() {
   if [[ $dry_run -eq 1 ]]; then
     printf '+ printf %%s %q > %q\n' "$value" "$path"
   else
-    printf '%s' "$value" > "$path"
+    printf 'set %s %s\n' "${path#"$sys_root"}" "$value"
+    printf '%s' "$value" >"$path"
   fi
 }
 
+sysfs_writable() {
+  local path=$1
+  [[ -w $path || ( $dry_run -eq 1 && -e $path ) ]]
+}
+
+# The first scaling_driver under this sysfs root, or nothing.
+cpufreq_driver() {
+  local path
+  local -a paths=()
+  shopt -s nullglob
+  paths=(
+    "$sys_root"/devices/system/cpu/cpu*/cpufreq/scaling_driver
+    "$sys_root"/devices/system/cpu/cpufreq/policy*/scaling_driver
+  )
+  shopt -u nullglob
+  for path in "${paths[@]}"; do
+    [[ -r $path ]] || continue
+    tr -d '[:space:]' <"$path"
+    return 0
+  done
+  return 1
+}
+
+# Active EPP only. Passive amd-pstate still uses schedutil.
+driver_is_amd_pstate_epp() {
+  local driver
+  driver=$(cpufreq_driver) || return 1
+  case $driver in
+    amd-pstate-epp|amd_pstate_epp) return 0 ;;
+  esac
+  return 1
+}
+
+driver_is_amd_pstate() {
+  local driver
+  driver=$(cpufreq_driver) || return 1
+  case $driver in
+    amd-pstate|amd-pstate-epp|amd_pstate|amd_pstate_epp) return 0 ;;
+  esac
+  return 1
+}
+
+governor_for_epp() {
+  if [[ $cpu_epp == performance ]]; then
+    printf '%s\n' performance
+  else
+    printf '%s\n' powersave
+  fi
+}
+
+# Share of the span from cpuinfo_min_freq to cpuinfo_max_freq.
+# performance keeps the top. quiet is the low end of the cooler range.
+amd_freq_share() {
+  if [[ $cpu_epp == performance ]]; then
+    printf '%s\n' 100
+    return
+  fi
+  if [[ $cpu_epp == power || $profile == quiet ]]; then
+    printf '%s\n' 50
+    return
+  fi
+  case $profile in
+    gaming) printf '%s\n' 75 ;;
+    *) printf '%s\n' 65 ;;
+  esac
+}
+
+amd_boost_value() {
+  if [[ $cpu_epp == performance ]]; then
+    printf '%s\n' 1
+    return
+  fi
+  if [[ $cpu_epp == power || $profile == quiet ]]; then
+    printf '%s\n' 0
+    return
+  fi
+  printf '%s\n' 1
+}
+
 apply_epp() {
-  local policy path seen=0
+  local policy gov_path epp_path gov seen=0 set_gov=0
+  gov=$(governor_for_epp)
+  if driver_is_amd_pstate_epp; then
+    set_gov=1
+  fi
   shopt -s nullglob
   for policy in "$sys_root"/devices/system/cpu/cpufreq/policy*; do
-    path=$policy/energy_performance_preference
-    [[ -w $path || ( $dry_run -eq 1 && -e $path ) ]] || continue
-    seen=1
-    write_file "$path" "$cpu_epp"
+    gov_path=$policy/scaling_governor
+    epp_path=$policy/energy_performance_preference
+    # Governor first. amd_pstate_epp returns EBUSY for any other EPP
+    # while the policy stays on performance.
+    if [[ $set_gov -eq 1 ]] && sysfs_writable "$gov_path"; then
+      seen=1
+      write_file "$gov_path" "$gov"
+    fi
+    if sysfs_writable "$epp_path"; then
+      seen=1
+      write_file "$epp_path" "$cpu_epp"
+    fi
   done
   shopt -u nullglob
   if [[ $seen -eq 0 ]]; then
     say "warn: no writable EPP files found under $sys_root/devices/system/cpu/cpufreq"
   fi
+}
+
+# No RAPL limit on AMD. Cap frequency instead of pretending the watt
+# write happened. performance profiles restore the full range.
+apply_amd_fallback() {
+  local share boost policy min max cap path
+  [[ $amd_fallback -eq 1 ]] || return 0
+  share=$(amd_freq_share)
+  boost=$(amd_boost_value)
+  say "notice: amd_pstate fallback boost=${boost} freq_share=${share}"
+  path=$sys_root/devices/system/cpu/cpufreq/boost
+  if sysfs_writable "$path"; then
+    write_file "$path" "$boost"
+  elif [[ -e $path ]]; then
+    say "warn: cpufreq boost is not writable: $path"
+  else
+    say "warn: cpufreq boost node is absent: $path"
+  fi
+  shopt -s nullglob
+  for policy in "$sys_root"/devices/system/cpu/cpufreq/policy*; do
+    [[ -r $policy/cpuinfo_min_freq && -r $policy/cpuinfo_max_freq ]] || continue
+    min=$(tr -d '[:space:]' <"$policy/cpuinfo_min_freq")
+    max=$(tr -d '[:space:]' <"$policy/cpuinfo_max_freq")
+    [[ $min =~ ^[0-9]+$ && $max =~ ^[0-9]+$ ]] || continue
+    ((max >= min)) || continue
+    cap=$((min + (max - min) * share / 100))
+    path=$policy/scaling_max_freq
+    if sysfs_writable "$path"; then
+      write_file "$path" "$cap"
+    elif [[ -e $path ]]; then
+      say "warn: scaling_max_freq is not writable: $path"
+    fi
+  done
+  shopt -u nullglob
 }
 
 apply_gpu_limit() {
@@ -241,11 +377,17 @@ preflight_ppt() {
   uw=$((10#$ppt_watts * 1000000))
   say "PPT target: ${ppt_watts}W"
   if ! path=$(find_ppt_limit); then
+    if driver_is_amd_pstate; then
+      say "notice: AMD RAPL has no writable package power limit (Zen 5 exposes energy counters only, so constraint_0_power_limit_uw does not exist). Set the PPT cap in BIOS for the 65 W NH-L9a."
+    fi
     if [[ $require_ppt -eq 1 && $dry_run -eq 0 ]]; then
       printf 'no package long_term powercap node under %s\n' "$sys_root/class/powercap" >&2
       exit 1
     fi
     say "warn: no package long_term powercap node under $sys_root/class/powercap"
+    if driver_is_amd_pstate; then
+      amd_fallback=1
+    fi
     ppt_block=skip
     return 0
   fi
@@ -311,5 +453,6 @@ say "profile: $profile"
 say "CPU EPP: $cpu_epp"
 say "GPU power limit: $gpu_power_limit"
 apply_epp
+apply_amd_fallback
 apply_gpu_limit
 apply_ppt

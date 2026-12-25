@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# The rgam5terra fragment, then olddefconfig when a Linux 7.4 tree is present.
+# LINUX_RG_KERNEL_TREE names that tree. /tmp/linux-7.4 is the local default.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+configure=$repo/scripts/linux-rg-configure
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+text=$("$configure" --print rgam5terra)
+last() {
+  grep -E "^(# )?$1(=| is not set)" <<<"$text" | tail -n 1
+}
+want() {
+  local got
+  got=$(last "$1" || true)
+  [[ $got == "$2" ]] || fail "$1: ${got:-missing}"
+}
+
+want CONFIG_IOMMU_DEFAULT_PASSTHROUGH 'CONFIG_IOMMU_DEFAULT_PASSTHROUGH=y'
+want CONFIG_IOMMU_DEFAULT_DMA_LAZY '# CONFIG_IOMMU_DEFAULT_DMA_LAZY is not set'
+want CONFIG_IOMMU_DEFAULT_DMA_STRICT '# CONFIG_IOMMU_DEFAULT_DMA_STRICT is not set'
+want CONFIG_PCI_REALLOC_ENABLE_AUTO 'CONFIG_PCI_REALLOC_ENABLE_AUTO=y'
+want CONFIG_SND_HDA_POWER_SAVE_DEFAULT 'CONFIG_SND_HDA_POWER_SAVE_DEFAULT=0'
+want CONFIG_SENSORS_K10TEMP 'CONFIG_SENSORS_K10TEMP=m'
+want CONFIG_SENSORS_PROM21_XHCI 'CONFIG_SENSORS_PROM21_XHCI=m'
+want CONFIG_USB_XHCI_PCI_PROM21 'CONFIG_USB_XHCI_PCI_PROM21=y'
+want CONFIG_SENSORS_SPD5118 'CONFIG_SENSORS_SPD5118=m'
+want CONFIG_SENSORS_SPD5118_DETECT 'CONFIG_SENSORS_SPD5118_DETECT=y'
+want CONFIG_I2C_PIIX4 'CONFIG_I2C_PIIX4=m'
+want CONFIG_SENSORS_NCT6775 'CONFIG_SENSORS_NCT6775=m'
+want CONFIG_SENSORS_NCT6683 'CONFIG_SENSORS_NCT6683=m'
+want CONFIG_INTEL_RAPL 'CONFIG_INTEL_RAPL=m'
+want CONFIG_AMD_HSMP_ACPI 'CONFIG_AMD_HSMP_ACPI=m'
+want CONFIG_SP5100_TCO 'CONFIG_SP5100_TCO=m'
+want CONFIG_DM_CRYPT 'CONFIG_DM_CRYPT=m'
+want CONFIG_CRYPTO_AES_NI_INTEL 'CONFIG_CRYPTO_AES_NI_INTEL=m'
+want CONFIG_SATA_AHCI 'CONFIG_SATA_AHCI=m'
+want CONFIG_EDAC_AMD64 'CONFIG_EDAC_AMD64=m'
+want CONFIG_SND_HDA_INTEL 'CONFIG_SND_HDA_INTEL=m'
+want CONFIG_SND_HDA_CODEC_REALTEK 'CONFIG_SND_HDA_CODEC_REALTEK=m'
+want CONFIG_SND_HDA_CODEC_ALC662 'CONFIG_SND_HDA_CODEC_ALC662=m'
+want CONFIG_SND_HDA_CODEC_HDMI 'CONFIG_SND_HDA_CODEC_HDMI=m'
+want CONFIG_REALTEK_PHY 'CONFIG_REALTEK_PHY=m'
+want CONFIG_R8169 'CONFIG_R8169=m'
+want CONFIG_MT7921E 'CONFIG_MT7921E=m'
+want CONFIG_VHOST_NET 'CONFIG_VHOST_NET=m'
+want CONFIG_VHOST_VSOCK 'CONFIG_VHOST_VSOCK=m'
+
+# vhost-vsock is not turned off in order to name vhost-net.
+if grep -qxF '# CONFIG_VHOST_VSOCK is not set' <<<"$text"; then
+  fail "the fragment turns VHOST_VSOCK off"
+fi
+
+grep -qxF 'options nvidia_drm fbdev=1' "$repo/rgam5terra-nvidia.conf" \
+  || fail "nvidia_drm fbdev=1 is missing"
+grep -qxF 'ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]*n[0-9]*", ATTRS{vendor}=="0x15b7", ATTRS{device}=="0x5030", ATTR{queue/rq_affinity}="2"' \
+  "$repo/rgam5terra-nvme.rules" || fail "SN850X rq_affinity rule is missing"
+
+tree=${LINUX_RG_KERNEL_TREE:-}
+if [[ -n $tree ]]; then
+  [[ -f $tree/Makefile ]] || fail "LINUX_RG_KERNEL_TREE has no Makefile: $tree"
+elif [[ -f /tmp/linux-7.4/Makefile ]]; then
+  tree=/tmp/linux-7.4
+fi
+if [[ -n $tree ]]; then
+  log=$(mktemp)
+  set +e
+  "$configure" "$tree" rgam5terra >"$log" 2>&1
+  rc=$?
+  set -e
+  # A vanilla Linux 7.4 tree has no BORE, BBRv3, or Warp. Those lines fail
+  # the profile check. A Terra pin must not be one of the failures, and
+  # olddefconfig must still have taken the pin.
+  if [[ $rc -ne 0 ]]; then
+    if grep -E 'CONFIG_(IOMMU_DEFAULT_|PCI_REALLOC_ENABLE_AUTO|SND_HDA_POWER_SAVE_DEFAULT|SENSORS_SPD5118|SENSORS_PROM21_XHCI|USB_XHCI_PCI_PROM21|VHOST_NET|VHOST_VSOCK|SATA_AHCI|SND_HDA_CODEC_REALTEK|SND_HDA_CODEC_HDMI|SND_HDA_CODEC_ALC662|I2C_PIIX4|SENSORS_K10TEMP|SENSORS_NCT6775|SENSORS_NCT6683|INTEL_RAPL|AMD_HSMP_ACPI|SP5100_TCO|DM_CRYPT|CRYPTO_AES_NI_INTEL|EDAC_AMD64|REALTEK_PHY|R8169|MT7921E)\>' "$log"; then
+      fail "linux-rg-configure rejected a Terra pin"
+    fi
+  fi
+  while IFS= read -r line; do
+    [[ $line == CONFIG_* || $line == '# CONFIG_'* ]] || continue
+    grep -qxF -- "$line" "$tree/.config" || fail "olddefconfig dropped $line"
+  done < <(
+    last CONFIG_IOMMU_DEFAULT_PASSTHROUGH
+    last CONFIG_IOMMU_DEFAULT_DMA_LAZY
+    last CONFIG_PCI_REALLOC_ENABLE_AUTO
+    last CONFIG_SND_HDA_POWER_SAVE_DEFAULT
+    last CONFIG_SENSORS_SPD5118
+    last CONFIG_SENSORS_PROM21_XHCI
+    last CONFIG_USB_XHCI_PCI_PROM21
+    last CONFIG_VHOST_NET
+    last CONFIG_VHOST_VSOCK
+    last CONFIG_SATA_AHCI
+    last CONFIG_SND_HDA_CODEC_REALTEK
+    last CONFIG_SND_HDA_CODEC_HDMI
+  )
+  if grep -qxF 'CONFIG_IOMMU_DEFAULT_DMA_LAZY=y' "$tree/.config"; then
+    fail "olddefconfig left DMA_LAZY on"
+  fi
+  rm -f "$log"
+fi
+
+printf 'ok\n'

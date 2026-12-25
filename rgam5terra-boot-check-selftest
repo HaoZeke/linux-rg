@@ -239,4 +239,76 @@ expect_rc 2 'SKIP loopback found=ping-missing expected=present' \
   --uname-release 9.9.9-rg
 printf 'unknown\n' >"$tmpdir/sys/class/net/lo/operstate"
 
+# amd-pstate-epp uses powersave. That must not produce a schedutil warning.
+pol=$tmpdir/sys/devices/system/cpu/cpufreq/policy0
+mkdir -p "$pol"
+printf 'amd-pstate-epp\n' >"$pol/scaling_driver"
+printf 'powersave\n' >"$pol/scaling_governor"
+printf 'balance_performance\n' >"$pol/energy_performance_preference"
+cat >"$tmpdir/proc/cpuinfo" <<'EOF'
+processor       : 0
+vendor_id       : AuthenticAMD
+cpu family      : 26
+model           : 68
+model name      : AMD Ryzen 9 9950X 16-Core Processor
+stepping        : 1
+microcode       : 0x0b404108
+flags           : fpu rdseed avx512f
+EOF
+expect_rc 0 'ok cpufreq-policy0 found=amd-pstate-epp/powersave expected=powersave-or-performance' live
+if rg -q schedutil "$tmpdir/last.out"; then
+  fail "schedutil warning on amd_pstate_epp: $(rg schedutil "$tmpdir/last.out")"
+fi
+rg -q -F 'ok rdseed-microcode found=0x0b404108 expected=>=0x0b404108' "$tmpdir/last.out" \
+  || fail "current RDSEED floor was not accepted"
+
+printf 'amd_pstate_epp\n' >"$pol/scaling_driver"
+expect_rc 0 'ok cpufreq-policy0 found=amd_pstate_epp/powersave expected=powersave-or-performance' live
+printf 'amd-pstate-epp\n' >"$pol/scaling_driver"
+
+printf 'performance\n' >"$pol/scaling_governor"
+expect_rc 0 'ok cpufreq-policy0 found=amd-pstate-epp/performance expected=powersave-or-performance' live
+printf 'powersave\n' >"$pol/scaling_governor"
+
+cat >"$tmpdir/proc/cpuinfo" <<'EOF'
+vendor_id       : AuthenticAMD
+cpu family      : 26
+model           : 68
+stepping        : 0
+microcode       : 0x0b404000
+flags           : fpu avx512f
+EOF
+expect_rc 0 'ok cpufreq-policy0 found=amd-pstate-epp/powersave expected=powersave-or-performance' live
+rg -q -F 'warn rdseed-microcode found=0x0b404000 expected=>=0x0b404035' "$tmpdir/last.out" \
+  || fail "old stepping 0 microcode was not a warning"
+if rg -q '^FAIL rdseed' "$tmpdir/last.out"; then
+  fail "old microcode failed the boot check"
+fi
+
+cat >"$tmpdir/proc/cpuinfo" <<'EOF'
+vendor_id       : AuthenticAMD
+cpu family      : 26
+model           : 68
+stepping        : 1
+microcode       : 0x0b404035
+flags           : fpu rdseed
+EOF
+expect_rc 0 'warn rdseed-microcode found=0x0b404035 expected=>=0x0b404108' live
+
+cat >"$tmpdir/proc/cpuinfo" <<'EOF'
+vendor_id       : GenuineIntel
+cpu family      : 6
+model           : 154
+stepping        : 3
+microcode       : 0x1
+flags           : fpu
+EOF
+expect_rc 0 'ok rdseed-microcode found=not-zen5 expected=not-required' live
+
+rm -f "$tmpdir/proc/cpuinfo"
+printf 'acpi-cpufreq\n' >"$pol/scaling_driver"
+printf 'powersave\n' >"$pol/scaling_governor"
+expect_rc 1 'FAIL cpufreq-policy0 found=acpi-cpufreq/powersave expected=schedutil' live
+rm -rf "$pol"
+
 printf 'ok\n'

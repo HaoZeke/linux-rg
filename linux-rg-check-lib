@@ -337,3 +337,45 @@ want_apst() {
     result FAIL nvme-apst "$state" "enabled"
   fi
 }
+
+# amd-pstate active mode is a setpolicy driver. powersave and performance
+# are the governors, and EPP selects the bias. schedutil cannot bind.
+# A policy with no scaling_driver is left alone so a partial fixture
+# does not change the exit code.
+want_setpolicy_governor() {
+  local policy driver gov base
+  local -a policies=()
+  [[ -n ${sys_root:-} ]] || return 0
+  shopt -s nullglob
+  policies=("$sys_root"/devices/system/cpu/cpufreq/policy*)
+  shopt -u nullglob
+  [[ ${#policies[@]} -gt 0 ]] || return 0
+  for policy in "${policies[@]}"; do
+    [[ -r $policy/scaling_driver ]] || continue
+    base=$(basename "$policy")
+    driver=$(read_trimmed "$policy/scaling_driver")
+    gov=missing
+    if [[ -r $policy/scaling_governor ]]; then
+      gov=$(read_trimmed "$policy/scaling_governor")
+    fi
+    case $driver in
+      amd-pstate-epp|amd_pstate_epp)
+        case $gov in
+          powersave|performance)
+            result ok "cpufreq-$base" "$driver/$gov" "powersave-or-performance"
+            ;;
+          *)
+            result FAIL "cpufreq-$base" "$driver/$gov" "powersave-or-performance"
+            ;;
+        esac
+        ;;
+      *)
+        if [[ $gov == schedutil ]]; then
+          result ok "cpufreq-$base" "$driver/$gov" "schedutil"
+        else
+          result FAIL "cpufreq-$base" "$driver/$gov" "schedutil"
+        fi
+        ;;
+    esac
+  done
+}

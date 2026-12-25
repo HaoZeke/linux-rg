@@ -26,6 +26,27 @@ reason for each patch.
   `CONFIG_IPU_BRIDGE`. They turn `CONFIG_SND_SOC_SOF_AMD_TOPLEVEL`
   off. These Intel machines have no AMD audio DSP, and a snapshot
   that never loaded the module still kept it.
+- `rgam5terra.config` sets `CONFIG_IOMMU_DEFAULT_PASSTHROUGH=y`,
+  `CONFIG_PCI_REALLOC_ENABLE_AUTO=y`, and
+  `CONFIG_SND_HDA_POWER_SAVE_DEFAULT=0`. It pins the Terra sensors and
+  device modules (`k10temp`, `prom21-xhci`, `spd5118`, `nct6775`,
+  `nct6683`, `i2c-piix4`, `ahci`, the Realtek HDA codec, `r8169`,
+  `mt7921e`). `CONFIG_VHOST_NET=m` sits beside `CONFIG_VHOST_VSOCK=m`.
+- `rg-terra-power` writes `scaling_governor=powersave` before a
+  non-performance EPP, and `performance` only when the EPP is
+  `performance`. On AMD, a missing RAPL package limit is reported and
+  the note names a BIOS PPT cap for the 65 W NH-L9a. Quiet sets
+  `boost=0` and a 50 percent frequency cap. Daily and gaming keep
+  boost and cap the frequency at 65 and 75 percent. Build and stress
+  keep full boost and `cpuinfo_max_freq`.
+- `rgam5terra-boot-check` and `rgam5terra-thermal-check` accept
+  `amd-pstate-epp` with `powersave` or `performance`. They do not require
+  `schedutil` on that driver. The boot check warns when Zen 5 stepping 0
+  or 1 microcode is older than `0x0b404035` or `0x0b404108`. The thermal
+  check reads `prom21_xhci` and `spd5118` when those sensors are present.
+  A DIMM above 50 C fails. `rgam5terra-nvidia.conf` sets
+  `nvidia_drm fbdev=1`. `rgam5terra-nvme.rules` sets `rq_affinity=2` on
+  PCI `15b7:5030`.
 
 ## 7.4-4 - 2026-12-25
 
