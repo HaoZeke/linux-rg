@@ -17,6 +17,11 @@
  *	Copy one UDP datagram to the standard output.
  *   guest-helper udp-send ADDRESS PORT
  *	Send the standard input as one UDP datagram.
+ *   guest-helper udp-gso-send ADDRESS PORT GSO LENGTH
+ *	Send LENGTH bytes as one UDP datagram segmented every GSO bytes.
+ *   guest-helper udp-gro-listen PORT MINLEN
+ *	Read UDP until one datagram is at least MINLEN bytes and carries a
+ *	UDP_GRO segment size. Print "gso=N len=N".
  *   guest-helper drop COMMAND [ARG]...
  *	Run COMMAND as a uid that cannot read a mode of 000.
  */
@@ -24,6 +29,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -143,6 +149,86 @@ static int udp_transmit(const char *address, int port)
 	return 0;
 }
 
+/* Linux SOL_UDP / UDP_SEGMENT / UDP_GRO. The names are not in every libc. */
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
+#ifndef UDP_GRO
+#define UDP_GRO 104
+#endif
+
+static int udp_gso_send(const char *address, int port, int gso, int length)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+	char buf[4096];
+	int s, i;
+
+	if (gso < 1 || length <= gso || length > (int)sizeof(buf))
+		return 1;
+	if (inet_pton(AF_INET, address, &a.sin_addr) != 1)
+		return 1;
+	for (i = 0; i < length; i++)
+		buf[i] = (char)('A' + (i % 26));
+	s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s < 0)
+		return 1;
+	if (setsockopt(s, SOL_UDP, UDP_SEGMENT, &gso, sizeof(gso)) != 0)
+		return 1;
+	if (sendto(s, buf, (size_t)length, 0, (struct sockaddr *)&a, sizeof(a)) != length)
+		return 1;
+	return 0;
+}
+
+static int udp_gro_listen(int port, int minlen)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+	struct timeval tv = { .tv_sec = 15 };
+	char buf[4096];
+	char ctrl[CMSG_SPACE(sizeof(int))];
+	char line[64];
+	struct iovec iov;
+	struct msghdr msg;
+	struct cmsghdr *cmsg;
+	int s, gso, wrote;
+	ssize_t n;
+
+	s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)))
+		return 1;
+	gso = 1;
+	if (setsockopt(s, SOL_UDP, UDP_GRO, &gso, sizeof(gso)) != 0)
+		return 1;
+	if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0)
+		return 1;
+	for (;;) {
+		memset(&msg, 0, sizeof(msg));
+		iov.iov_base = buf;
+		iov.iov_len = sizeof(buf);
+		msg.msg_iov = &iov;
+		msg.msg_iovlen = 1;
+		msg.msg_control = ctrl;
+		msg.msg_controllen = sizeof(ctrl);
+		n = recvmsg(s, &msg, 0);
+		if (n < 0)
+			return 1;
+		gso = 0;
+		for (cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+			if (cmsg->cmsg_level == SOL_UDP && cmsg->cmsg_type == UDP_GRO &&
+			    cmsg->cmsg_len >= CMSG_LEN(sizeof(int)))
+				memcpy(&gso, CMSG_DATA(cmsg), sizeof(gso));
+		}
+		if (n >= (ssize_t)minlen && gso > 0)
+			break;
+	}
+	wrote = snprintf(line, sizeof(line), "gso=%d len=%d\n", gso, (int)n);
+	if (wrote < 0 || write(STDOUT_FILENO, line, (size_t)wrote) != wrote)
+		return 1;
+	return 0;
+}
+
 static int drop(char **argv)
 {
 	gid_t unused = 0;
@@ -171,6 +257,10 @@ int main(int argc, char **argv)
 		return udp_receive(atoi(argv[2]));
 	if (argc == 4 && !strcmp(argv[1], "udp-send"))
 		return udp_transmit(argv[2], atoi(argv[3]));
+	if (argc == 6 && !strcmp(argv[1], "udp-gso-send"))
+		return udp_gso_send(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]));
+	if (argc == 4 && !strcmp(argv[1], "udp-gro-listen"))
+		return udp_gro_listen(atoi(argv[2]), atoi(argv[3]));
 	if (argc >= 3 && !strcmp(argv[1], "drop"))
 		return drop(argv + 2);
 	return 2;
