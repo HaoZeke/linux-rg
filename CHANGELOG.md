@@ -36,12 +36,13 @@ reason for each patch.
   scheduler that was running, including the name `scxctl get` prints.
   The router does not load while that is in progress. The sleep unit
   keeps `/run/asa-router` when it stops, and the router does not remove it.
+  It has a state directory, so resume can record the power class.
 - Scheduler changes go through `scx_loader`. `scxctl` is the client. The
   system bus is used when that client is missing and `org.scx.Loader` is
-  on the bus. A missing service leaves the fair class in place when
-  sched_ext is already disabled. A failed switch does too. `scx_bpfland`
-  and `scx_p2dq` are the schedulers the router is built to switch;
-  `scx_lavd` and `scx_rusty` stay allowed.
+  on the bus. That loader is queried with `current`. A missing service
+  leaves the fair class in place when sched_ext is already disabled. A
+  failed switch does too. `scx_bpfland` and `scx_p2dq` are the schedulers
+  the router is built to switch; `scx_lavd` and `scx_rusty` stay allowed.
 - `asa-router` accepts only `scx_bpfland`, `scx_lavd`, `scx_p2dq`, and
   `scx_rusty`. A path, a flag, or any other name is refused. On exit it
   returns to the fair class and waits until sched_ext says disabled, and
