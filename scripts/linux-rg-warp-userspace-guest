@@ -56,27 +56,38 @@ tag=WARP-CLEARTEXT-TAG-9f3a
 /bin/ip netns exec isp warp-userspace-test listen 10.88.0.1 9 /run/tunnel-ok "$tag" &
 /bin/ip netns exec isp warp-userspace-test sniff isp0 /run/sniff.out "$tag" 51820 &
 
+mkdir -p /dev/vfio
+if [ ! -e /dev/mem ]; then
+	mknod -m 600 /dev/mem c 1 1 || fail "dev mem"
+fi
+if [ ! -e /dev/vfio/vfio ]; then
+	mknod -m 600 /dev/vfio/vfio c 10 196 || fail "dev vfio"
+fi
+/bin/warp-userspace-test unix /warp-plane.sock &
+
 i=0
-while [ ! -s /run/sniff.pid ] || [ ! -s /run/listen.pid ]; do
+while [ ! -s /run/sniff.pid ] || [ ! -s /run/listen.pid ] || [ ! -s /run/unix.pid ]; do
 	i=$((i + 1))
-	if [ "$i" -gt 50 ]; then
+	if [ "$i" -gt 10 ]; then
 		fail "listener did not start"
 	fi
-	usleep 100000
+	sleep 1
 done
 
-warpctl boot \
-	--phys phy0 \
-	--endpoint 198.51.100.2:51820 \
-	--private-key-file /run/local.priv \
-	--peer-key-file /run/remote.pub \
-	--listen-port 51820 \
-	--wg-addr 10.88.0.2/24 \
-	--tunnel-peer 10.88.0.1/32 \
-	--warp-addr 10.77.0.2/24 \
-	--warp-gw 10.77.0.1 \
-	--origin portal.example \
-	--exec /bin/warp-userspace-test -- \
+cat > /run/boot.conf <<'EOF'
+phys=phy0
+endpoint=198.51.100.2:51820
+private_key_file=/run/local.priv
+peer_key_file=/run/remote.pub
+listen_port=51820
+wg_addr=10.88.0.2/24
+tunnel_peer=10.88.0.1/32
+warp_addr=10.77.0.2/24
+warp_gw=10.77.0.1
+origin=wrong.example
+exec=/bin/warp-userspace-test
+EOF
+warpctl boot --conf /run/boot.conf --origin portal.example -- \
 	probe --tunnel 10.88.0.1 --port 9 --tag "$tag" \
 	--phys 198.51.100.2 --origin portal.example
 probe_rc=$?
@@ -90,7 +101,7 @@ if [ -s /run/sniff.pid ]; then
 		if [ "$i" -gt 50 ]; then
 			break
 		fi
-		usleep 100000
+		sleep 1
 	done
 fi
 if [ -s /run/listen.pid ]; then

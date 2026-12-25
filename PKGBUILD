@@ -157,6 +157,7 @@ build() {
   make -C tools/bpf/bpftool vmlinux.h feature-clang-bpf-co-re=1
   gcc $CPPFLAGS $CFLAGS $LDFLAGS -pthread \
     -o "$srcdir/linux-rg-frame" "$startdir/bench/linux-rg-frame.c"
+  make -C "$startdir/warp" CC="${CC:-gcc}" OUT="$srcdir/warp-out"
 }
 
 _package() {
@@ -176,6 +177,7 @@ _package() {
     'sof-firmware: sound on laptops whose audio DSP runs SOF'
     'v4l2loopback-utils: utilities to control v4l2loopback devices'
     'wireless-regdb: to set the correct wireless channels of your country'
+    'iproute2: warpctl boot'
   )
 
   cd $_srcname
@@ -225,6 +227,12 @@ _package() {
   fi
 
   echo "Installing the programs..."
+  install -Dm755 "$srcdir/warp-out/warpctl" "$pkgdir/usr/bin/warpctl"
+  install -Dm755 "$srcdir/warp-out/warp-portal" "$pkgdir/usr/bin/warp-portal"
+  install -Dm644 "$startdir/warp/initcpio/hooks/warp" \
+    "$pkgdir/usr/lib/initcpio/hooks/warp"
+  install -Dm644 "$startdir/warp/initcpio/install/warp" \
+    "$pkgdir/usr/lib/initcpio/install/warp"
   install -Dt "$pkgdir/usr/bin" -m755 "$startdir/asa-router" \
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
     "$startdir/scripts/linux-rg-sysrq-check"

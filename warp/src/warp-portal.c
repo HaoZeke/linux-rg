@@ -12,6 +12,15 @@ static void usage(void)
 	exit(2);
 }
 
+static int parse_fd(const char *text)
+{
+	unsigned long value;
+
+	if (parse_bounded(text, 65535, &value))
+		return -1;
+	return (int)value;
+}
+
 int main(int argc, char **argv)
 {
 	const char *origin = NULL;
@@ -23,13 +32,13 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--origin") && i + 1 < argc)
 			origin = argv[++i];
 		else if (!strcmp(argv[i], "--go-fd") && i + 1 < argc)
-			go_fd = atoi(argv[++i]);
+			go_fd = parse_fd(argv[++i]);
 		else if (!strcmp(argv[i], "--status-fd") && i + 1 < argc)
-			status_fd = atoi(argv[++i]);
+			status_fd = parse_fd(argv[++i]);
 		else
 			usage();
 	}
-	if (!origin || go_fd < 0 || status_fd < 0)
+	if (!origin_ok(origin) || go_fd < 0 || status_fd < 0)
 		usage();
 	return portal_daemon(origin, go_fd, status_fd);
 }

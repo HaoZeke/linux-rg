@@ -1,27 +1,52 @@
 #include "warp.h"
 
+#include "../include/warp_uapi.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 const char *warp_prog = "warp";
 
+static pid_t watched[8];
+static int nwatched;
+
+void watch_child(pid_t pid)
+{
+	if (pid > 0 && nwatched < (int)(sizeof(watched) / sizeof(watched[0])))
+		watched[nwatched++] = pid;
+}
+
 void die(const char *fmt, ...)
 {
 	va_list ap;
+	int i;
 
+	for (i = 0; i < nwatched; i++) {
+		if (watched[i] > 0)
+			kill(watched[i], SIGKILL);
+	}
 	fprintf(stderr, "%s: ", warp_prog);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
 	fputc('\n', stderr);
 	exit(1);
+}
+
+void secret_wipe(void *p, size_t n)
+{
+	if (p && n)
+		explicit_bzero(p, n);
 }
 
 void *xmalloc(size_t n)
@@ -34,6 +59,81 @@ void *xmalloc(size_t n)
 	if (!p)
 		die("out of memory");
 	return p;
+}
+
+int parse_bounded(const char *text, unsigned long max, unsigned long *out)
+{
+	char *end = NULL;
+	unsigned long value;
+
+	if (!text || text[0] == '\0')
+		return -EINVAL;
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (errno || end == text || !end || *end != '\0' || value > max)
+		return -EINVAL;
+	*out = value;
+	return 0;
+}
+
+int origin_ok(const char *origin)
+{
+	size_t i, n;
+
+	if (!origin)
+		return 0;
+	n = strlen(origin);
+	if (n == 0 || n >= WARP_PORTAL_ORIGIN_MAX)
+		return 0;
+	for (i = 0; i < n; i++) {
+		unsigned char c = (unsigned char)origin[i];
+
+		if (c <= 32 || c >= 127)
+			return 0;
+	}
+	return 1;
+}
+
+int fill_random(void *buf, size_t n)
+{
+	unsigned char *p = buf;
+	size_t left = n;
+	int fd;
+
+	while (left) {
+		ssize_t r = getrandom(p, left, 0);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		p += (size_t)r;
+		left -= (size_t)r;
+	}
+	if (left == 0)
+		return 0;
+	fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	while (left) {
+		ssize_t r = read(fd, p, left);
+
+		if (r < 0) {
+			if (errno == EINTR)
+				continue;
+			close(fd);
+			return -errno;
+		}
+		if (r == 0) {
+			close(fd);
+			return -EIO;
+		}
+		p += (size_t)r;
+		left -= (size_t)r;
+	}
+	close(fd);
+	return 0;
 }
 
 static int nibble(char c)
@@ -81,80 +181,101 @@ void hex_format(const unsigned char *in, size_t len, char *out)
 	out[len * 2] = '\0';
 }
 
+static ssize_t read_retry(int fd, void *buf, size_t n)
+{
+	for (;;) {
+		ssize_t r = read(fd, buf, n);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		return r;
+	}
+}
+
+static ssize_t write_retry(int fd, const void *buf, size_t n)
+{
+	for (;;) {
+		ssize_t w = write(fd, buf, n);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		return w;
+	}
+}
+
 int read_key_file(const char *path, unsigned char key[32])
 {
 	char buf[80];
-	int fd;
+	int fd, rc;
 	ssize_t n;
 
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return -errno;
-	n = read(fd, buf, sizeof(buf) - 1);
+	n = read_retry(fd, buf, sizeof(buf) - 1);
 	close(fd);
-	if (n < 0)
+	if (n < 0) {
+		secret_wipe(buf, sizeof(buf));
 		return -errno;
+	}
+	if (n == (ssize_t)sizeof(buf) - 1) {
+		secret_wipe(buf, sizeof(buf));
+		return -E2BIG;
+	}
 	buf[n] = '\0';
 	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r'))
 		buf[--n] = '\0';
-	if (hex_parse(buf, key, 32))
-		return -EINVAL;
-	return 0;
+	rc = hex_parse(buf, key, 32) ? -EINVAL : 0;
+	secret_wipe(buf, sizeof(buf));
+	return rc;
+}
+
+static int write_private(const char *path, const char *text, size_t len)
+{
+	int fd, rc = 0;
+	size_t off = 0;
+
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (fd < 0)
+		return -errno;
+	if (fchmod(fd, 0600) < 0) {
+		rc = -errno;
+		goto out;
+	}
+	while (off < len) {
+		ssize_t w = write_retry(fd, text + off, len - off);
+
+		if (w < 0) {
+			rc = -errno;
+			goto out;
+		}
+		off += (size_t)w;
+	}
+out:
+	close(fd);
+	return rc;
 }
 
 int write_hex_file(const char *path, const unsigned char *key, size_t len)
 {
 	char text[160];
-	int fd;
-	ssize_t n, off;
+	int rc;
 
-	if (len * 2 + 2 > sizeof(text))
+	if (len > 64 || len * 2 + 2 > sizeof(text))
 		return -E2BIG;
 	hex_format(key, len, text);
-	strcat(text, "\n");
-	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-	if (fd < 0)
-		return -errno;
-	off = 0;
-	n = (ssize_t)strlen(text);
-	while (off < n) {
-		ssize_t w = write(fd, text + off, (size_t)(n - off));
-
-		if (w < 0) {
-			int err = errno;
-
-			close(fd);
-			return -err;
-		}
-		off += w;
-	}
-	close(fd);
-	return 0;
+	text[len * 2] = '\n';
+	text[len * 2 + 1] = '\0';
+	rc = write_private(path, text, len * 2 + 1);
+	secret_wipe(text, sizeof(text));
+	return rc;
 }
 
 int write_text_file(const char *path, const char *text)
 {
-	int fd;
-	size_t len, off;
+	size_t len = strlen(text);
 
-	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-	if (fd < 0)
-		return -errno;
-	len = strlen(text);
-	off = 0;
-	while (off < len) {
-		ssize_t w = write(fd, text + off, len - off);
-
-		if (w < 0) {
-			int err = errno;
-
-			close(fd);
-			return -err;
-		}
-		off += (size_t)w;
-	}
-	close(fd);
-	return 0;
+	return write_private(path, text, len);
 }
 
 int read_text_file(const char *path, char *buf, size_t cap)
@@ -164,13 +285,15 @@ int read_text_file(const char *path, char *buf, size_t cap)
 
 	if (cap == 0)
 		return -EINVAL;
-	fd = open(path, O_RDONLY | O_CLOEXEC);
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return -errno;
-	n = read(fd, buf, cap - 1);
+	n = read_retry(fd, buf, cap - 1);
 	close(fd);
 	if (n < 0)
 		return -errno;
+	if ((size_t)n == cap - 1)
+		return -E2BIG;
 	buf[n] = '\0';
 	return 0;
 }
@@ -190,8 +313,14 @@ int run_cmd(char *const argv[])
 			strerror(errno));
 		_exit(127);
 	}
-	if (waitpid(pid, &status, 0) < 0)
-		return -errno;
+	for (;;) {
+		if (waitpid(pid, &status, 0) < 0) {
+			if (errno == EINTR)
+				continue;
+			return -errno;
+		}
+		break;
+	}
 	if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
 		return 0;
 	fprintf(stderr, "%s: command failed:", warp_prog);
@@ -214,7 +343,7 @@ int write_sysctl(const char *path, const char *value)
 	len = strlen(value);
 	off = 0;
 	while (off < len) {
-		ssize_t w = write(fd, value + off, len - off);
+		ssize_t w = write_retry(fd, value + off, len - off);
 
 		if (w < 0) {
 			int err = errno;
@@ -234,13 +363,10 @@ int write_full(int fd, const void *buf, size_t len)
 	size_t off = 0;
 
 	while (off < len) {
-		ssize_t w = write(fd, p + off, len - off);
+		ssize_t w = write_retry(fd, p + off, len - off);
 
-		if (w < 0) {
-			if (errno == EINTR)
-				continue;
+		if (w < 0)
 			return -errno;
-		}
 		off += (size_t)w;
 	}
 	return 0;
@@ -270,12 +396,9 @@ int read_line_fd(int fd, char *buf, size_t cap, int timeout_ms)
 		}
 		if (w == 0)
 			return -ETIMEDOUT;
-		r = read(fd, &c, 1);
-		if (r < 0) {
-			if (errno == EINTR)
-				continue;
+		r = read_retry(fd, &c, 1);
+		if (r < 0)
 			return -errno;
-		}
 		if (r == 0)
 			return -EPIPE;
 		if (c == '\n') {

@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -18,6 +19,8 @@ void nb_init(struct nb *n)
 
 void nb_free(struct nb *n)
 {
+	if (n->b && n->cap)
+		explicit_bzero(n->b, n->cap);
 	free(n->b);
 	n->b = NULL;
 	n->len = 0;
@@ -26,9 +29,13 @@ void nb_free(struct nb *n)
 
 static void nb_need(struct nb *n, size_t more)
 {
+	if (more > SIZE_MAX - n->len)
+		die("netlink message is too large");
 	while (n->len + more > n->cap) {
 		unsigned char *grown;
 
+		if (n->cap > SIZE_MAX / 2)
+			die("netlink message is too large");
 		n->cap *= 2;
 		grown = realloc(n->b, n->cap);
 		if (!grown)
@@ -131,7 +138,7 @@ int genl_open(void)
 	struct timeval tv;
 	int fd;
 
-	fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+	fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC);
 	if (fd < 0)
 		return -errno;
 	memset(&sa, 0, sizeof(sa));
@@ -164,8 +171,15 @@ int genl_call(int fd, uint32_t family, uint8_t cmd, uint8_t version,
 	uint32_t seq;
 	int want_ack = (flags & NLM_F_ACK) != 0;
 	int want_done = (flags & NLM_F_DUMP) != 0;
+	int rc = 0;
+	int ack = 0;
+	unsigned char pkt[8192];
 
+	if (alen > SIZE_MAX - (NLMSG_HDRLEN + GENL_HDRLEN))
+		return -E2BIG;
 	mlen = NLMSG_HDRLEN + GENL_HDRLEN + alen;
+	if (mlen > UINT32_MAX)
+		return -E2BIG;
 	msg = xmalloc(mlen);
 	nl = (struct nlmsghdr *)msg;
 	gh = (struct genlmsghdr *)(msg + NLMSG_HDRLEN);
@@ -183,62 +197,98 @@ int genl_call(int fd, uint32_t family, uint8_t cmd, uint8_t version,
 	memset(&da, 0, sizeof(da));
 	da.nl_family = AF_NETLINK;
 	if (sendto(fd, msg, mlen, 0, (struct sockaddr *)&da, sizeof(da)) < 0) {
-		int err = errno;
-
-		free(msg);
-		return -err;
+		rc = -errno;
+		goto out;
 	}
-	free(msg);
 
 	for (;;) {
+		struct sockaddr_nl src;
+		socklen_t sl = sizeof(src);
 		ssize_t n;
-		size_t off;
+		size_t off = 0;
 
-		if (got + 16 > rxcap)
-			return -ENOBUFS;
-		n = recv(fd, rx + got, rxcap - got, 0);
+		memset(&src, 0, sizeof(src));
+		n = recvfrom(fd, pkt, sizeof(pkt), MSG_TRUNC,
+			     (struct sockaddr *)&src, &sl);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			return -errno;
+			rc = -errno;
+			goto out;
 		}
-		if (n == 0)
-			return -EPIPE;
-		off = got;
-		got += (size_t)n;
-		while (off + sizeof(struct nlmsghdr) <= got) {
+		if (n == 0) {
+			rc = -EPIPE;
+			goto out;
+		}
+		if (src.nl_family != AF_NETLINK || src.nl_pid != 0)
+			continue;
+		if ((size_t)n > sizeof(pkt)) {
+			rc = -ENOBUFS;
+			goto out;
+		}
+		while (off + sizeof(struct nlmsghdr) <= (size_t)n) {
 			struct nlmsghdr nh;
+			size_t aligned;
 
-			memcpy(&nh, rx + off, sizeof(nh));
-			if (nh.nlmsg_len < sizeof(nh) || off + nh.nlmsg_len > got)
-				break;
-			if (nh.nlmsg_seq != seq && nh.nlmsg_seq != 0) {
-				off += NLMSG_ALIGN(nh.nlmsg_len);
+			memcpy(&nh, pkt + off, sizeof(nh));
+			if (nh.nlmsg_len < sizeof(nh) ||
+			    off + nh.nlmsg_len > (size_t)n) {
+				rc = -EINVAL;
+				goto out;
+			}
+			aligned = NLMSG_ALIGN(nh.nlmsg_len);
+			if (aligned < nh.nlmsg_len) {
+				rc = -EINVAL;
+				goto out;
+			}
+			if (nh.nlmsg_seq != seq) {
+				off += aligned;
 				continue;
 			}
 			if (nh.nlmsg_type == NLMSG_ERROR) {
 				int err = 0;
 
 				if (nh.nlmsg_len >= sizeof(nh) + sizeof(err))
-					memcpy(&err, rx + off + sizeof(nh), sizeof(err));
-				*rxlen = got;
-				return err < 0 ? err : 0;
-			}
-			if (nh.nlmsg_type == NLMSG_DONE) {
+					memcpy(&err, pkt + off + sizeof(nh),
+					       sizeof(err));
+				if (err < 0) {
+					rc = err;
+					goto out;
+				}
+				ack = 1;
+			} else if (nh.nlmsg_type == NLMSG_DONE) {
 				int err = 0;
 
 				if (nh.nlmsg_len >= sizeof(nh) + sizeof(err))
-					memcpy(&err, rx + off + sizeof(nh), sizeof(err));
-				*rxlen = got;
-				return err < 0 ? err : 0;
+					memcpy(&err, pkt + off + sizeof(nh),
+					       sizeof(err));
+				if (err < 0) {
+					rc = err;
+					goto out;
+				}
+				want_done = 0;
+			} else {
+				if (aligned > rxcap - got) {
+					rc = -ENOSPC;
+					goto out;
+				}
+				memcpy(rx + got, pkt + off, nh.nlmsg_len);
+				if (aligned > nh.nlmsg_len)
+					memset(rx + got + nh.nlmsg_len, 0,
+					       aligned - nh.nlmsg_len);
+				got += aligned;
 			}
-			if (!want_ack && !want_done) {
-				*rxlen = got;
-				return 0;
-			}
-			off += NLMSG_ALIGN(nh.nlmsg_len);
+			off += aligned;
 		}
+		if (ack || (!want_ack && !want_done && got))
+			break;
 	}
+	*rxlen = got;
+out:
+	explicit_bzero(msg, mlen);
+	explicit_bzero(pkt, sizeof(pkt));
+	free(msg);
+	return rc;
 }
 
 int genl_resolve(int fd, const char *name, uint32_t *family)
@@ -266,15 +316,19 @@ int genl_resolve(int fd, const char *name, uint32_t *family)
 		size_t start, end;
 
 		memcpy(&nh, rx + it.off, sizeof(nh));
-		if (nh.nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN ||
-		    it.off + nh.nlmsg_len > rxlen)
-			break;
+		if (nh.nlmsg_len < sizeof(nh) || it.off + nh.nlmsg_len > rxlen)
+			return -EINVAL;
+		if (nh.nlmsg_type == NLMSG_ERROR || nh.nlmsg_type == NLMSG_DONE ||
+		    nh.nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) {
+			it.off += NLMSG_ALIGN(nh.nlmsg_len);
+			continue;
+		}
 		start = it.off + NLMSG_HDRLEN + GENL_HDRLEN;
 		end = it.off + nh.nlmsg_len;
 		it.off = start;
 		it.len = end;
 		while ((step = nla_next(&it, &type, &data, &dlen)) > 0) {
-			if (type == CTRL_ATTR_FAMILY_ID && dlen >= sizeof(uint16_t)) {
+			if (type == CTRL_ATTR_FAMILY_ID && dlen == sizeof(uint16_t)) {
 				uint16_t id;
 
 				memcpy(&id, data, sizeof(id));

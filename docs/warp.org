@@ -55,10 +55,14 @@ mapping, or the write fails with =EBUSY=. The exec'd program has empty
 capabilities and =SECBIT_NOROOT_LOCKED=.
 
 The session mount namespace is private. It has a fresh =proc=, the sysfs of
-=Net_W=, securityfs, devtmpfs, and tmpfs covers on =/sys/devices=,
-=/sys/firmware=, =/sys/class/dmi=, =/sys/kernel/debug= and =/sys/fs/bpf=.
-File descriptor 3 is the initial network namespace, without close-on-exec, so
-the session can show that =setns= is refused.
+=Net_W=, securityfs, devtmpfs, tmpfs covers on =/sys/devices=,
+=/sys/firmware=, =/sys/class/dmi=, =/sys/kernel/debug= and =/sys/fs/bpf=,
+and a fresh tmpfs on =/run= and =/tmp=. Those tmpfs mounts hide the
+underlay's private key and the files under =/run=. =warpctl boot= does not
+create =/dev/mem= or =/dev/vfio/vfio=. It closes every descriptor except
+standard input, output and error before the seal, including network
+namespace descriptors. Opening =/proc/self/ns/net= from the sealed session
+is refused.
 
 * Portal
 
@@ -85,14 +89,18 @@ sequence and is not a value. States are =NONE= 0, =REQUIRED= 1,
 peer address. A sealed session may resolve only the =warp= family.
 
 =warp-portal= resolves the family before the seal and stores the id in
-=/run/warp.family=. It publishes only after the seal. =warpctl portal get=,
-=submit= and =status= are the session side. They try the controller first and
-fall back to the stored id.
+=/run/warp.family= on the underlay. The sealed session has its own =/run=,
+so it resolves the family on the wire. The portal publishes only after the
+seal. =warpctl portal get= and =status= are the session side.
+=warpctl portal submit --name NAME= reads the value from =--stdin= or
+=--value-fd=, not from the argument list.
 
 * Initramfs
 
-=warp/initcpio/install/warp= installs =warpctl=, =warp-portal= and =ip=.
-=warp/initcpio/hooks/warp= runs as a late hook:
+=warp/initcpio/install/warp= installs =warpctl=, =warp-portal=, =ip=, the
+=wireguard= and =veth= modules, and =/etc/warp.conf= when that file exists.
+=warp/initcpio/hooks/warp= runs as a late hook only when the kernel command
+line contains warp=1 and =/etc/warp.conf= is present:
 
 : warpctl boot --conf /etc/warp.conf --root /new_root --exec /sbin/init
 
@@ -106,9 +114,10 @@ fall back to the stored id.
 =scripts/linux-rg-warp-userspace-guest=. From a root shell inside the sealed
 session the check requires all of the following. No clear copy of the tunnel
 payload on the physical veth, while the WireGuard path itself carries
-traffic. =setns= of the initial namespace, =AF_PACKET=, =AF_XDP=,
+traffic. Opening the initial network namespace, =AF_PACKET=, =AF_XDP=,
 =AF_BLUETOOTH=, an nl80211 regulatory request, =request_key=, =bpf=,
-=/dev/vfio/vfio=, =/dev/mem=, unmounting a sysfs cover, mounting sysfs, and
-=clock_settime= all fail. Portal get, submit and status succeed.
+=/dev/vfio/vfio=, =/dev/mem=, a pathname socket in the initial namespace,
+unmounting a sysfs cover, mounting sysfs, and =clock_settime= all fail.
+=/run/local.priv= is not visible. Portal get, submit and status succeed.
 =clock_gettime= still returns the host clock. The plain guest and the KASAN
 guest both end with =ok warp-userspace= and no kernel fault.

@@ -25,8 +25,9 @@ static int split_host_port(const char *endpoint, char *host, size_t hostlen,
 		return -EINVAL;
 	memcpy(host, endpoint, (size_t)(colon - endpoint));
 	host[colon - endpoint] = '\0';
+	errno = 0;
 	value = strtoul(colon + 1, &end, 10);
-	if (!end || *end || value == 0 || value > 65535)
+	if (errno || end == colon + 1 || !end || *end || value == 0 || value > 65535)
 		return -EINVAL;
 	*port = (unsigned)value;
 	return 0;
@@ -43,11 +44,12 @@ static int split_cidr(const char *cidr, struct in_addr *addr, unsigned *prefix)
 		return -EINVAL;
 	memcpy(copy, cidr, strlen(cidr) + 1);
 	slash = strchr(copy, '/');
-	if (!slash)
+	if (!slash || slash[1] == '\0')
 		return -EINVAL;
 	*slash = '\0';
+	errno = 0;
 	value = strtoul(slash + 1, &end, 10);
-	if (!end || *end || value > 32)
+	if (errno || end == slash + 1 || !end || *end || value > 32)
 		return -EINVAL;
 	if (inet_pton(AF_INET, copy, addr) != 1)
 		return -EINVAL;
@@ -72,6 +74,8 @@ int wg_set_device(const char *ifname, const unsigned char priv[32],
 	int fd, family_id_rc, rc;
 	uint32_t family_id;
 
+	if (port == 0 || port > 65535)
+		return -EINVAL;
 	if (split_host_port(endpoint, host, sizeof(host), &eport))
 		return -EINVAL;
 	if (split_cidr(allowed, &ip, &prefix))

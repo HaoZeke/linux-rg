@@ -2,11 +2,17 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 extern const char *warp_prog;
 
 void die(const char *fmt, ...);
+void secret_wipe(void *p, size_t n);
+void watch_child(pid_t pid);
 void *xmalloc(size_t n);
+int parse_bounded(const char *text, unsigned long max, unsigned long *out);
+int origin_ok(const char *origin);
+int fill_random(void *buf, size_t n);
 int hex_parse(const char *text, unsigned char *out, size_t len);
 void hex_format(const unsigned char *in, size_t len, char *out);
 int read_key_file(const char *path, unsigned char key[32]);

@@ -8,7 +8,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#endif
+#ifndef PR_CAP_AMBIENT_CLEAR_ALL
+#define PR_CAP_AMBIENT_CLEAR_ALL 4
+#endif
 
 #define WARP_FAMILY_PATH "/run/warp.family"
 
@@ -68,6 +77,8 @@ int portal_get(int fd, uint32_t family, char *out, size_t cap)
 	size_t rxlen = 0, used = 0, off;
 	int rc, saw_origin = 0;
 
+	if (cap == 0)
+		return -EINVAL;
 	nb_init(&nb);
 	rc = genl_call(fd, family, WARP_PORTAL_GET, WARP_GENL_VERSION,
 		       NLM_F_ACK, &nb, rx, sizeof(rx), &rxlen);
@@ -98,21 +109,33 @@ int portal_get(int fd, uint32_t family, char *out, size_t cap)
 				if (type == WARP_ATTR_PORTAL_ORIGIN &&
 				    cstr_attr(data, dlen, WARP_PORTAL_ORIGIN_MAX,
 					      text, sizeof(text)) == 0 &&
-				    text[0] != '\0') {
-					snprintf(line, sizeof(line), "origin %s\n", text);
-					append(out, cap, &used, line);
+				    origin_ok(text)) {
+					int n = snprintf(line, sizeof(line),
+							 "origin %s\n", text);
+
+					if (n < 0 || (size_t)n >= sizeof(line) ||
+					    append(out, cap, &used, line))
+						return -ENOSPC;
 					saw_origin = 1;
-				} else if (type == WARP_ATTR_PORTAL_STATE && dlen >= 4) {
+				} else if (type == WARP_ATTR_PORTAL_STATE && dlen == 4) {
 					uint32_t state;
+					int n;
 
 					memcpy(&state, data, sizeof(state));
-					snprintf(line, sizeof(line), "state %u\n", state);
-					append(out, cap, &used, line);
+					n = snprintf(line, sizeof(line), "state %u\n",
+						     state);
+					if (n < 0 || (size_t)n >= sizeof(line) ||
+					    append(out, cap, &used, line))
+						return -ENOSPC;
 				} else if (type == WARP_ATTR_PORTAL_FIELDS &&
 					   cstr_attr(data, dlen, WARP_PORTAL_FIELDS_MAX,
 						     text, sizeof(text)) == 0) {
-					snprintf(line, sizeof(line), "fields %s\n", text);
-					append(out, cap, &used, line);
+					int n = snprintf(line, sizeof(line),
+							 "fields %s\n", text);
+
+					if (n < 0 || (size_t)n >= sizeof(line) ||
+					    append(out, cap, &used, line))
+						return -ENOSPC;
 				}
 			}
 		}
@@ -129,14 +152,19 @@ int portal_submit(int fd, uint32_t family, const char *name, const char *value)
 	char payload[WARP_PORTAL_SUBMIT_MAX];
 	int rc, n;
 
+	memset(payload, 0, sizeof(payload));
 	n = snprintf(payload, sizeof(payload), "%s=%s", name, value);
-	if (n < 0 || (size_t)n >= sizeof(payload))
+	if (n < 0 || (size_t)n >= sizeof(payload)) {
+		secret_wipe(payload, sizeof(payload));
 		return -EINVAL;
+	}
 	nb_init(&nb);
 	nb_attr_str(&nb, WARP_ATTR_PORTAL_VALUES, payload);
 	rc = genl_call(fd, family, WARP_PORTAL_SUBMIT, WARP_GENL_VERSION,
 		       NLM_F_ACK, &nb, rx, sizeof(rx), &rxlen);
 	nb_free(&nb);
+	secret_wipe(payload, sizeof(payload));
+	secret_wipe(rx, sizeof(rx));
 	return rc;
 }
 
@@ -155,11 +183,11 @@ int portal_status(int fd, uint32_t family, unsigned *associated, unsigned *tunne
 	nb_free(&nb);
 	if (rc < 0)
 		return rc;
-	if (genl_attr(rx, rxlen, WARP_ATTR_ASSOCIATED, &data, &dlen) && dlen >= 1) {
+	if (genl_attr(rx, rxlen, WARP_ATTR_ASSOCIATED, &data, &dlen) && dlen == 1) {
 		*associated = data[0];
 		saw_a = 1;
 	}
-	if (genl_attr(rx, rxlen, WARP_ATTR_TUNNEL_UP, &data, &dlen) && dlen >= 1) {
+	if (genl_attr(rx, rxlen, WARP_ATTR_TUNNEL_UP, &data, &dlen) && dlen == 1) {
 		*tunnel = data[0];
 		saw_t = 1;
 	}
@@ -178,10 +206,38 @@ int portal_family(int fd, uint32_t *family)
 		return 0;
 	if (read_text_file(WARP_FAMILY_PATH, text, sizeof(text)) < 0)
 		return rc;
+	errno = 0;
 	value = strtoul(text, &end, 10);
-	if (!end || value == 0 || value > 65535)
+	if (errno || end == text || !end || value == 0 || value > 65535)
+		return rc;
+	if (*end == '\n')
+		end++;
+	if (*end != '\0')
 		return rc;
 	*family = (uint32_t)value;
+	return 0;
+}
+
+static int drop_all_caps(void)
+{
+	struct {
+		uint32_t version;
+		int pid;
+	} hdr;
+	struct {
+		uint32_t effective;
+		uint32_t permitted;
+		uint32_t inheritable;
+	} data[2];
+
+	memset(&hdr, 0, sizeof(hdr));
+	memset(data, 0, sizeof(data));
+	hdr.version = 0x20080522;
+	if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0 &&
+	    errno != EPERM)
+		return -errno;
+	if (syscall(SYS_capset, &hdr, data) < 0)
+		return -errno;
 	return 0;
 }
 
@@ -192,6 +248,11 @@ int portal_daemon(const char *origin, int go_fd, int status_fd)
 	char note[32];
 	char line[16];
 
+	if (!origin_ok(origin)) {
+		write_full(status_fd, "N\n", 2);
+		for (;;)
+			pause();
+	}
 	rc = seal_command("underlay");
 	if (rc < 0) {
 		fprintf(stderr, "warp-portal: underlay role: %s\n", strerror(-rc));
@@ -212,7 +273,11 @@ int portal_daemon(const char *origin, int go_fd, int status_fd)
 		for (;;)
 			pause();
 	}
-	snprintf(note, sizeof(note), "%u\n", family);
+	if (snprintf(note, sizeof(note), "%u\n", family) >= (int)sizeof(note)) {
+		write_full(status_fd, "N\n", 2);
+		for (;;)
+			pause();
+	}
 	write_text_file(WARP_FAMILY_PATH, note);
 	write_full(status_fd, "R\n", 2);
 	if (read_line_fd(go_fd, line, sizeof(line), 120000) < 0) {
@@ -223,6 +288,8 @@ int portal_daemon(const char *origin, int go_fd, int status_fd)
 	rc = portal_publish(fd, family, origin);
 	if (rc < 0) {
 		fprintf(stderr, "warp-portal: publish: %s\n", strerror(-rc));
+		write_full(status_fd, "E\n", 2);
+	} else if (drop_all_caps() < 0) {
 		write_full(status_fd, "E\n", 2);
 	} else {
 		write_full(status_fd, "P\n", 2);
