@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Boot Linux 7.4 and run the slice qdisc bench and the io_uring loop bench.
+#
+#   scripts/linux-rg-bpf-qdisc-uring-test TREE WORKDIR
+#
+# TREE is a kernel source tree. The guest is defconfig, kvm_guest.config,
+# then ci/bpf-qdisc-uring/guest.config. No patch is applied. The BPF
+# programs are built against that tree's vmlinux.
+#
+# /dev/kvm is required unless LINUX_RG_QEMU_ACCEL=tcg. That is a local
+# fallback. The workflow uses kvm.
+# LINUX_RG_REUSE_KERNEL=1 and LINUX_RG_KERNEL_O=DIR skip the kernel build
+# when DIR already has vmlinux and bzImage.
+# TIMEOUT bounds QEMU, 900 seconds by default.
+# The guest console is WORKDIR/serial.log.
+set -euo pipefail
+
+usage='usage: linux-rg-bpf-qdisc-uring-test TREE WORKDIR'
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tree=$(cd -- "${1:?$usage}" && pwd)
+mkdir -p -- "${2:?$usage}"
+work=$(cd -- "$2" && pwd)
+kobj=${LINUX_RG_KERNEL_O:-$work/build}
+
+die() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+accel=${LINUX_RG_QEMU_ACCEL:-kvm}
+if [[ $accel == kvm ]]; then
+	[[ -e /dev/kvm && -w /dev/kvm ]] || die "/dev/kvm is missing or not writable"
+else
+	[[ $accel == tcg ]] || die "LINUX_RG_QEMU_ACCEL must be kvm or tcg"
+fi
+command -v busybox >/dev/null || die "missing busybox"
+command -v qemu-system-x86_64 >/dev/null || die "missing qemu-system-x86_64"
+command -v clang >/dev/null || die "missing clang"
+command -v tc >/dev/null || die "missing tc"
+command -v ip >/dev/null || die "missing ip"
+
+kmake() {
+	make -C "$tree" O="$kobj" ARCH=x86 -j"$(nproc)" "$@"
+}
+
+copy_bin() {
+	local src dest lib stage=$1
+	src=$(readlink -f -- "$2")
+	dest=$3
+	[[ -f $src ]] || die "missing $2"
+	install -D "$src" "$stage$dest"
+	while IFS= read -r lib; do
+		[[ -n $lib && -f $lib ]] || continue
+		install -D "$lib" "$stage$lib"
+	done < <(ldd "$src" | awk '/=> \// { print $3 } $1 ~ /^\// { print $1 }')
+}
+
+configure() {
+	local config=$kobj/.config line
+	mkdir -p "$kobj"
+	kmake defconfig kvm_guest.config
+	cat -- "$repo/ci/bpf-qdisc-uring/guest.config" >>"$config"
+	kmake olddefconfig
+	local need=(
+		CONFIG_BPF_SYSCALL=y
+		CONFIG_BPF_JIT=y
+		CONFIG_DEBUG_INFO_BTF=y
+		CONFIG_NET_SCH_BPF=y
+		CONFIG_NET_SCH_FQ=y
+		CONFIG_NET_SCH_NETEM=y
+		CONFIG_IO_URING=y
+		CONFIG_IO_URING_BPF=y
+		CONFIG_IO_URING_BPF_OPS=y
+		CONFIG_VETH=y
+		CONFIG_NET_NS=y
+		CONFIG_CGROUP_BPF=y
+		CONFIG_SOCK_CGROUP_DATA=y
+		CONFIG_UNIX=y
+	)
+	for line in "${need[@]}"; do
+		grep -qxF -- "$line" "$config" || die "configuration lost $line"
+	done
+}
+
+pack() {
+	local stage=$work/stage
+	rm -rf -- "$stage"
+	mkdir -p "$stage"/{bin,dev,proc,run,sys,tmp,usr/bin,var}
+	local name
+	for name in $(busybox --list); do
+		ln -sf busybox "$stage/bin/$name"
+	done
+	install "$(command -v busybox)" "$stage/bin/busybox"
+	copy_bin "$stage" "$(command -v ip)" /usr/bin/ip
+	copy_bin "$stage" "$(command -v tc)" /usr/bin/tc
+	"$repo/net-qdisc/build" "$work/qdisc-out" "$tree" "$kobj/vmlinux"
+	"$repo/tools/uring-loop-build" "$work/uring-out" "$tree" "$kobj/vmlinux"
+	clang -Wall -Wextra -Werror -O2 -I"$repo/ci/bpf-qdisc-uring" \
+		-o "$work/rg-bench" "$repo/ci/bpf-qdisc-uring/bench.c"
+	copy_bin "$stage" "$work/qdisc-out/linux-rg-slice-fq" /usr/bin/linux-rg-slice-fq
+	copy_bin "$stage" "$work/uring-out/linux-rg-uring-loop" /usr/bin/linux-rg-uring-loop
+	copy_bin "$stage" "$work/rg-bench" /usr/bin/rg-bench
+	install -m755 "$repo/ci/bpf-qdisc-uring/init" "$stage/init"
+	(cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$work/initramfs.gz"
+}
+
+boot() {
+	local raw=$work/serial.raw log=$work/serial.log status=0
+	local -a qemu=()
+	qemu+=(qemu-system-x86_64)
+	qemu+=(-display none)
+	qemu+=(-monitor none)
+	qemu+=(-no-reboot)
+	qemu+=(-serial "file:$raw")
+	qemu+=(-kernel "$kobj/arch/x86/boot/bzImage")
+	qemu+=(-initrd "$work/initramfs.gz")
+	qemu+=(-append "console=ttyS0,115200 panic=1 oops=panic loglevel=4")
+	qemu+=(-m 2048)
+	qemu+=(-smp 2)
+	if [[ $accel == kvm ]]; then
+		qemu+=(-accel kvm -cpu host)
+	else
+		qemu+=(-accel tcg -cpu max)
+	fi
+	: >"$raw"
+	timeout --kill-after=20 "${TIMEOUT:-900}" "${qemu[@]}" >"$work/qemu.err" 2>&1 || status=$?
+	tr -d '\r' <"$raw" >"$log"
+	printf 'qemu-status: %s\n' "$status"
+	printf 'qemu-accel: %s\n' "$accel"
+	grep -E '^(qdisc:|uring:|bpf-stack:|rg-bench:|linux-rg-)' "$log" || true
+	if grep -qE 'Kernel panic|Oops:|BUG:|KASAN:|UBSAN:' "$log"; then
+		die "the guest reported a fault, see $log"
+	fi
+	grep -qF 'bpf-stack: bench_rc:0' "$log" || die "the qdisc bench failed, see $log"
+	grep -qF 'bpf-stack: uring_rc:0' "$log" || die "the io_uring bench failed, see $log"
+	grep -qF 'qdisc: result seat_p99_lower' "$log" || die "seat p99 was not lower, see $log"
+	grep -qF 'uring: result fewer_enters' "$log" || die "the loop did not cut enters, see $log"
+	printf 'bpf-qdisc-uring: ok\n'
+}
+
+if [[ ${LINUX_RG_REUSE_KERNEL:-} == 1 ]]; then
+	[[ -f $kobj/vmlinux && -f $kobj/arch/x86/boot/bzImage ]] ||
+		die "LINUX_RG_REUSE_KERNEL=1 but $kobj has no kernel"
+else
+	configure
+	kmake bzImage
+fi
+pack
+boot

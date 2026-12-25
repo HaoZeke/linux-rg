@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Host checks for rg_slice_fq. No root and no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+src=$repo/net-qdisc/rg_slice_fq.bpf.c
+[[ -f $src ]] || fail "missing $src"
+for text in \
+	'sk->sk_cgrp_data' \
+	'skb->mark' \
+	'struct Qdisc_ops rg_slice_fq' \
+	'id        = "rg_slice_fq"' \
+	'rg_shape_can_send' \
+	'CONFIG_NET_SCH_BPF'
+do
+	grep -qF -- "$text" "$src" "$repo/ci/bpf-qdisc-uring/guest.config" "$repo/config.x86_64" ||
+		fail "missing $text"
+done
+# The program is not a kernel patch.
+if git -C "$repo" ls-files '*.patch' | xargs grep -l rg_slice_fq; then
+	fail "rg_slice_fq is mentioned by a kernel patch"
+fi
+
+clang -Wall -Wextra -Werror -O2 -I"$repo/net-qdisc" \
+	-o "$tmp/classify-test" "$repo/net-qdisc/classify-test.c"
+"$tmp/classify-test" | grep -q 'classify-test: ok'
+
+wf=$repo/.github/workflows/bpf-qdisc-uring.yml
+grep -qF "runs-on: ubuntu-24.04" "$wf" || fail "workflow runner"
+grep -qF "branches: ['**']" "$wf" || fail "workflow branches"
+grep -qF 'group: ${{ github.workflow }}-${{ github.ref }}' "$wf" || fail "workflow concurrency"
+grep -qF "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "workflow cancel"
+printf 'slice-fq-selftest: ok\n'

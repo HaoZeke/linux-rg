@@ -123,6 +123,16 @@ reason for each patch.
 - `ci/kvm/run.sh` tests `0062`. The workflow also boots a kernel without
   that patch and checks that the tests tell the two apart.
 
+- `linux-rg-slice-fq` loads `rg_slice_fq`, a `Qdisc_ops` struct_ops program.
+  It dequeues `seat.slice` traffic ahead of `agent.slice` uploads and keeps
+  EDT fairness for the rest. `CONFIG_NET_SCH_BPF` is already enabled.
+- `linux-rg-uring-loop` runs an `io_uring_bpf_ops` loop. One `io_uring_enter`
+  submits every batch of a socketpair ping-pong through
+  `IOU_LOOP_CONTINUE`. `CONFIG_IO_URING_BPF` and `CONFIG_IO_URING_BPF_OPS`
+  are already enabled.
+- `ci/bpf-qdisc-uring` boots a KVM guest and runs both programs. No kernel
+  patch is added for either one.
+
 ## 7.4-7 - 2026-12-25
 
 ### Kernel
