@@ -421,6 +421,12 @@ _package() {
     # sysfs node is absent.
     install -Dm644 "$startdir/50-linux-rg-mthp.conf" \
       "$pkgdir/usr/lib/tmpfiles.d/50-linux-rg-mthp.conf"
+    # FUSE is built in. The modprobe line covers a modular fuse, and the
+    # tmpfiles line writes the built-in parameter when the node exists.
+    install -Dm644 "$startdir/linux-rg-fuse.conf" \
+      "$pkgdir/usr/lib/modprobe.d/linux-rg-fuse.conf"
+    install -Dm644 "$startdir/50-linux-rg-fuse-uring.conf" \
+      "$pkgdir/usr/lib/tmpfiles.d/50-linux-rg-fuse-uring.conf"
     install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
     # The preset leaves asa-router off. A headless build host does not
     # install a seat preset. The mains rule is for the laptops only:

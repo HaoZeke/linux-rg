@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Loads the programs of radio.bpf.c, egress.bpf.c, and bluetooth.bpf.c and
- * pins their links.
+ * Loads the programs of radio.bpf.c, egress.bpf.c, bluetooth.bpf.c, and
+ * netlink.bpf.c and pins their links.
  *
  * A pinned link holds until root removes it. It has no lease and no owner: the
  * fences stay when this program ends, fails or is killed. A second load puts
@@ -23,7 +23,9 @@
 #include <linux/genetlink.h>
 #include <linux/magic.h>
 #include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -43,6 +45,7 @@
 #include "mountinfo.h"
 #include "bluetooth.skel.h"
 #include "egress.skel.h"
+#include "netlink.skel.h"
 #include "radio.skel.h"
 
 #define BPFFS "/sys/fs/bpf"
@@ -63,6 +66,8 @@ static const char *const ways[WAY_COUNT] = {
 	[WAY_SOCKET_FAMILY] = "socket-family",
 	[WAY_FTM_START] = "ftm-start",
 	[WAY_BT_SOCKET] = "bluetooth-socket",
+	[WAY_NETLINK_UEVENT] = "netlink-uevent",
+	[WAY_NETLINK_NEIGH] = "netlink-neigh",
 };
 
 static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *format, ...)
@@ -84,6 +89,8 @@ static void __attribute__((noreturn)) usage(int status)
 	      "       linux-rg-fence bluetooth [--audit] [--allow-bt-bin PATH]...\n"
 	      "       linux-rg-fence egress --name NAME --cgroup DIR [--allow INTERFACE]...\n"
 	      "                             [--bind INTERFACE] [--audit]\n"
+	      "       linux-rg-fence netlink --name NAME --cgroup DIR [--audit]\n"
+	      "                              [--allow-bin PATH]...\n"
 	      "       linux-rg-fence status\n"
 	      "       linux-rg-fence unload NAME\n",
 	      status ? stderr : stdout);
@@ -576,6 +583,54 @@ static int allow_bt_bin(struct bpf_map *map, const char *path, bool required, in
 	return noted + 1;
 }
 
+/* The installed supplicants and daemons, plus every extra path. A missing
+ * default is skipped. An explicit path has to exist. The device is the
+ * superblock from mountinfo, not stat.st_dev: on a Btrfs subvolume those
+ * differ. makedev(stx_dev_major, stx_dev_minor) is used only when that
+ * lookup fails.
+ */
+static int allow_bin(struct bpf_map *map, const char *path, bool required,
+		      int noted, int limit, const char *label)
+{
+	struct fence_statx stx;
+	struct ftm_bin key = {};
+	__u32 one = 1;
+	__u32 dev = 0;
+	unsigned long long encoded;
+	long rc;
+
+	memset(&stx, 0, sizeof(stx));
+	rc = syscall(__NR_statx, AT_FDCWD, path, 0, STATX_MNT_ID | STATX_INO | STATX_TYPE, &stx);
+	if (rc < 0) {
+		if (!required && errno == ENOENT)
+			return noted;
+		die("cannot stat %s: %s", path, strerror(errno));
+	}
+	if (!(stx.stx_mask & STATX_TYPE) || !S_ISREG(stx.stx_mode))
+		die("%s is not a regular file", path);
+	if (!(stx.stx_mask & STATX_INO) || !stx.stx_ino)
+		die("%s has no inode the fence can name", path);
+	if (noted == limit)
+		die("more than %d %s binaries", limit, label);
+	if ((stx.stx_mask & STATX_MNT_ID) && mountinfo_super_dev(stx.stx_mnt_id, &dev) == 0) {
+		key.dev = dev;
+	} else {
+		encoded = makedev(stx.stx_dev_major, stx.stx_dev_minor);
+		if (encoded > UINT32_MAX)
+			die("%s device does not fit the fence key", path);
+		key.dev = (__u32)encoded;
+		fprintf(stderr,
+			"noted: %s: mountinfo has no mount id %llu, using device %u:%u\n",
+			path, (unsigned long long)stx.stx_mnt_id, stx.stx_dev_major,
+			stx.stx_dev_minor);
+	}
+	key.ino = stx.stx_ino;
+	if (bpf_map__update_elem(map, &key, sizeof(key), &one, sizeof(one), BPF_ANY))
+		die("cannot allow %s: %s", path, strerror(errno));
+	printf("%s %s dev %u ino %llu\n", label, path, key.dev, (unsigned long long)key.ino);
+	return noted + 1;
+}
+
 /* Attempts an AF_BLUETOOTH socket from this loader, as a check that the hook runs. */
 static bool bt_fence_works(int map, bool audit)
 {
@@ -789,7 +844,7 @@ static int load_egress(int argc, char **argv)
 	if (optind != argc || !name || !cgroup)
 		usage(2);
 	need_name(name);
-	if (!strcmp(name, RADIO) || !strcmp(name, BLUETOOTH))
+	if (!strcmp(name, RADIO) || !strcmp(name, BLUETOOTH) || !strncmp(name, "netlink-", 8))
 		die("the name %s is taken", name);
 	for (i = 0; bind_to && i < named && strcmp(allow[i], bind_to); i++)
 		;
@@ -919,16 +974,217 @@ static void print_hits(const char *dir)
 	close(map);
 }
 
+static int cgroup_enter(int cgroup, pid_t pid)
+{
+	char text[32];
+	int fd, n;
+	ssize_t wrote;
+
+	n = snprintf(text, sizeof(text), "%d\n", (int)pid);
+	if (n < 2 || (size_t)n >= sizeof(text))
+		return -1;
+	fd = openat(cgroup, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	wrote = write(fd, text, (size_t)n);
+	close(fd);
+	return wrote == n ? 0 : -1;
+}
+
+static void become_nobody(void)
+{
+	if (setgid(65534) || setuid(65534) || geteuid() == 0)
+		_exit(2);
+}
+
+static int open_uevent(void)
+{
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+
+	if (fd >= 0) {
+		close(fd);
+		return 0;
+	}
+	return errno ? errno : -1;
+}
+
+static int send_neigh(void)
+{
+	struct {
+		struct nlmsghdr h;
+		struct ndmsg n;
+	} req = {
+		.h = {
+			.nlmsg_len = sizeof(req),
+			.nlmsg_type = RTM_GETNEIGH,
+			.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
+		},
+		.n = { .ndm_family = AF_UNSPEC },
+	};
+	int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+	ssize_t sent;
+
+	if (fd < 0)
+		return errno ? errno : -1;
+	sent = send(fd, &req, sizeof(req), 0);
+	close(fd);
+	return sent == (ssize_t)sizeof(req) ? 0 : (errno ? errno : -1);
+}
+
+/* which bit 0 is an unprivileged caller. Below 2 is a uevent socket. */
+static bool netlink_check(int map, int cgroup, bool audit, int which, __u32 way)
+{
+	int wake[2] = { -1, -1 };
+	int status = 0;
+	pid_t child;
+	__u64 before = hits(map, way);
+	char go = 1;
+	bool unpriv = which & 1;
+	bool ok;
+
+	if (pipe(wake))
+		return false;
+	child = fork();
+	if (!child) {
+		char bit;
+		int err;
+
+		close(wake[1]);
+		if (read(wake[0], &bit, 1) != 1)
+			_exit(2);
+		close(wake[0]);
+		if (unpriv)
+			become_nobody();
+		err = which < 2 ? open_uevent() : send_neigh();
+		if (unpriv && !audit)
+			_exit(err == EPERM ? 0 : 1);
+		_exit(err == 0 ? 0 : 1);
+	}
+	close(wake[0]);
+	if (child < 0 || cgroup_enter(cgroup, child) || write(wake[1], &go, 1) != 1) {
+		if (child > 0) {
+			kill(child, SIGKILL);
+			waitpid(child, &status, 0);
+		}
+		close(wake[1]);
+		return false;
+	}
+	close(wake[1]);
+	ok = waitpid(child, &status, 0) == child && status == 0;
+	if (!ok)
+		return false;
+	if (unpriv)
+		return hits(map, way) > before;
+	return hits(map, way) == before;
+}
+
+static bool netlink_works(int map, int cgroup, bool audit)
+{
+	return netlink_check(map, cgroup, audit, 1, WAY_NETLINK_UEVENT) &&
+	       netlink_check(map, cgroup, audit, 0, WAY_NETLINK_UEVENT) &&
+	       netlink_check(map, cgroup, audit, 3, WAY_NETLINK_NEIGH) &&
+	       netlink_check(map, cgroup, audit, 2, WAY_NETLINK_NEIGH);
+}
+
+static int load_netlink(int argc, char **argv)
+{
+	static const struct option options[] = {
+		{ "name", required_argument, NULL, 'n' },
+		{ "cgroup", required_argument, NULL, 'c' },
+		{ "allow-bin", required_argument, NULL, 'b' },
+		{ "audit", no_argument, NULL, 'a' },
+		{},
+	};
+	static const char *defaults[] = {
+		"/usr/bin/NetworkManager",
+		"/usr/sbin/NetworkManager",
+		"/usr/lib/systemd/systemd-networkd",
+		"/lib/systemd/systemd-networkd",
+		"/usr/sbin/tailscaled",
+		"/usr/bin/tailscaled",
+	};
+	const char *extra[FENCE_NETLINK_BINS];
+	struct netlink_bpf *skel = netlink_bpf__open();
+	const char *name = NULL, *cgroup = NULL;
+	char generation[16], *dir, prefixed[80];
+	struct statfs fs;
+	int option, fd, extra_count = 0, noted = 0, i;
+	bool gone;
+
+	if (!skel)
+		die("cannot read the programs: %s", strerror(errno));
+	while ((option = getopt_long(argc, argv, "", options, NULL)) != -1) {
+		switch (option) {
+		case 'n':
+			name = optarg;
+			break;
+		case 'c':
+			cgroup = optarg;
+			break;
+		case 'b':
+			if (extra_count == FENCE_NETLINK_BINS)
+				die("more than %d netlink binaries", FENCE_NETLINK_BINS);
+			extra[extra_count++] = optarg;
+			break;
+		case 'a':
+			skel->rodata->audit = true;
+			break;
+		default:
+			usage(2);
+		}
+	}
+	if (optind != argc || !name || !cgroup)
+		usage(2);
+	need_name(name);
+	if (strlen(name) > 56)
+		die("a netlink name has up to 56 characters");
+	snprintf(prefixed, sizeof(prefixed), "netlink-%s", name);
+	fd = open(cgroup, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0 || fstatfs(fd, &fs) || (unsigned long)fs.f_type != CGROUP2_SUPER_MAGIC)
+		die("%s is not a directory of cgroup v2", cgroup);
+	need_bpf_lsm();
+	open_root(LOCK_EX);
+	if (netlink_bpf__load(skel))
+		die("the kernel refuses the programs: %s", strerror(errno));
+	for (i = 0; i < (int)(sizeof(defaults) / sizeof(defaults[0])); i++)
+		noted = allow_bin(skel->maps.netlink_bins, defaults[i], false, noted,
+				  FENCE_NETLINK_BINS, "netlink");
+	for (i = 0; i < extra_count; i++)
+		noted = allow_bin(skel->maps.netlink_bins, extra[i], true, noted,
+				  FENCE_NETLINK_BINS, "netlink");
+	{
+		int frozen = bpf_map_freeze(bpf_map__fd(skel->maps.netlink_bins));
+
+		if (frozen) {
+			int err = errno ? errno : -frozen;
+
+			if (err != ENOTSUP && err != EOPNOTSUPP && err != EINVAL)
+				die("cannot freeze the netlink allowlist: %s", strerror(err));
+		}
+	}
+	dir = new_generation(prefixed, generation, sizeof(generation));
+	if (!pin_maps(skel->obj, dir) || !attach(skel->obj, dir, fd))
+		give_up(prefixed, dir, "cannot attach");
+	if (!netlink_works(bpf_map__fd(skel->maps.hits), fd, skel->rodata->audit)) {
+		errno = EPERM;
+		give_up(prefixed, dir, "the netlink gate did not act");
+	}
+	gone = drop_generations(prefixed, generation);
+	printf("%s: %s on %s\n", prefixed, skel->rodata->audit ? "audit" : "enforce", cgroup);
+	return !gone;
+}
+
 static int status(void)
 {
 	struct radio_bpf *radio = radio_bpf__open();
 	struct egress_bpf *egress = egress_bpf__open();
 	struct bluetooth_bpf *bluetooth = bluetooth_bpf__open();
+	struct netlink_bpf *netlink = netlink_bpf__open();
 	struct dirent **names, **list;
 	int n, i, k, generations;
 	bool good = true;
 
-	if (!radio || !egress || !bluetooth)
+	if (!radio || !egress || !bluetooth || !netlink)
 		die("cannot read the programs: %s", strerror(errno));
 	need_bpf_lsm();
 	open_root(LOCK_SH);
@@ -941,6 +1197,7 @@ static int status(void)
 		const char *name = names[i]->d_name;
 		bool is_radio = !strcmp(name, RADIO);
 		bool is_bluetooth = !strcmp(name, BLUETOOTH);
+		bool is_netlink = !strncmp(name, "netlink-", 8);
 		bool acts = false, audit;
 
 		generations = scandir(path(ROOT "/%s", name), &list, visible, alphasort);
@@ -957,6 +1214,10 @@ static int status(void)
 				known = read_config(dir, bluetooth->maps.rodata, bluetooth->rodata);
 				audit = bluetooth->rodata->audit;
 				obj = bluetooth->obj;
+			} else if (is_netlink) {
+				known = read_config(dir, netlink->maps.rodata, netlink->rodata);
+				audit = netlink->rodata->audit;
+				obj = netlink->obj;
 			} else {
 				known = read_config(dir, egress->maps.rodata, egress->rodata);
 				audit = egress->rodata->audit;
@@ -987,6 +1248,8 @@ int main(int argc, char **argv)
 		return load_bluetooth(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "egress"))
 		return load_egress(argc - 1, argv + 1);
+	if (!strcmp(argv[1], "netlink"))
+		return load_netlink(argc - 1, argv + 1);
 	if (!strcmp(argv[1], "status") && argc == 2)
 		return status();
 	if (!strcmp(argv[1], "unload") && argc == 3) {

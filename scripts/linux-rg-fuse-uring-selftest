@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# systemd-tmpfiles accepts 50-linux-rg-fuse-uring.conf. A w- line writes
+# 1 when the parameter node exists, and the boot does not fail when the
+# node is missing. The modprobe line is what a modular fuse reads.
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+modprobe=$repo/linux-rg-fuse.conf
+tmpfiles=$repo/50-linux-rg-fuse-uring.conf
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+[[ -f $modprobe && -f $tmpfiles ]] || fail "a fuse uring drop-in is missing"
+command -v systemd-tmpfiles >/dev/null || fail "systemd-tmpfiles is missing"
+
+got=$(grep -vE '^[[:space:]]*(#|$)' "$modprobe")
+[[ $got == 'options fuse enable_uring=1' ]] || fail "modprobe line is: $got"
+
+got=$(grep -vE '^[[:space:]]*(#|$)' "$tmpfiles")
+want='w- /sys/module/fuse/parameters/enable_uring - - - - 1'
+[[ $got == "$want" ]] || fail "tmpfiles line is: $got"
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+root=$tmp/applied
+mkdir -p "$root/usr/lib/tmpfiles.d" "$root/sys/module/fuse/parameters"
+install -m644 "$tmpfiles" "$root/usr/lib/tmpfiles.d/50-linux-rg-fuse-uring.conf"
+printf '0\n' >"$root/sys/module/fuse/parameters/enable_uring"
+printf 'stay\n' >"$root/sys/module/fuse/parameters/other"
+systemd-tmpfiles --create --root="$root"
+got=$(cat -- "$root/sys/module/fuse/parameters/enable_uring")
+[[ $got == '1' ]] || fail "enable_uring was not written: $got"
+got=$(cat -- "$root/sys/module/fuse/parameters/other")
+[[ $got == 'stay' ]] || fail "another fuse parameter changed: $got"
+
+missing=$tmp/missing
+mkdir -p "$missing/usr/lib/tmpfiles.d"
+install -m644 "$tmpfiles" "$missing/usr/lib/tmpfiles.d/50-linux-rg-fuse-uring.conf"
+systemd-tmpfiles --create --root="$missing"
+
+echo 'linux-rg fuse uring selftest: pass'

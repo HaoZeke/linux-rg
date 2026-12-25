@@ -21,6 +21,9 @@
 /* Executables allowed to create Bluetooth sockets. The loader fills the map. */
 #define FENCE_BT_BINS 16
 
+/* Executables allowed to read uevents and the neighbor table. */
+#define FENCE_NETLINK_BINS 8
+
 #define FENCE_AF_BLUETOOTH 31
 #define FENCE_BTPROTO_L2CAP 0
 #define FENCE_BTPROTO_HCI 1
@@ -68,6 +71,8 @@ enum fence_way {
 	WAY_SOCKET_FAMILY,
 	WAY_FTM_START,
 	WAY_BT_SOCKET,
+	WAY_NETLINK_UEVENT,
+	WAY_NETLINK_NEIGH,
 	WAY_COUNT,
 };
 

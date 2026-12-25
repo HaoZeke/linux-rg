@@ -846,7 +846,7 @@ static int ephemeral_key(const char *path)
 
 static int cmd_boot(struct boot_cfg *cfg)
 {
-	unsigned char priv[32], peer[32];
+	struct secret_buf priv, peer;
 	char mac[32];
 	char pidtext[32];
 	int udp, go_fd, st_fd, rx[2], tx[2];
@@ -868,17 +868,32 @@ static int cmd_boot(struct boot_cfg *cfg)
 		die("listen port is invalid");
 	split_endpoint(cfg);
 	derive_prefix(cfg);
-	if (read_key_file(cfg->private_key_file, priv) < 0)
+	memset(&priv, 0, sizeof(priv));
+	memset(&peer, 0, sizeof(peer));
+	priv.fd = -1;
+	peer.fd = -1;
+	if (secret_buf_create(&priv, 32) < 0 || secret_buf_create(&peer, 32) < 0) {
+		secret_buf_free(&priv);
+		secret_buf_free(&peer);
+		die("secret memory");
+	}
+	if (read_key_file(cfg->private_key_file, priv.p) < 0) {
+		secret_buf_free(&priv);
+		secret_buf_free(&peer);
 		die("private key file");
-	if (read_key_file(cfg->peer_key_file, peer) < 0)
+	}
+	if (read_key_file(cfg->peer_key_file, peer.p) < 0) {
+		secret_buf_free(&priv);
+		secret_buf_free(&peer);
 		die("peer key file");
+	}
 	mkdir("/run", 0755);
 	record_clock();
 	ip_cmd("link", "add", cfg->wg, "type", "wireguard", NULL);
-	rc = wg_set_device(cfg->wg, priv, cfg->listen_port, peer,
+	rc = wg_set_device(cfg->wg, priv.p, cfg->listen_port, peer.p,
 			   cfg->endpoint, cfg->tunnel_peer);
-	secret_wipe(priv, sizeof(priv));
-	secret_wipe(peer, sizeof(peer));
+	secret_buf_free(&priv);
+	secret_buf_free(&peer);
 	if (rc < 0)
 		die("wireguard setup: %s", strerror(-rc));
 	if (ephemeral_key(cfg->private_key_file) &&
@@ -996,7 +1011,7 @@ static int cmd_boot(struct boot_cfg *cfg)
 
 static int cmd_keygen(int argc, char **argv)
 {
-	unsigned char sec[32], pub[32];
+	unsigned char pub[32];
 	const char *priv_path = NULL, *pub_path = NULL;
 	int selftest = 0;
 	int i;
@@ -1015,23 +1030,36 @@ static int cmd_keygen(int argc, char **argv)
 		if (x25519_selftest())
 			die("x25519 selftest failed");
 		puts("x25519 selftest ok");
+		if (secret_buf_selftest())
+			die("memfd_secret selftest failed");
 		if (!priv_path && !pub_path)
 			return 0;
 	}
-	if (fill_random(sec, sizeof(sec)) < 0)
-		die("random key");
-	key_clamp(sec);
-	if (x25519_base(pub, sec)) {
-		secret_wipe(sec, sizeof(sec));
-		die("x25519 failed");
-	}
-	if (priv_path && write_hex_file(priv_path, sec, 32) < 0) {
-		secret_wipe(sec, sizeof(sec));
-		die("write private key");
-	}
-	if (pub_path && write_hex_file(pub_path, pub, 32) < 0) {
-		secret_wipe(sec, sizeof(sec));
-		die("write public key");
+	{
+		struct secret_buf key;
+
+		memset(&key, 0, sizeof(key));
+		key.fd = -1;
+		if (secret_buf_create(&key, 32) < 0)
+			die("secret memory");
+		if (fill_random(key.p, 32) < 0) {
+			secret_buf_free(&key);
+			die("random key");
+		}
+		key_clamp(key.p);
+		if (x25519_base(pub, key.p)) {
+			secret_buf_free(&key);
+			die("x25519 failed");
+		}
+		if (priv_path && write_hex_file(priv_path, key.p, 32) < 0) {
+			secret_buf_free(&key);
+			die("write private key");
+		}
+		if (pub_path && write_hex_file(pub_path, pub, 32) < 0) {
+			secret_buf_free(&key);
+			die("write public key");
+		}
+		secret_buf_free(&key);
 	}
 	if (!priv_path && !pub_path) {
 		char text[65];
@@ -1039,7 +1067,6 @@ static int cmd_keygen(int argc, char **argv)
 		hex_format(pub, 32, text);
 		puts(text);
 	}
-	secret_wipe(sec, sizeof(sec));
 	return 0;
 }
 
@@ -1048,7 +1075,7 @@ static int cmd_wg_set(int argc, char **argv)
 	const char *ifname = NULL, *priv_path = NULL, *peer_path = NULL;
 	const char *endpoint = NULL, *allowed = NULL;
 	unsigned port = 0;
-	unsigned char priv[32], peer[32];
+	struct secret_buf priv, peer;
 	int i, rc;
 
 	for (i = 0; i < argc; i++) {
@@ -1074,11 +1101,23 @@ static int cmd_wg_set(int argc, char **argv)
 	}
 	if (!ifname || !priv_path || !peer_path || !port || !endpoint || !allowed)
 		die("wg-set is missing an argument");
-	if (read_key_file(priv_path, priv) < 0 || read_key_file(peer_path, peer) < 0)
+	memset(&priv, 0, sizeof(priv));
+	memset(&peer, 0, sizeof(peer));
+	priv.fd = -1;
+	peer.fd = -1;
+	if (secret_buf_create(&priv, 32) < 0 || secret_buf_create(&peer, 32) < 0) {
+		secret_buf_free(&priv);
+		secret_buf_free(&peer);
+		die("secret memory");
+	}
+	if (read_key_file(priv_path, priv.p) < 0 || read_key_file(peer_path, peer.p) < 0) {
+		secret_buf_free(&priv);
+		secret_buf_free(&peer);
 		die("key file");
-	rc = wg_set_device(ifname, priv, port, peer, endpoint, allowed);
-	secret_wipe(priv, sizeof(priv));
-	secret_wipe(peer, sizeof(peer));
+	}
+	rc = wg_set_device(ifname, priv.p, port, peer.p, endpoint, allowed);
+	secret_buf_free(&priv);
+	secret_buf_free(&peer);
 	if (rc < 0)
 		die("wg-set: %s", strerror(-rc));
 	return 0;

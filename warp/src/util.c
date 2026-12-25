@@ -7,13 +7,29 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* Linux 7.4 mm/secretmem.c accepts O_CLOEXEC and rejects the fcntl
+ * value FD_CLOEXEC (1) with EINVAL. O_CLOEXEC is what sets FD_CLOEXEC
+ * on the new descriptor. x86_64 numbers this syscall 447.
+ */
+#ifndef SYS_memfd_secret
+#ifdef __x86_64__
+#define SYS_memfd_secret 447
+#else
+#define SYS_memfd_secret -1
+#endif
+#endif
 
 const char *warp_prog = "warp";
 
@@ -47,6 +63,198 @@ void secret_wipe(void *p, size_t n)
 {
 	if (p && n)
 		explicit_bzero(p, n);
+}
+
+static size_t secret_map_len(size_t n)
+{
+	long page = sysconf(_SC_PAGESIZE);
+	size_t ps, len;
+
+	if (page < 4096)
+		page = 4096;
+	ps = (size_t)page;
+	if (n == 0 || n > (SIZE_MAX - ps))
+		return 0;
+	len = (n + ps - 1) & ~(ps - 1);
+	return len < n ? 0 : len;
+}
+
+static void secret_buf_clear(struct secret_buf *b)
+{
+	memset(b, 0, sizeof(*b));
+	b->fd = -1;
+}
+
+int secret_buf_fallback(struct secret_buf *b, size_t n)
+{
+	size_t len = secret_map_len(n);
+	void *p;
+
+	if (!b || !len)
+		return -EINVAL;
+	p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (p == MAP_FAILED)
+		return -errno;
+	secret_buf_clear(b);
+	b->p = p;
+	b->n = n;
+	b->map_len = len;
+	b->fd = -1;
+	b->backed = 0;
+	return 0;
+}
+
+int secret_buf_create(struct secret_buf *b, size_t n)
+{
+	size_t len = secret_map_len(n);
+	void *p;
+	int fd, err = ENOSYS;
+
+	if (!b || !len)
+		return -EINVAL;
+	secret_buf_clear(b);
+	if (SYS_memfd_secret < 0)
+		err = ENOSYS;
+	else {
+		fd = (int)syscall(SYS_memfd_secret, (unsigned int)O_CLOEXEC);
+		if (fd >= 0) {
+			if (ftruncate(fd, (off_t)len) < 0) {
+				err = errno;
+				close(fd);
+			} else {
+				p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+				if (p == MAP_FAILED) {
+					err = errno;
+					close(fd);
+				} else if ((fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0 &&
+					   fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+					err = errno;
+					munmap(p, len);
+					close(fd);
+				} else {
+					b->p = p;
+					b->n = n;
+					b->map_len = len;
+					b->fd = fd;
+					b->backed = 1;
+					b->fallback_errno = 0;
+					return 0;
+				}
+			}
+		} else {
+			err = errno;
+		}
+	}
+	/* ENOSYS: the call is missing or secretmem is off.
+	 * EPERM: the caller may not create secret memory.
+	 * ENFILE: Linux 7.4 returns this when too many secretmem users exist.
+	 * ENOMEM: the kernel could not allocate the pages.
+	 */
+	if (err == ENOSYS || err == EPERM || err == ENFILE || err == ENOMEM) {
+		int rc = secret_buf_fallback(b, n);
+
+		if (rc == 0)
+			b->fallback_errno = err;
+		return rc;
+	}
+	return -err;
+}
+
+void secret_buf_free(struct secret_buf *b)
+{
+	if (!b || !b->p)
+		return;
+	secret_wipe(b->p, b->n);
+	munmap(b->p, b->map_len);
+	if (b->fd >= 0)
+		close(b->fd);
+	secret_buf_clear(b);
+}
+
+/* 0 when the kernel copied the bytes out. Secret pages fail this. */
+static int secret_remote_read(unsigned char *p, size_t n)
+{
+	unsigned char buf[64];
+	struct iovec local, remote;
+	size_t take = n < sizeof(buf) ? n : sizeof(buf);
+	ssize_t got;
+
+	local.iov_base = buf;
+	local.iov_len = take;
+	remote.iov_base = p;
+	remote.iov_len = take;
+	got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+	explicit_bzero(buf, sizeof(buf));
+	return got < 0 ? -1 : 0;
+}
+
+static const char *secret_errname(int err)
+{
+	switch (err) {
+	case ENOSYS:
+		return "ENOSYS";
+	case EPERM:
+		return "EPERM";
+	case ENFILE:
+		return "ENFILE";
+	case ENOMEM:
+		return "ENOMEM";
+	default:
+		return "error";
+	}
+}
+
+int secret_buf_selftest(void)
+{
+	struct secret_buf live, fall;
+	int rc;
+
+	memset(&live, 0, sizeof(live));
+	memset(&fall, 0, sizeof(fall));
+	live.fd = -1;
+	fall.fd = -1;
+	rc = secret_buf_create(&live, 32);
+	if (rc < 0) {
+		fprintf(stderr, "memfd_secret create failed: %s\n", strerror(-rc));
+		return -1;
+	}
+	live.p[0] = 0xa5;
+	if (live.p[0] != 0xa5) {
+		secret_buf_free(&live);
+		fprintf(stderr, "memfd_secret buffer was not writable\n");
+		return -1;
+	}
+	if (live.backed) {
+		if (live.fd < 0 || (fcntl(live.fd, F_GETFD) & FD_CLOEXEC) == 0) {
+			secret_buf_free(&live);
+			fprintf(stderr, "memfd_secret descriptor is not close-on-exec\n");
+			return -1;
+		}
+		if (secret_remote_read(live.p, 32) == 0) {
+			secret_buf_free(&live);
+			fprintf(stderr, "memfd_secret pages were readable through the kernel\n");
+			return -1;
+		}
+		puts("memfd_secret ok direct-map blocked");
+	} else {
+		printf("memfd_secret fallback %s\n", secret_errname(live.fallback_errno));
+	}
+	secret_buf_free(&live);
+
+	rc = secret_buf_fallback(&fall, 32);
+	if (rc < 0) {
+		fprintf(stderr, "memfd_secret fallback failed: %s\n", strerror(-rc));
+		return -1;
+	}
+	fall.p[0] = 0x3c;
+	if (fall.backed || fall.p[0] != 0x3c || secret_remote_read(fall.p, 32) != 0) {
+		secret_buf_free(&fall);
+		fprintf(stderr, "memfd_secret fallback path was not ordinary memory\n");
+		return -1;
+	}
+	secret_buf_free(&fall);
+	puts("memfd_secret fallback path ok");
+	return 0;
 }
 
 void *xmalloc(size_t n)
