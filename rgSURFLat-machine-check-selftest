@@ -47,7 +47,10 @@ proc=$tmpdir/proc
 pci=$sys/bus/pci/devices
 mkdir -p "$pci/0000:00:02.0" "$pci/0000:00:14.3" "$pci/0000:00:1f.3" \
   "$pci/0000:00:12.0" "$pci/0000:01:00.0" "$pci/0000:00:04.0" \
-  "$sys/bus/pci/drivers" "$proc/sys/net/ipv4" "$proc/sys/net/core"
+  "$sys/bus/pci/drivers" "$sys/power" "$sys/kernel/debug/pmc_core" \
+  "$proc/sys/net/ipv4" "$proc/sys/net/core"
+printf '[s2idle]\n' >"$sys/power/mem_sleep"
+printf '123456\n' >"$sys/kernel/debug/pmc_core/slp_s0_residency_usec"
 add_pci() {
   local addr=$1 vendor=$2 device=$3 driver=$4
   printf '0x%s\n' "$vendor" >"$pci/$addr/vendor"
@@ -85,6 +88,8 @@ rg -q -F 'ok pci-8086:51c8 found=sof-audio-pci-intel-tgl expected=snd_hda_intel|
 rg -q -F 'ok pci-8086:51fc found=intel_ish_ipc expected=intel_ish_ipc' "$tmpdir/last.out"
 rg -q -F 'ok pci-1e0f:000d found=nvme expected=nvme' "$tmpdir/last.out"
 rg -q -F 'ok pci-8086:461d found=int3400_thermal expected=bound' "$tmpdir/last.out"
+rg -q -F 'ok mem-sleep found=[s2idle] expected=s2idle-only' "$tmpdir/last.out"
+rg -q -F 'ok slp_s0 found=readable expected=slp_s0_residency_usec' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_congestion_control found=bbr3 expected=bbr3' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.core.default_qdisc found=fq expected=fq' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_notsent_lowat found=131072 expected=131072' "$tmpdir/last.out"
@@ -100,6 +105,16 @@ ln -s ../drivers/nvme "$pci/0000:01:00.0/driver"
 printf 'cubic\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
 expect_rc 1 'FAIL proc-net.ipv4.tcp_congestion_control found=cubic expected=bbr3' live
 printf 'bbr3\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
+
+printf 's2idle [deep]\n' >"$sys/power/mem_sleep"
+expect_rc 1 'FAIL mem-sleep found=s2idle [deep] expected=s2idle-only' live
+printf '[s2idle]\n' >"$sys/power/mem_sleep"
+rm -rf "$sys/kernel/debug"
+expect_rc 1 'FAIL slp_s0 found=no-debugfs expected=slp_s0_residency_usec' live
+mkdir -p "$sys/kernel/debug/pmc_core"
+printf '123456\n' >"$sys/kernel/debug/pmc_core/slp_s0_residency_usec"
+expect_rc 1 'FAIL slp_s0 found=offline expected=slp_s0_residency_usec' \
+  "$checker" --config "$repo/rgSURFLat.config" --sys-root "$tmpdir/offline" --proc-root "$proc" --live
 
 cat >"$proc/cpuinfo" <<'EOF'
 processor	: 0

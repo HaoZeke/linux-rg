@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+checker="$repo/linux-rg-s0ix-preflight"
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+test -x "$checker" || fail "missing executable S0ix preflight"
+test -x "$repo/rgx1gen11-s0ix-preflight" || fail "missing X1 preflight name"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+mkdir -p "$tmpdir/sys/power" "$tmpdir/sys/kernel/debug/pmc_core"
+printf 'freeze mem disk\n' >"$tmpdir/sys/power/state"
+printf '[s2idle] deep\n' >"$tmpdir/sys/power/mem_sleep"
+printf '123456\n' >"$tmpdir/sys/kernel/debug/pmc_core/slp_s0_residency_usec"
+
+output=$(LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker")
+rg -q 'ok: mem_sleep exposes s2idle' <<<"$output" \
+  || fail "preflight should accept s2idle mem_sleep"
+rg -q 'ok: pmc_core SLP_S0 residency counter readable: slp_s0_residency_usec' <<<"$output" \
+  || fail "preflight should find slp_s0_residency_usec"
+if rg -q 'S0ixSelftestTool' <<<"$output"; then
+  fail "the shared preflight should not require the optional test tool"
+fi
+
+# The counter check does not ask for the helper commands.
+output=$(
+  LINUX_RG_SYS_ROOT="$tmpdir/sys" \
+    PATH="/usr/bin:/bin" \
+    env -u S0IX_TOOL \
+    "$checker"
+)
+if rg -q 'command unavailable' <<<"$output"; then
+  fail "the shared preflight should not look up helper commands"
+fi
+
+printf 'deep\n' >"$tmpdir/sys/power/mem_sleep"
+if LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker" >"$tmpdir/preflight.bad" 2>&1; then
+  fail "preflight should fail when s2idle is unavailable"
+fi
+rg -q 'fail: mem_sleep lacks s2idle' "$tmpdir/preflight.bad" \
+  || fail "preflight failure should name missing s2idle"
+printf '[s2idle]\n' >"$tmpdir/sys/power/mem_sleep"
+
+rm -rf "$tmpdir/sys/kernel/debug"
+if LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker" >"$tmpdir/preflight.nodebug" 2>&1; then
+  fail "preflight should fail when debugfs is not mounted"
+fi
+rg -q 'fail: debugfs is not mounted:' "$tmpdir/preflight.nodebug" \
+  || fail "preflight should name a missing debugfs mount"
+if rg -q 'slp_s0_residency_usec is absent' "$tmpdir/preflight.nodebug"; then
+  fail "a missing debugfs mount is not a missing counter file"
+fi
+
+mkdir -p "$tmpdir/sys/kernel/debug"
+if LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker" >"$tmpdir/preflight.nopmc" 2>&1; then
+  fail "preflight should fail when pmc_core debugfs is absent"
+fi
+rg -q 'fail: pmc_core debugfs is absent:' "$tmpdir/preflight.nopmc" \
+  || fail "preflight should name a missing pmc_core directory"
+
+mkdir -p "$tmpdir/sys/kernel/debug/pmc_core"
+if LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker" >"$tmpdir/preflight.nocounter" 2>&1; then
+  fail "preflight should fail when the residency file is absent"
+fi
+rg -q 'fail: slp_s0_residency_usec is absent:' "$tmpdir/preflight.nocounter" \
+  || fail "preflight should name a missing slp_s0_residency_usec"
+
+printf '123456\n' >"$tmpdir/sys/kernel/debug/pmc_core/slp_s0_residency_usec"
+chmod 000 "$tmpdir/sys/kernel/debug/pmc_core/slp_s0_residency_usec"
+output=$(LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker")
+rg -q 'ok: pmc_core SLP_S0 residency counter present; root required to read' <<<"$output" \
+  || fail "preflight should treat non-root PMC debugfs permission as root-required"
+
+if LINUX_RG_STRICT_PMC=1 LINUX_RG_SYS_ROOT="$tmpdir/sys" \
+  "$checker" >"$tmpdir/preflight.pmc" 2>&1; then
+  fail "strict preflight should fail when the PMC counter exists but is not readable"
+fi
+chmod 644 "$tmpdir/sys/kernel/debug/pmc_core/slp_s0_residency_usec"
+rg -q 'fail: pmc_core SLP_S0 residency counter present but not readable' "$tmpdir/preflight.pmc" \
+  || fail "strict preflight should distinguish root-only PMC debugfs access"
+
+if LINUX_RG_SYS_ROOT="$tmpdir/offline" "$checker" >"$tmpdir/preflight.offline" 2>&1; then
+  fail "preflight should fail when sysfs is absent"
+fi
+rg -q 'fail: sysfs unavailable \(offline\):' "$tmpdir/preflight.offline" \
+  || fail "preflight should call a missing sysfs root offline"
+if rg -q 'mem_sleep' "$tmpdir/preflight.offline"; then
+  fail "an offline sysfs root has no mem_sleep to judge"
+fi
+
+printf 'freeze disk\n' >"$tmpdir/sys/power/state"
+if LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker" >"$tmpdir/preflight.state" 2>&1; then
+  fail "preflight should fail without mem in power/state"
+fi
+rg -q 'fail: power/state lacks mem' "$tmpdir/preflight.state" \
+  || fail "preflight failure should name the missing power/state"
+
+# --pmc is the counter alone, which is what the machine checks call.
+printf 'deep\n' >"$tmpdir/sys/power/mem_sleep"
+output=$(LINUX_RG_SYS_ROOT="$tmpdir/sys" "$checker" --pmc)
+rg -q 'slp_s0_residency_usec' <<<"$output" \
+  || fail "--pmc should still report the residency counter"
+if rg -q 'mem_sleep' <<<"$output"; then
+  fail "--pmc should not judge mem_sleep"
+fi
+
+printf 'ok\n'

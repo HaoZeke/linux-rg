@@ -13,6 +13,17 @@ reason for each patch.
   to 0 when one is online. The helper does nothing when `kvm` is not
   loaded or the parameter is absent. `generic` and `rgam5terra` do not
   install the rule.
+- `linux-rg-s0ix-preflight` checks `power/state`, `mem_sleep`, and
+  `slp_s0_residency_usec` for `rglat5340`, `rgx1gen11`, and `rgSURFLat`.
+  A missing sysfs root is offline. A missing debugfs mount is named.
+  `rgx1gen11-s0ix-preflight` is that program plus the optional
+  S0ixSelftestTool lookup, so existing X1 commands stay. `generic` and
+  `rgam5terra` do not install it. `rglat5340-machine-check --live` and
+  `rgSURFLat-machine-check --live` report `slp_s0` and s2idle.
+- Those three overlays pin `CONFIG_INTEL_PMC_CORE=m`,
+  `CONFIG_INTEL_PMC_SSRAM_TELEMETRY=m`, `CONFIG_DM_CRYPT=m`,
+  `CONFIG_BLK_DEV_NVME=m`, and `CONFIG_DM_INTEGRITY=m`. `localmodconfig`
+  keeps the PMC counter and the LUKS modules when a snapshot omits them.
 
 ### Tools
 
@@ -53,6 +64,11 @@ reason for each patch.
   default, which is off. When `kvm` is loaded later,
   `80-linux-rg-kvm-wallclock.rules` applies the same write only if the
   unit is enabled. Guests already running keep the value from creation.
+
+### Kernel
+
+- `config.x86_64` sets `CONFIG_CHECK_WX=y` in place of the removed
+  `CONFIG_DEBUG_WX` and `CONFIG_ARCH_HAS_DEBUG_WX`.
 
 ## 7.4-3 - 2026-12-25
 

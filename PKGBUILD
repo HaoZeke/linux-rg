@@ -407,6 +407,11 @@ _package() {
   if [[ $profile == rgam5terra ]]; then
     install -Dt "$pkgdir/usr/bin" -m755 "$startdir/rg-terra-power"
   fi
+  # S0ix residency is an Intel laptop question. generic has no such
+  # contract, and the Terra is a desktop.
+  if [[ $profile == rglat5340 || $profile == rgx1gen11 || $profile == rgSURFLat ]]; then
+    install -Dt "$pkgdir/usr/bin" -m755 "$startdir/linux-rg-s0ix-preflight"
+  fi
 }
 
 _package-headers() {

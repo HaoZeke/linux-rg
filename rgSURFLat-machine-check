@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Prove the rgSURFLat machine: the Latitude 7430 pins and the probed devices.
 # Without --live this reads the overlay, the modprobe file, and the network
-# sysctl. --live also reads proc and sysfs. A CPU that is not this machine
-# is a skip. A matching CPU with the wrong device fails.
+# sysctl. --live also reads proc and sysfs, including s2idle and the PMC
+# slp_s0 counter. A CPU that is not this machine is a skip. A matching CPU
+# with the wrong device fails.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -50,8 +51,8 @@ usage: rgSURFLat-machine-check [options]
 Validate the Latitude 7430 kernel pins and, with --live, the probed
 hardware: i7-1255U, Iris Xe 8086:46a8 on i915, AX211 8086:51f0 on
 iwlwifi, HD Audio 8086:51c8 on snd_hda_intel or sof-audio-pci-intel-tgl,
-sensor hub 8086:51fc on intel_ish_ipc, KIOXIA XG7 1e0f:000d, and DTT
-8086:461d.
+sensor hub 8086:51fc on intel_ish_ipc, KIOXIA XG7 1e0f:000d, DTT
+8086:461d, s2idle, and the PMC slp_s0 counter.
 
 Options:
   --config PATH        Kconfig file (default: rgSURFLat.config)
@@ -291,6 +292,62 @@ want_pci() {
   result FAIL "pci-${id}" "$got_driver" "$joined"
 }
 
+want_mem_sleep() {
+  local path=$sys_root/power/mem_sleep got
+  [[ $live -eq 1 ]] || return 0
+  if [[ ! -r $path ]]; then
+    result FAIL mem-sleep "missing" "s2idle-only"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == *deep* || $got == *standby* ]]; then
+    result FAIL mem-sleep "$got" "s2idle-only"
+  elif [[ $got == *s2idle* ]]; then
+    result ok mem-sleep "$got" "s2idle-only"
+  else
+    result FAIL mem-sleep "${got:-empty}" "s2idle-only"
+  fi
+}
+
+# linux-rg-s0ix-preflight reads the PMC counter. A missing sysfs root is
+# offline, and a missing debugfs mount is not reported as a missing file.
+want_slp_s0() {
+  local preflight out
+  [[ $live -eq 1 ]] || return 0
+  preflight=$(beside_or_installed linux-rg-s0ix-preflight /usr/bin/linux-rg-s0ix-preflight)
+  if [[ ! -x $preflight ]]; then
+    result FAIL slp_s0 "missing" "linux-rg-s0ix-preflight"
+    return 0
+  fi
+  out=$(LINUX_RG_SYS_ROOT="$sys_root" "$preflight" --pmc 2>&1) || true
+  case $out in
+    'ok: pmc_core SLP_S0 residency counter readable'*)
+      result ok slp_s0 "readable" "slp_s0_residency_usec"
+      ;;
+    'ok: pmc_core SLP_S0 residency counter present; root required to read'*)
+      result ok slp_s0 "root-required" "slp_s0_residency_usec"
+      ;;
+    'ok: pmc_core debugfs present; root required to inspect'*)
+      result ok slp_s0 "root-required" "slp_s0_residency_usec"
+      ;;
+    'fail: sysfs unavailable (offline):'*)
+      result FAIL slp_s0 "offline" "slp_s0_residency_usec"
+      ;;
+    'fail: debugfs is not mounted:'*)
+      result FAIL slp_s0 "no-debugfs" "slp_s0_residency_usec"
+      ;;
+    'fail: pmc_core SLP_S0 residency counter present but not readable:'*)
+      result FAIL slp_s0 "unreadable" "slp_s0_residency_usec"
+      ;;
+    'fail: pmc_core debugfs present but not searchable'*)
+      result FAIL slp_s0 "unreadable" "slp_s0_residency_usec"
+      ;;
+    *)
+      result FAIL slp_s0 "absent" "slp_s0_residency_usec"
+      ;;
+  esac
+}
+
 want_pci_bound() {
   local id=$1 dir got_driver
   [[ $live -eq 1 ]] || return 0
@@ -316,6 +373,8 @@ want_pci 8086:51c8 snd_hda_intel sof-audio-pci-intel-tgl
 want_pci 8086:51fc intel_ish_ipc
 want_pci 1e0f:000d nvme
 want_pci_bound 8086:461d
+want_mem_sleep
+want_slp_s0
 want_proc_sysctl net.ipv4.tcp_notsent_lowat 131072
 want_proc_sysctl net.ipv4.tcp_slow_start_after_idle 0
 want_proc_sysctl net.core.netdev_budget 300
