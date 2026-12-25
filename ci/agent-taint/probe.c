@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,7 +79,7 @@ static int serve_tcp(const char *ip, int port)
 			continue;
 		n = recv(c, buf, sizeof(buf), 0);
 		if (n > 0)
-			(void)send(c, buf, (size_t)n, 0);
+			(void)send(c, buf, (size_t)n, MSG_NOSIGNAL);
 		close(c);
 	}
 }
@@ -131,7 +132,7 @@ static int serve_unix(const char *sock_path)
 			continue;
 		n = recv(c, buf, sizeof(buf), 0);
 		if (n > 0)
-			(void)send(c, buf, (size_t)n, 0);
+			(void)send(c, buf, (size_t)n, MSG_NOSIGNAL);
 		close(c);
 	}
 }
@@ -427,6 +428,7 @@ static int recv_fd_over_unix(const char *unix_path)
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	signal(SIGPIPE, SIG_IGN);
 	if (argc < 2)
 		return 2;
 	if (!strcmp(argv[1], "serve-tcp") && argc == 4)
