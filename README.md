@@ -124,6 +124,7 @@ block does not match.
 | 0077 | fs: hide the times and events of devices from other users | linux-rg <linux-rg@local>: Based on "restrict device timing side channels" in linux-hardened. stat() takes no permission on a device, so every user can see when a tty was last read and written. |
 | 0078 | hardening: sub-page brk/argv ASLR, stack entropy, and __ro_after_init metadata | linux-rg <linux-rg@local>: Harden userspace ASLR and move init-only kernel metadata and sysctl bounds into read-only kernel memory. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
+| 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

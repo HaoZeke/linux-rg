@@ -1,0 +1,1777 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver
+
+Written for this package, with kernel::ringbuffer backported from Andreas
+Hindborg's RingBuffer v5 series (Dec 2026). Adds /dev/rg_shmring
+(CONFIG_RG_SHMRING, depends on RUST), a safe Rust zero-copy shared-memory
+ring-buffer IPC and telemetry bus backed by mmap() pages, poll()/epoll()
+wakeups, same-UID peer isolation, and live debugfs counters.
+
+The patch contains three self-contained parts:
+
+1. rust/kernel/alloc/ringbuffer.rs (re-exported as kernel::ringbuffer and
+   kernel::alloc::ringbuffer, with KUnit suite CONFIG_RUST_RINGBUFFER_KUNIT_TEST):
+   backport of Andreas Hindborg's zero-unsafe generic RingBuffer<T, A>
+   (KRingBuffer, VRingBuffer, KVRingBuffer).
+
+2. Minimal safe Rust kernel abstractions needed by the driver:
+   - rust/kernel/sync/poll.rs: expose POLLIN/POLLRDNORM/POLLOUT/POLLWRNORM/
+     POLLERR/POLLHUP constants in kernel::sync::poll::events.
+   - rust/kernel/miscdevice.rs: add optional MiscDevice::poll() callback wired
+     into file_operations.poll.
+   - rust/kernel/mm/virt.rs: add VmaRef::pgoff() returning vm_pgoff.
+
+3. drivers/misc/rg_shmring.rs and include/uapi/linux/rg_shmring.h (ioctl
+   magic 0xE6):
+   - All driver policy resides inside #[deny(unsafe_code)] mod policy; the sole
+     unsafe expression is mainline MiscDeviceRegistration::register() in
+     Module::init().
+   - Provides RG_SHMRING_IOC_{CREATE,ATTACH,INFO,NOTIFY} supporting SPSC and
+     MPSC rings over GFP_KERNEL_ACCOUNT | __GFP_ZERO pages mapped via
+     VmaMixedMap::vm_insert_page() (enforcing pgoff == 0, VM_SHARED, exact
+     length, non-executable, VM_DONTEXPAND, VM_DONTDUMP).
+   - Enforces same-UID peer attach (EACCES across UIDs), bounded quotas
+     (MAX_RINGS=64, MAX_PAGES_PER_RING=2048, MAX_TOTAL_PAGES=16384), and
+     checked arithmetic throughout.
+   - Exposes poll()/epoll() wakeups via PollCondVar epoch counters with POLLHUP
+     on peer disconnect, /proc/PID/fdinfo metadata, and live debugfs files
+     (/sys/kernel/debug/rg_shmring/{stats,rings,events}) backed by KRingBuffer
+     event history and exact page-allocation accounting.
+   - Degrades cleanly with zero warnings when CONFIG_RUST=n (such as
+     LINUX_RG_LLVM=1 builds).
+
+Signed-off-by: Rohit Goswami <rgoswami@ieee.org>
+---
+ Documentation/userspace-api/ioctl/ioctl-number.rst |   1 +
+ drivers/misc/Kconfig                               |  16 +
+ drivers/misc/Makefile                              |   1 +
+ drivers/misc/rg_shmring.rs                         | 901 +++++++++++++++++++++
+ include/uapi/linux/rg_shmring.h                    | 126 +++
+ rust/kernel/Kconfig.test                           |  10 +
+ rust/kernel/alloc.rs                               |   6 +
+ rust/kernel/alloc/ringbuffer.rs                    | 453 +++++++++++
+ rust/kernel/lib.rs                                 |   2 +
+ rust/kernel/miscdevice.rs                          |  34 +
+ rust/kernel/mm/virt.rs                             |   8 +
+ rust/kernel/sync/poll.rs                           |  18 +
+ 12 files changed, 1576 insertions(+)
+
+diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/userspace-api/ioctl/ioctl-number.rst
+index dbe462040..ef5fd5c65 100644
+--- a/Documentation/userspace-api/ioctl/ioctl-number.rst
++++ b/Documentation/userspace-api/ioctl/ioctl-number.rst
+@@ -400,6 +400,7 @@ Code  Seq#    Include File                                             Comments
+ 0xDD  00-3F                                                            ZFCP device driver see drivers/s390/scsi/
+                                                                        <mailto:aherrman@de.ibm.com>
+ 0xE5  00-3F  linux/fuse.h
++0xE6  00-0F  uapi/linux/rg_shmring.h                                   Shared-memory ring-buffer IPC
+ 0xEC  00-01  linux/platform_data/cros_ec_chardev.h                     ChromeOS EC driver
+ 0xEE  00-09  uapi/linux/pfrut.h                                        Platform Firmware Runtime Update and Telemetry
+ 0xEF  00-0F  uapi/linux/ntfs.h                                         NTFS
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index c40e89cc5..715ec5aad 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -532,6 +532,22 @@ config NSM
+ 	  To compile this driver as a module, choose M here.
+ 	  The module will be called nsm.
+ 
++config RG_SHMRING
++	tristate "Safe Rust zero-copy shared-memory ring-buffer IPC bus"
++	depends on RUST
++	help
++	  This driver provides /dev/rg_shmring, a safe Rust shared-memory
++	  ring-buffer IPC and telemetry bus. Processes create or attach to
++	  same-UID SPSC/MPSC rings backed by kernel-allocated pages, map
++	  them with mmap() for zero-copy message transfers, and coordinate
++	  sleep/wake transitions with poll()/epoll().
++
++	  Live ring, page, throughput, and overrun counters are exposed
++	  under /sys/kernel/debug/rg_shmring/ when DEBUG_FS is enabled.
++
++	  To compile this driver as a module, choose M here.
++	  The module will be called rg_shmring.
++
+ config MARVELL_CN10K_DPI
+ 	tristate "Octeon CN10K DPI driver"
+ 	depends on PCI && PCI_IOV
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 7cc3d615d..2fc4e0c5e 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -63,6 +63,7 @@ obj-$(CONFIG_TMR_INJECT)	+= xilinx_tmr_inject.o
+ obj-$(CONFIG_TPS6594_ESM)	+= tps6594-esm.o
+ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_NSM)		+= nsm.o
++obj-$(CONFIG_RG_SHMRING)	+= rg_shmring.o
+ obj-$(CONFIG_MARVELL_CN10K_DPI)	+= mrvl_cn10k_dpi.o
+ lan966x-pci-objs		:= lan966x_pci.o
+ lan966x-pci-objs		+= lan966x_pci.dtbo.o
+diff --git a/drivers/misc/rg_shmring.rs b/drivers/misc/rg_shmring.rs
+new file mode 100644
+index 000000000..5c72a39e7
+--- /dev/null
++++ b/drivers/misc/rg_shmring.rs
+@@ -0,0 +1,901 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Safe Rust zero-copy shared-memory ring-buffer IPC and telemetry bus.
++//!
++//! Exposes `/dev/rg_shmring` for same-UID processes to create or attach to
++//! `mmap()`-backed SPSC/MPSC shared-memory rings with `poll()`/`epoll()`
++//! wakeups and live `debugfs` throughput, overrun, and page accounting.
++
++use kernel::{
++    debugfs,
++    miscdevice::{
++        MiscDeviceOptions,
++        MiscDeviceRegistration, //
++    },
++    prelude::*,
++    sync::Arc, //
++};
++
++module! {
++    type: RgShmringModule,
++    name: "rg_shmring",
++    authors: ["Rohit Goswami <rgoswami@ieee.org>"],
++    description: "Safe Rust zero-copy shared-memory ring-buffer IPC and telemetry bus",
++    license: "GPL",
++}
++
++#[deny(unsafe_code)]
++mod policy {
++    use kernel::{
++        alloc::{
++            flags::{
++                __GFP_ZERO, //
++                GFP_KERNEL_ACCOUNT,
++            },
++            KRingBuffer, //
++        },
++        debugfs,
++        fmt,
++        fs::File,
++        ioctl::{
++            _IOR,
++            _IOW,
++            _IOWR, //
++        },
++        miscdevice::{
++            MiscDevice,
++            MiscDeviceRegistration, //
++        },
++        mm::virt::{
++            flags as vma_flags,
++            VmaNew, //
++        },
++        new_mutex,
++        new_poll_condvar,
++        page::{
++            Page,
++            PAGE_SIZE, //
++        },
++        prelude::*,
++        seq_file::SeqFile,
++        seq_print,
++        sync::{
++            atomic::{
++                Acquire,
++                Atomic,
++                Full,
++                Relaxed,
++                Release, //
++            },
++            poll::{
++                events as poll_events,
++                PollCondVar,
++                PollTable, //
++            },
++            Arc,
++            Mutex, //
++        },
++        task::Kuid,
++        uaccess::{
++            UserPtr,
++            UserSlice, //
++        }, //
++    };
++
++    const RG_SHMRING_IOC_MAGIC: u32 = 0xE6;
++
++    const RG_SHMRING_IOC_CREATE: u32 = _IOWR::<[u8; 40]>(RG_SHMRING_IOC_MAGIC, 0x01);
++    const RG_SHMRING_IOC_ATTACH: u32 = _IOWR::<[u8; 40]>(RG_SHMRING_IOC_MAGIC, 0x02);
++    const RG_SHMRING_IOC_INFO: u32 = _IOR::<[u8; 56]>(RG_SHMRING_IOC_MAGIC, 0x03);
++    const RG_SHMRING_IOC_NOTIFY: u32 = _IOW::<[u8; 32]>(RG_SHMRING_IOC_MAGIC, 0x04);
++
++    const RG_SHMRING_F_MPSC: u32 = 1 << 0;
++    const RG_SHMRING_F_VALID_MASK: u32 = RG_SHMRING_F_MPSC;
++
++    const RG_SHMRING_NOTIFY_DATA: u32 = 1 << 0;
++    const RG_SHMRING_NOTIFY_SPACE: u32 = 1 << 1;
++    const RG_SHMRING_NOTIFY_STATS_ONLY: u32 = 1 << 2;
++    const RG_SHMRING_NOTIFY_ACK: u32 = 1 << 3;
++    const RG_SHMRING_NOTIFY_VALID_MASK: u32 = RG_SHMRING_NOTIFY_DATA
++        | RG_SHMRING_NOTIFY_SPACE
++        | RG_SHMRING_NOTIFY_STATS_ONLY
++        | RG_SHMRING_NOTIFY_ACK;
++
++    const MIN_SLOTS: u32 = 16;
++    const MAX_SLOTS: u32 = 65_536;
++    const MIN_SLOT_SIZE: u32 = 16;
++    const MAX_SLOT_SIZE: u32 = 65_536;
++    const SLOT_HDR_BYTES: usize = 16;
++    const SLOT_ALIGN: usize = 64;
++
++    const MAX_RINGS: usize = 64;
++    const MAX_PAGES_PER_RING: usize = 2048;
++    const MAX_TOTAL_PAGES: usize = 16_384;
++    const MAX_ATTACHED_PER_RING: u32 = 64;
++    const EVENT_HISTORY_CAP: usize = 64;
++
++    #[derive(Clone, Copy)]
++    enum EventKind {
++        Create,
++        Attach,
++        Detach,
++        Overrun,
++        Destroy,
++    }
++
++    impl EventKind {
++        fn as_str(self) -> &'static str {
++            match self {
++                Self::Create => "create",
++                Self::Attach => "attach",
++                Self::Detach => "detach",
++                Self::Overrun => "overrun",
++                Self::Destroy => "destroy",
++            }
++        }
++    }
++
++    #[derive(Clone, Copy)]
++    struct TelemetryEvent {
++        seq: u64,
++        kind: EventKind,
++        ring_id: u32,
++        arg0: u64,
++        arg1: u64,
++    }
++
++    impl TelemetryEvent {
++        fn fmt_line(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++            writeln!(
++                f,
++                "seq={} kind={} ring={} arg0={} arg1={}",
++                self.seq,
++                self.kind.as_str(),
++                self.ring_id,
++                self.arg0,
++                self.arg1
++            )
++        }
++    }
++
++    struct Registry {
++        rings: KVec<Arc<Ring>>,
++        events: KRingBuffer<TelemetryEvent>,
++        next_id: u32,
++        next_event_seq: u64,
++        active_pages: usize,
++    }
++
++    impl Registry {
++        fn new() -> Result<Self> {
++            Ok(Self {
++                rings: KVec::new(),
++                events: KRingBuffer::new(EVENT_HISTORY_CAP, GFP_KERNEL)?,
++                next_id: 1,
++                next_event_seq: 1,
++                active_pages: 0,
++            })
++        }
++
++        fn push_event(&mut self, kind: EventKind, ring_id: u32, arg0: u64, arg1: u64) {
++            let seq = self.next_event_seq;
++            self.next_event_seq = self.next_event_seq.wrapping_add(1);
++            if self.events.full() {
++                let _ = self.events.pop_tail();
++            }
++            let _ = self.events.push_head(TelemetryEvent {
++                seq,
++                kind,
++                ring_id,
++                arg0,
++                arg1,
++            });
++        }
++
++        fn alloc_id(&mut self) -> Result<u32> {
++            for _ in 0..=MAX_RINGS {
++                let candidate = self.next_id;
++                self.next_id = self.next_id.wrapping_add(1);
++                if self.next_id == 0 {
++                    self.next_id = 1;
++                }
++                if !self.rings.iter().any(|r| r.id == candidate) {
++                    return Ok(candidate);
++                }
++            }
++            Err(ENOSPC)
++        }
++    }
++
++    #[pin_data]
++    pub(super) struct BusState {
++        #[pin]
++        registry: Mutex<Registry>,
++        rings_created: Atomic<u64>,
++        rings_destroyed: Atomic<u64>,
++        active_pages: Atomic<usize>,
++        pages_allocated: Atomic<u64>,
++        pages_freed: Atomic<u64>,
++        msgs_total: Atomic<u64>,
++        bytes_total: Atomic<u64>,
++        overruns_total: Atomic<u64>,
++        notify_tx_total: Atomic<u64>,
++        notify_rx_total: Atomic<u64>,
++    }
++
++    impl BusState {
++        pub(super) fn new() -> Result<Arc<Self>> {
++            let reg = Registry::new()?;
++            Arc::pin_init(
++                pin_init!(Self {
++                    registry <- new_mutex!(reg, "rg_shmring_registry"),
++                    rings_created: Atomic::new(0),
++                    rings_destroyed: Atomic::new(0),
++                    active_pages: Atomic::new(0),
++                    pages_allocated: Atomic::new(0),
++                    pages_freed: Atomic::new(0),
++                    msgs_total: Atomic::new(0),
++                    bytes_total: Atomic::new(0),
++                    overruns_total: Atomic::new(0),
++                    notify_tx_total: Atomic::new(0),
++                    notify_rx_total: Atomic::new(0),
++                }),
++                GFP_KERNEL,
++            )
++        }
++
++        pub(super) fn active_pages(&self) -> usize {
++            self.active_pages.load(Acquire)
++        }
++
++        pub(super) fn leaked_pages(&self) -> u64 {
++            let alloc = self.pages_allocated.load(Acquire);
++            let freed = self.pages_freed.load(Acquire);
++            alloc.saturating_sub(freed)
++        }
++
++        fn detach_ring(&self, ring: Arc<Ring>) {
++            let mut removed: Option<Arc<Ring>> = None;
++            let mut wake_peer = false;
++            {
++                let mut reg = self.registry.lock();
++                let cur = ring.attached.load(Acquire);
++                let next = cur.saturating_sub(1);
++                ring.attached.store(next, Release);
++                if next == 0 {
++                    if let Some(pos) = reg.rings.iter().position(|r| r.id == ring.id) {
++                        removed = reg.rings.remove(pos).ok();
++                    }
++                    reg.active_pages = reg.active_pages.saturating_sub(ring.pages.len());
++                    reg.push_event(
++                        EventKind::Destroy,
++                        ring.id,
++                        ring.pages.len() as u64,
++                        ring.msgs_reported.load(Relaxed),
++                    );
++                } else {
++                    if next == 1 && ring.had_peer.load(Acquire) {
++                        ring.peer_closed.store(true, Release);
++                        wake_peer = true;
++                    }
++                    reg.push_event(EventKind::Detach, ring.id, u64::from(next), 0);
++                }
++            }
++
++            if wake_peer {
++                ring.poll_cv.notify_all();
++            }
++
++            // Drop both Arc<Ring> handles outside the registry mutex because Ring's
++            // PollCondVar::drop() invokes synchronize_rcu().
++            drop(removed);
++            drop(ring);
++        }
++
++        fn fmt_stats(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++            let active_rings = self.registry.lock().rings.len();
++            let active_pages = self.active_pages.load(Acquire);
++            let alloc = self.pages_allocated.load(Acquire);
++            let freed = self.pages_freed.load(Acquire);
++            let unaccounted = alloc
++                .saturating_sub(freed)
++                .saturating_sub(active_pages as u64);
++
++            writeln!(f, "active_rings: {active_rings}")?;
++            writeln!(f, "rings_created: {}", self.rings_created.load(Relaxed))?;
++            writeln!(f, "rings_destroyed: {}", self.rings_destroyed.load(Relaxed))?;
++            writeln!(f, "active_pages: {active_pages}")?;
++            writeln!(f, "pages_allocated: {alloc}")?;
++            writeln!(f, "pages_freed: {freed}")?;
++            writeln!(f, "leaked_pages: {unaccounted}")?;
++            writeln!(f, "msgs_total: {}", self.msgs_total.load(Relaxed))?;
++            writeln!(f, "bytes_total: {}", self.bytes_total.load(Relaxed))?;
++            writeln!(f, "overruns_total: {}", self.overruns_total.load(Relaxed))?;
++            writeln!(f, "notify_tx_total: {}", self.notify_tx_total.load(Relaxed))?;
++            writeln!(f, "notify_rx_total: {}", self.notify_rx_total.load(Relaxed))
++        }
++
++        fn fmt_rings(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++            let reg = self.registry.lock();
++            for ring in reg.rings.iter() {
++                let mode = if (ring.flags & RG_SHMRING_F_MPSC) != 0 {
++                    "mpsc"
++                } else {
++                    "spsc"
++                };
++                writeln!(
++                    f,
++                    "id={} mode={} uid={} slots={} slot_size={} stride={} pages={} attached={} msgs={} bytes={} overruns={} tx_wake={} rx_wake={}",
++                    ring.id,
++                    mode,
++                    ring.owner_euid.into_uid_in_current_ns(),
++                    ring.slot_count,
++                    ring.slot_size,
++                    ring.slot_stride,
++                    ring.pages.len(),
++                    ring.attached.load(Acquire),
++                    ring.msgs_reported.load(Relaxed),
++                    ring.bytes_reported.load(Relaxed),
++                    ring.overruns_reported.load(Relaxed),
++                    ring.notify_tx.load(Relaxed),
++                    ring.notify_rx.load(Relaxed),
++                )?;
++            }
++            Ok(())
++        }
++
++        fn fmt_events(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++            let mut reg = self.registry.lock();
++            let count = EVENT_HISTORY_CAP.saturating_sub(reg.events.free_count());
++            let mut err = Ok(());
++            for _ in 0..count {
++                if let Some(ev) = reg.events.pop_tail() {
++                    if err.is_ok() {
++                        err = ev.fmt_line(f);
++                    }
++                    let _ = reg.events.push_head(ev);
++                }
++            }
++            err
++        }
++    }
++
++    pub(super) fn populate_debugfs<'data, 'dir>(
++        bus: &'data Arc<BusState>,
++        dir: &'dir debugfs::ScopedDir<'data, 'dir>,
++    ) {
++        dir.read_callback_file(c"stats", bus, &|b: &Arc<BusState>, f| b.fmt_stats(f));
++        dir.read_callback_file(c"rings", bus, &|b: &Arc<BusState>, f| b.fmt_rings(f));
++        dir.read_callback_file(c"events", bus, &|b: &Arc<BusState>, f| b.fmt_events(f));
++    }
++
++    struct PageAccounting {
++        bus: Arc<BusState>,
++        num_pages: usize,
++    }
++
++    impl PageAccounting {
++        fn new(bus: Arc<BusState>, num_pages: usize) -> Self {
++            bus.active_pages.fetch_add(num_pages, Full);
++            bus.pages_allocated.fetch_add(num_pages as u64, Full);
++            bus.rings_created.fetch_add(1, Relaxed);
++            Self { bus, num_pages }
++        }
++    }
++
++    impl Drop for PageAccounting {
++        fn drop(&mut self) {
++            self.bus.active_pages.fetch_sub(self.num_pages, Full);
++            self.bus.pages_freed.fetch_add(self.num_pages as u64, Full);
++            self.bus.rings_destroyed.fetch_add(1, Relaxed);
++        }
++    }
++
++    #[pin_data]
++    struct Ring {
++        id: u32,
++        owner_euid: Kuid,
++        flags: u32,
++        slot_count: u32,
++        slot_size: u32,
++        slot_stride: u32,
++        mmap_bytes: usize,
++        pages: KVec<Page>,
++        _accounting: PageAccounting,
++        #[pin]
++        poll_cv: PollCondVar,
++        data_epoch: Atomic<u64>,
++        space_epoch: Atomic<u64>,
++        attached: Atomic<u32>,
++        had_peer: Atomic<bool>,
++        peer_closed: Atomic<bool>,
++        msgs_reported: Atomic<u64>,
++        bytes_reported: Atomic<u64>,
++        overruns_reported: Atomic<u64>,
++        notify_tx: Atomic<u64>,
++        notify_rx: Atomic<u64>,
++    }
++
++    struct RingGeometry {
++        slot_count: u32,
++        slot_size: u32,
++        slot_stride: u32,
++        num_pages: usize,
++        mmap_bytes: usize,
++        flags: u32,
++    }
++
++    impl RingGeometry {
++        fn validate(slot_count: u32, slot_size: u32, flags: u32) -> Result<Self> {
++            if (flags & !RG_SHMRING_F_VALID_MASK) != 0 {
++                return Err(EINVAL);
++            }
++            if !(MIN_SLOTS..=MAX_SLOTS).contains(&slot_count) || !slot_count.is_power_of_two() {
++                return Err(EINVAL);
++            }
++            if !(MIN_SLOT_SIZE..=MAX_SLOT_SIZE).contains(&slot_size) {
++                return Err(EINVAL);
++            }
++
++            let raw_stride = SLOT_HDR_BYTES
++                .checked_add(slot_size as usize)
++                .ok_or(EINVAL)?;
++            let slot_stride =
++                raw_stride.checked_add(SLOT_ALIGN - 1).ok_or(EINVAL)? & !(SLOT_ALIGN - 1);
++            let slot_stride_u32 = u32::try_from(slot_stride).map_err(|_| EINVAL)?;
++
++            let data_bytes = (slot_count as usize)
++                .checked_mul(slot_stride)
++                .ok_or(EINVAL)?;
++            let data_pages = data_bytes.div_ceil(PAGE_SIZE);
++            let num_pages = 1usize.checked_add(data_pages).ok_or(EINVAL)?;
++            if num_pages > MAX_PAGES_PER_RING {
++                return Err(EINVAL);
++            }
++            let mmap_bytes = num_pages.checked_mul(PAGE_SIZE).ok_or(EINVAL)?;
++
++            Ok(Self {
++                slot_count,
++                slot_size,
++                slot_stride: slot_stride_u32,
++                num_pages,
++                mmap_bytes,
++                flags,
++            })
++        }
++    }
++
++    fn alloc_ring_pages(num_pages: usize) -> Result<KVec<Page>> {
++        let mut pages = KVec::with_capacity(num_pages, GFP_KERNEL)?;
++        for _ in 0..num_pages {
++            let page = Page::alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO)?;
++            pages.push(page, GFP_KERNEL)?;
++        }
++        Ok(pages)
++    }
++
++    fn read_u32_ne(buf: &[u8], off: usize) -> Result<u32> {
++        let slice = buf.get(off..off + 4).ok_or(EINVAL)?;
++        let arr: [u8; 4] = slice.try_into().map_err(|_| EINVAL)?;
++        Ok(u32::from_ne_bytes(arr))
++    }
++
++    fn read_u64_ne(buf: &[u8], off: usize) -> Result<u64> {
++        let slice = buf.get(off..off + 8).ok_or(EINVAL)?;
++        let arr: [u8; 8] = slice.try_into().map_err(|_| EINVAL)?;
++        Ok(u64::from_ne_bytes(arr))
++    }
++
++    fn write_u32_ne(buf: &mut [u8], off: usize, val: u32) {
++        if let Some(dst) = buf.get_mut(off..off + 4) {
++            dst.copy_from_slice(&val.to_ne_bytes());
++        }
++    }
++
++    fn write_u64_ne(buf: &mut [u8], off: usize, val: u64) {
++        if let Some(dst) = buf.get_mut(off..off + 8) {
++            dst.copy_from_slice(&val.to_ne_bytes());
++        }
++    }
++
++    #[pin_data]
++    pub(super) struct ShmringDevice {
++        bus: Arc<BusState>,
++    }
++
++    impl ShmringDevice {
++        pub(super) fn new(bus: Arc<BusState>) -> impl PinInit<Self, Error> {
++            try_pin_init!(Self { bus })
++        }
++    }
++
++    #[pin_data]
++    pub(super) struct ShmringFile {
++        bus: Arc<BusState>,
++        #[pin]
++        bound: Mutex<Option<Arc<Ring>>>,
++        seen_data: Atomic<u64>,
++        seen_space: Atomic<u64>,
++    }
++
++    impl ShmringFile {
++        fn get_ring(&self) -> Result<Arc<Ring>> {
++            self.bound.lock().as_ref().cloned().ok_or(ENODEV)
++        }
++
++        fn ioctl_create(&self, file: &File, arg: usize) -> Result<isize> {
++            let mut raw = [0u8; 40];
++            let (mut reader, mut writer) =
++                UserSlice::new(UserPtr::from_addr(arg), raw.len()).reader_writer();
++            reader.read_slice(&mut raw)?;
++
++            let slot_count = read_u32_ne(&raw, 0)?;
++            let slot_size = read_u32_ne(&raw, 4)?;
++            let flags = read_u32_ne(&raw, 8)?;
++            let geom = RingGeometry::validate(slot_count, slot_size, flags)?;
++
++            // Allocate pages outside the registry mutex so allocation cannot block other rings.
++            let pages = alloc_ring_pages(geom.num_pages)?;
++            let owner_euid = file.cred().euid();
++
++            let mut bound = self.bound.lock();
++            if bound.is_some() {
++                return Err(EBUSY);
++            }
++
++            let mut reg = self.bus.registry.lock();
++            if reg.rings.len() >= MAX_RINGS {
++                return Err(ENOSPC);
++            }
++            let new_total = reg.active_pages.checked_add(geom.num_pages).ok_or(ENOSPC)?;
++            if new_total > MAX_TOTAL_PAGES {
++                return Err(ENOMEM);
++            }
++
++            // Reserve a registry slot before creating Ring so push_within_capacity cannot fail.
++            reg.rings.reserve(1, GFP_KERNEL)?;
++            let ring_id = reg.alloc_id()?;
++            let accounting = PageAccounting::new(self.bus.clone(), geom.num_pages);
++            let ring = Arc::pin_init(
++                pin_init!(Ring {
++                    id: ring_id,
++                    owner_euid,
++                    flags: geom.flags,
++                    slot_count: geom.slot_count,
++                    slot_size: geom.slot_size,
++                    slot_stride: geom.slot_stride,
++                    mmap_bytes: geom.mmap_bytes,
++                    pages,
++                    _accounting: accounting,
++                    poll_cv <- new_poll_condvar!("rg_shmring_poll"),
++                    data_epoch: Atomic::new(0),
++                    space_epoch: Atomic::new(1),
++                    attached: Atomic::new(1),
++                    had_peer: Atomic::new(false),
++                    peer_closed: Atomic::new(false),
++                    msgs_reported: Atomic::new(0),
++                    bytes_reported: Atomic::new(0),
++                    overruns_reported: Atomic::new(0),
++                    notify_tx: Atomic::new(0),
++                    notify_rx: Atomic::new(0),
++                }),
++                GFP_KERNEL,
++            )?;
++
++            let _ = reg.rings.push_within_capacity(ring.clone());
++            reg.active_pages = new_total;
++            reg.push_event(
++                EventKind::Create,
++                ring_id,
++                geom.num_pages as u64,
++                u64::from(geom.slot_count),
++            );
++            drop(reg);
++
++            write_u32_ne(&mut raw, 12, ring_id);
++            write_u32_ne(&mut raw, 16, geom.slot_stride);
++            write_u32_ne(&mut raw, 20, PAGE_SIZE as u32);
++            write_u64_ne(&mut raw, 24, geom.mmap_bytes as u64);
++            write_u64_ne(&mut raw, 32, geom.num_pages as u64);
++
++            self.seen_data.store(0, Release);
++            self.seen_space.store(0, Release);
++            *bound = Some(ring);
++            drop(bound);
++
++            if let Err(err) = writer.write_slice(&raw) {
++                if let Some(rollback) = self.bound.lock().take() {
++                    self.bus.detach_ring(rollback);
++                }
++                return Err(err);
++            }
++            Ok(0)
++        }
++
++        fn ioctl_attach(&self, file: &File, arg: usize) -> Result<isize> {
++            let mut raw = [0u8; 40];
++            let (mut reader, mut writer) =
++                UserSlice::new(UserPtr::from_addr(arg), raw.len()).reader_writer();
++            reader.read_slice(&mut raw)?;
++
++            let ring_id = read_u32_ne(&raw, 0)?;
++            let flags = read_u32_ne(&raw, 4)?;
++            if ring_id == 0 || flags != 0 {
++                return Err(EINVAL);
++            }
++
++            let caller_euid = file.cred().euid();
++            let mut bound = self.bound.lock();
++            if bound.is_some() {
++                return Err(EBUSY);
++            }
++
++            let mut reg = self.bus.registry.lock();
++            let ring = reg
++                .rings
++                .iter()
++                .find(|r| r.id == ring_id)
++                .cloned()
++                .ok_or(ENOENT)?;
++
++            if ring.owner_euid != caller_euid {
++                return Err(EACCES);
++            }
++
++            let prev_attached = ring.attached.load(Acquire);
++            if prev_attached >= MAX_ATTACHED_PER_RING {
++                return Err(EMFILE);
++            }
++            let new_attached = prev_attached.saturating_add(1);
++            ring.attached.store(new_attached, Release);
++            ring.had_peer.store(true, Release);
++            ring.peer_closed.store(false, Release);
++            reg.push_event(EventKind::Attach, ring_id, u64::from(new_attached), 0);
++            drop(reg);
++
++            let data_ep = ring.data_epoch.load(Acquire);
++            self.seen_data.store(data_ep, Release);
++            self.seen_space.store(0, Release);
++
++            write_u32_ne(&mut raw, 8, ring.slot_count);
++            write_u32_ne(&mut raw, 12, ring.slot_size);
++            write_u32_ne(&mut raw, 16, ring.slot_stride);
++            write_u32_ne(&mut raw, 20, PAGE_SIZE as u32);
++            write_u64_ne(&mut raw, 24, ring.mmap_bytes as u64);
++            write_u64_ne(&mut raw, 32, ring.pages.len() as u64);
++
++            *bound = Some(ring);
++            drop(bound);
++
++            if let Err(err) = writer.write_slice(&raw) {
++                if let Some(rollback) = self.bound.lock().take() {
++                    self.bus.detach_ring(rollback);
++                }
++                return Err(err);
++            }
++            Ok(0)
++        }
++
++        fn ioctl_info(&self, arg: usize) -> Result<isize> {
++            let ring = self.get_ring()?;
++            let mut raw = [0u8; 56];
++            write_u32_ne(&mut raw, 0, ring.id);
++            write_u32_ne(&mut raw, 4, ring.flags);
++            write_u32_ne(&mut raw, 8, ring.slot_count);
++            write_u32_ne(&mut raw, 12, ring.slot_size);
++            write_u32_ne(&mut raw, 16, ring.slot_stride);
++            write_u32_ne(&mut raw, 20, ring.attached.load(Acquire));
++            write_u64_ne(&mut raw, 24, ring.mmap_bytes as u64);
++            write_u64_ne(&mut raw, 32, ring.msgs_reported.load(Relaxed));
++            write_u64_ne(&mut raw, 40, ring.bytes_reported.load(Relaxed));
++            write_u64_ne(&mut raw, 48, ring.overruns_reported.load(Relaxed));
++
++            let mut writer = UserSlice::new(UserPtr::from_addr(arg), raw.len()).writer();
++            writer.write_slice(&raw)?;
++            Ok(0)
++        }
++
++        fn ioctl_notify(&self, arg: usize) -> Result<isize> {
++            let ring = self.get_ring()?;
++            let mut raw = [0u8; 32];
++            let mut reader = UserSlice::new(UserPtr::from_addr(arg), raw.len()).reader();
++            reader.read_slice(&mut raw)?;
++
++            let flags = read_u32_ne(&raw, 0)?;
++            let reserved = read_u32_ne(&raw, 4)?;
++            let msgs = read_u64_ne(&raw, 8)?;
++            let bytes = read_u64_ne(&raw, 16)?;
++            let overruns = read_u64_ne(&raw, 24)?;
++
++            if reserved != 0 || flags == 0 || (flags & !RG_SHMRING_NOTIFY_VALID_MASK) != 0 {
++                return Err(EINVAL);
++            }
++
++            if msgs != 0 {
++                ring.msgs_reported.fetch_add(msgs, Relaxed);
++                self.bus.msgs_total.fetch_add(msgs, Relaxed);
++            }
++            if bytes != 0 {
++                ring.bytes_reported.fetch_add(bytes, Relaxed);
++                self.bus.bytes_total.fetch_add(bytes, Relaxed);
++            }
++            if overruns != 0 {
++                ring.overruns_reported.fetch_add(overruns, Relaxed);
++                self.bus.overruns_total.fetch_add(overruns, Relaxed);
++                self.bus
++                    .registry
++                    .lock()
++                    .push_event(EventKind::Overrun, ring.id, overruns, msgs);
++            }
++
++            if (flags & RG_SHMRING_NOTIFY_ACK) != 0 {
++                self.seen_data.store(ring.data_epoch.load(Acquire), Release);
++                self.seen_space
++                    .store(ring.space_epoch.load(Acquire), Release);
++            }
++
++            let mut wake = false;
++            if (flags & RG_SHMRING_NOTIFY_DATA) != 0 {
++                ring.data_epoch.fetch_add(1, Full);
++                ring.notify_tx.fetch_add(1, Relaxed);
++                self.bus.notify_tx_total.fetch_add(1, Relaxed);
++                wake = true;
++            }
++            if (flags & RG_SHMRING_NOTIFY_SPACE) != 0 {
++                ring.space_epoch.fetch_add(1, Full);
++                ring.notify_rx.fetch_add(1, Relaxed);
++                self.bus.notify_rx_total.fetch_add(1, Relaxed);
++                wake = true;
++            }
++
++            if wake && (flags & RG_SHMRING_NOTIFY_STATS_ONLY) == 0 {
++                ring.poll_cv.notify_all();
++            }
++            Ok(0)
++        }
++    }
++
++    #[vtable]
++    impl MiscDevice for ShmringDevice {
++        type File = Pin<KBox<ShmringFile>>;
++
++        fn open(_file: &File, misc: &MiscDeviceRegistration<Self>) -> Result<Self::File> {
++            let bus = misc.bus.clone();
++            KBox::pin_init(
++                pin_init!(ShmringFile {
++                    bus,
++                    bound <- new_mutex!(None, "rg_shmring_file"),
++                    seen_data: Atomic::new(0),
++                    seen_space: Atomic::new(0),
++                }),
++                GFP_KERNEL,
++            )
++        }
++
++        fn release(device: Self::File, _file: &File) {
++            if let Some(ring) = device.bound.lock().take() {
++                device.bus.detach_ring(ring);
++            }
++        }
++
++        fn mmap(device: Pin<&ShmringFile>, _file: &File, vma: &VmaNew) -> Result {
++            let ring = device.get_ring()?;
++
++            if vma.pgoff() != 0 {
++                return Err(EINVAL);
++            }
++            if (vma.flags() & vma_flags::SHARED) == 0 {
++                return Err(EINVAL);
++            }
++            vma.try_clear_mayexec().map_err(|_| EPERM)?;
++
++            let vma_len = vma.end().checked_sub(vma.start()).ok_or(EINVAL)?;
++            if vma_len != ring.mmap_bytes {
++                return Err(EINVAL);
++            }
++
++            vma.set_dontexpand();
++            vma.set_dontdump();
++            let mixed = vma.set_mixedmap();
++
++            for (idx, page) in ring.pages.iter().enumerate() {
++                let offset = idx.checked_mul(PAGE_SIZE).ok_or(EINVAL)?;
++                let addr = vma.start().checked_add(offset).ok_or(EINVAL)?;
++                mixed.vm_insert_page(addr, page)?;
++            }
++
++            Ok(())
++        }
++
++        fn poll(device: Pin<&ShmringFile>, file: &File, table: PollTable<'_>) -> u32 {
++            let Ok(ring) = device.get_ring() else {
++                return poll_events::POLLERR;
++            };
++
++            table.register_wait(file, &ring.poll_cv);
++
++            let mut mask = 0u32;
++            if ring.data_epoch.load(Acquire) != device.seen_data.load(Acquire) {
++                mask |= poll_events::POLLIN | poll_events::POLLRDNORM;
++            }
++            if ring.space_epoch.load(Acquire) != device.seen_space.load(Acquire) {
++                mask |= poll_events::POLLOUT | poll_events::POLLWRNORM;
++            }
++            if ring.peer_closed.load(Acquire) {
++                mask |= poll_events::POLLHUP;
++            }
++            mask
++        }
++
++        fn ioctl(device: Pin<&ShmringFile>, file: &File, cmd: u32, arg: usize) -> Result<isize> {
++            match cmd {
++                RG_SHMRING_IOC_CREATE => device.ioctl_create(file, arg),
++                RG_SHMRING_IOC_ATTACH => device.ioctl_attach(file, arg),
++                RG_SHMRING_IOC_INFO => device.ioctl_info(arg),
++                RG_SHMRING_IOC_NOTIFY => device.ioctl_notify(arg),
++                _ => Err(ENOTTY),
++            }
++        }
++
++        fn show_fdinfo(device: Pin<&ShmringFile>, m: &SeqFile, _file: &File) {
++            if let Ok(ring) = device.get_ring() {
++                let mode = if (ring.flags & RG_SHMRING_F_MPSC) != 0 {
++                    "mpsc"
++                } else {
++                    "spsc"
++                };
++                seq_print!(
++                    m,
++                    "rg_shmring_id:\t{}\nrg_shmring_mode:\t{}\nrg_shmring_slots:\t{}\nrg_shmring_slot_size:\t{}\nrg_shmring_pages:\t{}\n",
++                    ring.id,
++                    mode,
++                    ring.slot_count,
++                    ring.slot_size,
++                    ring.pages.len(),
++                );
++            }
++        }
++    }
++}
++
++struct RgShmringModule {
++    _miscdev: Pin<KBox<MiscDeviceRegistration<policy::ShmringDevice>>>,
++    debugfs: Pin<KBox<debugfs::Scope<Arc<policy::BusState>>>>,
++}
++
++impl kernel::Module for RgShmringModule {
++    fn init(_module: &'static ThisModule) -> Result<Self> {
++        let bus = policy::BusState::new()?;
++        let dev_bus = bus.clone();
++        let options = MiscDeviceOptions {
++            name: c"rg_shmring",
++        };
++        let miscdev = KBox::pin_init(
++            // SAFETY: `miscdev` is owned by `RgShmringModule` and dropped on module unload;
++            // `mem::forget()` is never called on it.
++            unsafe {
++                MiscDeviceRegistration::register(options, policy::ShmringDevice::new(dev_bus))
++            },
++            GFP_KERNEL,
++        )?;
++        let debugfs = KBox::pin_init(
++            debugfs::Scope::dir(bus, c"rg_shmring", policy::populate_debugfs),
++            GFP_KERNEL,
++        )?;
++        pr_info!("loaded (/dev/rg_shmring)\n");
++        Ok(Self {
++            _miscdev: miscdev,
++            debugfs,
++        })
++    }
++}
++
++impl Drop for RgShmringModule {
++    fn drop(&mut self) {
++        pr_info!(
++            "unloaded (active_pages={}, leaked_pages={})\n",
++            self.debugfs.active_pages(),
++            self.debugfs.leaked_pages(),
++        );
++    }
++}
+diff --git a/include/uapi/linux/rg_shmring.h b/include/uapi/linux/rg_shmring.h
+new file mode 100644
+index 000000000..bf6160090
+--- /dev/null
++++ b/include/uapi/linux/rg_shmring.h
+@@ -0,0 +1,126 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_RG_SHMRING_H
++#define _UAPI_LINUX_RG_SHMRING_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define RG_SHMRING_IOC_MAGIC		0xE6
++#define RG_SHMRING_ABI_VERSION		1U
++#define RG_SHMRING_HEADER_MAGIC		0x52475348U /* "RGSH" */
++
++/* Ring creation flags (rg_shmring_create.flags). */
++#define RG_SHMRING_F_SPSC		0U
++#define RG_SHMRING_F_MPSC		(1U << 0)
++#define RG_SHMRING_F_VALID_MASK		RG_SHMRING_F_MPSC
++
++/* Notification flags (rg_shmring_notify.flags). */
++#define RG_SHMRING_NOTIFY_DATA		(1U << 0)
++#define RG_SHMRING_NOTIFY_SPACE		(1U << 1)
++#define RG_SHMRING_NOTIFY_STATS_ONLY	(1U << 2)
++#define RG_SHMRING_NOTIFY_ACK		(1U << 3)
++#define RG_SHMRING_NOTIFY_VALID_MASK \
++	(RG_SHMRING_NOTIFY_DATA | RG_SHMRING_NOTIFY_SPACE | \
++	 RG_SHMRING_NOTIFY_STATS_ONLY | RG_SHMRING_NOTIFY_ACK)
++
++/* Bounds enforced by the driver. */
++#define RG_SHMRING_MIN_SLOTS		16U
++#define RG_SHMRING_MAX_SLOTS		65536U
++#define RG_SHMRING_MIN_SLOT_SIZE	16U
++#define RG_SHMRING_MAX_SLOT_SIZE	65536U
++#define RG_SHMRING_SLOT_ALIGN		64U
++#define RG_SHMRING_MAX_PAGES_PER_RING	2048U
++
++/*
++ * Shared control header mapped at offset 0 (page 0) of an mmap() region.
++ * Producer and consumer cursors live on separate 64-byte cache lines to
++ * eliminate false sharing. The kernel allocates page 0 zero-filled and never
++ * trusts its contents for bounds checks.
++ */
++struct rg_shmring_hdr {
++	/* Cache line 0: descriptor metadata (bytes 0..63). */
++	__u32 magic;
++	__u32 version;
++	__u32 flags;
++	__u32 slot_count;
++	__u32 slot_size;
++	__u32 slot_stride;
++	__u32 data_offset;
++	__u32 reserved0;
++	__u64 mmap_size;
++	__u64 pad0[3];
++
++	/* Cache line 1: producer state (bytes 64..127). */
++	__u64 prod_head;
++	__u64 prod_tail;
++	__u32 prod_waiting;
++	__u32 prod_pad;
++	__u64 overruns;
++	__u64 pad1[4];
++
++	/* Cache line 2: consumer state (bytes 128..191). */
++	__u64 cons_head;
++	__u32 cons_waiting;
++	__u32 cons_pad;
++	__u64 msgs_sent;
++	__u64 msgs_recv;
++	__u64 bytes_total;
++	__u64 pad2[3];
++};
++
++/* Per-slot header at offset 0 of each slot in the data region (page 1+). */
++struct rg_shmring_slot_hdr {
++	__u64 seq;
++	__u32 len;
++	__u32 flags;
++};
++
++struct rg_shmring_create {
++	__u32 slot_count;
++	__u32 slot_size;
++	__u32 flags;
++	__u32 ring_id;
++	__u32 slot_stride;
++	__u32 data_offset;
++	__u64 mmap_size;
++	__u64 num_pages;
++};
++
++struct rg_shmring_attach {
++	__u32 ring_id;
++	__u32 flags;
++	__u32 slot_count;
++	__u32 slot_size;
++	__u32 slot_stride;
++	__u32 data_offset;
++	__u64 mmap_size;
++	__u64 num_pages;
++};
++
++struct rg_shmring_info {
++	__u32 ring_id;
++	__u32 flags;
++	__u32 slot_count;
++	__u32 slot_size;
++	__u32 slot_stride;
++	__u32 attached;
++	__u64 mmap_size;
++	__u64 msgs_reported;
++	__u64 bytes_reported;
++	__u64 overruns_reported;
++};
++
++struct rg_shmring_notify {
++	__u32 flags;
++	__u32 reserved;
++	__u64 msgs;
++	__u64 bytes;
++	__u64 overruns;
++};
++
++#define RG_SHMRING_IOC_CREATE	_IOWR(RG_SHMRING_IOC_MAGIC, 0x01, struct rg_shmring_create)
++#define RG_SHMRING_IOC_ATTACH	_IOWR(RG_SHMRING_IOC_MAGIC, 0x02, struct rg_shmring_attach)
++#define RG_SHMRING_IOC_INFO	_IOR(RG_SHMRING_IOC_MAGIC, 0x03, struct rg_shmring_info)
++#define RG_SHMRING_IOC_NOTIFY	_IOW(RG_SHMRING_IOC_MAGIC, 0x04, struct rg_shmring_notify)
++
++#endif /* _UAPI_LINUX_RG_SHMRING_H */
+diff --git a/rust/kernel/Kconfig.test b/rust/kernel/Kconfig.test
+index 3bf4194f2..5d9b5711e 100644
+--- a/rust/kernel/Kconfig.test
++++ b/rust/kernel/Kconfig.test
+@@ -33,6 +33,16 @@ config RUST_KVEC_KUNIT_TEST
+ 
+ 	  If unsure, say N.
+ 
++config RUST_RINGBUFFER_KUNIT_TEST
++	bool "KUnit tests for the Rust ring buffer data structure" if !KUNIT_ALL_TESTS
++	default KUNIT_ALL_TESTS
++	help
++	  This option enables KUnit tests for the Rust ring buffer data
++	  structure. These are only for development and testing, not for
++	  regular kernel use cases.
++
++	  If unsure, say N.
++
+ config RUST_BITMAP_KUNIT_TEST
+ 	bool "KUnit tests for Rust bitmap API" if !KUNIT_ALL_TESTS
+ 	default KUNIT_ALL_TESTS
+diff --git a/rust/kernel/alloc.rs b/rust/kernel/alloc.rs
+index 68d80f3fa..c27eda267 100644
+--- a/rust/kernel/alloc.rs
++++ b/rust/kernel/alloc.rs
+@@ -6,6 +6,7 @@
+ pub mod kbox;
+ pub mod kvec;
+ pub mod layout;
++pub mod ringbuffer;
+ 
+ pub use self::kbox::Box;
+ pub use self::kbox::KBox;
+@@ -18,6 +19,11 @@
+ pub use self::kvec::VVec;
+ pub use self::kvec::Vec;
+ 
++pub use self::ringbuffer::KRingBuffer;
++pub use self::ringbuffer::KVRingBuffer;
++pub use self::ringbuffer::RingBuffer;
++pub use self::ringbuffer::VRingBuffer;
++
+ /// Indicates an allocation error.
+ #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+ pub struct AllocError;
+diff --git a/rust/kernel/alloc/ringbuffer.rs b/rust/kernel/alloc/ringbuffer.rs
+new file mode 100644
+index 000000000..db0a56def
+--- /dev/null
++++ b/rust/kernel/alloc/ringbuffer.rs
+@@ -0,0 +1,453 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! A fixed-capacity FIFO ring buffer.
++//!
++//! This module provides [`RingBuffer`], a circular buffer implementation that
++//! supports efficient push and pop operations at opposite ends of the buffer.
++//!
++//! # Examples
++//!
++//! ```
++//! use kernel::alloc::KRingBuffer;
++//!
++//! let mut buffer = KRingBuffer::new(3, GFP_KERNEL)?;
++//!
++//! // Values are pushed to the head of the buffer until it is full.
++//! buffer.push_head(1)?;
++//! buffer.push_head(2)?;
++//! buffer.push_head(3)?;
++//! assert!(buffer.full());
++//! assert_eq!(buffer.push_head(4), Err(ENOSPC));
++//!
++//! // Values are popped from the tail of the buffer in FIFO order.
++//! assert_eq!(buffer.pop_tail(), Some(1));
++//! assert_eq!(buffer.pop_tail(), Some(2));
++//! assert_eq!(buffer.free_count(), 2);
++//!
++//! // The freed slots are reused, the buffer wraps around.
++//! buffer.push_head(4)?;
++//! buffer.push_head(5)?;
++//! assert_eq!(buffer.pop_tail(), Some(3));
++//! assert_eq!(buffer.pop_tail(), Some(4));
++//! assert_eq!(buffer.pop_tail(), Some(5));
++//! assert_eq!(buffer.pop_tail(), None);
++//! # Ok::<(), Error>(())
++//! ```
++
++use super::{
++    allocator::{
++        KVmalloc,
++        Kmalloc,
++        Vmalloc, //
++    },
++    Allocator,
++    Flags,
++    Vec, //
++};
++use kernel::prelude::*;
++
++/// A fixed-capacity FIFO ring buffer.
++///
++/// `RingBuffer` is a circular buffer that allows pushing elements to the head
++/// and popping elements from the tail in constant time. The buffer has a fixed
++/// capacity specified at construction time and will return an error if a push
++/// is attempted when full.
++///
++/// The backing storage is provided by the allocator `A`. Type aliases are
++/// provided for the common choices: [`KRingBuffer`], [`VRingBuffer`] and
++/// [`KVRingBuffer`].
++///
++/// # Invariants
++///
++/// - `self.head` points at the next vacant slot.
++/// - `self.tail` points at the last occupied slot, except if the buffer is
++///   empty.
++/// - The buffer is empty when `self.head == self.tail`.
++/// - The buffer will always have at least one vacant slot, even when full.
++pub struct RingBuffer<T, A: Allocator> {
++    nodes: Vec<Option<T>, A>,
++    head: usize,
++    tail: usize,
++}
++
++/// A [`RingBuffer`] backed by [`Kmalloc`].
++pub type KRingBuffer<T> = RingBuffer<T, Kmalloc>;
++
++/// A [`RingBuffer`] backed by [`Vmalloc`].
++pub type VRingBuffer<T> = RingBuffer<T, Vmalloc>;
++
++/// A [`RingBuffer`] backed by [`KVmalloc`].
++pub type KVRingBuffer<T> = RingBuffer<T, KVmalloc>;
++
++impl<T, A: Allocator> RingBuffer<T, A> {
++    /// Creates a new `RingBuffer` with the specified capacity.
++    ///
++    /// The buffer will be able to hold exactly `capacity` elements. Memory is
++    /// allocated during construction using `flags`.
++    ///
++    /// # Errors
++    ///
++    /// Returns an error if memory allocation fails.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// use kernel::alloc::KRingBuffer;
++    ///
++    /// let buffer = KRingBuffer::<u32>::new(8, GFP_KERNEL)?;
++    /// assert_eq!(buffer.free_count(), 8);
++    ///
++    /// // The memory for a buffer of this capacity cannot be allocated.
++    /// assert!(KRingBuffer::<u32>::new(usize::MAX, GFP_KERNEL).is_err());
++    /// # Ok::<(), Error>(())
++    /// ```
++    pub fn new(capacity: usize, flags: Flags) -> Result<Self> {
++        let slots = capacity.checked_add(1).ok_or(ENOMEM)?;
++        let mut nodes = Vec::with_capacity(slots, flags)?;
++
++        for _ in 0..slots {
++            nodes.push_within_capacity(None)?;
++        }
++
++        // INVARIANT: `nodes` holds `slots >= 1` slots, all of which are vacant.
++        // Thus:
++        // - `head` points at a vacant slot.
++        // - `tail` need not point at an occupied slot, since the buffer is
++        //   empty.
++        // - The buffer is empty and `head == tail`.
++        // - The buffer has at least one vacant slot.
++        Ok(Self {
++            nodes,
++            head: 0,
++            tail: 0,
++        })
++    }
++
++    /// Returns [`true`] if the buffer is full.
++    ///
++    /// When the buffer is full, any call to [`push_head`] will return an error.
++    ///
++    /// [`push_head`]: Self::push_head
++    #[inline]
++    pub fn full(&self) -> bool {
++        (self.head + 1) % self.nodes.len() == self.tail
++    }
++
++    #[inline]
++    fn empty(&self) -> bool {
++        self.head == self.tail
++    }
++
++    /// Returns the number of available slots in the buffer.
++    ///
++    /// This is the number of elements that can be pushed before the buffer
++    /// becomes full.
++    #[inline]
++    pub fn free_count(&self) -> usize {
++        (if self.head >= self.tail {
++            self.nodes.len() - (self.head - self.tail)
++        } else {
++            self.tail - self.head
++        } - 1)
++    }
++
++    /// Pushes a value to the head of the buffer.
++    ///
++    /// # Errors
++    ///
++    /// Returns [`ENOSPC`] if the buffer is full.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// use kernel::alloc::KRingBuffer;
++    ///
++    /// let mut buffer = KRingBuffer::new(1, GFP_KERNEL)?;
++    ///
++    /// assert_eq!(buffer.push_head(1), Ok(()));
++    ///
++    /// // The buffer is full, so the value is rejected.
++    /// assert_eq!(buffer.push_head(2), Err(ENOSPC));
++    /// # Ok::<(), Error>(())
++    /// ```
++    #[inline]
++    pub fn push_head(&mut self, value: T) -> Result {
++        if self.full() {
++            return Err(ENOSPC);
++        }
++
++        self.nodes[self.head] = Some(value);
++
++        // INVARIANT: The occupied slots are now the ones from `tail` up to and
++        // including the slot at `head`, which now holds `value`. The buffer was
++        // not full, so the slot after `head` is not `tail` and is thus vacant.
++        // After advancing `head` to that slot:
++        // - `head` points at the next vacant slot.
++        // - `tail` points at the last occupied slot. If the buffer was empty,
++        //   that is the slot that now holds `value`.
++        // - The buffer is not empty and `head != tail`.
++        // - The buffer has at least one vacant slot, the one at `head`.
++        self.head = (self.head + 1) % self.nodes.len();
++
++        Ok(())
++    }
++
++    /// Pops and returns the value at the tail of the buffer.
++    ///
++    /// Returns [`None`] if the buffer is empty. Values are returned in FIFO
++    /// order, i.e., the oldest value is returned first.
++    ///
++    /// # Examples
++    ///
++    /// ```
++    /// use kernel::alloc::KRingBuffer;
++    ///
++    /// let mut buffer = KRingBuffer::new(2, GFP_KERNEL)?;
++    /// buffer.push_head(1)?;
++    /// buffer.push_head(2)?;
++    ///
++    /// assert_eq!(buffer.pop_tail(), Some(1));
++    /// assert_eq!(buffer.pop_tail(), Some(2));
++    ///
++    /// // The buffer is empty, so there is no value to return.
++    /// assert_eq!(buffer.pop_tail(), None);
++    /// # Ok::<(), Error>(())
++    /// ```
++    #[inline]
++    pub fn pop_tail(&mut self) -> Option<T> {
++        if self.empty() {
++            return None;
++        }
++
++        let value = self.nodes[self.tail].take();
++
++        // INVARIANT: The buffer was not empty, so the slot at `tail` was
++        // occupied. It is now vacant, and the remaining occupied slots are the
++        // ones from the slot after `tail` up to, but not including, the slot at
++        // `head`. After advancing `tail` to the slot after it:
++        // - `head` points at the next vacant slot, since `head` is unchanged
++        //   and no slot became occupied.
++        // - `tail` points at the last occupied slot, unless no occupied slots
++        //   remain.
++        // - No occupied slots remain exactly when `tail` reached `head`, so the
++        //   buffer is empty when `head == tail`.
++        // - The buffer has at least one vacant slot, the one at `head`.
++        self.tail = (self.tail + 1) % self.nodes.len();
++        value
++    }
++}
++
++#[cfg(CONFIG_RUST_RINGBUFFER_KUNIT_TEST)]
++#[kunit_tests(rust_kernel_ringbuffer)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_new_buffer_is_empty() {
++        let buffer: KRingBuffer<i32> =
++            KRingBuffer::new(5, GFP_KERNEL).expect("Failed to create buffer");
++        assert!(!buffer.full());
++        assert!(buffer.empty());
++    }
++
++    #[test]
++    fn test_new_buffer_has_correct_capacity() {
++        let capacity = 10;
++        let buffer: KRingBuffer<i32> =
++            KRingBuffer::new(capacity, GFP_KERNEL).expect("Failed to create buffer");
++        assert_eq!(buffer.free_count(), capacity);
++    }
++
++    #[test]
++    fn test_push_single_element() {
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(5, GFP_KERNEL).expect("Failed to create buffer");
++        assert!(buffer.push_head(42).is_ok());
++        assert!(!buffer.empty());
++        assert!(!buffer.full());
++    }
++
++    #[test]
++    fn test_push_and_pop_single_element() {
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(5, GFP_KERNEL).expect("Failed to create buffer");
++        buffer.push_head(42).expect("Failed to push");
++        let value = buffer.pop_tail();
++        assert_eq!(value, Some(42));
++        assert!(buffer.empty());
++    }
++
++    #[test]
++    fn test_push_and_pop_multiple_elements() {
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(5, GFP_KERNEL).expect("Failed to create buffer");
++
++        for i in 0..5 {
++            buffer.push_head(i).expect("Failed to push");
++        }
++
++        for i in 0..5 {
++            assert_eq!(buffer.pop_tail(), Some(i));
++        }
++
++        assert!(buffer.empty());
++    }
++
++    #[test]
++    fn test_pop_from_empty_buffer() {
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(5, GFP_KERNEL).expect("Failed to create buffer");
++        assert_eq!(buffer.pop_tail(), None);
++    }
++
++    #[test]
++    fn test_buffer_full() {
++        let capacity = 3;
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(capacity, GFP_KERNEL).expect("Failed to create buffer");
++
++        for i in 0..capacity {
++            assert!(buffer.push_head(i as i32).is_ok());
++        }
++
++        assert!(buffer.full());
++        assert_eq!(buffer.free_count(), 0);
++    }
++
++    #[test]
++    fn test_push_to_full_buffer_fails() {
++        let capacity = 3;
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(capacity, GFP_KERNEL).expect("Failed to create buffer");
++
++        for i in 0..capacity {
++            buffer.push_head(i as i32).expect("Failed to push");
++        }
++
++        assert!(buffer.full());
++        assert!(buffer.push_head(999).is_err());
++    }
++
++    #[test]
++    fn test_free_count_decreases_on_push() {
++        let capacity = 5;
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(capacity, GFP_KERNEL).expect("Failed to create buffer");
++
++        assert_eq!(buffer.free_count(), capacity);
++
++        for i in 0..capacity {
++            buffer.push_head(i as i32).expect("Failed to push");
++            assert_eq!(buffer.free_count(), capacity - i - 1);
++        }
++    }
++
++    #[test]
++    fn test_free_count_increases_on_pop() {
++        let capacity = 5;
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(capacity, GFP_KERNEL).expect("Failed to create buffer");
++
++        for i in 0..capacity {
++            buffer.push_head(i as i32).expect("Failed to push");
++        }
++
++        assert_eq!(buffer.free_count(), 0);
++
++        for i in 1..=capacity {
++            buffer.pop_tail();
++            assert_eq!(buffer.free_count(), i);
++        }
++    }
++
++    #[test]
++    fn test_wrap_around_behavior() {
++        let capacity = 3;
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(capacity, GFP_KERNEL).expect("Failed to create buffer");
++
++        // Fill the buffer.
++        for i in 0..capacity {
++            buffer.push_head(i as i32).expect("Failed to push");
++        }
++
++        // Pop two elements.
++        assert_eq!(buffer.pop_tail(), Some(0));
++        assert_eq!(buffer.pop_tail(), Some(1));
++
++        // Push two more (should wrap around).
++        buffer.push_head(10).expect("Failed to push");
++        buffer.push_head(11).expect("Failed to push");
++
++        // Verify order.
++        assert_eq!(buffer.pop_tail(), Some(2));
++        assert_eq!(buffer.pop_tail(), Some(10));
++        assert_eq!(buffer.pop_tail(), Some(11));
++        assert!(buffer.empty());
++    }
++
++    #[test]
++    fn test_fifo_order() {
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(10, GFP_KERNEL).expect("Failed to create buffer");
++
++        let values = [1, 2, 3, 4, 5];
++        for &value in &values {
++            buffer.push_head(value).expect("Failed to push");
++        }
++
++        for &expected in &values {
++            assert_eq!(buffer.pop_tail(), Some(expected));
++        }
++    }
++
++    #[test]
++    fn test_interleaved_push_pop() {
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(5, GFP_KERNEL).expect("Failed to create buffer");
++
++        buffer.push_head(1).expect("Failed to push");
++        buffer.push_head(2).expect("Failed to push");
++        assert_eq!(buffer.pop_tail(), Some(1));
++
++        buffer.push_head(3).expect("Failed to push");
++        assert_eq!(buffer.pop_tail(), Some(2));
++        assert_eq!(buffer.pop_tail(), Some(3));
++
++        assert!(buffer.empty());
++    }
++
++    #[test]
++    fn test_buffer_state_after_fill_and_drain() {
++        let capacity = 4;
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(capacity, GFP_KERNEL).expect("Failed to create buffer");
++
++        // Fill and drain twice.
++        for _ in 0..2 {
++            for i in 0..capacity {
++                buffer.push_head(i as i32).expect("Failed to push");
++            }
++            assert!(buffer.full());
++
++            for _ in 0..capacity {
++                buffer.pop_tail();
++            }
++            assert!(buffer.empty());
++        }
++    }
++
++    #[test]
++    fn test_single_capacity_buffer() {
++        let mut buffer: KRingBuffer<i32> =
++            KRingBuffer::new(1, GFP_KERNEL).expect("Failed to create buffer");
++
++        assert_eq!(buffer.free_count(), 1);
++        buffer.push_head(42).expect("Failed to push");
++        assert!(buffer.full());
++        assert_eq!(buffer.free_count(), 0);
++
++        assert_eq!(buffer.pop_tail(), Some(42));
++        assert!(buffer.empty());
++    }
++}
+diff --git a/rust/kernel/lib.rs b/rust/kernel/lib.rs
+index 4ec508778..3af999a36 100644
+--- a/rust/kernel/lib.rs
++++ b/rust/kernel/lib.rs
+@@ -128,6 +128,8 @@
+ pub mod rbtree;
+ pub mod regulator;
+ pub mod revocable;
++#[doc(inline)]
++pub use alloc::ringbuffer;
+ pub mod safety;
+ pub mod scatterlist;
+ pub mod security;
+diff --git a/rust/kernel/miscdevice.rs b/rust/kernel/miscdevice.rs
+index 900676ea6..a5ba2e602 100644
+--- a/rust/kernel/miscdevice.rs
++++ b/rust/kernel/miscdevice.rs
+@@ -25,6 +25,7 @@
+     module::this_module,
+     prelude::*,
+     seq_file::SeqFile,
++    sync::poll::PollTable,
+     types::{
+         ForeignOwnable,
+         Opaque, //
+@@ -228,6 +229,16 @@ fn show_fdinfo(
+         _m: &SeqFile,
+         _file: &File,
+     );
++
++    /// Handler for `poll()` and `epoll()`.
++    ///
++    /// Returns a bitmask of [`crate::sync::poll::events`] constants.
++    #[optional]
++    fn poll(
++        _device: <Self::File as ForeignOwnable>::Borrowed<'_>,
++        _file: &File,
++        _table: PollTable<'_>,
++    ) -> u32;
+ }
+ 
+ /// A vtable for the file operations of a Rust miscdevice.
+@@ -426,9 +437,32 @@ impl<T: MiscDevice> MiscdeviceVTable<T> {
+         T::show_fdinfo(device, m, file);
+     }
+ 
++    /// # Safety
++    ///
++    /// - `file` must be a valid file that is associated with a `MiscDeviceRegistration<T>`.
++    /// - `wait` must be null or point to a valid `struct poll_table_struct`.
++    unsafe extern "C" fn poll(
++        file: *mut bindings::file,
++        wait: *mut bindings::poll_table_struct,
++    ) -> bindings::__poll_t {
++        // SAFETY: The poll call of a file can access the private data.
++        let private = unsafe { (*file).private_data };
++        // SAFETY: Poll calls can borrow the private data of the file.
++        let device = unsafe { <T::File as ForeignOwnable>::borrow(private) };
++        // SAFETY:
++        // * The file is valid for the duration of this call.
++        // * There is no active fdget_pos region on the file on this thread.
++        let file = unsafe { File::from_raw_file(file) };
++        // SAFETY: The caller ensures that `wait` is null or valid for the duration of this call.
++        let table = unsafe { PollTable::from_raw(wait) };
++
++        T::poll(device, file, table)
++    }
++
+     const VTABLE: bindings::file_operations = bindings::file_operations {
+         open: Some(Self::open),
+         release: Some(Self::release),
++        poll: if T::HAS_POLL { Some(Self::poll) } else { None },
+         mmap: if T::HAS_MMAP { Some(Self::mmap) } else { None },
+         read_iter: if T::HAS_READ_ITER {
+             Some(Self::read_iter)
+diff --git a/rust/kernel/mm/virt.rs b/rust/kernel/mm/virt.rs
+index 63eb730b0..7716eba0a 100644
+--- a/rust/kernel/mm/virt.rs
++++ b/rust/kernel/mm/virt.rs
+@@ -92,6 +92,14 @@ pub fn end(&self) -> usize {
+         unsafe { (*self.as_ptr()).__bindgen_anon_1.__bindgen_anon_1.vm_end }
+     }
+ 
++    /// Returns the page offset (`vm_pgoff`) of the virtual memory area.
++    #[inline]
++    pub fn pgoff(&self) -> usize {
++        // SAFETY: By the type invariants, the caller holds at least the mmap read lock, so this
++        // access is not a data race.
++        unsafe { (*self.as_ptr()).vm_pgoff }
++    }
++
+     /// Zap pages in the given page range.
+     ///
+     /// This clears page table mappings for the range at the leaf level, leaving all other page
+diff --git a/rust/kernel/sync/poll.rs b/rust/kernel/sync/poll.rs
+index dc40bfaa5..16d1e0d2e 100644
+--- a/rust/kernel/sync/poll.rs
++++ b/rust/kernel/sync/poll.rs
+@@ -32,6 +32,24 @@ macro_rules! new_poll_condvar {
+     };
+ }
+ 
++/// Bitmask constants returned by `poll()` handlers (`__poll_t`).
++pub mod events {
++    use crate::bindings;
++
++    /// Data is ready to read.
++    pub const POLLIN: u32 = bindings::POLLIN;
++    /// Normal data is ready to read.
++    pub const POLLRDNORM: u32 = bindings::POLLRDNORM;
++    /// Writing will not block.
++    pub const POLLOUT: u32 = bindings::POLLOUT;
++    /// Normal writing will not block.
++    pub const POLLWRNORM: u32 = bindings::POLLWRNORM;
++    /// Error condition.
++    pub const POLLERR: u32 = bindings::POLLERR;
++    /// Peer hung up / disconnected.
++    pub const POLLHUP: u32 = bindings::POLLHUP;
++}
++
+ /// Wraps the kernel's `poll_table`.
+ ///
+ /// # Invariants

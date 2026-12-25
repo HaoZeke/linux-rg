@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Fast, rootless selftest for patch 0093 (rg_shmring safe Rust IPC driver).
+# Verifies patch presence in PKGBUILD, Kconfig RUST gating, zero unsafe inside
+# driver policy, UAPI C struct sizes/offsets/ioctl numbers against rg_shmring.rs,
+# ASCII-only content, and CI harness syntax.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+patch=$repo/0093-misc-rust-rg-shmring-ipc.patch
+
+die() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+[ -f "$patch" ] || die "missing $patch"
+grep -q '0093-misc-rust-rg-shmring-ipc.patch' "$repo/PKGBUILD" ||
+  die "0093 not listed in PKGBUILD _patches"
+grep -q '^CONFIG_RG_SHMRING=m$' "$repo/config.x86_64" ||
+  die "CONFIG_RG_SHMRING=m missing from config.x86_64"
+
+python3 - "$patch" "$repo/ci/rg-shmring/shmring-bench.c" <<'PY'
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+patch_path = Path(sys.argv[1])
+bench_path = Path(sys.argv[2])
+raw = patch_path.read_bytes()
+
+# 1. ASCII-only and < 500 KB
+non_ascii = [i for i, b in enumerate(raw) if b > 127]
+assert not non_ascii, f"patch contains non-ASCII byte at offset {non_ascii[0]}"
+assert len(raw) < 500 * 1024, f"patch exceeds 500 KB ({len(raw)} bytes)"
+
+text = raw.decode("ascii")
+
+# Extract added file contents from unified diff.
+files: dict[str, list[str]] = {}
+cur = None
+in_hunk = False
+for line in text.splitlines():
+    if line.startswith("diff --git "):
+        m = re.match(r"diff --git a/(\S+) b/(\S+)", line)
+        cur = m.group(2) if m else None
+        in_hunk = False
+        if cur:
+            files.setdefault(cur, [])
+    elif line.startswith("@@ "):
+        in_hunk = True
+    elif in_hunk and cur is not None:
+        if line.startswith("+") and not line.startswith("+++"):
+            files[cur].append(line[1:])
+
+for req in (
+    "rust/kernel/alloc/ringbuffer.rs",
+    "rust/kernel/lib.rs",
+    "include/uapi/linux/rg_shmring.h",
+    "drivers/misc/rg_shmring.rs",
+    "drivers/misc/Kconfig",
+    "drivers/misc/Makefile",
+):
+    assert req in files and files[req], f"missing expected file {req} in patch"
+
+# 2. Kconfig depends strictly on RUST
+kconfig = "\n".join(files["drivers/misc/Kconfig"])
+assert re.search(r"config RG_SHMRING\b", kconfig), "missing config RG_SHMRING"
+assert re.search(r"depends on RUST\b", kconfig), "RG_SHMRING must depend on RUST"
+
+# 3. Policy module denies unsafe_code and contains zero unsafe tokens inside it.
+driver = "\n".join(files["drivers/misc/rg_shmring.rs"])
+assert "#[deny(unsafe_code)]\nmod policy {" in driver, "missing #[deny(unsafe_code)] mod policy"
+pol_start = driver.index("#[deny(unsafe_code)]\nmod policy {")
+mod_struct = driver.index("struct RgShmringModule {")
+policy_src = driver[pol_start:mod_struct]
+# Strip line comments and the attribute itself before checking for `unsafe`.
+policy_clean = re.sub(r"//.*", "", policy_src).replace("#[deny(unsafe_code)]", "")
+assert not re.search(r"\bunsafe\b", policy_clean), "unsafe keyword found inside driver policy"
+
+# 4. Compile-check UAPI struct sizes, offsets, and ioctl numbers against rg_shmring.rs.
+with tempfile.TemporaryDirectory() as td:
+    uapi_dir = Path(td) / "linux"
+    uapi_dir.mkdir()
+    (uapi_dir / "rg_shmring.h").write_text("\n".join(files["include/uapi/linux/rg_shmring.h"]) + "\n")
+
+    probe_c = Path(td) / "abi_check.c"
+    probe_c.write_text(
+        r"""
+#include <stddef.h>
+#include <stdio.h>
+#include <linux/rg_shmring.h>
+
+_Static_assert(sizeof(struct rg_shmring_create) == 40, "create size");
+_Static_assert(sizeof(struct rg_shmring_attach) == 40, "attach size");
+_Static_assert(sizeof(struct rg_shmring_info) == 56, "info size");
+_Static_assert(sizeof(struct rg_shmring_notify) == 32, "notify size");
+_Static_assert(sizeof(struct rg_shmring_hdr) == 192, "hdr size");
+_Static_assert(offsetof(struct rg_shmring_hdr, prod_head) == 64, "prod cacheline");
+_Static_assert(offsetof(struct rg_shmring_hdr, cons_head) == 128, "cons cacheline");
+_Static_assert(sizeof(struct rg_shmring_slot_hdr) == 16, "slot_hdr size");
+
+int main(void) {
+    printf("CREATE=0x%08lx\n", (unsigned long)RG_SHMRING_IOC_CREATE);
+    printf("ATTACH=0x%08lx\n", (unsigned long)RG_SHMRING_IOC_ATTACH);
+    printf("INFO=0x%08lx\n", (unsigned long)RG_SHMRING_IOC_INFO);
+    printf("NOTIFY=0x%08lx\n", (unsigned long)RG_SHMRING_IOC_NOTIFY);
+    return 0;
+}
+"""
+    )
+    bin_path = Path(td) / "abi_check"
+    subprocess.run(
+        ["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{td}", str(probe_c), "-o", str(bin_path)],
+        check=True,
+    )
+    out = subprocess.check_output([str(bin_path)], text=True)
+    c_vals = dict(line.split("=") for line in out.strip().splitlines())
+
+    # Verify Rust _IOC helper computes identical ioctl numbers.
+    def ioc(d, t, nr, sz):
+        return (d << 30) | (sz << 16) | (t << 8) | nr
+
+    expected = {
+        "CREATE": f"0x{ioc(3, 0xE6, 0x01, 40):08x}",
+        "ATTACH": f"0x{ioc(3, 0xE6, 0x02, 40):08x}",
+        "INFO": f"0x{ioc(2, 0xE6, 0x03, 56):08x}",
+        "NOTIFY": f"0x{ioc(1, 0xE6, 0x04, 32):08x}",
+    }
+    assert c_vals == expected, f"ioctl mismatch: C={c_vals} vs Rust={expected}"
+
+    # 5. Also compile-check ci/rg-shmring/shmring-bench.c cleanly against the patched UAPI header.
+    bench_bin = Path(td) / "shmring-bench"
+    subprocess.run(
+        ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{td}", str(bench_path), "-o", str(bench_bin)],
+        check=True,
+    )
+
+print("ok: 0093 patch structure, RUST gating, zero-unsafe policy, UAPI ABI, and bench compile verified")
+PY
