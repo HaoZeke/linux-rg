@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Self-test for ci/slab-canary/check.sh: it takes the output of a good guest of
+# each kind, and refuses it when one line is missing or wrong.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+# case_of NAME STATUS LINE...
+case_of() {
+	local name=$1 status=$2
+	shift 2
+	printf '[    1.0] %s\n' "guest: case $name" "$@" "guest: case $name ended with status $status"
+}
+
+used() {
+	echo '[    0.9] ok 1 slub_test'
+	echo '[    1.0] guest: version Linux version 7.4.0 (build@host) #1 SMP'
+	case_of rcu 0 'slab-canary: a reader used 200 objects after kfree_rcu()'
+	case_of bulk-failure 0 'slab-canary: a bulk allocation without free pages failed' \
+		'slab-canary: a bulk allocation of 2048 objects after it worked'
+	case_of stress 0 'slab-canary: 900 operations of 8 threads on 4 CPUs and 2 nodes, 14 moves to another CPU, 300 frees from another node'
+}
+
+wrote=(ksize 0 'slab-canary: wrote all of ksize() for 111 sizes')
+bug='kernel BUG at mm/slub.c:689!'
+overwritten='SLUB: canary of object 000000006303f9e2 in cache canary_test_a overwritten, bytes 0x01, expected'
+{
+	used
+	case_of "${wrote[@]}"
+	case_of words 0 'slab-canary: of 16 words 16 are distinct and 16 are random with a first byte of zero' \
+		'slab-canary: word ^ swab(address) is the number of its cache in 16 of 16, and the caches have different numbers'
+	case_of zero-byte 0 'slab-canary: the first byte of its neighbor was 0x56 and is 0x56' \
+		'slab-canary: the free returned and noticed nothing'
+	case_of overflow 139 "$overwritten allocated" "$bug"
+	case_of late-overflow 139 "$overwritten free in a sheaf" "$bug"
+	case_of usercopy 139 "$overwritten allocated" "$bug"
+	case_of double-free 139 'SLUB: canary of object 000000006303f9e2 in cache canary_test_a: the object is free in a sheaf, expected allocated' "$bug"
+	case_of free-page 139 'SLUB: kfree: free of invalid pointer 0000000094e0fcc4' "$bug"
+	case_of wrong-cache 139 'SLUB: canary_test_b: free of invalid pointer 0000000094e0fcc4' "$bug"
+	echo '[    2.0] guest: done'
+} >"$tmp/canary.log"
+{
+	used
+	case_of "${wrote[@]}"
+	case_of zero-byte 0 'slab-canary: the first byte of its neighbor was 0x56 and is 0x00' \
+		'slab-canary: the free returned and noticed nothing'
+	case_of overflow 0 'slab-canary: the first byte of its neighbor was 0x56 and is 0x41' \
+		'slab-canary: the free returned and noticed nothing'
+	case_of late-overflow 0 'slab-canary: the allocations returned and noticed nothing'
+	case_of usercopy 0 'slab-canary: the copy returned and noticed nothing'
+	case_of double-free 0 'slab-canary: 2 of the next 64 allocations got that same object'
+	case_of free-page 0 'slab-canary: kfree() returned'
+	case_of wrong-cache 0 'slab-canary: the free returned'
+	echo '[    2.0] guest: done'
+} >"$tmp/stock.log"
+{
+	echo '[    0.0] slab_merge has no effect with CONFIG_SLAB_CANARY'
+	used
+	case_of "${wrote[@]}"
+	echo '[    2.0] guest: done'
+} >"$tmp/debug.log"
+{
+	used
+	echo '[    1.0] guest: KASAN is on'
+	echo '[    2.0] guest: done'
+} >"$tmp/kasan.log"
+
+refused=0
+# refuse KIND LOG WHAT
+refuse() {
+	if bash "$here/check.sh" "$1" "$2" >/dev/null 2>&1; then
+		echo "FAIL: check.sh $1 takes a log $3" >&2
+		exit 1
+	fi
+	refused=$((refused + 1))
+}
+
+for kind in stock canary debug kasan; do
+	bash "$here/check.sh" "$kind" "$tmp/$kind.log" >/dev/null
+
+	# Every line counts, except the ones that only start a case.
+	total=$(wc -l <"$tmp/$kind.log")
+	for ((n = 1; n <= total; n++)); do
+		line=$(sed -n "${n}p" "$tmp/$kind.log")
+		case $line in
+		*'guest: case '*) continue ;;
+		esac
+		sed "${n}d" "$tmp/$kind.log" >"$tmp/short.log"
+		refuse "$kind" "$tmp/short.log" "without: $line"
+	done
+
+	# A fault before the first misuse.
+	sed '3i [    1.0] BUG: sleeping function called from invalid context' \
+		"$tmp/$kind.log" >"$tmp/fault.log"
+	refuse "$kind" "$tmp/fault.log" "with a fault"
+done
+
+# A misuse that goes on after the BUG, and one that ends in a BUG without canaries.
+sed 's/case overflow ended with status 139/case overflow ended with status 0/' \
+	"$tmp/canary.log" >"$tmp/on.log"
+refuse canary "$tmp/on.log" "where the overflow goes on"
+sed 's/case overflow ended with status 0/case overflow ended with status 139/' \
+	"$tmp/stock.log" >"$tmp/off.log"
+refuse stock "$tmp/off.log" "where the overflow does not go on"
+refuse canary "$tmp/stock.log" "of a kernel without canaries"
+refuse stock "$tmp/canary.log" "of a kernel with canaries"
+
+echo "ok: check.sh takes 4 good logs and refuses $refused others"

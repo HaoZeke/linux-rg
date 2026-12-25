@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Compile the MDWE / privileged W^X guest probe and check patch 0081 wiring.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -pthread -static -o "$tmp/mdwe-priv-wx-test" \
+  "$repo/ci/mdwe-priv-wx/mdwe-priv-wx-test.c"
+"$tmp/mdwe-priv-wx-test" --selftest | grep -qx 'ok mdwe-priv-wx selftest' ||
+  fail "mdwe-priv-wx-test --selftest did not print expected line"
+
+patch="$repo/0081-mm-mdwe-close-memfd-hole-and-priv-wx-sysctl.patch"
+[[ -f $patch ]] || fail "missing patch 0081"
+
+if grep -q 'fs/read_write\.c' "$patch"; then
+  fail "0081 must not hook general file writes in fs/read_write.c"
+fi
+
+grep -q '0081-mm-mdwe-close-memfd-hole-and-priv-wx-sysctl.patch' "$repo/PKGBUILD" ||
+  fail "PKGBUILD is missing 0081"
+grep -q '0081-mm-mdwe-close-memfd-hole-and-priv-wx-sysctl.patch' "$repo/docs/patches.org" ||
+  fail "docs/patches.org is missing 0081"
+grep -q '| 0081 |' "$repo/README.md" ||
+  fail "README.md patch table is missing 0081"
+grep -q 'kernel\.yama\.mdwe_privileged' "$repo/CHANGELOG.md" ||
+  fail "CHANGELOG.md is missing kernel.yama.mdwe_privileged entry"
+grep -q 'static int sysctl_mdwe_privileged __read_mostly;' "$patch" ||
+  fail "0081 does not default sysctl_mdwe_privileged to 0"
+
+for cfg in CONFIG_MEMFD_CREATE=y CONFIG_USERFAULTFD=y CONFIG_TMPFS_XATTR=y CONFIG_SECURITY_YAMA=y; do
+  grep -qx -- "$cfg" "$repo/ci/mdwe-priv-wx/guest.config" ||
+    fail "ci/mdwe-priv-wx/guest.config is missing $cfg"
+done
+
+wf="$repo/.github/workflows/mdwe-priv-wx.yml"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "workflow missing ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "workflow missing branches: ['**']"
+grep -q 'cancel-in-progress:' "$wf" || fail "workflow missing concurrency auto-cancel"
+
+printf 'ok mdwe-priv-wx-selftest\n'

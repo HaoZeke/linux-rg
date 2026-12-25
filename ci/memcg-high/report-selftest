@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Self-test for ci/memcg-high/report.py. Synthetic logs, no guest and no KVM.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+# line NAME HIGH CURRENT EVENTS MAX ZSWPOUT MS SELF KTHREAD USER
+line() {
+	local runs=$(($8 + $9 + ${10}))
+	printf 'memcg-high: result %s high_kb=%s current_kb=%s events_high=%s events_max=%s zswpout=%s ms=%s queued=%s self=%s by_irq=0 by_kthread=%s by_user=%s runs=%s runs_after=0 busy_ms=1\n' \
+		"$1" "$2" "$3" "$4" "$5" "$6" "$7" "$runs" "$8" "$9" "${10}" "$runs"
+}
+
+log() {
+	local kind=$1 self=0
+	echo 'memcg-high: version Linux version 7.4.0'
+	line local 16384 16200 70 0 8000 2000 0 0 0
+	if [[ $kind == without ]]; then
+		line khugepaged 40960 66048 0 0 0 0 0 0 0
+		line loop 16384 35000 900 0 0 190000 0 0 0
+		line remote 16384 32800 0 0 0 7000 0 0 0
+		line burst 16384 65800 0 0 0 500 0 0 0
+		line caller 1024 4300 0 0 0 16400 0 0 0
+		echo 'memcg-high: caller writer_current_kb=26944 writer_events_high=136'
+	else
+		[[ $kind != unguarded ]] || self=166
+		line khugepaged 40960 38400 1 0 512 0 0 1 0
+		line loop 16384 35000 6 0 500 130 0 6 0
+		line remote 16384 16200 37 0 4200 7000 0 0 37
+		line burst 16384 65800 17 0 1500 500 "$self" 0 17
+		line caller 1024 4300 3 0 300 80 0 0 3
+		echo 'memcg-high: caller writer_current_kb=26944 writer_events_high=0'
+	fi
+	line max 24576 24568 0 4600 8000 3000 0 0 0
+	echo 'memcg-high: max oom_kill=0'
+	echo 'memcg-high: ok'
+}
+
+accept() {
+	python3 "$here/report.py" "$1" "$2" >"$tmp/out" 2>&1 ||
+		fail "report.py refuses $2 for $1: $(cat "$tmp/out")"
+}
+
+refuse() {
+	if python3 "$here/report.py" "$1" "$2" >"$tmp/out" 2>&1; then
+		fail "report.py accepts $2 for $1"
+	fi
+	grep -q '^FAIL: ' "$tmp/out" || fail "report.py fails without a reason: $(cat "$tmp/out")"
+}
+
+for kind in without with unguarded; do
+	log "$kind" >"$tmp/$kind"
+done
+accept without "$tmp/without"
+accept stock "$tmp/without"
+[[ $(grep -c '^stock: fail ' "$tmp/out") == 5 ]] || fail "a check does not fail without the patch"
+accept with "$tmp/with"
+[[ $(grep -c '^with: pass ' "$tmp/out") == 7 ]] || fail "a check does not pass with the patch"
+accept unguarded "$tmp/unguarded"
+refuse with "$tmp/without"
+refuse with "$tmp/unguarded"
+refuse without "$tmp/with"
+refuse unguarded "$tmp/with"
+refuse unguarded "$tmp/without"
+
+# One value at a time makes the patched kernel fail.
+broken() {
+	sed "$1" "$tmp/with" >"$tmp/broken"
+	! cmp -s "$tmp/with" "$tmp/broken" || fail "no change by $1"
+	refuse with "$tmp/broken"
+}
+broken '/result khugepaged/s/current_kb=[0-9]*/current_kb=41000/'
+broken '/result khugepaged/s/events_high=[0-9]*/events_high=0/'
+broken '/result remote/s/current_kb=[0-9]*/current_kb=32000/'
+broken '/result loop/s/ ms=[0-9]*/ ms=190000/'
+broken '/result caller/s/ ms=[0-9]*/ ms=16000/'
+broken '/caller writer/s/writer_events_high=[0-9]*/writer_events_high=17/'
+broken '/result burst/s/ self=[0-9]*/ self=1/'
+broken '/result loop/s/zswpout=[0-9]*/zswpout=0/'
+broken '/result local/s/current_kb=[0-9]*/current_kb=48000/'
+broken '/result max/s/events_max=[0-9]*/events_max=0/'
+broken 's/oom_kill=0/oom_kill=1/'
+broken '/result remote/d'
+
+echo "ok: report.py tells the kernels apart"

@@ -70,6 +70,13 @@ reason for each patch.
   threads slept in `vfork()`, and `ps` and `top` of root waited for it in
   `/proc/PID/stat`. The call does not take that lock any more.
 
+- `0075` makes `memory.high` hold for memory that a kernel thread or a task of
+  another cgroup charges, for example khugepaged or `process_vm_writev()`. The
+  kernel worker `high_work` reclaims the charged cgroup, and the thread or the
+  caller does not wait. A write through a loop device from a cgroup over its
+  limit no longer sleeps for up to two seconds at a time. These are five
+  commits from the mm pull for 7.5.
+
 - `0077` adds `fs.device_sidechannel_restrict`, default 1. `stat` on a
   character or block device returns the ctime in place of the atime and the
   mtime, unless the caller has `CAP_MKNOD` or `CAP_SYS_TTY_CONFIG`. A
@@ -97,6 +104,33 @@ reason for each patch.
   `const` in `.rodata`. `vm.mmap_rnd_bits=28` restores gcc-13
   ThreadSanitizer, and `vm.mmap_rnd_compat_bits=8` restores the full
   32-bit contiguous address window while keeping the 8 MiB stack floor.
+
+- `0079` frees an `evdev` client with `call_rcu()`, so `close()` of an event
+  device that another program keeps open no longer waits for an RCU grace
+  period. The last close of a device waits for one instead of two.
+- `0079` also adds `block.no_part_scan`, off by default. While
+  `/sys/module/block/parameters/no_part_scan` is 1, the kernel reads no
+  partition table from any disk, so a disk or an image from outside does not
+  reach its parsers. `partx -a` still adds partitions. Do not set it on the
+  command line when the root file system is on a partition.
+
+- `0080` adds `CONFIG_SLAB_CANARY`, off by default. It puts a random word
+  behind every slab object and stops with a BUG when an overflow, a second
+  free or a free to the wrong cache changed it or left it in the wrong state.
+  It comes from linux-hardened, with the fixes of GrapheneOS for
+  `kfree_rcu()`, NUMA, KASAN and bulk allocation. The objects of power-of-two
+  kmalloc caches take twice the memory with it.
+
+- `0081` closes the writable-memfd bypass of `PR_SET_MDWE` (kernel bug 219227)
+  via shmem and hugetlbfs sealing and adds the opt-in
+  `kernel.yama.mdwe_privileged` sysctl (default 0). Under MDWE,
+  `mmap(PROT_READ|PROT_EXEC)` on an anonymous `memfd_create(2)` file without
+  `F_SEAL_WRITE` returns `EACCES` (including through `/proc/self/fd` `O_RDONLY`
+  reopens), while an `F_SEAL_WRITE`-sealed memfd stays allowed and preserves
+  `EPERM` on writes; regular files on mounted filesystems are untouched. When
+  `kernel.yama.mdwe_privileged=1`, `execve(2)` sets `MMF_HAS_MDWE`
+  automatically for root, initial-userns capabilities, setuid, setgid, and
+  file-capability binaries while keeping unprivileged seat JITs clear.
 
 ### Tools
 

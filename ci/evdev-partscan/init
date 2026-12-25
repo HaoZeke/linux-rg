@@ -1,0 +1,180 @@
+#!/bin/sh
+# The first process of the guest of ci/evdev-partscan/run.sh. What it prints
+# between "=== begin" and "=== end" is the record. A line "CHECK name yes|no"
+# is what run.sh compares with the kernel it was told to expect.
+export PATH=/bin
+param=/sys/module/block/parameters/no_part_scan
+trace=/sys/kernel/tracing
+
+title() { printf '\n--- %s\n' "$*"; }
+
+run() {
+	echo "\$ $*"
+	"$@" 2>&1
+}
+
+# check NAME COMMAND...: whether the command is true
+check() {
+	name=$1
+	shift
+	if "$@"; then echo "CHECK $name yes"; else echo "CHECK $name no"; fi
+}
+
+# The partitions of a disk that the kernel has now
+parts() {
+	echo "$1: partscan=$(cat "/sys/block/$1/partscan") partitions: $(cd "/sys/block/$1" && echo "$1"p[0-9]* "$1"[0-9]* | tr ' ' '\n' | grep -v '\*' | tr '\n' ' ')"
+}
+
+has_part() {
+	[ -d "/sys/block/$1/$2" ]
+}
+
+# How many sectors the partition parsers asked for since the last call
+parser_reads() {
+	reads=$(grep -c 'read_part_sector' $trace/trace)
+	echo "calls of read_part_sector: $reads"
+	echo >$trace/trace
+}
+
+set_param() {
+	if [ -e $param ]; then
+		run sh -c "echo $1 >$param; cat $param"
+	else
+		echo "no such file: $param"
+	fi
+}
+
+attach() {
+	echo >$trace/trace
+	run losetup -P "/dev/$1" "$2"
+	parts "$1"
+	parser_reads
+}
+
+# close_trace LABEL: the functions below one close() of the event device
+close_trace() {
+	echo nop >$trace/current_tracer
+	echo evdev_release >$trace/set_graph_function
+	echo evdev_release >$trace/set_ftrace_filter
+	for name in synchronize_rcu call_rcu input_close_device; do
+		echo $name >>$trace/set_ftrace_filter
+	done
+	echo function_graph >$trace/current_tracer
+	probe close "$event" 1 >/dev/null
+	echo 0 >$trace/tracing_on
+	grep -E '\(\)|}' $trace/trace | tee /tmp/graph
+	echo nop >$trace/current_tracer
+	echo >$trace/set_ftrace_filter
+	echo >$trace/set_graph_function
+	echo 1 >$trace/tracing_on
+	echo "grace periods waited for: $(grep -c 'synchronize_rcu()' /tmp/graph)"
+}
+
+waits() {
+	[ "$(grep -c 'synchronize_rcu()' /tmp/graph)" -eq "$1" ]
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t tracefs tracefs $trace
+# The messages follow at the end, so that none lands inside a line of the record.
+dmesg -n 1
+
+echo '=== begin'
+echo "Linux $(uname -r), $(uname -v)"
+echo "command line: $(cat /proc/cmdline)"
+
+title 'the disk that is there at boot has an MBR with two partitions'
+if [ -e $param ]; then
+	echo "$param: $(cat $param)"
+else
+	echo "no such file: $param"
+fi
+parts vda
+dmesg | grep -E '^\[[^]]*\]  vda:' | sed 's/^\[[^]]*\] //'
+check boot-disk-partition has_part vda vda1
+
+probe mkdisk /tmp/image
+echo read_part_sector >$trace/set_ftrace_filter
+echo function >$trace/current_tracer
+
+title 'attach a file with the same partition table'
+attach loop0 /tmp/image
+check loop-partition has_part loop0 loop0p1
+check loop-parser-ran [ "$reads" -gt 0 ]
+run losetup -d /dev/loop0
+
+title 'no_part_scan=0'
+set_param 0
+attach loop0 /tmp/image
+check off-loop-partition has_part loop0 loop0p1
+run losetup -d /dev/loop0
+
+title 'no_part_scan=1, with the loop device that exists already'
+set_param 1
+attach loop0 /tmp/image
+check on-loop-partition has_part loop0 loop0p1
+check on-loop-parser-ran [ "$reads" -gt 0 ]
+probe reread /dev/loop0
+parser_reads
+check on-reread-parser-ran [ "$reads" -gt 0 ]
+echo 'user space adds a partition that it parsed itself'
+run probe addpart /dev/loop0 5
+parts loop0
+check on-addpart has_part loop0 loop0p5
+
+title 'no_part_scan=0 again'
+set_param 0
+probe reread /dev/loop0
+parts loop0
+check off-again-partition has_part loop0 loop0p1
+run losetup -d /dev/loop0
+echo nop >$trace/current_tracer
+
+title 'close() of an event device that another client keeps open'
+insmod /evdev.ko
+probe hold 600 >/tmp/hold &
+hold=$!
+while [ ! -s /tmp/hold ]; do usleep 50000; done
+event=$(cat /tmp/hold)
+close_trace
+check shared-close-waits-once waits 1
+check shared-close-never-waits waits 0
+echo "shared: $(probe close "$event" 200)"
+
+title 'close() by the only client'
+kill -USR1 $hold
+while ! grep -q closed /tmp/hold; do usleep 50000; done
+close_trace
+check last-close-waits-twice waits 2
+check last-close-waits-once waits 1
+echo "last: $(probe close "$event" 200)"
+kill $hold
+wait $hold 2>/dev/null
+
+title 'clients come and go while events arrive and the device is removed'
+seconds=$(sed -n 's/.*probe_seconds=\([0-9]*\).*/\1/p' /proc/cmdline)
+check race probe race "${seconds:-10}"
+
+title 'unload evdev behind a client that was just closed'
+unloads=0
+while [ $unloads -lt 20 ]; do
+	rm -f /tmp/hold
+	probe hold 600 >/tmp/hold &
+	hold=$!
+	while [ ! -s /tmp/hold ]; do usleep 20000; done
+	probe close "$(cat /tmp/hold)" 20 >/dev/null
+	kill $hold
+	wait $hold 2>/dev/null
+	rmmod evdev || break
+	insmod /evdev.ko || break
+	unloads=$((unloads + 1))
+done
+echo "evdev was unloaded $unloads times"
+check unload [ $unloads -eq 20 ]
+sleep 1
+echo '=== end'
+dmesg
+poweroff -f
