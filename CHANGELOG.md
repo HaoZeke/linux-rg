@@ -24,6 +24,12 @@ reason for each patch.
   to `wiphy_net()`, keeping host Wi-Fi operation in `init_net` intact while
   physical `wiphy` radios continue to enforce the global hardware regulatory
   domain (or their own private domain) for RF safety.
+- `0043` adds a compiled-in immutable warp plane LSM (`CONFIG_SECURITY_WARP`,
+  named in `CONFIG_LSM`) and an opt-in physical-device underlay TX allowlist
+  enforced at `__netdev_start_xmit()`. Both stay inert behind static keys until
+  a task seals a warp plane or underlay role via `/sys/kernel/security/warp/seal`
+  or marks an underlay device via `/sys/kernel/security/warp/underlay`, leaving
+  ordinary boots unaffected.
 
 ### Tools
 

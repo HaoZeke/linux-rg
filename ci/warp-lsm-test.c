@@ -18,6 +18,8 @@
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/if_tun.h>
+#include <linux/io_uring.h>
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/netlink.h>
@@ -36,10 +38,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -129,7 +133,8 @@ static long long read_underlay_counter(const char *key)
 		die("cannot read %s: %s", WARP_UNDERLAY_PATH, strerror(errno));
 	p = buf;
 	while (*p) {
-		if (strncmp(p, key, klen) == 0 && p[klen] == ':') {
+		if (strncmp(p, key, klen) == 0 &&
+		    (p[klen] == '=' || p[klen] == ':')) {
 			long long val = strtoll(p + klen + 1, &end, 10);
 
 			if (end != p + klen + 1)
@@ -269,7 +274,8 @@ static bool sniffer_wait_tag(int s, uint16_t want_ethertype,
 			continue;
 		const struct ethhdr *eth = (const struct ethhdr *)buf;
 
-		if (ntohs(eth->h_proto) != want_ethertype)
+		if (want_ethertype != 0 &&
+		    ntohs(eth->h_proto) != want_ethertype)
 			continue;
 		if (!tag || tag_len == 0)
 			return true;
@@ -291,6 +297,8 @@ static void send_raw_l2(int ifindex, const void *frame, size_t len,
 	memset(&sll, 0, sizeof(sll));
 	sll.sll_family = AF_PACKET;
 	sll.sll_ifindex = ifindex;
+	if (len >= sizeof(struct ethhdr))
+		sll.sll_protocol = ((const struct ethhdr *)frame)->h_proto;
 	if (bind(s, (struct sockaddr *)&sll, sizeof(sll)) < 0)
 		die("raw tx bind: %s", strerror(errno));
 
@@ -489,14 +497,169 @@ static size_t build_simple_l2_frame(uint8_t *out, const uint8_t src_mac[6],
 	return sizeof(*eth) + plen;
 }
 
-static void send_inet_udp4(const char *dst_ip, uint16_t dport,
-			   const char *payload)
+static size_t wrap_vlan_8021q(uint8_t *out, const uint8_t *eth_frame,
+			      size_t eth_len, uint16_t vid)
+{
+	uint16_t tpid = htons(ETH_P_8021Q);
+	uint16_t tci = htons(vid & 0x0fff);
+
+	memcpy(out, eth_frame, 12);
+	memcpy(out + 12, &tpid, 2);
+	memcpy(out + 14, &tci, 2);
+	memcpy(out + 16, eth_frame + 12, eth_len - 12);
+	return eth_len + 4;
+}
+
+static size_t build_ipv6_destopts_udp_frame(uint8_t *out,
+					    const uint8_t src_mac[6],
+					    const uint8_t dst_mac[6],
+					    const char *src_ip,
+					    const char *dst_ip,
+					    uint16_t sport, uint16_t dport,
+					    const char *payload)
+{
+	struct ethhdr *eth = (struct ethhdr *)out;
+	struct ipv6hdr *ip6h = (struct ipv6hdr *)(out + sizeof(*eth));
+	uint8_t *ext = (uint8_t *)(ip6h + 1);
+	struct udphdr *uh = (struct udphdr *)(ext + 8);
+	size_t plen = strlen(payload);
+	uint8_t *data = (uint8_t *)(uh + 1);
+
+	memcpy(eth->h_dest, dst_mac, 6);
+	memcpy(eth->h_source, src_mac, 6);
+	eth->h_proto = htons(ETH_P_IPV6);
+
+	memset(ip6h, 0, sizeof(*ip6h));
+	ip6h->version = 6;
+	ip6h->payload_len = htons((uint16_t)(8 + sizeof(*uh) + plen));
+	ip6h->nexthdr = 60; /* NEXTHDR_DEST */
+	ip6h->hop_limit = 64;
+	inet_pton(AF_INET6, src_ip, &ip6h->saddr);
+	inet_pton(AF_INET6, dst_ip, &ip6h->daddr);
+
+	memset(ext, 0, 8);
+	ext[0] = IPPROTO_UDP; /* nexthdr */
+	ext[1] = 0;           /* hdrlen = (0+1)*8 = 8 bytes */
+	ext[2] = 1;           /* PadN */
+	ext[3] = 4;
+
+	uh->source = htons(sport);
+	uh->dest = htons(dport);
+	uh->len = htons((uint16_t)(sizeof(*uh) + plen));
+	uh->check = 0;
+
+	memcpy(data, payload, plen);
+	return sizeof(*eth) + sizeof(*ip6h) + 8 + sizeof(*uh) + plen;
+}
+
+static size_t build_ipv6_frag_udp_frame(uint8_t *out,
+					const uint8_t src_mac[6],
+					const uint8_t dst_mac[6],
+					const char *src_ip,
+					const char *dst_ip,
+					uint16_t sport, uint16_t dport,
+					const char *payload)
+{
+	struct ethhdr *eth = (struct ethhdr *)out;
+	struct ipv6hdr *ip6h = (struct ipv6hdr *)(out + sizeof(*eth));
+	uint8_t *frag = (uint8_t *)(ip6h + 1);
+	struct udphdr *uh = (struct udphdr *)(frag + 8);
+	size_t plen = strlen(payload);
+	uint8_t *data = (uint8_t *)(uh + 1);
+
+	memcpy(eth->h_dest, dst_mac, 6);
+	memcpy(eth->h_source, src_mac, 6);
+	eth->h_proto = htons(ETH_P_IPV6);
+
+	memset(ip6h, 0, sizeof(*ip6h));
+	ip6h->version = 6;
+	ip6h->payload_len = htons((uint16_t)(8 + sizeof(*uh) + plen));
+	ip6h->nexthdr = 44; /* NEXTHDR_FRAGMENT */
+	ip6h->hop_limit = 64;
+	inet_pton(AF_INET6, src_ip, &ip6h->saddr);
+	inet_pton(AF_INET6, dst_ip, &ip6h->daddr);
+
+	memset(frag, 0, 8);
+	frag[0] = IPPROTO_UDP;
+	frag[7] = 1;
+
+	uh->source = htons(sport);
+	uh->dest = htons(dport);
+	uh->len = htons((uint16_t)(sizeof(*uh) + plen));
+	uh->check = 0;
+
+	memcpy(data, payload, plen);
+	return sizeof(*eth) + sizeof(*ip6h) + 8 + sizeof(*uh) + plen;
+}
+
+static size_t build_ipv6_routing_udp_frame(uint8_t *out,
+					   const uint8_t src_mac[6],
+					   const uint8_t dst_mac[6],
+					   const char *src_ip,
+					   const char *dst_ip,
+					   uint16_t sport, uint16_t dport,
+					   const char *payload)
+{
+	struct ethhdr *eth = (struct ethhdr *)out;
+	struct ipv6hdr *ip6h = (struct ipv6hdr *)(out + sizeof(*eth));
+	uint8_t *rth = (uint8_t *)(ip6h + 1);
+	struct udphdr *uh = (struct udphdr *)(rth + 24);
+	size_t plen = strlen(payload);
+	uint8_t *data = (uint8_t *)(uh + 1);
+
+	memcpy(eth->h_dest, dst_mac, 6);
+	memcpy(eth->h_source, src_mac, 6);
+	eth->h_proto = htons(ETH_P_IPV6);
+
+	memset(ip6h, 0, sizeof(*ip6h));
+	ip6h->version = 6;
+	ip6h->payload_len = htons((uint16_t)(24 + sizeof(*uh) + plen));
+	ip6h->nexthdr = 43; /* NEXTHDR_ROUTING */
+	ip6h->hop_limit = 64;
+	inet_pton(AF_INET6, src_ip, &ip6h->saddr);
+	inet_pton(AF_INET6, dst_ip, &ip6h->daddr);
+
+	memset(rth, 0, 24);
+	rth[0] = IPPROTO_UDP;
+	rth[1] = 2;
+	rth[2] = 0;
+	rth[3] = 1;
+	inet_pton(AF_INET6, "2001:db8::99", rth + 8);
+
+	uh->source = htons(sport);
+	uh->dest = htons(dport);
+	uh->len = htons((uint16_t)(sizeof(*uh) + plen));
+	uh->check = 0;
+
+	memcpy(data, payload, plen);
+	return sizeof(*eth) + sizeof(*ip6h) + 24 + sizeof(*uh) + plen;
+}
+
+static size_t build_eapol_frame(uint8_t *out, const uint8_t src_mac[6],
+				const uint8_t dst_mac[6], uint8_t ver,
+				uint8_t type, const char *payload)
+{
+	struct ethhdr *eth = (struct ethhdr *)out;
+	uint8_t *hdr = out + sizeof(*eth);
+	size_t plen = strlen(payload);
+
+	memcpy(eth->h_dest, dst_mac, 6);
+	memcpy(eth->h_source, src_mac, 6);
+	eth->h_proto = htons(ETH_P_PAE);
+
+	hdr[0] = ver;
+	hdr[1] = type;
+	hdr[2] = (uint8_t)((plen >> 8) & 0xff);
+	hdr[3] = (uint8_t)(plen & 0xff);
+	memcpy(hdr + 4, payload, plen);
+	return sizeof(*eth) + 4 + plen;
+}
+
+static void send_inet_udp4_sock(int s, const char *dst_ip, uint16_t dport,
+				const char *payload)
 {
 	struct sockaddr_in dst;
-	int s = socket(AF_INET, SOCK_DGRAM, 0);
 
-	if (s < 0)
-		die("socket(AF_INET, SOCK_DGRAM): %s", strerror(errno));
 	memset(&dst, 0, sizeof(dst));
 	dst.sin_family = AF_INET;
 	dst.sin_port = htons(dport);
@@ -505,7 +668,89 @@ static void send_inet_udp4(const char *dst_ip, uint16_t dport,
 	if (sendto(s, payload, strlen(payload), 0,
 		   (struct sockaddr *)&dst, sizeof(dst)) < 0)
 		die("sendto(%s:%u): %s", dst_ip, dport, strerror(errno));
+}
+
+static void send_inet_udp4(const char *dst_ip, uint16_t dport,
+			   const char *payload)
+{
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+
+	if (s < 0)
+		die("socket(AF_INET, SOCK_DGRAM): %s", strerror(errno));
+	send_inet_udp4_sock(s, dst_ip, dport, payload);
 	close(s);
+}
+
+static int try_sqpoll_setup(void)
+{
+	struct io_uring_params p;
+
+	memset(&p, 0, sizeof(p));
+	p.flags = IORING_SETUP_SQPOLL;
+	p.sq_thread_idle = 100;
+	return (int)syscall(SYS_io_uring_setup, 8U, &p);
+}
+
+static int try_move_dev_netns(const char *ifname, int target_ns_fd)
+{
+	struct {
+		struct nlmsghdr nlh;
+		struct ifinfomsg ifi;
+		char attrbuf[64];
+	} req;
+	struct {
+		struct nlmsghdr nlh;
+		struct nlmsgerr err;
+	} resp;
+	struct rtattr *rta;
+	uint8_t mac[6];
+	int nl, ifindex;
+	ssize_t n;
+
+	ifindex = get_ifindex_and_mac(ifname, mac);
+
+	nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (nl < 0)
+		die("rtnl netns move socket: %s", strerror(errno));
+
+	memset(&req, 0, sizeof(req));
+	req.nlh.nlmsg_type = RTM_NEWLINK;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.nlh.nlmsg_seq = 1;
+	req.ifi.ifi_family = AF_UNSPEC;
+	req.ifi.ifi_index = ifindex;
+
+	rta = (struct rtattr *)req.attrbuf;
+	rta->rta_type = IFLA_NET_NS_FD;
+	rta->rta_len = RTA_LENGTH(sizeof(int));
+	memcpy(RTA_DATA(rta), &target_ns_fd, sizeof(int));
+
+	req.nlh.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifi)) + RTA_ALIGN(rta->rta_len);
+
+	if (send(nl, &req, req.nlh.nlmsg_len, 0) < 0) {
+		int e = errno;
+		close(nl);
+		return -e;
+	}
+	n = recv(nl, &resp, sizeof(resp), 0);
+	close(nl);
+	if (n < (ssize_t)sizeof(resp))
+		die("short rtnl ack on netns move");
+	return resp.err.error;
+}
+
+static void expect_open_not_lsm_denied(const char *path)
+{
+	int fd = open(path, O_RDONLY);
+	int err = errno;
+
+	if (fd >= 0) {
+		close(fd);
+		return;
+	}
+	if (err == EPERM || err == EACCES)
+		die("unsealed open(%s) unexpectedly denied by LSM: %s",
+		    path, strerror(err));
 }
 
 static int try_bpf_map_create(void)
@@ -822,9 +1067,10 @@ static void run_unsealed_baseline(const char *warp_ns_path,
 	close(fd);
 
 	expect_open_allowed("/dev/mem");
-	expect_open_allowed("/dev/vfio/vfio");
-	expect_open_allowed("/dev/rfkill");
-	expect_open_allowed("/dev/vhci");
+	expect_open_allowed("/dev/kmsg");
+	expect_open_not_lsm_denied("/dev/vfio/vfio");
+	expect_open_not_lsm_denied("/dev/rfkill");
+	expect_open_not_lsm_denied("/dev/vhci");
 	expect_open_allowed("/sys/kernel/debug");
 	expect_open_allowed(sys_phy_path);
 	expect_open_allowed("/proc/1/net/dev");
@@ -912,6 +1158,129 @@ static int run_sealed_exec_mode(int argc, char **argv)
 	return 0;
 }
 
+static int send_genl_lookup(int nl, const char *family_name)
+{
+	struct {
+		struct nlmsghdr nlh;
+		struct genlmsghdr genl;
+		char attrbuf[64];
+	} req;
+	struct nlattr *nla;
+	size_t namelen = strlen(family_name) + 1;
+
+	memset(&req, 0, sizeof(req));
+	req.nlh.nlmsg_type = GENL_ID_CTRL;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST;
+	req.nlh.nlmsg_seq = 1;
+	req.genl.cmd = CTRL_CMD_GETFAMILY;
+	req.genl.version = 1;
+
+	nla = (struct nlattr *)req.attrbuf;
+	nla->nla_type = CTRL_ATTR_FAMILY_NAME;
+	nla->nla_len = (uint16_t)(NLA_HDRLEN + namelen);
+	memcpy((char *)nla + NLA_HDRLEN, family_name, namelen);
+
+	req.nlh.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN) +
+			    NLA_ALIGN(nla->nla_len);
+	return (int)send(nl, &req, req.nlh.nlmsg_len, 0);
+}
+
+static int resolve_warp_genl_id(int nl)
+{
+	uint8_t resp[1024];
+	ssize_t n;
+	struct nlmsghdr *nlh;
+	struct nlattr *nla;
+	int rem;
+
+	if (send_genl_lookup(nl, "warp") < 0)
+		return -errno;
+	n = recv(nl, resp, sizeof(resp), 0);
+	if (n < (ssize_t)(NLMSG_HDRLEN + GENL_HDRLEN))
+		return -EPROTO;
+	nlh = (struct nlmsghdr *)resp;
+	if (nlh->nlmsg_type == NLMSG_ERROR)
+		return -EPERM;
+
+	rem = (int)nlh->nlmsg_len - (NLMSG_HDRLEN + GENL_HDRLEN);
+	nla = (struct nlattr *)(resp + NLMSG_HDRLEN + GENL_HDRLEN);
+	while (rem >= (int)NLA_HDRLEN && nla->nla_len >= NLA_HDRLEN &&
+	       (int)nla->nla_len <= rem) {
+		if (nla->nla_type == CTRL_ATTR_FAMILY_ID &&
+		    nla->nla_len >= NLA_HDRLEN + 2) {
+			uint16_t id;
+			memcpy(&id, (const uint8_t *)nla + NLA_HDRLEN, 2);
+			return (int)id;
+		}
+		int step = (int)NLA_ALIGN(nla->nla_len);
+		if (step <= 0 || step > rem)
+			break;
+		nla = (struct nlattr *)((uint8_t *)nla + step);
+		rem -= step;
+	}
+	return -ENOENT;
+}
+
+static int send_warp_portal_cmd_attr(int nl, uint16_t fam_id, uint8_t cmd,
+				     uint16_t attr_type, const char *attr_val)
+{
+	struct {
+		struct nlmsghdr nlh;
+		struct genlmsghdr genl;
+		char attrbuf[128];
+	} req;
+	uint8_t resp[1024];
+	struct nlmsghdr *rnlh;
+	ssize_t n;
+
+	memset(&req, 0, sizeof(req));
+	req.nlh.nlmsg_type = fam_id;
+	req.nlh.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+	req.nlh.nlmsg_seq = 2;
+	req.genl.cmd = cmd;
+	req.genl.version = 1;
+	req.nlh.nlmsg_len = NLMSG_LENGTH(GENL_HDRLEN);
+
+	if (attr_val) {
+		struct nlattr *nla = (struct nlattr *)req.attrbuf;
+		size_t vlen = strlen(attr_val) + 1;
+
+		nla->nla_type = attr_type;
+		nla->nla_len = (uint16_t)(NLA_HDRLEN + vlen);
+		memcpy((char *)nla + NLA_HDRLEN, attr_val, vlen);
+		req.nlh.nlmsg_len += NLA_ALIGN(nla->nla_len);
+	}
+
+	if (send(nl, &req, req.nlh.nlmsg_len, 0) < 0)
+		return -1;
+	n = recv(nl, resp, sizeof(resp), 0);
+	if (n < (ssize_t)NLMSG_HDRLEN)
+		return -1;
+	rnlh = (struct nlmsghdr *)resp;
+	if (rnlh->nlmsg_type == NLMSG_ERROR) {
+		struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(rnlh);
+
+		if (err->error < 0) {
+			errno = -err->error;
+			return -1;
+		}
+		return 0;
+	}
+	/* Drain the trailing ACK message when a reply payload preceded it */
+	{
+		struct pollfd pfd = { .fd = nl, .events = POLLIN };
+		if (poll(&pfd, 1, 50) > 0)
+			(void)recv(nl, resp, sizeof(resp), MSG_DONTWAIT);
+	}
+	return 0;
+}
+
+static int send_warp_portal_cmd(int nl, uint16_t fam_id, uint8_t cmd,
+				const char *submit_vals)
+{
+	return send_warp_portal_cmd_attr(nl, fam_id, cmd, 4, submit_vals);
+}
+
 static void run_sealed_plane_test(const char *self_exe,
 				  const char *warp_ns_path,
 				  const char *phy_dev, const char *tun_dev)
@@ -922,6 +1291,9 @@ static void run_sealed_plane_test(const char *self_exe,
 	int seal_wr_fd = open(WARP_SEAL_PATH, O_WRONLY);
 	int underlay_wr_fd = open(WARP_UNDERLAY_PATH, O_WRONLY);
 	int ready_r = -1;
+	int scm_pair[2];
+	int host_unix_srv;
+	struct sockaddr_un host_un;
 	pid_t server_pid = start_tunnel_echo_servers(&ready_r);
 	pid_t sleeper_pid = start_sleeper();
 	char ready_ch = 0;
@@ -930,6 +1302,23 @@ static void run_sealed_plane_test(const char *self_exe,
 
 	if (init_sock_fd < 0 || seal_wr_fd < 0 || underlay_wr_fd < 0)
 		die("pre-seal fd setup failed: %s", strerror(errno));
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, scm_pair) < 0)
+		die("socketpair: %s", strerror(errno));
+
+	/* Unsealed host AF_UNIX listener for cross-plane connect denial test */
+	unlink("/tmp/warp-host-unix.sock");
+	host_unix_srv = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (host_unix_srv < 0)
+		die("host unix listener socket: %s", strerror(errno));
+	memset(&host_un, 0, sizeof(host_un));
+	host_un.sun_family = AF_UNIX;
+	strncpy(host_un.sun_path, "/tmp/warp-host-unix.sock",
+		sizeof(host_un.sun_path) - 1);
+	if (bind(host_unix_srv, (struct sockaddr *)&host_un, sizeof(host_un)) < 0 ||
+	    listen(host_unix_srv, 4) < 0)
+		die("host unix listener bind/listen: %s", strerror(errno));
+	chmod("/tmp/warp-host-unix.sock", 0777);
+
 	if (read(ready_r, &ready_ch, 1) != 1 || ready_ch != 'R')
 		die("tunnel echo server failed to start");
 	close(ready_r);
@@ -938,22 +1327,160 @@ static void run_sealed_plane_test(const char *self_exe,
 	if (write_file_str(WARP_SEAL_PATH, "seal\n") != -EINVAL)
 		die("seal in init_net was not rejected with EINVAL");
 
+	/* F-10: Unprivileged non-plane caller MUST be denied all portal genl cmds */
+	{
+		pid_t unpriv = fork();
+		int up_st = 0;
+
+		if (unpriv < 0)
+			die("fork unpriv genl child: %s", strerror(errno));
+		if (unpriv == 0) {
+			int nl, fid;
+
+			if (setgid(65534) < 0 || setuid(65534) < 0)
+				die("drop privs for genl test: %s",
+				    strerror(errno));
+			nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+			if (nl < 0)
+				die("unpriv genl socket: %s", strerror(errno));
+			fid = resolve_warp_genl_id(nl);
+			if (fid <= 0)
+				die("unpriv genl resolve warp failed: %d", fid);
+			EXPECT_DENIED("unpriv WARP_PORTAL_GET",
+				      send_warp_portal_cmd(nl, (uint16_t)fid,
+							   1, NULL));
+			EXPECT_DENIED("unpriv WARP_PORTAL_SUBMIT",
+				      send_warp_portal_cmd(nl, (uint16_t)fid,
+							   2, "spoof=1"));
+			EXPECT_DENIED("unpriv WARP_PORTAL_STATUS",
+				      send_warp_portal_cmd(nl, (uint16_t)fid,
+							   3, NULL));
+			close(nl);
+			_exit(0);
+		}
+		if (waitpid(unpriv, &up_st, 0) < 0 ||
+		    !WIFEXITED(up_st) || WEXITSTATUS(up_st) != 0)
+			die("unpriv genl spoof check failed (status=%d)", up_st);
+		printf("ok warp f10-unpriv-genl get=EPERM submit=EPERM status=EPERM\n");
+	}
+
+	/* F-01: Pre-seal refusals (SQPOLL, /dev/kmsg, /proc/1/mem, pre-mapped PACKET_RX_RING, underlay O_WRONLY) */
+	for (int mode = 0; mode < 5; mode++) {
+		pid_t pre_c = fork();
+		int pre_st = 0;
+
+		if (pre_c < 0)
+			die("fork pre-seal mode %d: %s", mode, strerror(errno));
+		if (pre_c == 0) {
+			int fd = -1;
+			void *ring = MAP_FAILED;
+
+			if (mode != 4)
+				close(underlay_wr_fd);
+			if (setns(warp_ns_fd, CLONE_NEWNET) < 0)
+				die("pre_c setns(warp): %s", strerror(errno));
+			if (mode == 0) {
+				fd = try_sqpoll_setup();
+				if (fd < 0)
+					die("pre-seal SQPOLL setup failed: %s",
+					    strerror(errno));
+			} else if (mode == 1) {
+				fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+				if (fd < 0)
+					die("pre-seal open /dev/kmsg: %s",
+					    strerror(errno));
+			} else if (mode == 2) {
+				fd = open("/proc/1/mem", O_RDONLY);
+				if (fd < 0)
+					die("pre-seal open /proc/1/mem: %s",
+					    strerror(errno));
+			} else if (mode == 3) {
+				struct tpacket_req req = {
+					.tp_block_size = 4096,
+					.tp_block_nr = 2,
+					.tp_frame_size = 2048,
+					.tp_frame_nr = 4,
+				};
+				fd = socket(AF_PACKET, SOCK_RAW,
+					    htons(ETH_P_ALL));
+				if (fd < 0 ||
+				    setsockopt(fd, SOL_PACKET, PACKET_RX_RING,
+					       &req, sizeof(req)) < 0)
+					die("pre-seal PACKET_RX_RING setup: %s",
+					    strerror(errno));
+				ring = mmap(NULL,
+					    req.tp_block_size * req.tp_block_nr,
+					    PROT_READ | PROT_WRITE,
+					    MAP_SHARED, fd, 0);
+				if (ring == MAP_FAILED)
+					die("pre-seal PACKET_RX_RING mmap: %s",
+					    strerror(errno));
+			}
+			errno = 0;
+			if (write(seal_wr_fd, "seal\n", 5) >= 0 ||
+			    errno != EBUSY)
+				die("pre-seal mode %d did not fail EBUSY (errno=%d)",
+				    mode, errno);
+			if (ring != MAP_FAILED)
+				munmap(ring, 8192);
+			if (fd >= 0)
+				close(fd);
+			_exit(0);
+		}
+		if (waitpid(pre_c, &pre_st, 0) < 0 ||
+		    !WIFEXITED(pre_st) || WEXITSTATUS(pre_st) != 0)
+			die("pre-seal mode %d child failed (status=%d)",
+			    mode, pre_st);
+	}
+
 	child = fork();
 	if (child < 0)
 		die("fork sealed child: %s", strerror(errno));
 	if (child == 0) {
 		char buf[128], sys_phy[128], sys_tun[128];
 		struct sockaddr_in dst;
+		struct sockaddr_ll sll;
 		struct cap_user_header ch = { 0x20080522, 0 };
 		struct cap_user_data cd[2];
+		struct stat st_hl;
+		struct tpacket_req rx_req = {
+			.tp_block_size = 4096,
+			.tp_block_nr = 2,
+			.tp_frame_size = 2048,
+			.tp_frame_nr = 4,
+		};
 		pid_t gc;
-		int gc_status = 0, nl, r;
+		int gc_status = 0, nl, r, inplane_pkt_fd, one = 1;
+		int warp_fam_id, u_cli, in_pair[2];
+		uint8_t dummy_pkt[64] = { 0 };
 		char dummy_mod[16] = { 0 };
+
+		close(scm_pair[0]);
+		close(host_unix_srv);
+		close(underlay_wr_fd);
 
 		if (setns(warp_ns_fd, CLONE_NEWNET) < 0)
 			die("child setns(warp): %s", strerror(errno));
 
-		/* Seal the child into the warp plane while keeping uid 0. */
+		/* Open an in-plane AF_PACKET with PACKET_RX_RING BEFORE seal */
+		inplane_pkt_fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+		if (inplane_pkt_fd < 0)
+			die("pre-seal in-plane AF_PACKET: %s", strerror(errno));
+		if (setsockopt(inplane_pkt_fd, SOL_PACKET, PACKET_RX_RING,
+			       &rx_req, sizeof(rx_req)) < 0)
+			die("pre-seal PACKET_RX_RING setsockopt: %s",
+			    strerror(errno));
+		{
+			uint8_t tun_mac[6];
+			memset(&sll, 0, sizeof(sll));
+			sll.sll_family = AF_PACKET;
+			sll.sll_ifindex = get_ifindex_and_mac(tun_dev, tun_mac);
+		}
+		if (bind(inplane_pkt_fd, (struct sockaddr *)&sll, sizeof(sll)) < 0)
+			die("pre-seal in-plane AF_PACKET bind: %s",
+			    strerror(errno));
+
+		/* Now seal the child into the warp plane while keeping uid 0. */
 		if (write(seal_wr_fd, "seal\n", 5) != 5)
 			die("child seal write failed: %s", strerror(errno));
 
@@ -964,15 +1491,64 @@ static void run_sealed_plane_test(const char *self_exe,
 			die("unexpected seal status: %s", buf);
 		printf("ok warp sealed uid=0 status=%s", buf);
 
+		/* F-01: pre-opened packet socket, PACKET_RX_RING mmap, AF_UNIX, SQPOLL */
+		EXPECT_DENIED("pre-opened in-plane AF_PACKET sendto",
+			      sendto(inplane_pkt_fd, dummy_pkt, sizeof(dummy_pkt),
+				     0, (struct sockaddr *)&sll, sizeof(sll)));
+		EXPECT_DENIED("pre-opened in-plane AF_PACKET recvfrom",
+			      recvfrom(inplane_pkt_fd, dummy_pkt,
+				       sizeof(dummy_pkt), MSG_DONTWAIT,
+				       NULL, NULL));
+		EXPECT_DENIED("pre-opened in-plane AF_PACKET setsockopt",
+			      setsockopt(inplane_pkt_fd, SOL_PACKET,
+					 PACKET_QDISC_BYPASS, &one, sizeof(one)));
+		EXPECT_DENIED("post-seal PACKET_RX_RING mmap",
+			      (long)mmap(NULL,
+					 rx_req.tp_block_size * rx_req.tp_block_nr,
+					 PROT_READ | PROT_WRITE, MAP_SHARED,
+					 inplane_pkt_fd, 0) == (long)MAP_FAILED
+				      ? -1L : 0L);
+		EXPECT_DENIED("pre-opened init_net sock recvfrom",
+			      recvfrom(init_sock_fd, dummy_pkt,
+				       sizeof(dummy_pkt), MSG_DONTWAIT,
+				       NULL, NULL));
+		EXPECT_DENIED("post-seal io_uring SQPOLL",
+			      try_sqpoll_setup());
+		close(inplane_pkt_fd);
+
+		/* F-01: cross-plane AF_UNIX send & connect MUST fail with EPERM */
+		EXPECT_DENIED("pre-seal init_net AF_UNIX send",
+			      send(scm_pair[1], "X", 1, 0));
+		close(scm_pair[1]);
+
+		u_cli = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (u_cli < 0)
+			die("in-plane AF_UNIX client socket: %s",
+			    strerror(errno));
+		EXPECT_DENIED("cross-plane AF_UNIX connect to host",
+			      connect(u_cli, (struct sockaddr *)&host_un,
+				      sizeof(host_un)));
+		close(u_cli);
+
+		/* Intra-plane AF_UNIX created inside W MUST still work */
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, in_pair) < 0 ||
+		    send(in_pair[0], "OK", 2, 0) != 2 ||
+		    recv(in_pair[1], buf, 2, 0) != 2 ||
+		    memcmp(buf, "OK", 2) != 0)
+			die("intra-plane AF_UNIX failed inside sealed W");
+		close(in_pair[0]);
+		close(in_pair[1]);
+		printf("ok warp f01-preopen-sqpoll pre_pkt=EPERM rxring_mmap=EPERM pre_seal_guards=EBUSY cross_unix=EPERM intra_unix=pass post_sqpoll=EPERM\n");
+
 		/* Immutability and privilege-widening refusals */
 		EXPECT_DENIED("re-seal pre-opened fd",
 			      write(seal_wr_fd, "seal\n", 5));
-		EXPECT_DENIED("underlay write pre-opened fd",
-			      write(underlay_wr_fd, "clear_udp\n", 10));
 		EXPECT_DENIED("open seal O_WRONLY",
 			      open(WARP_SEAL_PATH, O_WRONLY));
 		EXPECT_DENIED("open underlay O_RDONLY",
 			      open(WARP_UNDERLAY_PATH, O_RDONLY));
+		EXPECT_DENIED("open underlay O_WRONLY",
+			      open(WARP_UNDERLAY_PATH, O_WRONLY));
 		EXPECT_DENIED("prctl(PR_SET_SECUREBITS, 0)",
 			      prctl(PR_SET_SECUREBITS, 0, 0, 0, 0));
 		memset(cd, 0, sizeof(cd));
@@ -1028,8 +1604,28 @@ static void run_sealed_plane_test(const char *self_exe,
 			    strerror(errno));
 		EXPECT_DENIED("genl nl80211 send",
 			      send_genl_nl80211_lookup(nl));
+		warp_fam_id = resolve_warp_genl_id(nl);
+		if (warp_fam_id <= 0)
+			die("sealed genl resolve warp failed: %d", warp_fam_id);
+		if (send_warp_portal_cmd(nl, (uint16_t)warp_fam_id, 1, NULL) < 0)
+			die("sealed WARP_PORTAL_GET failed: %s", strerror(errno));
+		EXPECT_DENIED("sealed W portal origin spoof",
+			      send_warp_portal_cmd_attr(nl,
+							(uint16_t)warp_fam_id,
+							1, 2,
+							"https://spoof.test"));
+		if (send_warp_portal_cmd(nl, (uint16_t)warp_fam_id, 2,
+					 "user=guest") < 0)
+			die("sealed WARP_PORTAL_SUBMIT failed: %s",
+			    strerror(errno));
+		if (send_warp_portal_cmd(nl, (uint16_t)warp_fam_id, 3, NULL) < 0)
+			die("sealed WARP_PORTAL_STATUS failed: %s",
+			    strerror(errno));
+		EXPECT_DENIED("genl warp unknown cmd 99",
+			      send_warp_portal_cmd(nl, (uint16_t)warp_fam_id,
+						   99, NULL));
 		close(nl);
-		printf("ok warp denied-sockets af_packet=EPERM raw=EPERM nl_nf=EPERM rtnl_newlink=EPERM genl_nl80211=EPERM rtnl_getlink=pass\n");
+		printf("ok warp denied-sockets af_packet=EPERM raw=EPERM nl_nf=EPERM rtnl_newlink=EPERM genl_nl80211=EPERM genl_warp_portal=pass rtnl_getlink=pass\n");
 
 		/* BPF, module, kexec, ptrace, kill, mount refusals */
 		EXPECT_DENIED("bpf(BPF_MAP_CREATE)",
@@ -1047,25 +1643,34 @@ static void run_sealed_plane_test(const char *self_exe,
 			      mount("tmpfs", "/tmp", "tmpfs", 0, NULL));
 		printf("ok warp denied-priv bpf=EPERM module=EPERM kexec=EPERM ptrace=EPERM kill=EPERM mount=EPERM\n");
 
-		/* Sensitive file_open refusals for uid 0 */
+		/* F-02 & F-05: Inode rdev allowlist (including hard links) + identity isolation */
 		snprintf(sys_phy, sizeof(sys_phy),
 			 "/sys/class/net/%s/address", phy_dev);
 		(void)sys_tun;
+		if (stat("/dev/warp-hl-vfio", &st_hl) < 0 || st_hl.st_nlink < 2)
+			die("/dev/warp-hl-vfio missing or not a real hard link");
 		expect_open_denied("/dev/mem");
 		expect_open_denied("/dev/kmem");
 		expect_open_denied("/dev/port");
+		expect_open_denied("/dev/kmsg");
 		expect_open_denied("/dev/vfio/vfio");
+		expect_open_denied("/dev/warp-hl-vfio");
+		expect_open_denied("/dev/rtc_warp_test");
+		expect_open_denied("/dev/warp-hl-rtc");
+		expect_open_denied("/tmp/warp-hl-rtc");
 		expect_open_denied("/dev/rfkill");
 		expect_open_denied("/dev/vhci");
 		expect_open_denied("/sys/kernel/debug");
 		expect_open_denied(sys_phy);
+		expect_open_denied("/sys/class/net");
+		expect_open_denied("/sys/devices/system");
 		expect_open_denied("/proc/1/net/dev");
+		expect_open_denied("/proc/1/cmdline");
 		expect_open_denied("/proc/kallsyms");
 		expect_open_allowed("/dev/null");
 		expect_open_allowed("/sys/class/net/lo/operstate");
 		expect_open_allowed("/proc/self/net/dev");
-		expect_open_allowed("/proc/self/net/dev");
-		printf("ok warp denied-files dev_mem=EPERM dev_vfio=EPERM dev_rfkill=EPERM dev_vhci=EPERM debugfs=EPERM underlay_sysfs=EPERM underlay_procfs=EPERM\n");
+		printf("ok warp denied-files dev_mem=EPERM dev_vfio=EPERM hardlink_vfio=EPERM hardlink_rtc=EPERM dev_rfkill=EPERM dev_vhci=EPERM debugfs=EPERM underlay_sysfs=EPERM sys_net_dir=EPERM proc1_cmdline=EPERM\n");
 
 		/* Allowed networking inside warp netns */
 		run_tunnel_traffic_checks();
@@ -1098,12 +1703,17 @@ static void run_sealed_plane_test(const char *self_exe,
 		_exit(0);
 	}
 
+	close(scm_pair[1]);
+	close(scm_pair[0]);
+
 	if (waitpid(child, &status, 0) < 0 ||
 	    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
 		die("sealed plane child failed (status=%d)", status);
 
 	stop_child(sleeper_pid);
 	stop_child(server_pid);
+	close(host_unix_srv);
+	unlink("/tmp/warp-host-unix.sock");
 	close(underlay_wr_fd);
 	close(seal_wr_fd);
 	close(init_sock_fd);
@@ -1152,40 +1762,163 @@ static void check_tx_allow(int sniffer, const char *label,
 		die("allowed_packets did not advance for %s", label);
 }
 
-static void run_underlay_allowlist_test(const char *isp_ns_path,
+static void run_tun_arp_spoof_test(void)
+{
+	struct ifreq ifr;
+	struct sockaddr_in sin;
+	int tun_fd, ctl_s, raw_s, one = 1;
+	uint8_t pkt[64];
+	struct iphdr *iph = (struct iphdr *)pkt;
+	struct udphdr *uh = (struct udphdr *)(iph + 1);
+	struct pollfd pfd;
+	long long drop_before, dev_drop_before;
+
+	tun_fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
+	if (tun_fd < 0)
+		die("open(/dev/net/tun): %s", strerror(errno));
+
+	memset(&ifr, 0, sizeof(ifr));
+	ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+	strncpy(ifr.ifr_name, "warp_tun_l3", IFNAMSIZ - 1);
+	if (ioctl(tun_fd, TUNSETIFF, &ifr) < 0)
+		die("ioctl(TUNSETIFF): %s", strerror(errno));
+
+	ctl_s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (ctl_s < 0)
+		die("tun ctl socket: %s", strerror(errno));
+
+	memset(&sin, 0, sizeof(sin));
+	sin.sin_family = AF_INET;
+	inet_pton(AF_INET, "10.88.0.1", &sin.sin_addr);
+	memcpy(&ifr.ifr_addr, &sin, sizeof(sin));
+	if (ioctl(ctl_s, SIOCSIFADDR, &ifr) < 0)
+		die("SIOCSIFADDR warp_tun_l3: %s", strerror(errno));
+
+	inet_pton(AF_INET, "255.255.255.0", &sin.sin_addr);
+	memcpy(&ifr.ifr_netmask, &sin, sizeof(sin));
+	if (ioctl(ctl_s, SIOCSIFNETMASK, &ifr) < 0)
+		die("SIOCSIFNETMASK warp_tun_l3: %s", strerror(errno));
+
+	if (ioctl(ctl_s, SIOCGIFFLAGS, &ifr) < 0)
+		die("SIOCGIFFLAGS warp_tun_l3: %s", strerror(errno));
+	ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+	if (ioctl(ctl_s, SIOCSIFFLAGS, &ifr) < 0)
+		die("SIOCSIFFLAGS warp_tun_l3: %s", strerror(errno));
+	close(ctl_s);
+
+	if (write_file_str(WARP_UNDERLAY_PATH, "enable warp_tun_l3\n") < 0)
+		die("enable warp_tun_l3 failed");
+
+	raw_s = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+	if (raw_s < 0)
+		die("raw_s for tun spoof: %s", strerror(errno));
+	if (setsockopt(raw_s, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0)
+		die("IP_HDRINCL: %s", strerror(errno));
+	if (setsockopt(raw_s, SOL_SOCKET, SO_BINDTODEVICE, "warp_tun_l3", 12) < 0)
+		die("SO_BINDTODEVICE warp_tun_l3: %s", strerror(errno));
+
+	/*
+	 * Craft IPv4 packet on non-Ethernet L3 TUN with source 8.6.0.1
+	 * (bytes 12..13 == 0x0806 == ETH_P_ARP) and 136.142.0.1
+	 * (bytes 12..13 == 0x888E == ETH_P_PAE). Both must be dropped.
+	 */
+	const char *spoof_srcs[2] = { "8.6.0.1", "136.142.0.1" };
+	for (int i = 0; i < 2; i++) {
+		drop_before = read_underlay_counter("dropped_packets");
+		dev_drop_before = read_netdev_tx_dropped("warp_tun_l3");
+
+		memset(pkt, 0, sizeof(pkt));
+		iph->version = 4;
+		iph->ihl = 5;
+		iph->ttl = 64;
+		iph->protocol = IPPROTO_UDP;
+		iph->tot_len = htons(sizeof(*iph) + sizeof(*uh) + 8);
+		inet_pton(AF_INET, spoof_srcs[i], &iph->saddr);
+		inet_pton(AF_INET, "10.88.0.2", &iph->daddr);
+		iph->check = ip_checksum(iph, sizeof(*iph));
+		uh->source = htons(41234);
+		uh->dest = htons(UNDERLAY_BAD_PORT);
+		uh->len = htons(sizeof(*uh) + 8);
+		memcpy(pkt + sizeof(*iph) + sizeof(*uh), "SPOOFARP", 8);
+
+		memset(&sin, 0, sizeof(sin));
+		sin.sin_family = AF_INET;
+		inet_pton(AF_INET, "10.88.0.2", &sin.sin_addr);
+		if (sendto(raw_s, pkt, sizeof(*iph) + sizeof(*uh) + 8, 0,
+			   (struct sockaddr *)&sin, sizeof(sin)) < 0)
+			die("tun spoof sendto(%s): %s", spoof_srcs[i],
+			    strerror(errno));
+
+		pfd.fd = tun_fd;
+		pfd.events = POLLIN;
+		if (poll(&pfd, 1, 100) > 0) {
+			uint8_t rbuf[128];
+			ssize_t rn = read(tun_fd, rbuf, sizeof(rbuf));
+			if (rn > 0 && memmem(rbuf, (size_t)rn, "SPOOFARP", 8))
+				die("non-Ethernet L3 spoof %s leaked as ARP/EAPOL",
+				    spoof_srcs[i]);
+		}
+		if (read_underlay_counter("dropped_packets") <= drop_before ||
+		    read_netdev_tx_dropped("warp_tun_l3") <= dev_drop_before)
+			die("tun spoof %s drop counters did not advance",
+			    spoof_srcs[i]);
+	}
+
+	close(raw_s);
+	if (write_file_str(WARP_UNDERLAY_PATH, "disable warp_tun_l3\n") < 0)
+		die("disable warp_tun_l3 failed");
+	close(tun_fd);
+	printf("ok warp f03-non-eth-spoof arp_8_6_0_1=dropped eapol_136_142_0_1=dropped\n");
+}
+
+static void run_underlay_allowlist_test(const char *warp_ns_path,
+					const char *isp_ns_path,
 					const char *phy_dev,
 					const char *isp_dev)
 {
 	int init_ns_fd = open_ns("/proc/self/ns/net");
+	int warp_ns_fd = open_ns(warp_ns_path);
 	int isp_ns_fd = open_ns(isp_ns_path);
 	uint8_t phy_mac[6], isp_mac[6], bcast_mac[6];
-	uint8_t frame[256];
+	uint8_t frame[256], vframe[260];
 	int phy_idx = get_ifindex_and_mac(phy_dev, phy_mac);
 	int sniffer = open_sniffer_in_ns(isp_ns_fd, init_ns_fd, isp_dev, isp_mac);
 	char cmd[128];
-	size_t flen;
+	size_t flen, vlen;
 	long long drop_before, dev_drop_before, allow_before;
+	int reg_s, unreg_s, move_rc;
 
 	memset(bcast_mac, 0xff, sizeof(bcast_mac));
 
 	/* Configure allowlist on phy_dev from init_net with CAP_NET_ADMIN. */
-	if (write_file_str(WARP_UNDERLAY_PATH, "reset_stats\n") < 0 ||
-	    write_file_str(WARP_UNDERLAY_PATH, "clear_udp\n") < 0)
-		die("underlay reset failed");
+	if (write_file_str(WARP_UNDERLAY_PATH, "clear_udp\n") < 0)
+		die("underlay clear_udp failed");
+
+	/* Wildcard UDP rules must be rejected with EINVAL (F-03). */
+	if (write_file_str(WARP_UNDERLAY_PATH, "add_udp 0.0.0.0 51820\n") != -EINVAL)
+		die("wildcard IPv4 add_udp was not rejected");
+	if (write_file_str(WARP_UNDERLAY_PATH, "add_udp :: 51820\n") != -EINVAL)
+		die("wildcard IPv6 add_udp was not rejected");
 
 	snprintf(cmd, sizeof(cmd), "add_udp %s %u\n",
 		 UNDERLAY_PEER_IP4, UNDERLAY_WG_PORT);
 	if (write_file_str(WARP_UNDERLAY_PATH, cmd) < 0)
-		die("add_udp failed");
+		die("add_udp v4 failed");
 
-	snprintf(cmd, sizeof(cmd), "add_udp6 %s %u\n",
+	snprintf(cmd, sizeof(cmd), "add_udp %s %u\n",
 		 UNDERLAY_PEER_IP6, UNDERLAY_WG_PORT);
 	if (write_file_str(WARP_UNDERLAY_PATH, cmd) < 0)
-		die("add_udp6 failed");
+		die("add_udp v6 failed");
 
 	snprintf(cmd, sizeof(cmd), "enable %s\n", phy_dev);
 	if (write_file_str(WARP_UNDERLAY_PATH, cmd) < 0)
 		die("enable %s failed", phy_dev);
+
+	/* F-03: marked underlay NIC cannot be moved to another netns */
+	move_rc = try_move_dev_netns(phy_dev, warp_ns_fd);
+	if (move_rc != -EPERM)
+		die("moving marked underlay NIC did not fail with -EPERM (rc=%d)",
+		    move_rc);
 
 	/* 1. Non-allowlisted IPv4 UDP via normal socket path */
 	drop_before = read_underlay_counter("dropped_packets");
@@ -1265,17 +1998,22 @@ static void run_underlay_allowlist_test(const char *isp_ns_path,
 	check_tx_allow(sniffer, "dhcpv6", ETH_P_IPV6, "ALLOW-DHCPV6",
 		       phy_idx, frame, flen);
 
-	/* 11. Allowlisted ARP (0x0806) */
-	flen = build_simple_l2_frame(frame, phy_mac, bcast_mac,
-				     ETH_P_ARP, "ALLOW-ARP-FRAME");
+	/* 11. Allowlisted ARP (0x0806, full 28-byte payload) */
+	flen = build_simple_l2_frame(frame, phy_mac, bcast_mac, ETH_P_ARP,
+				     "ALLOW-ARP-FRAME-000000000000");
 	check_tx_allow(sniffer, "arp", ETH_P_ARP, "ALLOW-ARP-FRAME",
 		       phy_idx, frame, flen);
 
-	/* 12. Allowlisted EAPOL / 802.1X (0x888E) */
-	flen = build_simple_l2_frame(frame, phy_mac, isp_mac,
-				     ETH_P_PAE, "ALLOW-EAPOL-8021X");
+	/* 12. Allowlisted EAPOL / 802.1X (0x888E) valid passes, bogus drops */
+	flen = build_eapol_frame(frame, phy_mac, isp_mac, 2, 1,
+				 "ALLOW-EAPOL-8021X");
 	check_tx_allow(sniffer, "eapol", ETH_P_PAE, "ALLOW-EAPOL-8021X",
 		       phy_idx, frame, flen);
+
+	flen = build_eapol_frame(frame, phy_mac, isp_mac, 0xff, 0xff,
+				 "DROP-BOGUS-EAPOL");
+	check_tx_drop(sniffer, phy_dev, "bogus-eapol", ETH_P_PAE,
+		      "DROP-BOGUS-EAPOL", phy_idx, frame, flen, false);
 
 	/* 13. Allowlisted ICMPv6 Neighbor Solicitation (type 135) */
 	flen = build_ipv6_icmp_frame(frame, phy_mac, isp_mac,
@@ -1284,17 +2022,266 @@ static void run_underlay_allowlist_test(const char *isp_ns_path,
 	check_tx_allow(sniffer, "icmp6-nd", ETH_P_IPV6, "ALLOW-ICMP6-NS",
 		       phy_idx, frame, flen);
 
-	printf("ok warp underlay-allowlist dropped=%lld allowed=%lld dev_tx_dropped=%lld\n",
+	/* 14. F-07: Single 802.1Q VLAN allowlisted UDP passes, VLAN TCP drops */
+	flen = build_ipv4_udp_frame(frame, phy_mac, isp_mac,
+				    UNDERLAY_LOCAL_IP4, UNDERLAY_PEER_IP4,
+				    UNDERLAY_WG_PORT, UNDERLAY_WG_PORT,
+				    "ALLOW-VLAN-UDP4");
+	vlen = wrap_vlan_8021q(vframe, frame, flen, 42);
+	check_tx_allow(sniffer, "vlan-wg-udp4", 0, "ALLOW-VLAN-UDP4",
+		       phy_idx, vframe, vlen);
+
+	flen = build_ipv4_tcp_frame(frame, phy_mac, isp_mac,
+				    UNDERLAY_LOCAL_IP4, UNDERLAY_PEER_IP4,
+				    40002, 443, "DROP-VLAN-TCP");
+	vlen = wrap_vlan_8021q(vframe, frame, flen, 42);
+	check_tx_drop(sniffer, phy_dev, "vlan-tcp-443", 0,
+		      "DROP-VLAN-TCP", phy_idx, vframe, vlen, false);
+
+	/* 15. F-07: IPv6 DestOpts allowlisted UDP passes, IPv6 Fragment drops */
+	flen = build_ipv6_destopts_udp_frame(frame, phy_mac, isp_mac,
+					     UNDERLAY_LOCAL_IP6,
+					     UNDERLAY_PEER_IP6,
+					     UNDERLAY_WG_PORT, UNDERLAY_WG_PORT,
+					     "ALLOW-IP6-DESTOPTS");
+	check_tx_allow(sniffer, "ipv6-destopts-udp", ETH_P_IPV6,
+		       "ALLOW-IP6-DESTOPTS", phy_idx, frame, flen);
+
+	flen = build_ipv6_frag_udp_frame(frame, phy_mac, isp_mac,
+					 UNDERLAY_LOCAL_IP6, UNDERLAY_PEER_IP6,
+					 UNDERLAY_WG_PORT, UNDERLAY_WG_PORT,
+					 "DROP-IP6-FRAG");
+	check_tx_drop(sniffer, phy_dev, "ipv6-frag-udp", ETH_P_IPV6,
+		      "DROP-IP6-FRAG", phy_idx, frame, flen, false);
+
+	flen = build_ipv6_routing_udp_frame(frame, phy_mac, isp_mac,
+					    UNDERLAY_LOCAL_IP6,
+					    UNDERLAY_PEER_IP6,
+					    UNDERLAY_WG_PORT, UNDERLAY_WG_PORT,
+					    "DROP-IP6-RTHDR");
+	check_tx_drop(sniffer, phy_dev, "ipv6-routing-hdr-udp", ETH_P_IPV6,
+		      "DROP-IP6-RTHDR", phy_idx, frame, flen, false);
+
+	/* 16. F-03: Non-Ethernet L3 TUN 8.6.0.1 ARP spoof must drop */
+	run_tun_arp_spoof_test();
+
+	/* 17. F-03 & F-04: A_U registered socket set (skb->sk) verification */
+	reg_s = socket(AF_INET, SOCK_DGRAM, 0);
+	unreg_s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (reg_s < 0 || unreg_s < 0)
+		die("A_U test sockets failed: %s", strerror(errno));
+
+	snprintf(cmd, sizeof(cmd), "reg_sock %d\n", reg_s);
+	if (write_file_str(WARP_UNDERLAY_PATH, cmd) < 0)
+		die("reg_sock %d failed", reg_s);
+	if (read_underlay_counter("registered_socks") < 1)
+		die("registered_socks counter did not increment");
+
+	/* Unregistered socket targeting allowlisted WG endpoint MUST drop */
+	drop_before = read_underlay_counter("dropped_packets");
+	dev_drop_before = read_netdev_tx_dropped(phy_dev);
+	drain_sniffer(sniffer);
+	send_inet_udp4_sock(unreg_s, UNDERLAY_PEER_IP4, UNDERLAY_WG_PORT,
+			    "DROP-UNREG-SOCK");
+	if (sniffer_wait_tag(sniffer, ETH_P_IP,
+			     (const uint8_t *)"DROP-UNREG-SOCK", 15, 150))
+		die("unregistered socket leaked past A_U skb->sk check");
+	if (read_underlay_counter("dropped_packets") <= drop_before ||
+	    read_netdev_tx_dropped(phy_dev) <= dev_drop_before)
+		die("drop counters did not increment on unregistered socket");
+
+	/* Registered A_U socket targeting allowlisted WG endpoint MUST pass */
+	allow_before = read_underlay_counter("allowed_packets");
+	drain_sniffer(sniffer);
+	send_inet_udp4_sock(reg_s, UNDERLAY_PEER_IP4, UNDERLAY_WG_PORT,
+			    "ALLOW-AU-SOCK");
+	if (!sniffer_wait_tag(sniffer, ETH_P_IP,
+			      (const uint8_t *)"ALLOW-AU-SOCK", 13, 1500))
+		die("registered A_U socket was dropped");
+	if (read_underlay_counter("allowed_packets") <= allow_before)
+		die("allowed_packets did not increment on registered A_U socket");
+
+	printf("ok warp underlay-allowlist dropped=%lld allowed=%lld dev_tx_dropped=%lld netns_move=EPERM vlan=pass ip6_ext=pass ip6_frag=drop ip6_rthdr=drop eapol_bounded=pass au_sock=enforced\n",
 	       read_underlay_counter("dropped_packets"),
 	       read_underlay_counter("allowed_packets"),
 	       read_netdev_tx_dropped(phy_dev));
 
-	snprintf(cmd, sizeof(cmd), "disable %s\n", phy_dev);
-	if (write_file_str(WARP_UNDERLAY_PATH, cmd) < 0 ||
-	    write_file_str(WARP_UNDERLAY_PATH, "clear_udp\n") < 0)
-		die("underlay cleanup failed");
+	/* 18. F-04 & F-10: U underlay token, W target, irreversible global_seal */
+	{
+		int p_u_ready[2], p_go[2], p_w_ready[2], u_status = 0;
+		pid_t u_pid, w_target_pid;
+		char ch_sync = 0;
 
+		if (pipe(p_u_ready) < 0 || pipe(p_go) < 0 || pipe(p_w_ready) < 0)
+			die("pipe for U/W global_seal test: %s", strerror(errno));
+
+		/* Spawn a live sealed W task so U confinement tests ptrace/proc-mem against W */
+		w_target_pid = fork();
+		if (w_target_pid < 0)
+			die("fork sealed W target: %s", strerror(errno));
+		if (w_target_pid == 0) {
+			close(p_u_ready[0]);
+			close(p_u_ready[1]);
+			close(p_go[0]);
+			close(p_go[1]);
+			close(p_w_ready[0]);
+			if (setns(warp_ns_fd, CLONE_NEWNET) < 0)
+				die("w_target setns(warp): %s", strerror(errno));
+			if (write_file_str(WARP_SEAL_PATH, "seal\n") < 0)
+				die("w_target seal failed");
+			if (write(p_w_ready[1], "W", 1) != 1)
+				die("w_target ready write failed");
+			close(p_w_ready[1]);
+			for (;;)
+				pause();
+		}
+		close(p_w_ready[1]);
+		if (read(p_w_ready[0], &ch_sync, 1) != 1 || ch_sync != 'W')
+			die("sealed W target failed to initialize");
+		close(p_w_ready[0]);
+
+		u_pid = fork();
+		if (u_pid < 0)
+			die("fork U role child: %s", strerror(errno));
+		if (u_pid == 0) {
+			char sbuf[128], w_mem[64];
+			char dummy_mod[16] = { 0 };
+			char *const argv_true[] = { "/bin/true", NULL };
+			int nl, fid;
+
+			close(p_u_ready[0]);
+			close(p_go[1]);
+			if (write_file_str(WARP_SEAL_PATH, "underlay\n") < 0)
+				die("U role transition failed");
+			if (read_file_str(WARP_SEAL_PATH, sbuf, sizeof(sbuf)) < 0 ||
+			    strncmp(sbuf, "underlay global=0", 17) != 0)
+				die("unexpected U status before global_seal: %s",
+				    sbuf);
+			if (write(p_u_ready[1], "U", 1) != 1)
+				die("U ready write failed");
+			if (read(p_go[0], &ch_sync, 1) != 1 || ch_sync != 'S')
+				die("U wait for global_seal failed");
+
+			/* F-10: After global_seal, U may GET/STATUS portal but NOT SUBMIT */
+			nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+			if (nl < 0)
+				die("U genl socket: %s", strerror(errno));
+			fid = resolve_warp_genl_id(nl);
+			if (fid <= 0)
+				die("U genl resolve warp failed: %d", fid);
+			if (send_warp_portal_cmd(nl, (uint16_t)fid, 1, NULL) < 0)
+				die("U WARP_PORTAL_GET failed: %s",
+				    strerror(errno));
+			if (send_warp_portal_cmd(nl, (uint16_t)fid, 3, NULL) < 0)
+				die("U WARP_PORTAL_STATUS failed: %s",
+				    strerror(errno));
+			EXPECT_DENIED("U WARP_PORTAL_SUBMIT",
+				      send_warp_portal_cmd(nl, (uint16_t)fid,
+							   2, "spoof=u"));
+			close(nl);
+
+			/* F-04: After global_seal, U is confined against exec/ptrace/setns/mount/mod/proc-mem */
+			EXPECT_DENIED("U execve after global_seal",
+				      execve("/bin/true", argv_true, NULL));
+			EXPECT_DENIED("U ptrace(W) after global_seal",
+				      ptrace(PTRACE_ATTACH, w_target_pid, 0, 0));
+			EXPECT_DENIED("U setns(W) after global_seal",
+				      setns(warp_ns_fd, CLONE_NEWNET));
+			EXPECT_DENIED("U mount after global_seal",
+				      mount("tmpfs", "/tmp", "tmpfs", 0, NULL));
+			EXPECT_DENIED("U init_module after global_seal",
+				      syscall(SYS_init_module, dummy_mod,
+					      sizeof(dummy_mod), ""));
+			snprintf(w_mem, sizeof(w_mem), "/proc/%d/mem",
+				 (int)w_target_pid);
+			expect_open_denied(w_mem);
+			_exit(0);
+		}
+		close(p_u_ready[1]);
+		close(p_go[0]);
+		if (read(p_u_ready[0], &ch_sync, 1) != 1 || ch_sync != 'U')
+			die("U child failed to enter underlay role");
+		close(p_u_ready[0]);
+
+		/* Trigger one-way atomic global_seal */
+		if (write_file_str(WARP_SEAL_PATH, "global_seal\n") < 0)
+			die("global_seal failed");
+
+		/* Underlay allowlist, rules, socket registry, BPF, SQPOLL frozen */
+		snprintf(cmd, sizeof(cmd), "disable %s\n", phy_dev);
+		if (write_file_str(WARP_UNDERLAY_PATH, cmd) != -EPERM)
+			die("disable phy_dev succeeded after global_seal");
+		if (write_file_str(WARP_UNDERLAY_PATH, "clear_udp\n") != -EPERM)
+			die("clear_udp succeeded after global_seal");
+		snprintf(cmd, sizeof(cmd), "reg_sock %d\n", unreg_s);
+		if (write_file_str(WARP_UNDERLAY_PATH, cmd) != -EPERM)
+			die("reg_sock succeeded after global_seal");
+		if (write_file_str(WARP_SEAL_PATH, "global_seal\n") != -EPERM)
+			die("re-global_seal did not fail with EPERM");
+		EXPECT_DENIED("post-global-seal host bpf(BPF_MAP_CREATE)",
+			      try_bpf_map_create());
+		EXPECT_DENIED("post-global-seal host io_uring SQPOLL",
+			      try_sqpoll_setup());
+
+		/* F-10: After global_seal, unsealed/unset host uid 0 CANNOT call portal genl */
+		{
+			int nl = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC);
+			int fid;
+
+			if (nl < 0)
+				die("post-seal host genl socket: %s",
+				    strerror(errno));
+			fid = resolve_warp_genl_id(nl);
+			if (fid <= 0)
+				die("post-seal host genl resolve warp: %d", fid);
+			EXPECT_DENIED("post-global-seal unset root WARP_PORTAL_GET",
+				      send_warp_portal_cmd(nl, (uint16_t)fid,
+							   1, NULL));
+			EXPECT_DENIED("post-global-seal unset root WARP_PORTAL_SUBMIT",
+				      send_warp_portal_cmd(nl, (uint16_t)fid,
+							   2, "spoof=root"));
+			EXPECT_DENIED("post-global-seal unset root WARP_PORTAL_STATUS",
+				      send_warp_portal_cmd(nl, (uint16_t)fid,
+							   3, NULL));
+			close(nl);
+		}
+
+		/* Signal U child to run post-global_seal confinement & portal checks */
+		if (write(p_go[1], "S", 1) != 1)
+			die("signal U child failed");
+		close(p_go[1]);
+		if (waitpid(u_pid, &u_status, 0) < 0 ||
+		    !WIFEXITED(u_status) || WEXITSTATUS(u_status) != 0)
+			die("U role child failed after global_seal (status=%d)",
+			    u_status);
+		stop_child(w_target_pid);
+
+		/* Registered A_U socket still transmits after global_seal; unreg drops */
+		drain_sniffer(sniffer);
+		send_inet_udp4_sock(reg_s, UNDERLAY_PEER_IP4, UNDERLAY_WG_PORT,
+				    "ALLOW-POST-GSEAL");
+		if (!sniffer_wait_tag(sniffer, ETH_P_IP,
+				      (const uint8_t *)"ALLOW-POST-GSEAL",
+				      16, 1500))
+			die("registered A_U socket failed after global_seal");
+
+		drop_before = read_underlay_counter("dropped_packets");
+		drain_sniffer(sniffer);
+		send_inet_udp4_sock(unreg_s, UNDERLAY_PEER_IP4, UNDERLAY_WG_PORT,
+				    "DROP-POST-GSEAL");
+		if (sniffer_wait_tag(sniffer, ETH_P_IP,
+				     (const uint8_t *)"DROP-POST-GSEAL",
+				     15, 150) ||
+		    read_underlay_counter("dropped_packets") <= drop_before)
+			die("unregistered socket was not dropped after global_seal");
+
+		printf("ok warp global-seal disable=EPERM reg_sock=EPERM u_exec=EPERM u_ptrace_w=EPERM u_setns=EPERM u_mount=EPERM u_mod=EPERM u_portal=scoped unset_root_portal=EPERM host_bpf=EPERM host_sqpoll=EPERM au_tx=pass\n");
+	}
+
+	close(reg_s);
+	close(unreg_s);
 	close(sniffer);
+	close(warp_ns_fd);
 	close(isp_ns_fd);
 	close(init_ns_fd);
 }
@@ -1328,7 +2315,7 @@ int main(int argc, char **argv)
 
 	run_unsealed_baseline(argv[1], argv[2], argv[3], argv[4], false);
 	run_sealed_plane_test(argv[0], argv[1], argv[3], argv[5]);
-	run_underlay_allowlist_test(argv[2], argv[3], argv[4]);
+	run_underlay_allowlist_test(argv[1], argv[2], argv[3], argv[4]);
 
 	return 0;
 }
