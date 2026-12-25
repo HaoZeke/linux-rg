@@ -77,6 +77,8 @@ block does not match.
 | 0044 | firmware: dmi: add opt-in boot-time DMI/SMBIOS profile overwrite | linux-rg <linux-rg@local>: Add opt-in early boot kernel command-line parameters (dmi_profile=<name> and dmi_warp=1\|0\|<name>) that replace dmi_ident[] and the exposed SMBIOS table with a valid, checksummed synthetic SMBIOS 3.0 table before sysfs and kernel DMI consumers run. |
 | 0045 | timens, net, rtc: shield adjtimex, socket timestamps, and RTC inside warped time namespaces | linux-rg <linux-rg@local>: Extend 0041-timens-realtime-tcp-ts-warp.patch to close remaining wall-clock and NTP side channels exposed to tasks inside a non-init time namespace while staying completely default-inert in init_time_ns. |
 | 0046 | rust: remap build paths in proc-macro crates | linux-rg <linux-rg@local>: Proc-macro crates are compiled without KBUILD_RUSTFLAGS, so the headers package keeps the build directory in Rust metadata. |
+| 0047 | mm/mglru: skip lru_gen_age_node() during boosted reclaim | Xiang Liu <liuxiang.277@bytedance.com>: Before commit 30d77b7eef01 ("mm/mglru: fix ineffective protection calculation"), lru_gen_age_node() returned early when sc->priority == DEF_PRIORITY. commit 7a623259501a |
+| 0048 | mm/mglru: cap priority in lruvec_is_reclaimable() | Xiang Liu <liuxiang.277@bytedance.com>: lruvec_is_reclaimable() currently evaluates lruvec_is_sizable() using total >> sc->priority. commit 38bc3863359f |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

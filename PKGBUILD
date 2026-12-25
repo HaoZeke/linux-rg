@@ -63,6 +63,8 @@ _patches=(
   0044-dmi-profile-overwrite.patch
   0045-timens-rtc-tai-sock-ts-shield.patch
   0046-rust-remap-proc-macro-paths.patch
+  0047-mglru-skip-boosted-aging.patch
+  0048-mglru-cap-ttl-priority.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
