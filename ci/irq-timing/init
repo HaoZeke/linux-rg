@@ -1,0 +1,139 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. QEMU presses a key twice
+# per second. The guest looks for the key presses in the interrupt counts, and
+# opens perf counters, as root and as a user without privilege. Each line that
+# is not what it has to be is a FAIL.
+export PATH=/bin HOME=/tmp TERM=vt100 LINES=24 COLUMNS=80
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+# as WHO COMMAND: runs it, shows it with its first lines of output, and leaves
+# the output in /tmp/out. A line of /proc/stat is cut.
+as() {
+	echo "$1 \$ $2"
+	su -s /bin/sh "$1" -c "$2" >/tmp/out 2>&1
+	head -n "${lines:-4}" /tmp/out | cut -c 1-100
+}
+
+# denied WHO COMMAND TEXT: the kernel answers with EACCES
+denied() {
+	as "$1" "$2"
+	got=allowed
+	grep -q 'Permission denied' /tmp/out && got=denied
+	check denied $got "$1: $3"
+}
+
+# finds PATTERN WHO COMMAND TEXT: the output holds PATTERN
+finds() {
+	as "$2" "$3"
+	got=missing
+	grep -qE -- "$1" /tmp/out && got=found
+	check found $got "$2: $4"
+}
+
+# keys WANTED WHO COMMAND TEXT: whether the number that COMMAND prints moves
+# while keys are pressed
+keys() {
+	as "$2" "$3"
+	first=$(cat /tmp/out)
+	sleep 3
+	as "$2" "$3"
+	second=$(cat /tmp/out)
+	got=hidden
+	[ "$second" -gt "$first" ] 2>/dev/null && got=visible
+	check "$1" $got "$2: key presses in $4"
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+echo 'root:x:0:0::/tmp:/bin/sh
+nobody:x:65534:65534::/tmp:/bin/sh' >/etc/passwd
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+irq=$(awk '/i8042/ { sub(":", "", $1); print $1; exit }' /proc/interrupts)
+echo "the keyboard has interrupt ${irq:-unknown}"
+
+# The total and one column for each interrupt follow the word intr.
+column=$((irq + 3))
+proc="awk '/ $irq:/ { n = 0; for (i = 2; i < NF && \$i ~ /^[0-9]+\$/; i++) n += \$i; print n }' /proc/interrupts"
+sysfs="awk -F, '{ n = 0; for (i = 1; i <= NF; i++) n += \$i; print n }' /sys/kernel/irq/$irq/per_cpu_count"
+stat="awk '/^intr/ { print \$$column }' /proc/stat"
+total="awk '/^intr/ { print \$2 }' /proc/stat"
+
+title 'interrupt counts'
+finds '^1$' root 'cat /proc/sys/kernel/irq_restrict' 'irq_restrict is 1 after boot'
+keys visible root "$proc" /proc/interrupts
+lines=8 denied nobody 'cat /proc/interrupts' /proc/interrupts
+denied nobody 'unshare -Ur cat /proc/interrupts' '/proc/interrupts, root of an own user namespace'
+finds 'i8042' root 'unshare -Ur grep i8042 /proc/interrupts' '/proc/interrupts, root without capabilities, as irqbalance'
+keys visible root "$stat" /proc/stat
+keys hidden nobody "$stat" /proc/stat
+keys hidden nobody "$total" 'the total of /proc/stat'
+keys visible root "$sysfs" "/sys/kernel/irq/$irq/per_cpu_count"
+denied nobody "cat /sys/kernel/irq/$irq/per_cpu_count" "/sys/kernel/irq/$irq/per_cpu_count"
+finds '^count ' root "cat /proc/irq/$irq/spurious" "/proc/irq/$irq/spurious"
+denied nobody "cat /proc/irq/$irq/spurious" "/proc/irq/$irq/spurious"
+finds '^cpu0 ' root 'cat /proc/schedstat' /proc/schedstat
+denied nobody 'cat /proc/schedstat' /proc/schedstat
+
+title 'the rest of /proc/stat'
+lines=12 finds '^cpu0 .*[1-9]' nobody 'cat /proc/stat' 'the CPU times'
+finds '^ctxt [1-9]' nobody 'grep ctxt /proc/stat' 'context switches'
+finds '^btime [1-9]' nobody 'grep btime /proc/stat' 'the time of the boot'
+fields="awk '/^intr/ { print NF }' /proc/stat"
+as root "$fields"
+want=$(cat /tmp/out)
+as nobody "$fields"
+check "$want" "$(cat /tmp/out)" 'fields in the intr line, as for root'
+counts="awk '/^intr/ { n = 0; for (i = 2; i <= NF; i++) n += (\$i != 0); print n }' /proc/stat"
+finds '^[1-9]' root "$counts" 'counts in the intr line that are not 0'
+finds '^0$' nobody "$counts" 'no count in the intr line that is not 0'
+
+title 'programs that read /proc/stat'
+finds '^%Cpu.* id,' nobody '/bin/top -b -n 1' top
+finds ' nobody .* ps$' nobody '/bin/ps -eo pid,user,pcpu,comm | tail -n 4' ps
+finds '^ *[0-9]+ +[0-9]+ ' nobody '/bin/vmstat' vmstat
+# shellcheck disable=SC2016
+screen='/bin/htop --no-color --max-iterations=1 >/tmp/htop 2>&1; echo "exit $?, $(grep -o "Load average" /tmp/htop)"'
+finds '^exit 0, Load average' nobody "$screen" htop
+
+title 'irq_restrict'
+denied nobody 'echo 0 >/proc/sys/kernel/irq_restrict' 'irq_restrict cannot be changed'
+as root 'sysctl -w kernel.irq_restrict=0'
+keys visible nobody "$proc" '/proc/interrupts with irq_restrict=0'
+keys visible nobody "$stat" '/proc/stat with irq_restrict=0'
+finds '^cpu0 ' nobody 'cat /proc/schedstat' '/proc/schedstat with irq_restrict=0'
+as root 'sysctl -w kernel.irq_restrict=1'
+denied nobody 'cat /proc/interrupts' '/proc/interrupts with irq_restrict=1 again'
+
+title 'perf_event_open'
+finds '^2$' root 'cat /proc/sys/kernel/perf_event_paranoid' 'perf_event_paranoid is 2 after boot'
+finds opened nobody 'perf-open software' 'its own CPU time at level 2'
+as nobody 'perf-open hardware'
+finds 'perf_event_paranoid = 3' root 'sysctl -w kernel.perf_event_paranoid=3' 'level 3 can be set'
+denied nobody 'perf-open software' 'its own CPU time at level 3'
+denied nobody 'perf-open hardware' 'its own cycles at level 3'
+denied nobody 'unshare -Ur perf-open software' 'level 3, root of an own user namespace'
+finds opened root 'perf-open software' 'level 3'
+finds opened root 'perf-open software perfmon' 'level 3, as nobody with only CAP_PERFMON'
+as root 'sysctl -w kernel.perf_event_paranoid=2'
+finds opened nobody 'perf-open software' 'its own CPU time at level 2 again'
+
+echo
+echo "irq-timing test: $failed checks failed"
+poweroff -f

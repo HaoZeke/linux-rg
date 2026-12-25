@@ -75,6 +75,7 @@ _patches=(
   0055-hid-i2c-hid-elan-runtime-pm-s2idle.patch
   0056-privacy-location-surfaces.patch
   0057-net-l3scope-vrf-parity.patch
+  0059-privacy-timing-pmu-boundary.patch
   0063-mm-process-madvise-same-uid.patch
   0066-rust-hid-report-guard.patch
 )
@@ -395,6 +396,8 @@ _package() {
     "$pkgdir/usr/share/libalpm/scripts/linux-rg-fence-reload"
   install -Dm644 "$startdir/80-linux-rg-privacy.preset" \
     "$pkgdir/usr/share/linux-rg/examples/80-linux-rg-privacy.preset"
+  install -Dm644 "$startdir/50-linux-rg-privacy-perf.conf" \
+    "$pkgdir/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf"
   # The unit is installed and not enabled. The example preset is what
   # turns it on. A boot that does not use that preset leaves
   # hide_host_wallclock at the kernel default, which is off.
