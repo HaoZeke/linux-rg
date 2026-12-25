@@ -79,6 +79,7 @@ _patches=(
   0063-mm-process-madvise-same-uid.patch
   0064-sched-bore-cgroup-burst-scale.patch
   0066-rust-hid-report-guard.patch
+  0071-drm-rust-edid-privacy-scrubber.patch
   0082-yama-relational-ptrace-mode-read.patch
 )
 

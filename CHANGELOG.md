@@ -16,6 +16,20 @@ reason for each patch.
 - `0059` also adds level 3 to `kernel.perf_event_paranoid`:
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
+- `0071` removes what identifies a monitor from `/sys/class/drm/card*-*/edid`
+  when the reader has no `CAP_SYS_ADMIN`. A scrubber in safe Rust
+  (`CONFIG_DRM_RG_EDID_SCRUB`) blanks the serial numbers, the free text and the
+  container IDs, sets the date of manufacture to week 0 of 2020, and computes
+  the checksums again. Timings, colorimetry, audio and the model stay.
+  - `drm.edid_privacy_scrub` is 1 by default. With 2 the name of the model goes
+    too, for every reader, and 0 turns it off. It can be changed at
+    `/sys/module/drm/parameters/edid_privacy_scrub`.
+  - A program without privilege that reads the EDID over I2C and looks for the
+    same bytes in sysfs does not find them.
+  - A program that can open `/dev/dri/card*` still gets the whole EDID with
+    `DRM_IOCTL_MODE_GETPROPBLOB`.
+  - A `LINUX_RG_LLVM=1` build that turns Rust off does not scrub, and has no
+    such parameter.
 
 ### Tools
 

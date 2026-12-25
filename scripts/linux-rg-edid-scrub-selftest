@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Take the EDID scrubber out of patch 0071, build it with rustc as a program,
+# and run ci/edid-scrub/scrub-test.rs on it. Check the wiring of the patch.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+patch=0071-drm-rust-edid-privacy-scrubber.patch
+source=drivers/gpu/drm/rg_edid_scrub.rs
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+grep -qx "  $patch" "$repo/PKGBUILD" || fail "PKGBUILD is missing $patch"
+grep -qx 'CONFIG_DRM_RG_EDID_SCRUB=y' "$repo/config.x86_64" ||
+  fail "config.x86_64 does not build the scrubber"
+command -v rustc >/dev/null || fail "there is no rustc"
+
+(cd "$tmp" && GIT_CEILING_DIRECTORIES=$(dirname -- "$tmp") \
+  git apply --include="$source" "$repo/$patch")
+code=$tmp/$source
+[[ $(grep -c 'unsafe {' "$code") == 1 ]] || fail "$source has more than one unsafe block"
+[[ $(grep -cx '#\[export\]' "$code") == 1 ]] || fail "$source does not export its function"
+# The macro is in a crate of the kernel. It checks the signature against C.
+grep -vx '#\[export\]' "$code" >"$tmp/rg_edid_scrub.rs"
+
+cp -- "$repo/ci/edid-scrub/scrub-test.rs" "$tmp/"
+flags=(--edition=2021 -O -C overflow-checks=on -C debug-assertions=on -D warnings)
+rustc "${flags[@]}" --crate-type=rlib --crate-name=kernel \
+  -o "$tmp/libkernel.rlib" "$repo/ci/edid-scrub/kernel.rs"
+rustc "${flags[@]}" --extern kernel="$tmp/libkernel.rlib" \
+  -o "$tmp/scrub-test" "$tmp/scrub-test.rs"
+"$repo/ci/edid-scrub/make-edid" "$tmp/edid.bin"
+"$tmp/scrub-test" "$tmp/edid.bin"

@@ -1,0 +1,560 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] drm: hide the serial number of a monitor from unprivileged reads
+
+Every program can read the EDID of a connected monitor at
+/sys/class/drm/card*-*/edid. The serial number and the date of manufacture in
+it are the same on every boot and in every account, so a program without
+privilege can tell one machine from another. A mode of 0400 would hide the
+timings and the model too, which color managers and display tools read.
+
+Give a reader without CAP_SYS_ADMIN a copy without the identifiers. A scrubber
+in safe Rust removes them:
+
+- the serial number, the week and the year in the base block. The week becomes
+  0 and the year 2020
+- the text of the descriptors 0xff (serial number) and 0xfe (free text), in the
+  base block and in CTA-861 extensions
+- in DisplayID extensions, the serial numbers of the product and of a tiled
+  display, the date, the serial number and free text blocks, and the container
+  ID
+- the container ID in the CTA-861 data block of Microsoft
+
+It then computes the checksum of each block again, and that of a DisplayID
+section inside a block. Timings, colorimetry, audio and the name of the model
+stay. The code does not allocate and cannot panic, and its only unsafe block
+makes a slice from the pointer and the length of the caller.
+
+A blob that is not a complete EDID with a valid base block reads as empty, as
+if the monitor had none. drm_edid.c accepts a CTA-861 extension with a wrong
+checksum. That one is scrubbed, and its checksum stays wrong by as much as it
+was.
+
+drm.edid_privacy_scrub selects who gets the copy: 0 nobody, 1 a file that was
+opened without CAP_SYS_ADMIN in the initial user namespace, 2 every reader, and
+then the name of the model goes as well. The default is 1.
+
+The kernel itself and its drivers use the original. So does
+DRM_IOCTL_MODE_GETPROPBLOB, which a compositor needs to tell two monitors of
+one model apart. It takes an open /dev/dri/card*. A program that can open
+/dev/i2c-* can ask the monitor.
+
+The function is exported with #[export], which checks its signature against the
+C header. Without CONFIG_RUST there is no parameter, and sysfs shows the EDID
+as it is.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index c0882852e..877414cd4 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -1428,6 +1428,18 @@ Kernel parameters
+ 			data set with no connector name will be used for
+ 			any connectors not explicitly specified.
+ 
++	drm.edid_privacy_scrub=
++			[DRM] Remove what identifies a monitor from
++			/sys/class/drm/card*-*/edid. Needs
++			CONFIG_DRM_RG_EDID_SCRUB.
++			Format: { "0" | "1" | "2" }
++			0: show the EDID as it is.
++			1: if the file was opened without CAP_SYS_ADMIN,
++			   remove serial numbers, free text and the date of
++			   manufacture (default).
++			2: do that for every reader, and remove the name of
++			   the model as well.
++
+ 	dscc4.setup=	[NET]
+ 
+ 	dt_cpu_ftrs=	[PPC,EARLY]
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 61111d50b..2cda42822 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -197,6 +197,23 @@ config DRM_LOAD_EDID_FIRMWARE
+ 	  default case is N. Details and instructions how to build your own
+ 	  EDID data are given in Documentation/admin-guide/edid.rst.
+ 
++config DRM_RG_EDID_SCRUB
++	bool "Hide the serial number of a monitor from unprivileged programs"
++	depends on DRM && RUST
++	default y
++	help
++	  Every program can read the EDID of a monitor at
++	  /sys/class/drm/card*-*/edid. It has the serial number and the date
++	  of manufacture, which identify the machine.
++
++	  Say Y here to remove these from what a program without
++	  CAP_SYS_ADMIN reads. Timings and the model stay as they are.
++	  drm.edid_privacy_scrub=0 turns it off, and 2 removes them for
++	  every reader, together with the name of the model.
++
++	  DRM_IOCTL_MODE_GETPROPBLOB still gives the whole EDID to a program
++	  that can open /dev/dri/card*.
++
+ source "drivers/gpu/drm/display/Kconfig"
+ 
+ config DRM_TTM
+diff --git a/drivers/gpu/drm/Makefile b/drivers/gpu/drm/Makefile
+index 2c6bc093a..1a1e81c62 100644
+--- a/drivers/gpu/drm/Makefile
++++ b/drivers/gpu/drm/Makefile
+@@ -86,6 +86,7 @@ drm-$(CONFIG_DEBUG_FS) += \
+ 	drm_debugfs.o \
+ 	drm_debugfs_crc.o
+ drm-$(CONFIG_DRM_LOAD_EDID_FIRMWARE) += drm_edid_load.o
++drm-$(CONFIG_DRM_RG_EDID_SCRUB) += rg_edid_scrub.o
+ drm-$(CONFIG_DRM_PRIVACY_SCREEN) += \
+ 	drm_privacy_screen.o \
+ 	drm_privacy_screen_x86.o
+diff --git a/drivers/gpu/drm/drm_crtc_internal.h b/drivers/gpu/drm/drm_crtc_internal.h
+index 3492787c3..616b1a52e 100644
+--- a/drivers/gpu/drm/drm_crtc_internal.h
++++ b/drivers/gpu/drm/drm_crtc_internal.h
+@@ -63,6 +63,7 @@ struct drm_plane_state;
+ struct drm_printer;
+ struct drm_property;
+ struct edid;
++struct file;
+ struct fwnode_handle;
+ struct kref;
+ struct seq_file;
+@@ -303,7 +304,8 @@ const u8 *drm_edid_find_extension(const struct drm_edid *drm_edid,
+ void drm_edid_cta_sad_get(const struct cea_sad *cta_sad, u8 *sad);
+ void drm_edid_cta_sad_set(struct cea_sad *cta_sad, const u8 *sad);
+ ssize_t drm_edid_connector_property_show(struct drm_connector *connector,
+-					 char *buf, loff_t off, size_t count);
++					 const struct file *filp, char *buf,
++					 loff_t off, size_t count);
+ 
+ /* drm_edid_load.c */
+ #ifdef CONFIG_DRM_LOAD_EDID_FIRMWARE
+diff --git a/drivers/gpu/drm/drm_edid.c b/drivers/gpu/drm/drm_edid.c
+index 498e89fab..4d18d5129 100644
+--- a/drivers/gpu/drm/drm_edid.c
++++ b/drivers/gpu/drm/drm_edid.c
+@@ -30,9 +30,11 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/byteorder/generic.h>
++#include <linux/capability.h>
+ #include <linux/cec.h>
+ #include <linux/export.h>
+ #include <linux/fb.h> /* for KHZ2PICOS() */
++#include <linux/fs.h>
+ #include <linux/hdmi.h>
+ #include <linux/i2c.h>
+ #include <linux/kernel.h>
+@@ -40,6 +42,7 @@
+ #include <linux/pci.h>
+ #include <linux/seq_buf.h>
+ #include <linux/slab.h>
++#include <linux/user_namespace.h>
+ #include <linux/vga_switcheroo.h>
+ 
+ #include <drm/drm_drv.h>
+@@ -47,6 +50,7 @@
+ #include <drm/drm_eld.h>
+ #include <drm/drm_encoder.h>
+ #include <drm/drm_print.h>
++#include <drm/rg_edid_scrub.h>
+ 
+ #include "drm_crtc_internal.h"
+ #include "drm_displayid_internal.h"
+@@ -7300,10 +7304,47 @@ static int _drm_edid_connector_property_update(struct drm_connector *connector,
+ 	return ret;
+ }
+ 
++enum edid_scrub {
++	EDID_SCRUB_OFF,
++	EDID_SCRUB_UNPRIVILEGED,
++	EDID_SCRUB_ALL,
++};
++
++#if IS_ENABLED(CONFIG_DRM_RG_EDID_SCRUB)
++static unsigned int edid_privacy_scrub __read_mostly = EDID_SCRUB_UNPRIVILEGED;
++module_param(edid_privacy_scrub, uint, 0644);
++MODULE_PARM_DESC(edid_privacy_scrub,
++		 "Remove serial numbers and dates from the EDID in sysfs (0=never, 1=for readers without CAP_SYS_ADMIN, 2=for all, with the model name; default 1)");
++
++/*
++ * The credentials are those of the open(), so a program without privilege
++ * cannot have a privileged one read its file descriptor.
++ */
++static enum edid_scrub edid_scrub_mode(const struct file *filp)
++{
++	unsigned int mode = READ_ONCE(edid_privacy_scrub);
++
++	if (mode >= EDID_SCRUB_ALL)
++		return EDID_SCRUB_ALL;
++	if (mode && !file_ns_capable(filp, &init_user_ns, CAP_SYS_ADMIN))
++		return EDID_SCRUB_UNPRIVILEGED;
++
++	return EDID_SCRUB_OFF;
++}
++#else
++static enum edid_scrub edid_scrub_mode(const struct file *filp)
++{
++	return EDID_SCRUB_OFF;
++}
++#endif
++
+ /* For sysfs edid show implementation */
+ ssize_t drm_edid_connector_property_show(struct drm_connector *connector,
+-					 char *buf, loff_t off, size_t count)
++					 const struct file *filp, char *buf,
++					 loff_t off, size_t count)
+ {
++	enum edid_scrub mode = edid_scrub_mode(filp);
++	void *scrubbed = NULL;
+ 	const void *edid;
+ 	size_t size;
+ 	ssize_t ret = 0;
+@@ -7324,11 +7365,30 @@ ssize_t drm_edid_connector_property_show(struct drm_connector *connector,
+ 	if (off + count > size)
+ 		count = size - off;
+ 
++	/* A part of a block does not do, because its checksum changes too. */
++	if (mode != EDID_SCRUB_OFF) {
++		scrubbed = kmemdup(edid, size, GFP_KERNEL);
++		if (!scrubbed) {
++			ret = -ENOMEM;
++			goto unlock;
++		}
++
++		/* What cannot be scrubbed looks like a monitor without EDID. */
++		if (rg_edid_scrub(scrubbed, size, mode == EDID_SCRUB_ALL)) {
++			drm_dbg_kms(connector->dev,
++				    "[CONNECTOR:%d:%s] EDID is malformed, hiding it\n",
++				    connector->base.id, connector->name);
++			goto unlock;
++		}
++		edid = scrubbed;
++	}
++
+ 	memcpy(buf, edid + off, count);
+ 
+ 	ret = count;
+ unlock:
+ 	mutex_unlock(&connector->dev->mode_config.mutex);
++	kfree(scrubbed);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/drm_sysfs.c b/drivers/gpu/drm/drm_sysfs.c
+index 7b16d32b6..0fccecf88 100644
+--- a/drivers/gpu/drm/drm_sysfs.c
++++ b/drivers/gpu/drm/drm_sysfs.c
+@@ -271,7 +271,7 @@ static ssize_t edid_show(struct file *filp, struct kobject *kobj,
+ 	struct drm_connector *connector = to_drm_connector(connector_dev);
+ 	ssize_t ret;
+ 
+-	ret = drm_edid_connector_property_show(connector, buf, off, count);
++	ret = drm_edid_connector_property_show(connector, filp, buf, off, count);
+ 
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/rg_edid_scrub.rs b/drivers/gpu/drm/rg_edid_scrub.rs
+new file mode 100644
+index 000000000..034a31644
+--- /dev/null
++++ b/drivers/gpu/drm/rg_edid_scrub.rs
+@@ -0,0 +1,255 @@
++// SPDX-License-Identifier: GPL-2.0
++
++//! Removes what identifies one monitor from a copy of its EDID.
++//!
++//! The EDID that a connector shows in sysfs is readable by every program. The
++//! serial numbers and the date of manufacture in it are the same on every boot
++//! and in every account, so they name the machine. Timings, colorimetry, audio
++//! and the model stay as they are, because compositors and color managers read
++//! them.
++//!
++//! The bytes come from the monitor, so no length in them is trusted. The code
++//! works on slices only and neither allocates nor panics.
++
++use kernel::prelude::*;
++
++/// Size of the base block and of each extension block.
++const BLOCK_SIZE: usize = 128;
++/// The base block and the extensions that one byte can count.
++const MAX_BLOCKS: usize = 256;
++/// The first bytes of every base block.
++const HEADER: [u8; 8] = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
++/// Offset of the number of extension blocks.
++const EXTENSION_COUNT: usize = 126;
++
++/// Offset of the serial number (4 bytes), the week and the year.
++const IDENTITY: usize = 12;
++/// No serial number, no week, and the year 1990 + 30.
++///
++/// Year 0 would be 1990, which is before EDID 1.0 and which parsers may refuse.
++const NO_IDENTITY: [u8; 6] = [0, 0, 0, 0, 0, 30];
++
++/// Offset of the first of the four descriptors in the base block.
++const BASE_DESCRIPTORS: usize = 54;
++const DESCRIPTOR_SIZE: usize = 18;
++const DESCRIPTOR_SERIAL: u8 = 0xff;
++const DESCRIPTOR_TEXT: u8 = 0xfe;
++const DESCRIPTOR_NAME: u8 = 0xfc;
++
++const EXTENSION_CTA: u8 = 0x02;
++const EXTENSION_DISPLAYID: u8 = 0x70;
++
++/// Offset of the first CTA-861 data block in its extension.
++const CTA_DATA: usize = 4;
++const CTA_TAG_VENDOR: u8 = 3;
++/// CA-12-5C, the identifier of Microsoft. The last byte of an OUI comes first.
++const OUI_MICROSOFT: [u8; 3] = [0x5c, 0x12, 0xca];
++const CONTAINER_ID_SIZE: usize = 16;
++
++/// Offset of the first DisplayID data block in its extension.
++const DISPLAYID_DATA: usize = 5;
++const DISPLAYID_PRODUCT_ID: u8 = 0x00;
++const DISPLAYID_SERIAL: u8 = 0x0a;
++const DISPLAYID_TEXT: u8 = 0x0b;
++const DISPLAYID_TILED: u8 = 0x12;
++const DISPLAYID2_PRODUCT_ID: u8 = 0x20;
++const DISPLAYID2_TILED: u8 = 0x28;
++const DISPLAYID2_CONTAINER_ID: u8 = 0x29;
++const DISPLAYID_CTA: u8 = 0x81;
++
++/// The sum of `data` modulo 256. It is 0 for a valid block.
++fn sum(data: &[u8]) -> u8 {
++    data.iter().fold(0, |sum, byte| sum.wrapping_add(*byte))
++}
++
++/// Runs `edit` on all of `data` but its last byte, which is the checksum, and
++/// computes the checksum again.
++///
++/// The sum of `data` stays what it was. A valid block stays valid, and one that
++/// came with a wrong checksum, which `drm_edid.c` accepts in a CTA-861
++/// extension, does not turn into one that looks valid.
++fn edit_checked(data: &mut [u8], edit: impl FnOnce(&mut [u8])) {
++    let before = sum(data);
++    if let Some((checksum, rest)) = data.split_last_mut() {
++        edit(rest);
++        *checksum = before.wrapping_sub(sum(rest));
++    }
++}
++
++/// Overwrites the start of `field` with `value`, as much of it as there is.
++fn overwrite(field: &mut [u8], value: &[u8]) {
++    for (dst, src) in field.iter_mut().zip(value) {
++        *dst = *src;
++    }
++}
++
++/// Zeroes `len` bytes at `offset`, or those of them that `data` has.
++fn clear(data: &mut [u8], offset: usize, len: usize) {
++    data.iter_mut().skip(offset).take(len).for_each(|b| *b = 0);
++}
++
++/// Replaces the text of a display descriptor. It ends with a line feed and is
++/// padded with spaces.
++fn replace_text(text: &mut [u8], value: &[u8]) {
++    text.fill(b' ');
++    overwrite(text, value);
++}
++
++/// Scrubs 18-byte descriptors. One that starts with three zeros is no timing.
++fn scrub_descriptors(descriptors: &mut [u8], names: bool) {
++    for descriptor in descriptors.chunks_exact_mut(DESCRIPTOR_SIZE) {
++        if let [0, 0, 0, tag, _, text @ ..] = descriptor {
++            match *tag {
++                DESCRIPTOR_SERIAL | DESCRIPTOR_TEXT => replace_text(text, b"0\n"),
++                DESCRIPTOR_NAME if names => replace_text(text, b"Display\n"),
++                _ => {}
++            }
++        }
++    }
++}
++
++/// Scrubs CTA-861 data blocks. The only identifier that they are known to hold
++/// is the container ID of a head-mounted or specialized display.
++fn scrub_cta_data(mut data: &mut [u8]) {
++    while let Some((head, rest)) = data.split_first_mut() {
++        let (tag, len) = (*head >> 5, usize::from(*head & 0x1f));
++        let (payload, next) = rest.split_at_mut(len.min(rest.len()));
++        if tag == CTA_TAG_VENDOR && payload.starts_with(&OUI_MICROSOFT) {
++            // After the OUI, a version and the use of the display.
++            clear(payload, 5, CONTAINER_ID_SIZE);
++        }
++        data = next;
++    }
++}
++
++fn scrub_cta(block: &mut [u8], names: bool) {
++    let [_, revision, timings, ..] = *block else {
++        return;
++    };
++    let timings = usize::from(timings);
++    let end = if timings == 0 { block.len() } else { timings };
++    if revision >= 3 {
++        if let Some(data) = block.get_mut(CTA_DATA..end) {
++            scrub_cta_data(data);
++        }
++    }
++    if timings >= CTA_DATA {
++        if let Some(descriptors) = block.get_mut(timings..) {
++            scrub_descriptors(descriptors, names);
++        }
++    }
++}
++
++/// Scrubs a product identification: vendor (3 bytes), product (2), serial
++/// number (4), week, year from 2000, and the length and the text of a name.
++fn scrub_product_id(payload: &mut [u8], names: bool) {
++    if let Some(identity) = payload.get_mut(5..11) {
++        overwrite(identity, &[0, 0, 0, 0, 0, 20]);
++    }
++    if names {
++        if let Some(name) = payload.get_mut(12..) {
++            name.fill(b' ');
++        }
++    }
++}
++
++fn scrub_displayid_data(mut data: &mut [u8], names: bool) {
++    while let Some((head, rest)) = data.split_at_mut_checked(3) {
++        let [tag, _, len] = *head else {
++            return;
++        };
++        let (payload, next) = rest.split_at_mut(usize::from(len).min(rest.len()));
++        match tag {
++            DISPLAYID_PRODUCT_ID | DISPLAYID2_PRODUCT_ID => scrub_product_id(payload, names),
++            DISPLAYID_SERIAL | DISPLAYID_TEXT => payload.fill(b' '),
++            // Both halves of a tiled monitor name its serial number.
++            DISPLAYID_TILED | DISPLAYID2_TILED => clear(payload, 18, 4),
++            DISPLAYID2_CONTAINER_ID => payload.fill(0),
++            DISPLAYID_CTA => scrub_cta_data(payload),
++            _ => {}
++        }
++        data = next;
++    }
++}
++
++/// Scrubs a DisplayID section, which has a checksum of its own.
++fn scrub_displayid(block: &mut [u8], names: bool) {
++    let [_, _, len, ..] = *block else {
++        return;
++    };
++    let checksum = DISPLAYID_DATA + usize::from(len);
++    if let Some(section) = block.get_mut(1..=checksum) {
++        edit_checked(section, |section| {
++            if let Some(data) = section.get_mut(DISPLAYID_DATA - 1..) {
++                scrub_displayid_data(data, names);
++            }
++        });
++    } else if let Some(data) = block.get_mut(DISPLAYID_DATA..) {
++        // The section claims to be longer than its block. The kernel ignores
++        // it, but another reader may not.
++        scrub_displayid_data(data, names);
++    }
++}
++
++fn scrub_base(block: &mut [u8], names: bool) {
++    if let Some(identity) = block.get_mut(IDENTITY..) {
++        overwrite(identity, &NO_IDENTITY);
++    }
++    if let Some(descriptors) = block.get_mut(BASE_DESCRIPTORS..EXTENSION_COUNT) {
++        scrub_descriptors(descriptors, names);
++    }
++}
++
++fn scrub_extension(block: &mut [u8], names: bool) {
++    match block.first() {
++        Some(&EXTENSION_CTA) => scrub_cta(block, names),
++        Some(&EXTENSION_DISPLAYID) => scrub_displayid(block, names),
++        _ => {}
++    }
++}
++
++/// Scrubs `edid` in place. It is left alone when it is no EDID.
++///
++/// It can have more blocks than the base block counts: HDMI 2.1 puts the real
++/// number into an extension. Every block that is there is scrubbed.
++fn scrub(edid: &mut [u8], names: bool) -> Result {
++    let blocks = edid.len() / BLOCK_SIZE;
++    if edid.len() % BLOCK_SIZE != 0 || blocks > MAX_BLOCKS {
++        return Err(EINVAL);
++    }
++    let (base, extensions) = edid.split_at_mut_checked(BLOCK_SIZE).ok_or(EINVAL)?;
++    let counted = base.get(EXTENSION_COUNT).copied().ok_or(EINVAL)?;
++    if !base.starts_with(&HEADER) || sum(base) != 0 || blocks <= usize::from(counted) {
++        return Err(EINVAL);
++    }
++
++    edit_checked(base, |block| scrub_base(block, names));
++    for block in extensions.chunks_exact_mut(BLOCK_SIZE) {
++        edit_checked(block, |block| scrub_extension(block, names));
++    }
++    Ok(())
++}
++
++/// Scrubs the EDID of `len` bytes at `edid` in place, and the names of the
++/// model as well if `names` is set.
++///
++/// Returns 0, or `-EINVAL` if the bytes are not a complete EDID with a valid
++/// base block. They are unchanged then, so the caller must not pass them on.
++///
++/// # Safety
++///
++/// `edid` must be valid for reading and writing `len` bytes, and nothing else
++/// may access them during the call.
++#[export]
++pub unsafe extern "C" fn rg_edid_scrub(edid: *mut u8, len: usize, names: bool) -> c_int {
++    if edid.is_null() {
++        return EINVAL.to_errno();
++    }
++    // SAFETY: `edid` is not null, and the caller guarantees that it is valid
++    // for `len` bytes and that this is the only access to them.
++    let edid = unsafe { core::slice::from_raw_parts_mut(edid, len) };
++    match scrub(edid, names) {
++        Ok(()) => 0,
++        Err(e) => e.to_errno(),
++    }
++}
+diff --git a/include/drm/rg_edid_scrub.h b/include/drm/rg_edid_scrub.h
+new file mode 100644
+index 000000000..3c0c16a3d
+--- /dev/null
++++ b/include/drm/rg_edid_scrub.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++#ifndef __DRM_RG_EDID_SCRUB_H__
++#define __DRM_RG_EDID_SCRUB_H__
++
++#include <linux/types.h>
++
++#if IS_ENABLED(CONFIG_DRM_RG_EDID_SCRUB)
++/* rg_edid_scrub.rs */
++int rg_edid_scrub(u8 *edid, size_t len, bool names);
++#else
++static inline int rg_edid_scrub(u8 *edid, size_t len, bool names)
++{
++	return 0;
++}
++#endif
++
++#endif
+diff --git a/rust/bindings/bindings_helper.h b/rust/bindings/bindings_helper.h
+index 3791af0aa..e1a4b5274 100644
+--- a/rust/bindings/bindings_helper.h
++++ b/rust/bindings/bindings_helper.h
+@@ -106,6 +106,11 @@
+  */
+ #include <../../drivers/base/base.h>
+ 
++#if defined(CONFIG_DRM_RG_EDID_SCRUB)
++// Used by `#[export]` in `drivers/gpu/drm/rg_edid_scrub.rs`.
++#include <drm/rg_edid_scrub.h>
++#endif
++
+ #if defined(CONFIG_DRM_PANIC_SCREEN_QR_CODE)
+ // Used by `#[export]` in `drivers/gpu/drm/drm_panic_helper_qr.rs`.
+ #include <drm/drm_panic_helper.h>

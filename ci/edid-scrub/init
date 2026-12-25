@@ -1,0 +1,124 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It reads the EDID of the
+# connector as a user without privilege and as root, and decodes both with
+# edid-decode. rg.expect on the command line says whether the kernel has to
+# scrub. Each line that is not what it has to be is a FAIL.
+export PATH=/bin HOME=/tmp
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+nobody() { su -s /bin/sh nobody -c "$1"; }
+
+# bytes FILE OFFSET COUNT: in hexadecimal
+bytes() { od -An -v -tx1 -j "$2" -N "$3" "$1" | tr -d ' \n'; }
+
+# sums FILE: the sum of each 128-byte block modulo 256
+sums() {
+	od -An -v -tu1 -w128 "$1" |
+		awk '{ s = 0; for (i = 1; i <= NF; i++) s += $i; printf "%s%d", sep, s % 256; sep = " " }'
+}
+
+same() { cmp -s "$1" "$2" && echo same || echo different; }
+
+# facts FILE: what the identifying fields of the base block hold
+facts() {
+	echo "  serial number, bytes 12-15:  $(bytes "$1" 12 4)"
+	echo "  week and year, bytes 16-17:  $(bytes "$1" 16 2)"
+	echo "  sum of each block mod 256:   $(sums "$1")"
+	edid-decode "$1" 2>&1 | grep -E \
+		'Serial Number|Made in|Manufacture:|Alphanumeric|Container ID|Product Name|DTD|Text:|[Cc]hecksum'
+}
+
+# scrubbed FILE WHO: the identifiers are gone, and the blocks are valid
+scrubbed() {
+	check 00000000 "$(bytes "$1" 12 4)" "$2: serial number"
+	check 001e "$(bytes "$1" 16 2)" "$2: week 0 of 2020"
+	check '0 0 0' "$(sums "$1")" "$2: sum of each block"
+	check 0 "$(grep -c -a -E 'SECRET-9981|BATCH-77-XY|CTA-SN-4711|DID-SN-0815' "$1")" \
+		"$2: lines with a text that names the monitor"
+	check 0 "$(edid-decode -c "$1" 2>&1 | grep -ci 'checksum.*should\|invalid.*checksum')" \
+		"$2: checksums that edid-decode refuses"
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+echo 'root:x:0:0::/tmp:/bin/sh
+nobody:x:65534:65534::/tmp:/bin/sh' >/etc/passwd
+expect=$(sed -n 's/.*rg\.expect=\([a-z]*\).*/\1/p' /proc/cmdline)
+blob=/lib/firmware/edid/rg-test.bin
+parameter=/sys/module/drm/parameters/edid_privacy_scrub
+edid=$(echo /sys/class/drm/card*-Virtual-1/edid)
+# Without a console on the display, nothing has asked for the EDID yet.
+echo detect >"${edid%/*}/status"
+
+title 'the guest'
+uname -r
+cat /proc/cmdline
+zcat /proc/config.gz | grep -E '^(# )?CONFIG_(RUST|DRM_RG_EDID_SCRUB|DRM_BOCHS|DRM_LOAD_EDID_FIRMWARE)[ =]'
+dmesg | grep -iE 'edid|unknown parameter'
+echo "\$ cat $parameter"
+cat $parameter 2>&1
+echo "\$ ls -l $edid"
+ls -l "$edid"
+
+title 'nobody reads the EDID'
+echo "\$ su nobody -c 'id -u; cat $edid | hexdump -C'"
+nobody "id -u; cat $edid | hexdump -C"
+nobody "cat $edid" >/tmp/nobody.bin
+cat "$edid" >/tmp/root.bin
+facts /tmp/nobody.bin
+
+title 'root reads the EDID'
+facts /tmp/root.bin
+
+title 'what differs for nobody, by edid-decode'
+edid-decode -s /tmp/root.bin >/tmp/root.txt 2>&1
+edid-decode -s /tmp/nobody.bin >/tmp/nobody.txt 2>&1
+diff -U0 /tmp/root.txt /tmp/nobody.txt | sed '1,2d' | grep -v '^@@'
+echo '(end of the differences)'
+
+title 'checks'
+check same "$(same "$blob" /tmp/root.bin)" 'root reads the EDID of the monitor'
+if [ "$expect" = scrub ]; then
+	check 1 "$(cat $parameter)" 'drm.edid_privacy_scrub'
+	scrubbed /tmp/nobody.bin nobody
+	nobody "unshare -Ur cat $edid" >/tmp/userns.bin
+	check same "$(same /tmp/nobody.bin /tmp/userns.bin)" 'root of an own user namespace reads what nobody reads'
+	nobody "dd if=$edid bs=1 2>/dev/null" >/tmp/dd.bin
+	check same "$(same /tmp/nobody.bin /tmp/dd.bin)" 'nobody reads the same byte by byte'
+	nobody cat <"$edid" >/tmp/passed.bin
+	check same "$(same "$blob" /tmp/passed.bin)" 'nobody reads a file that root opened'
+	check "$(grep -E '^ +(DTD|VIC|DMT)' /tmp/root.txt | md5sum)" \
+		"$(grep -E '^ +(DTD|VIC|DMT)' /tmp/nobody.txt | md5sum)" 'the timings'
+
+	echo 2 >$parameter
+	cat "$edid" >/tmp/all.bin
+	scrubbed /tmp/all.bin 'root with drm.edid_privacy_scrub=2'
+	check 0 "$(grep -c -a RG-TEST /tmp/all.bin)" 'root with drm.edid_privacy_scrub=2: lines with the model name'
+	echo 0 >$parameter
+	nobody "cat $edid" >/tmp/off.bin
+	check same "$(same "$blob" /tmp/off.bin)" 'nobody reads the EDID of the monitor with drm.edid_privacy_scrub=0'
+	nobody "echo 0 >$parameter" 2>/dev/null
+	check 1 $? 'nobody cannot write drm.edid_privacy_scrub'
+else
+	check same "$(same "$blob" /tmp/nobody.bin)" 'nobody reads the EDID of the monitor'
+	check absent "$([ -e $parameter ] && echo there || echo absent)" 'drm.edid_privacy_scrub'
+fi
+
+echo
+echo "edid-scrub test: $failed checks failed"
+poweroff -f
