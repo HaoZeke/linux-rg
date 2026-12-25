@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] KVM: x86: add a switch that hides steal time from guests
+
+Add kvm.hide_host_steal_time, which stops KVM from telling a guest how long
+its vCPUs waited for a CPU of the host.
+
+A guest that writes an address to MSR_KVM_STEAL_TIME gets the run delay of
+its vCPU threads in nanoseconds, and a flag while a vCPU is preempted. From
+these it learns when the host is busy. Userspace can clear the CPUID bit,
+but KVM checks that bit only for a guest that enabled
+KVM_CAP_ENFORCE_PV_FEATURE_CPUID.
+
+With the switch on, KVM_GET_SUPPORTED_CPUID and KVM_CAP_STEAL_TIME leave
+steal time out, KVM clears the bit when userspace sets it for a vCPU, and
+the MSR raises #GP in the guest, also with kvm.ignore_msrs. KVM then writes
+neither the time nor the flag. The value is latched when a VM is created,
+so a running guest does not lose an MSR that it uses. Userspace can still
+read 0 from the MSR and write 0 to it, because QEMU does so when it resets
+a vCPU.
+
+The switch is off by default. It does not cover the runstate of Xen guests,
+which userspace has to enable, or what a guest measures with its own clock.
+
+KVM_HC_VAPIC_POLL_IRQ returned 0 also to a guest for which
+KVM_CAP_ENFORCE_PV_FEATURE_CPUID hides every feature, and that answer
+gives KVM away. The hypercall has no CPUID bit, so require
+KVM_FEATURE_PV_UNHALT, like KVM_HC_KICK_CPU, and return -KVM_ENOSYS
+otherwise. This does not depend on the switch. The call only has to cause
+an exit, which it still does. Nothing changes for a VM without that
+capability.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index c088285..0de7322 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -3234,6 +3234,15 @@ Kernel parameters
+ 
+ 			Default is N (off).
+ 
++	kvm.hide_host_steal_time=
++			[KVM,X86] If enabled, a VM created from then on cannot
++			learn how long its vCPUs waited for a CPU of the host:
++			KVM_FEATURE_STEAL_TIME is left out of CPUID,
++			MSR_KVM_STEAL_TIME raises #GP, and KVM writes no steal
++			time to guest memory. Existing VMs do not change.
++
++			Default is N (off).
++
+ 	kvm.nx_huge_pages=
+ 			[KVM] Controls the software workaround for the
+ 			X86_BUG_ITLB_MULTIHIT bug.
+diff --git a/Documentation/virt/kvm/x86/hypercalls.rst b/Documentation/virt/kvm/x86/hypercalls.rst
+index e0b6c11..1ec8bab 100644
+--- a/Documentation/virt/kvm/x86/hypercalls.rst
++++ b/Documentation/virt/kvm/x86/hypercalls.rst
+@@ -52,7 +52,9 @@ The template for each hypercall is:
+ :Architecture: x86
+ :Status: active
+ :Purpose: Trigger guest exit so that the host can check for pending
+-          interrupts on reentry.
++          interrupts on reentry. It has no CPUID bit of its own. With
++          KVM_CAP_ENFORCE_PV_FEATURE_CPUID it returns -KVM_ENOSYS unless
++          the guest has KVM_FEATURE_PV_UNHALT.
+ 
+ 2. KVM_HC_MMU_OP
+ ----------------
+diff --git a/Documentation/virt/kvm/x86/msr.rst b/Documentation/virt/kvm/x86/msr.rst
+index 3aecf2a..f8e2634 100644
+--- a/Documentation/virt/kvm/x86/msr.rst
++++ b/Documentation/virt/kvm/x86/msr.rst
+@@ -303,6 +303,9 @@ data:
+ 		means the vCPU is not preempted. NOTE, it is always zero if the
+ 		the hypervisor doesn't support this field.
+ 
++	Access raises #GP in a VM that was created while the module parameter
++	kvm.hide_host_steal_time was set.
++
+ MSR_KVM_EOI_EN:
+ 	0x4b564d04
+ 
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 1cf1462..0c1e7ec 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1297,6 +1297,7 @@ struct kvm_arch {
+ 	bool enable_pmu;
+ 	bool created_mediated_pmu;
+ 	bool hide_host_wallclock;
++	bool hide_host_steal_time;
+ 
+ 	u32 notify_window;
+ 	u32 notify_vmexit_flags;
+diff --git a/arch/x86/kvm/cpuid.c b/arch/x86/kvm/cpuid.c
+index a330944..9631363 100644
+--- a/arch/x86/kvm/cpuid.c
++++ b/arch/x86/kvm/cpuid.c
+@@ -250,6 +250,10 @@ static u32 kvm_apply_cpuid_pv_features_quirk(struct kvm_vcpu *vcpu)
+ 	if (kvm_hlt_in_guest(vcpu->kvm))
+ 		best->eax &= ~(1 << KVM_FEATURE_PV_UNHALT);
+ 
++	/* The MSR raises #GP, also when userspace set the bit on its own. */
++	if (vcpu->kvm->arch.hide_host_steal_time)
++		best->eax &= ~(1 << KVM_FEATURE_STEAL_TIME);
++
+ 	return best->eax;
+ }
+ 
+@@ -1748,7 +1752,7 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
+ 					(1 << KVM_FEATURE_CLOCKSOURCE2) |
+ 					(1 << KVM_FEATURE_CLOCKSOURCE_STABLE_BIT));
+ 
+-		if (sched_info_on())
++		if (sched_info_on() && !READ_ONCE(hide_host_steal_time))
+ 			entry->eax |= (1 << KVM_FEATURE_STEAL_TIME);
+ 
+ 		entry->ebx = 0;
+diff --git a/arch/x86/kvm/msrs.c b/arch/x86/kvm/msrs.c
+index 3fbf2f6..44ba740 100644
+--- a/arch/x86/kvm/msrs.c
++++ b/arch/x86/kvm/msrs.c
+@@ -1734,6 +1734,13 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		}
+ 		break;
+ 	case MSR_KVM_STEAL_TIME:
++		/*
++		 * The guest gets #GP, also with ignore_msrs. Userspace can still
++		 * read 0 and write 0, as QEMU does when it resets a vCPU.
++		 */
++		if (vcpu->kvm->arch.hide_host_steal_time)
++			return msr_info->host_initiated ? KVM_MSR_RET_UNSUPPORTED : 1;
++
+ 		if (!guest_pv_has(vcpu, KVM_FEATURE_STEAL_TIME))
+ 			return KVM_MSR_RET_UNSUPPORTED;
+ 
+@@ -2106,6 +2113,9 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		msr_info->data = 0;
+ 		break;
+ 	case MSR_KVM_STEAL_TIME:
++		if (vcpu->kvm->arch.hide_host_steal_time)
++			return msr_info->host_initiated ? KVM_MSR_RET_UNSUPPORTED : 1;
++
+ 		if (!guest_pv_has(vcpu, KVM_FEATURE_STEAL_TIME))
+ 			return KVM_MSR_RET_UNSUPPORTED;
+ 
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index b781bf7..23dee97 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -202,6 +202,13 @@ EXPORT_SYMBOL_FOR_KVM_INTERNAL(enable_vmware_backdoor);
+ bool __read_mostly hide_host_wallclock;
+ module_param(hide_host_wallclock, bool, 0644);
+ 
++/*
++ * Do not tell a guest how long its vCPUs waited for a CPU of the host. A VM
++ * keeps the value that was set when it was created.
++ */
++bool __read_mostly hide_host_steal_time;
++module_param(hide_host_steal_time, bool, 0644);
++
+ /*
+  * Flags to manipulate forced emulation behavior (any non-zero value will
+  * enable forced emulation).
+@@ -2077,6 +2084,9 @@ static void record_steal_time(struct kvm_vcpu *vcpu)
+ 		return;
+ 	}
+ 
++	if (vcpu->kvm->arch.hide_host_steal_time)
++		return;
++
+ 	if (!(vcpu->arch.st.msr_val & KVM_MSR_ENABLED))
+ 		return;
+ 
+@@ -2395,7 +2405,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 		r = (int) allow_smaller_maxphyaddr;
+ 		break;
+ 	case KVM_CAP_STEAL_TIME:
+-		r = sched_info_on();
++		r = sched_info_on() &&
++		    !(kvm ? kvm->arch.hide_host_steal_time :
++			    READ_ONCE(hide_host_steal_time));
+ 		break;
+ 	case KVM_CAP_X86_BUS_LOCK_EXIT:
+ 		if (kvm_caps.has_bus_lock_exit)
+@@ -2651,6 +2663,9 @@ static void kvm_steal_time_set_preempted(struct kvm_vcpu *vcpu)
+ 	}
+ 
+ 	vcpu->stat.preemption_reported++;
++	if (vcpu->kvm->arch.hide_host_steal_time)
++		return;
++
+ 	if (!(vcpu->arch.st.msr_val & KVM_MSR_ENABLED))
+ 		return;
+ 
+@@ -7447,6 +7462,10 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
+ 
+ 	switch (nr) {
+ 	case KVM_HC_VAPIC_POLL_IRQ:
++		/* No bit of its own. KVM_HC_KICK_CPU is the closest one. */
++		if (!guest_pv_has(vcpu, KVM_FEATURE_PV_UNHALT))
++			break;
++
+ 		ret = 0;
+ 		break;
+ 	case KVM_HC_KICK_CPU:
+@@ -10003,6 +10022,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+ 	kvm->arch.guest_can_read_msr_platform_info = true;
+ 	kvm->arch.enable_pmu = enable_pmu && !kvm->arch.has_protected_pmu;
+ 	kvm->arch.hide_host_wallclock = READ_ONCE(hide_host_wallclock);
++	kvm->arch.hide_host_steal_time = READ_ONCE(hide_host_steal_time);
+ 
+ #if IS_ENABLED(CONFIG_HYPERV)
+ 	spin_lock_init(&kvm->arch.hv_root_tdp_lock);
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+index df91686..e0e4636 100644
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -724,6 +724,7 @@ extern unsigned int min_timer_period_us;
+ 
+ extern bool enable_vmware_backdoor;
+ extern bool hide_host_wallclock;
++extern bool hide_host_steal_time;
+ 
+ extern int pi_inject_timer;
+ 

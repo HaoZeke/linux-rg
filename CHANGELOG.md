@@ -16,6 +16,15 @@ reason for each patch.
 - `0059` also adds level 3 to `kernel.perf_event_paranoid`:
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
+
+- `0062` adds `kvm.hide_host_steal_time`, off by default. A VM that is
+  created while it is on does not learn how long its vCPUs waited for a CPU
+  of the host: `KVM_FEATURE_STEAL_TIME` is left out of CPUID, and
+  `MSR_KVM_STEAL_TIME` raises `#GP`.
+- `0062` also makes `KVM_HC_VAPIC_POLL_IRQ` return `-KVM_ENOSYS` when the
+  VMM enabled `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` and the guest has no
+  `KVM_FEATURE_PV_UNHALT`. It returned 0 to every guest before.
+
 - `0067` lets a security module be written in Rust, and adds the module
   `rg_rust_lsm` (`CONFIG_SECURITY_RG_RUST_LSM`), last in `CONFIG_LSM`. It
   denies nothing until root writes to
@@ -93,6 +102,12 @@ reason for each patch.
 - `ci/rust-lsm` checks `rg_rust_lsm` in a KVM guest, with the oldest `rustc`
   and `bindgen` that Linux 7.4 accepts and with those of `config.x86_64`, and
   builds the kernel without Rust.
+
+- `linux-rg-ctl kvm stealtime-shield on` and `off` write
+  `hide_host_steal_time`. `kvm status`, `status`, and `audit` print it, also
+  with `--json`. No profile changes it.
+- `ci/kvm/run.sh` tests `0062`. The workflow also boots a kernel without
+  that patch and checks that the tests tell the two apart.
 
 ## 7.4-7 - 2026-12-25
 
