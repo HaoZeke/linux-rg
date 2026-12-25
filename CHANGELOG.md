@@ -132,6 +132,17 @@ reason for each patch.
   automatically for root, initial-userns capabilities, setuid, setgid, and
   file-capability binaries while keeping unprivileged seat JITs clear.
 
+- `0084` adds an opt-in per-netns sysctl `net.ipv4.diag_owner_only`
+  (default `0`) for owner-only socket visibility across `inet_diag`
+  (TCP, UDP, RAW, MPTCP dumps and exact lookups, IPv4 and IPv6) and
+  `/proc/net/{tcp,tcp6,udp,udp6,raw,raw6}`. When set to `1`, readers
+  without `CAP_NET_ADMIN` in that network namespace see only sockets
+  owned by their effective UID (same-UID processes still see each
+  other's sockets), unprivileged `SOCK_DESTROY` returns `EPERM` before
+  socket lookup to avoid an existence oracle, and `CAP_NET_ADMIN`
+  continues to see all sockets. With the default `0`, `ss(8)` and
+  `/proc/net` behave unchanged.
+
 ### Tools
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets

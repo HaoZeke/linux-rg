@@ -1,0 +1,519 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] net: add opt-in owner-only visibility for inet_diag and
+ /proc/net
+
+Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts
+inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact
+lookups, IPv4 and IPv6) and /proc/net/{tcp,tcp6,udp,udp6,raw,raw6} to
+sockets owned by the reader's effective UID unless the reader holds
+CAP_NET_ADMIN in the target network namespace.
+
+Leaving the default at 0 preserves ss(8) and unprivileged monitoring tools
+unchanged. When set to 1 in a network namespace, unprivileged readers only
+see sockets whose owner UID matches their effective UID (so same-UID
+processes continue to see each other's sockets), while processes with
+CAP_NET_ADMIN in that namespace continue to see every socket. Unattributed
+TIME_WAIT sockets are visible only to CAP_NET_ADMIN, SYN_RECV request
+sockets follow their listening socket's owner UID, unprivileged
+SOCK_DESTROY requests return -EPERM before socket lookup to avoid an
+existence oracle, and unprivileged destroy multicast binds return -EPERM.
+BPF socket iterators are not affected.
+
+There is no upstream commit.
+---
+ include/linux/inet_diag.h |   9 ++
+ include/linux/sock_diag.h |  15 +++
+ net/core/sock_diag.c      | 214 +++++++++++++++++++++++++++++++++++++-
+ net/ipv4/inet_diag.c      |  19 +++-
+ net/ipv4/raw.c            |   7 +-
+ net/ipv4/tcp_diag.c       |   5 +
+ net/ipv4/tcp_ipv4.c       |   9 +-
+ net/ipv4/udp.c            |   9 +-
+ net/ipv4/udp_diag.c       |   3 +
+ 9 files changed, 282 insertions(+), 8 deletions(-)
+
+diff --git a/include/linux/inet_diag.h b/include/linux/inet_diag.h
+index 704fd41..a6016eb 100644
+--- a/include/linux/inet_diag.h
++++ b/include/linux/inet_diag.h
+@@ -2,6 +2,7 @@
+ #ifndef _INET_DIAG_H_
+ #define _INET_DIAG_H_ 1
+ 
++#include <linux/sock_diag.h>
+ #include <net/netlink.h>
+ #include <uapi/linux/inet_diag.h>
+ 
+@@ -38,6 +39,7 @@ struct inet_diag_dump_data {
+ #define inet_diag_nla_bpf_stgs req_nlas[INET_DIAG_REQ_SK_BPF_STORAGES]
+ 
+ 	struct bpf_sk_storage_diag *bpf_stg_diag;
++	struct sock_diag_owner_filter owner_filter;
+ 	bool mark_needed;	/* INET_DIAG_BC_MARK_COND present. */
+ #ifdef CONFIG_SOCK_CGROUP_DATA
+ 	bool cgroup_needed;	/* INET_DIAG_BC_CGROUP_COND present. */
+@@ -45,6 +47,13 @@ struct inet_diag_dump_data {
+ 	bool userlocks_needed;	/* INET_DIAG_BC_AUTO present. */
+ };
+ 
++static inline bool
++inet_diag_sk_visible(const struct inet_diag_dump_data *cb_data,
++		     const struct sock *sk)
++{
++	return sock_diag_owner_filter_match(&cb_data->owner_filter, sk);
++}
++
+ struct inet_connection_sock;
+ int inet_sk_diag_fill(struct sock *sk, struct inet_connection_sock *icsk,
+ 		      struct sk_buff *skb, struct netlink_callback *cb,
+diff --git a/include/linux/sock_diag.h b/include/linux/sock_diag.h
+index 110978d..bccc6a5 100644
+--- a/include/linux/sock_diag.h
++++ b/include/linux/sock_diag.h
+@@ -10,8 +10,23 @@
+ 
+ struct sk_buff;
+ struct nlmsghdr;
++struct seq_file;
+ struct sock;
+ 
++struct sock_diag_owner_filter {
++	bool active;
++	bool deny_all;
++	kuid_t uid;
++};
++
++bool sock_diag_owner_only(const struct net *net);
++void sock_diag_owner_filter_init(struct sock_diag_owner_filter *filter,
++				 const struct net *net,
++				 const struct sk_buff *in_skb);
++bool sock_diag_owner_filter_match(const struct sock_diag_owner_filter *filter,
++				  const struct sock *sk);
++bool sock_diag_proc_sk_visible(struct seq_file *seq, const struct sock *sk);
++
+ struct sock_diag_handler {
+ 	struct module *owner;
+ 	__u8 family;
+diff --git a/net/core/sock_diag.c b/net/core/sock_diag.c
+index f67accd..131953c 100644
+--- a/net/core/sock_diag.c
++++ b/net/core/sock_diag.c
+@@ -1,12 +1,20 @@
+ // SPDX-License-Identifier: GPL-2.0
++#include <linux/capability.h>
++#include <linux/cred.h>
+ #include <linux/filter.h>
+ #include <linux/mutex.h>
++#include <linux/security.h>
++#include <linux/seq_file.h>
+ #include <linux/socket.h>
+ #include <linux/skbuff.h>
++#include <linux/sysctl.h>
+ #include <net/netlink.h>
+ #include <net/net_namespace.h>
++#include <net/netns/generic.h>
+ #include <linux/module.h>
++#include <net/request_sock.h>
+ #include <net/sock.h>
++#include <net/tcp_states.h>
+ #include <linux/kernel.h>
+ #include <linux/tcp.h>
+ #include <linux/workqueue.h>
+@@ -294,6 +302,10 @@ static void sock_diag_rcv(struct sk_buff *skb)
+ 
+ static int sock_diag_bind(struct net *net, int group)
+ {
++	if (sock_diag_owner_only(net) &&
++	    !ns_capable_noaudit(net->user_ns, CAP_NET_ADMIN))
++		return -EPERM;
++
+ 	switch (group) {
+ 	case SKNLGRP_INET_TCP_DESTROY:
+ 	case SKNLGRP_INET_UDP_DESTROY:
+@@ -321,21 +333,219 @@ int sock_diag_destroy(struct sock *sk, int err)
+ }
+ EXPORT_SYMBOL_GPL(sock_diag_destroy);
+ 
++static unsigned int diag_net_id __read_mostly;
++
++struct sock_diag_net {
++#ifdef CONFIG_SYSCTL
++	struct ctl_table_header *sysctl_hdr;
++#endif
++	u8 owner_only;
++};
++
++bool sock_diag_owner_only(const struct net *net)
++{
++	const struct sock_diag_net *dnet;
++
++	if (!diag_net_id)
++		return false;
++
++	dnet = net_generic(net, diag_net_id);
++	return READ_ONCE(dnet->owner_only) != 0;
++}
++EXPORT_SYMBOL_GPL(sock_diag_owner_only);
++
++static kuid_t sock_diag_sk_uid(const struct sock *sk)
++{
++	if (sk->sk_state == TCP_TIME_WAIT)
++		return INVALID_UID;
++	if (sk->sk_state == TCP_NEW_SYN_RECV) {
++		const struct sock *lsk = inet_reqsk(sk)->rsk_listener;
++
++		return lsk ? sk_uid(lsk) : INVALID_UID;
++	}
++	return sk_uid(sk);
++}
++
++static bool sock_diag_cred_net_admin(const struct cred *cred,
++				     const struct net *net)
++{
++	return security_capable(cred, net->user_ns, CAP_NET_ADMIN,
++				CAP_OPT_NOAUDIT) == 0;
++}
++
++void sock_diag_owner_filter_init(struct sock_diag_owner_filter *filter,
++				 const struct net *net,
++				 const struct sk_buff *in_skb)
++{
++	const struct netlink_skb_parms *nsp = &NETLINK_CB(in_skb);
++	const struct cred *sender_cred = current_cred();
++	const struct cred *opener_cred = NULL;
++	bool sender_admin, opener_admin;
++
++	filter->active = false;
++	filter->deny_all = false;
++	filter->uid = INVALID_UID;
++
++	if (!sock_diag_owner_only(net))
++		return;
++
++	if (!(nsp->flags & NETLINK_SKB_DST) && nsp->sk &&
++	    nsp->sk->sk_socket && nsp->sk->sk_socket->file)
++		opener_cred = nsp->sk->sk_socket->file->f_cred;
++
++	sender_admin = sock_diag_cred_net_admin(sender_cred, net);
++	opener_admin = !opener_cred ||
++		       sock_diag_cred_net_admin(opener_cred, net);
++
++	if (sender_admin && opener_admin)
++		return;
++
++	filter->active = true;
++	if (!sender_admin && !opener_admin) {
++		if (!uid_eq(sender_cred->euid, opener_cred->euid)) {
++			filter->deny_all = true;
++			return;
++		}
++		filter->uid = sender_cred->euid;
++	} else if (!sender_admin) {
++		filter->uid = sender_cred->euid;
++	} else {
++		filter->uid = opener_cred->euid;
++	}
++}
++EXPORT_SYMBOL_GPL(sock_diag_owner_filter_init);
++
++bool sock_diag_owner_filter_match(const struct sock_diag_owner_filter *filter,
++				  const struct sock *sk)
++{
++	kuid_t uid;
++
++	if (!filter->active)
++		return true;
++	if (filter->deny_all)
++		return false;
++
++	uid = sock_diag_sk_uid(sk);
++	return uid_valid(uid) && uid_eq(uid, filter->uid);
++}
++EXPORT_SYMBOL_GPL(sock_diag_owner_filter_match);
++
++bool sock_diag_proc_sk_visible(struct seq_file *seq, const struct sock *sk)
++{
++	const struct net *net = seq_file_net(seq);
++	const struct cred *cred;
++	kuid_t uid;
++
++	if (!sock_diag_owner_only(net))
++		return true;
++	if (!seq->file)
++		return true;
++
++	cred = seq->file->f_cred;
++	if (sock_diag_cred_net_admin(cred, net))
++		return true;
++
++	uid = sock_diag_sk_uid(sk);
++	return uid_valid(uid) && uid_eq(uid, cred->euid);
++}
++EXPORT_SYMBOL_GPL(sock_diag_proc_sk_visible);
++
++#ifdef CONFIG_SYSCTL
++/*
++ * When set to 1 in a network namespace, inet_diag and /proc/net/{tcp,udp,raw}
++ * (IPv4 and IPv6) expose a socket only when the reader has CAP_NET_ADMIN in
++ * that namespace or owns the socket by euid. Processes running under the same
++ * uid continue to see each other's sockets.
++ */
++static const struct ctl_table sock_diag_sysctl_table[] = {
++	{
++		.procname	= "diag_owner_only",
++		.maxlen		= sizeof(u8),
++		.mode		= 0644,
++		.proc_handler	= proc_dou8vec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++};
++
++static int __net_init diag_net_sysctl_init(struct net *net,
++					   struct sock_diag_net *dnet)
++{
++	struct ctl_table *table;
++	struct ctl_table_header *hdr;
++
++	table = kmemdup(sock_diag_sysctl_table, sizeof(sock_diag_sysctl_table),
++			GFP_KERNEL);
++	if (!table)
++		return -ENOMEM;
++
++	table[0].data = &dnet->owner_only;
++
++	hdr = register_net_sysctl_sz(net, "net/ipv4", table,
++				     ARRAY_SIZE(sock_diag_sysctl_table));
++	if (!hdr) {
++		kfree(table);
++		return -ENOMEM;
++	}
++
++	dnet->sysctl_hdr = hdr;
++	return 0;
++}
++
++static void __net_exit diag_net_sysctl_exit(struct sock_diag_net *dnet)
++{
++	const struct ctl_table *table;
++
++	if (!dnet->sysctl_hdr)
++		return;
++
++	table = dnet->sysctl_hdr->ctl_table_arg;
++	unregister_net_sysctl_table(dnet->sysctl_hdr);
++	kfree(table);
++	dnet->sysctl_hdr = NULL;
++}
++#else
++static inline int diag_net_sysctl_init(struct net *net,
++				       struct sock_diag_net *dnet)
++{
++	return 0;
++}
++
++static inline void diag_net_sysctl_exit(struct sock_diag_net *dnet)
++{
++}
++#endif
++
+ static int __net_init diag_net_init(struct net *net)
+ {
++	struct sock_diag_net *dnet = net_generic(net, diag_net_id);
+ 	struct netlink_kernel_cfg cfg = {
+ 		.groups	= SKNLGRP_MAX,
+ 		.input	= sock_diag_rcv,
+ 		.bind	= sock_diag_bind,
+ 		.flags	= NL_CFG_F_NONROOT_RECV,
+ 	};
++	int err;
+ 
+ 	net->diag_nlsk = netlink_kernel_create(net, NETLINK_SOCK_DIAG, &cfg);
+-	return net->diag_nlsk == NULL ? -ENOMEM : 0;
++	if (!net->diag_nlsk)
++		return -ENOMEM;
++
++	err = diag_net_sysctl_init(net, dnet);
++	if (err) {
++		netlink_kernel_release(net->diag_nlsk);
++		net->diag_nlsk = NULL;
++		return err;
++	}
++
++	return 0;
+ }
+ 
+ static void __net_exit diag_net_exit(struct net *net)
+ {
++	struct sock_diag_net *dnet = net_generic(net, diag_net_id);
++
++	diag_net_sysctl_exit(dnet);
+ 	netlink_kernel_release(net->diag_nlsk);
+ 	net->diag_nlsk = NULL;
+ }
+@@ -343,6 +553,8 @@ static void __net_exit diag_net_exit(struct net *net)
+ static struct pernet_operations diag_net_ops = {
+ 	.init = diag_net_init,
+ 	.exit = diag_net_exit,
++	.id   = &diag_net_id,
++	.size = sizeof(struct sock_diag_net),
+ };
+ 
+ static int __init sock_diag_init(void)
+diff --git a/net/ipv4/inet_diag.c b/net/ipv4/inet_diag.c
+index 34b77aa..cd2aea8 100644
+--- a/net/ipv4/inet_diag.c
++++ b/net/ipv4/inet_diag.c
+@@ -223,6 +223,10 @@ int inet_sk_diag_fill(struct sock *sk, struct inet_connection_sock *icsk,
+ 	int protocol;
+ 
+ 	cb_data = cb->data;
++	if (!(nlmsg_flags & NLM_F_MULTI) &&
++	    !inet_diag_sk_visible(cb_data, sk))
++		return -ENOENT;
++
+ 	protocol = inet_diag_get_protocol(req, cb_data);
+ 
+ 	/* inet_diag_lock_handler() made sure inet_diag_table[] is stable. */
+@@ -425,9 +429,16 @@ static int inet_diag_cmd_exact(int cmd, struct sk_buff *in_skb,
+ 			.skb = in_skb,
+ 			.data = &dump_data,
+ 		};
++
++		sock_diag_owner_filter_init(&dump_data.owner_filter,
++					    sock_net(in_skb->sk), in_skb);
+ 		err = handler->dump_one(&cb, req);
+ 	} else if (cmd == SOCK_DESTROY && handler->destroy) {
+-		err = handler->destroy(in_skb, req);
++		if (sock_diag_owner_only(sock_net(in_skb->sk)) &&
++		    !netlink_net_capable(in_skb, CAP_NET_ADMIN))
++			err = -EPERM;
++		else
++			err = handler->destroy(in_skb, req);
+ 	} else {
+ 		err = -EOPNOTSUPP;
+ 	}
+@@ -602,6 +613,9 @@ int inet_diag_bc_sk(const struct inet_diag_dump_data *cb_data, struct sock *sk)
+ 	const struct inet_sock *inet = inet_sk(sk);
+ 	struct inet_diag_entry entry;
+ 
++	if (!inet_diag_sk_visible(cb_data, sk))
++		return 0;
++
+ 	if (!bc)
+ 		return 1;
+ 
+@@ -865,6 +879,9 @@ static int __inet_diag_dump_start(struct netlink_callback *cb, int hdrlen)
+ 		return err;
+ 	}
+ 
++	sock_diag_owner_filter_init(&cb_data->owner_filter,
++				    sock_net(skb->sk), skb);
++
+ 	nla = cb_data->inet_diag_nla_bpf_stgs;
+ 	if (nla) {
+ 		struct bpf_sk_storage_diag *bpf_stg_diag;
+diff --git a/net/ipv4/raw.c b/net/ipv4/raw.c
+index 8531062..b637914 100644
+--- a/net/ipv4/raw.c
++++ b/net/ipv4/raw.c
+@@ -47,6 +47,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/sockios.h>
+ #include <linux/socket.h>
++#include <linux/sock_diag.h>
+ #include <linux/in.h>
+ #include <linux/mroute.h>
+ #include <linux/netdevice.h>
+@@ -985,7 +986,8 @@ static struct sock *raw_get_first(struct seq_file *seq, int bucket)
+ 			++state->bucket) {
+ 		hlist = &h->ht[state->bucket];
+ 		sk_for_each(sk, hlist) {
+-			if (sock_net(sk) == seq_file_net(seq))
++			if (sock_net(sk) == seq_file_net(seq) &&
++			    sock_diag_proc_sk_visible(seq, sk))
+ 				return sk;
+ 		}
+ 	}
+@@ -998,7 +1000,8 @@ static struct sock *raw_get_next(struct seq_file *seq, struct sock *sk)
+ 
+ 	do {
+ 		sk = sk_next(sk);
+-	} while (sk && sock_net(sk) != seq_file_net(seq));
++	} while (sk && (sock_net(sk) != seq_file_net(seq) ||
++			!sock_diag_proc_sk_visible(seq, sk)));
+ 
+ 	if (!sk)
+ 		return raw_get_first(seq, state->bucket + 1);
+diff --git a/net/ipv4/tcp_diag.c b/net/ipv4/tcp_diag.c
+index ba1fdbe..539498b 100644
+--- a/net/ipv4/tcp_diag.c
++++ b/net/ipv4/tcp_diag.c
+@@ -616,6 +616,11 @@ static int tcp_diag_dump_one(struct netlink_callback *cb,
+ 	if (IS_ERR(sk))
+ 		return PTR_ERR(sk);
+ 
++	if (!inet_diag_sk_visible(cb->data, sk)) {
++		err = -ENOENT;
++		goto out;
++	}
++
+ 	net_admin = netlink_net_capable(in_skb, CAP_NET_ADMIN);
+ 	rep = nlmsg_new(tcp_diag_get_aux_size(sk, net_admin), GFP_KERNEL);
+ 	if (!rep) {
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index c2acfa4..90a3529 100644
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -2523,8 +2523,13 @@ static bool seq_sk_match(struct seq_file *seq, const struct sock *sk)
+ 	unsigned short family = seq_file_family(seq);
+ 
+ 	/* AF_UNSPEC is used as a match all */
+-	return ((family == AF_UNSPEC || family == sk->sk_family) &&
+-		net_eq(sock_net(sk), seq_file_net(seq)));
++	if (family != AF_UNSPEC && family != sk->sk_family)
++		return false;
++	if (!net_eq(sock_net(sk), seq_file_net(seq)))
++		return false;
++	if (family != AF_UNSPEC && !sock_diag_proc_sk_visible(seq, sk))
++		return false;
++	return true;
+ }
+ 
+ /* Find a non empty bucket (starting from st->bucket)
+diff --git a/net/ipv4/udp.c b/net/ipv4/udp.c
+index b25167b..994d9fb 100644
+--- a/net/ipv4/udp.c
++++ b/net/ipv4/udp.c
+@@ -3254,8 +3254,13 @@ static bool seq_sk_match(struct seq_file *seq, const struct sock *sk)
+ 	unsigned short family = seq_file_family(seq);
+ 
+ 	/* AF_UNSPEC is used as a match all */
+-	return ((family == AF_UNSPEC || family == sk->sk_family) &&
+-		net_eq(sock_net(sk), seq_file_net(seq)));
++	if (family != AF_UNSPEC && family != sk->sk_family)
++		return false;
++	if (!net_eq(sock_net(sk), seq_file_net(seq)))
++		return false;
++	if (family != AF_UNSPEC && !sock_diag_proc_sk_visible(seq, sk))
++		return false;
++	return true;
+ }
+ 
+ #ifdef CONFIG_BPF_SYSCALL
+diff --git a/net/ipv4/udp_diag.c b/net/ipv4/udp_diag.c
+index f4b24e6..e5a469b 100644
+--- a/net/ipv4/udp_diag.c
++++ b/net/ipv4/udp_diag.c
+@@ -58,6 +58,9 @@ static int udp_diag_dump_one(struct netlink_callback *cb,
+ 	if (!sk)
+ 		goto out_nosk;
+ 
++	if (!inet_diag_sk_visible(cb->data, sk))
++		goto out;
++
+ 	err = sock_diag_check_cookie(sk, req->id.idiag_cookie);
+ 	if (err)
+ 		goto out;
