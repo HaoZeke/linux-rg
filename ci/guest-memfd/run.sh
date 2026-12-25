@@ -20,7 +20,7 @@ die() {
 }
 
 build() {
-	local tree out dropped
+	local tree out dropped ldd_out
 	tree=$(cd -- "$1" && pwd)
 	mkdir -p "$2"
 	out=$(cd -- "$2" && pwd)
@@ -50,11 +50,16 @@ build() {
 	kmake bzImage
 	gcc -std=gnu11 -O2 -Wall -Wextra -Werror -static \
 		-o "$out/probe" "$here/probe.c"
-	if ldd "$out/probe" 2>&1 | grep -q 'not a dynamic executable'; then
-		:
-	else
+	# ldd exits 1 after it says a static binary is not dynamic. pipefail
+	# would treat that exit as a failed test.
+	ldd_out=$(ldd "$out/probe" 2>&1 || true)
+	case $ldd_out in
+	*"not a dynamic executable"*) ;;
+	*)
+		printf '%s\n' "$ldd_out" >&2
 		die "the probe is not a static binary"
-	fi
+		;;
+	esac
 }
 
 pack() {
