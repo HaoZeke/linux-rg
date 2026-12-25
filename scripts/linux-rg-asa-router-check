@@ -53,9 +53,11 @@ fi
 
 if [[ $unit == "$repo/asa-router.service" ]]; then
 	power_unit=$repo/asa-router-power.service
+	sleep_unit=$repo/asa-router-sleep.service
 	rules=$repo/80-linux-rg-asa.rules
 else
 	power_unit=$(dirname "$unit")/asa-router-power.service
+	sleep_unit=$(dirname "$unit")/asa-router-sleep.service
 	# /usr/lib/systemd/system -> /usr/lib/udev/rules.d
 	rules=$(cd "$(dirname "$unit")/../.." && pwd)/udev/rules.d/80-linux-rg-asa.rules
 fi
@@ -65,6 +67,19 @@ grep -qx 'ExecStart=/usr/bin/asa-router --power-source' "$power_unit" \
 grep -qx 'Type=oneshot' "$power_unit" || fail "$power_unit must be a oneshot"
 grep -qx 'StateDirectory=asa-router' "$power_unit" \
 	|| fail "$power_unit must keep the power class"
+grep -qx 'ConditionPathExists=!/run/asa-router/sleep' "$power_unit" \
+	|| fail "$power_unit must not run while the machine is asleep"
+[[ -f $sleep_unit ]] || fail "missing asa-router-sleep.service ($sleep_unit)"
+grep -qx 'ExecStart=/usr/bin/asa-router --sleep' "$sleep_unit" \
+	|| fail "$sleep_unit must stop sched_ext before sleep"
+grep -qx 'ExecStop=/usr/bin/asa-router --resume' "$sleep_unit" \
+	|| fail "$sleep_unit must restore the scheduler on resume"
+grep -qx 'Before=sleep.target' "$sleep_unit" \
+	|| fail "$sleep_unit must run before sleep"
+grep -qx 'WantedBy=sleep.target' "$sleep_unit" \
+	|| fail "$sleep_unit must be wanted by sleep"
+grep -qx 'RemainAfterExit=yes' "$sleep_unit" \
+	|| fail "$sleep_unit must stay active until resume"
 [[ -f $rules ]] || fail "missing 80-linux-rg-asa.rules ($rules)"
 grep -q 'ENV{SYSTEMD_WANTS}+="asa-router-power.service"' "$rules" \
 	|| fail "$rules must start asa-router-power.service"
@@ -85,6 +100,8 @@ if [[ -n ${2:-} ]]; then
 	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
 	grep -q 'enable asa-router.service' "$preset" \
 		|| fail "$preset must enable asa-router.service"
+	grep -q 'enable asa-router-sleep.service' "$preset" \
+		|| fail "$preset must enable asa-router-sleep.service"
 elif [[ -f $profile_dir/rgam5terra.config \
 	&& ! -f $profile_dir/rgx1gen11.config \
 	&& ! -f $profile_dir/rglat5340.config \
@@ -104,6 +121,8 @@ else
 	[[ -f $preset ]] || fail "missing 80-linux-rg.preset ($preset)"
 	grep -q 'enable asa-router.service' "$preset" \
 		|| fail "$preset must enable asa-router.service"
+	grep -q 'enable asa-router-sleep.service' "$preset" \
+		|| fail "$preset must enable asa-router-sleep.service"
 fi
 
 router=/usr/bin/asa-router

@@ -87,6 +87,10 @@ reason for each patch.
 - `80-linux-rg-asa.rules` starts the router for a charger or a dock, not
   for a battery percentage. The same power class twice does not reload a
   scheduler.
+- `asa-router-sleep.service` returns to the fair class before suspend and
+  waits until sched_ext is disabled. On resume it loads the allowlisted
+  scheduler that was running. The router does not load while that is in
+  progress.
 
 ### Tools
 

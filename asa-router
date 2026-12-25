@@ -35,6 +35,14 @@ if [[ -z ${ASA_POWER_STATE:-} ]]; then
 		ASA_POWER_STATE=/var/lib/asa-router/power-source
 	fi
 fi
+# ASA_RUN holds the sleep flag. systemd sets RUNTIME_DIRECTORY for the unit.
+if [[ -z ${ASA_RUN:-} ]]; then
+	if [[ -n ${RUNTIME_DIRECTORY:-} ]]; then
+		ASA_RUN=$RUNTIME_DIRECTORY
+	else
+		ASA_RUN=/run/asa-router
+	fi
+fi
 
 # Schedulers this program may load. A path, a flag, or any other name is
 # refused. The kernel's "none" means there is nothing to load.
@@ -49,6 +57,7 @@ usage() {
 	cat <<'EOF'
 Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
                   [--once] [--probe] [--fair] [--power-source]
+                  [--sleep] [--resume]
 
   --enable         Sample while asa-router runs (with --once: from now on)
   --dry-run        Print recommendations; write nothing and load nothing
@@ -59,6 +68,8 @@ Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
   --fair           Stop sched_ext and return to the fair class
   --power-source   Apply the recommendation when the AC, battery or dock
                    class changed. The same class again loads nothing.
+  --sleep          Stop sched_ext before suspend and wait until it is disabled
+  --resume         Load the allowlisted scheduler that was running before sleep
 
 Only scx_bpfland, scx_lavd, scx_p2dq, and scx_rusty may be loaded. The
 daemon returns to the fair class when it exits. --once leaves the
@@ -172,13 +183,20 @@ apply_scheduler() {
 	fi
 	if [[ $dry_run -eq 1 ]]; then
 		echo "[dry-run] would load $sched"
-	elif out=$(load "$sched" 2>&1); then
-		echo "ASA: loaded $sched"
 	else
-		# One message per name, not one per try.
-		[[ $sched == "$refused" ]] || echo "ASA: $sched not loaded: $out" >&2
-		refused=$sched
-		return 1
+		# The flag is set before the scheduler is stopped. A resume in
+		# this process sets ASA_FORCE_LOAD so it can load while the
+		# daemon still sees the flag and does not load as well.
+		if [[ -f $ASA_RUN/sleep && ${ASA_FORCE_LOAD:-0} != 1 ]]; then
+			return 0
+		fi
+		if ! out=$(load "$sched" 2>&1); then
+			# One message per name, not one per try.
+			[[ $sched == "$refused" ]] || echo "ASA: $sched not loaded: $out" >&2
+			refused=$sched
+			return 1
+		fi
+		echo "ASA: loaded $sched"
 	fi
 	current=$sched
 	refused=
@@ -225,6 +243,11 @@ apply_power_source() {
 	dir=$(dirname -- "$ASA_POWER_STATE")
 	mkdir -p -- "$dir"
 	printf '%s\n' "$class" >"$ASA_POWER_STATE"
+	# Suspend owns the scheduler until --resume. Remember the class only.
+	if [[ -f $ASA_RUN/sleep ]]; then
+		printf 'ASA: power deferred\n'
+		return 0
+	fi
 	printf 'ASA: power %s\n' "$class"
 	# Sampling stays off until the router is enabled, including on a
 	# headless machine whose preset does not start it.
@@ -233,6 +256,89 @@ apply_power_source() {
 	fi
 	[[ -f $ASA_SYSFS/recommended_scheduler ]] || return 0
 	apply_scheduler "$(<"$ASA_SYSFS/recommended_scheduler")"
+}
+
+# Prints the scheduler scxctl get reports, or nothing when none is running.
+running_name() {
+	local out
+	if ! out=$("${SCX_CMD[@]}" get 2>&1); then
+		printf '%s\n' "$out" >&2
+		return 1
+	fi
+	if [[ $out == *"no scx scheduler"* || $out == *"not running"* ]]; then
+		return 0
+	fi
+	if [[ $out == running\ * ]]; then
+		out=${out#running }
+		printf '%s' "${out%% *}"
+	fi
+}
+
+# The flag is written before the stop, so the daemon cannot load a scheduler
+# in the window after the stop returns and before the machine freezes.
+enter_sleep() {
+	local name
+	if [[ ${#SCX_CMD[@]} -eq 0 ]] || ! command -v "${SCX_CMD[0]}" >/dev/null 2>&1; then
+		printf 'ASA: fair class not restored: loader missing\n' >&2
+		return 1
+	fi
+	mkdir -p -- "$ASA_RUN"
+	if ! name=$(running_name); then
+		return 1
+	fi
+	[[ -n $name ]] || name=none
+	if [[ -f ${ASA_SYSFS:-}/enabled && $(<"$ASA_SYSFS/enabled") == 1 ]]; then
+		printf '1\n' >"$ASA_RUN/enabled-was"
+	fi
+	printf '%s\n' "$name" >"$ASA_RUN/sleep"
+	if ! restore_fair; then
+		sleep_abort
+		return 1
+	fi
+	# The daemon can pass the flag check and load before the flag exists.
+	# Stop once more if the kernel is still not disabled.
+	if [[ -f $SCX_STATE && $(<"$SCX_STATE") != disabled ]]; then
+		if ! restore_fair; then
+			sleep_abort
+			return 1
+		fi
+	fi
+}
+
+sleep_abort() {
+	if [[ -f $ASA_RUN/enabled-was && -f ${ASA_SYSFS:-}/enabled ]]; then
+		echo 1 >"$ASA_SYSFS/enabled" || true
+	fi
+	rm -f "$ASA_RUN/sleep" "$ASA_RUN/enabled-was"
+}
+
+leave_sleep() {
+	local name rc=0
+	if [[ ! -f $ASA_RUN/sleep ]]; then
+		printf 'ASA: fair class\n'
+		return 0
+	fi
+	name=$(trim "$(<"$ASA_RUN/sleep")")
+	if [[ -f $ASA_RUN/enabled-was && -f ${ASA_SYSFS:-}/enabled ]]; then
+		echo 1 >"$ASA_SYSFS/enabled" || true
+	fi
+	rm -f "$ASA_RUN/enabled-was"
+	if scheduler_allowed "$name"; then
+		ASA_FORCE_LOAD=1
+		if apply_scheduler "$name"; then
+			printf 'ASA: resumed %s\n' "$name"
+		else
+			rc=1
+		fi
+		ASA_FORCE_LOAD=0
+	elif [[ -z $name || $name == none ]]; then
+		printf 'ASA: fair class\n'
+	else
+		printf 'ASA: scheduler refused: %s\n' "$name" >&2
+		rc=2
+	fi
+	rm -f "$ASA_RUN/sleep"
+	return "$rc"
 }
 
 on_exit() {
@@ -249,6 +355,8 @@ once=0
 probe=0
 fair=0
 power=0
+sleep_mode=0
+resume=0
 daemon=0
 mapping_file=
 seat_cgroup=auto
@@ -261,6 +369,8 @@ while [[ $# -gt 0 ]]; do
 	--probe) probe=1 ;;
 	--fair) fair=1 ;;
 	--power-source) power=1 ;;
+	--sleep) sleep_mode=1 ;;
+	--resume) resume=1 ;;
 	--mapping | --seat-cgroup)
 		if [[ -z ${2:-} ]]; then
 			usage >&2
@@ -279,6 +389,8 @@ exclusive=0
 [[ $probe -eq 1 ]] && exclusive=$((exclusive + 1))
 [[ $fair -eq 1 ]] && exclusive=$((exclusive + 1))
 [[ $power -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $sleep_mode -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $resume -eq 1 ]] && exclusive=$((exclusive + 1))
 if [[ $exclusive -gt 1 ]] || [[ $exclusive -eq 1 && $once -eq 1 ]]; then
 	echo "pass only one action" >&2
 	usage >&2
@@ -299,6 +411,16 @@ fi
 
 if [[ $power -eq 1 ]]; then
 	apply_power_source
+	exit
+fi
+
+if [[ $sleep_mode -eq 1 ]]; then
+	enter_sleep
+	exit
+fi
+
+if [[ $resume -eq 1 ]]; then
+	leave_sleep
 	exit
 fi
 
@@ -371,6 +493,12 @@ PY
 
 daemon=1
 while IFS= read -r sched; do
+	# --sleep sets the flag before it stops the scheduler. Skip loads
+	# until --resume removes it, including a recommendation that arrives
+	# while the machine is suspended.
+	if [[ -f $ASA_RUN/sleep ]]; then
+		continue
+	fi
 	apply_scheduler "$sched" || {
 		status=$?
 		if [[ $status -eq 2 ]]; then

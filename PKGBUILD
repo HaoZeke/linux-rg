@@ -259,7 +259,8 @@ _package() {
     "$startdir/scripts/linux-rg-sysrq-check"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
-    "$startdir/asa-router.service" "$startdir/asa-router-power.service"
+    "$startdir/asa-router.service" "$startdir/asa-router-power.service" \
+    "$startdir/asa-router-sleep.service"
   install -Dm644 "$startdir/80-linux-rg-asa.rules" \
     "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-asa.rules"
   install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"
