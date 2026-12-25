@@ -72,7 +72,8 @@ for module in cfg80211 mac80211 iwlwifi iwlmvm iwlmld btusb btintel; do
 done
 fw=$tmpdir/fw
 mkdir -p "$fw/intel"
-touch "$fw/iwlwifi-ma-b0-gf-a0-89.ucode" "$fw/iwlwifi-ma-b0-gf-a0.pnvm" \
+touch "$fw/iwlwifi-ma-b0-gf-a0-89.ucode" "$fw/iwlwifi-so-a0-gf-a0-89.ucode" \
+  "$fw/iwlwifi-so-a0-gf-a0.pnvm" "$fw/iwlwifi-ma-b0-gf-a0.pnvm" \
   "$fw/intel/ibt-0040-0041.sfi" "$fw/intel/ibt-0040-0041.ddc"
 expect_rc 0 'ok module-iwlwifi' \
   "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
@@ -123,5 +124,204 @@ RGX1GEN11_DMI_ROOT="$tmpdir/dmi" \
   "$checker" --live --config "$tmpdir/good.config" \
   --modules-dir "$modules" --modprobe-file "$tmpdir/good-modprobe.conf" \
   --firmware-root "$fw"
+
+fwapi=$tmpdir/fwapi
+mkdir -p "$fwapi"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-81.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=81 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-81.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-80.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=80 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-80.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-79.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=79 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-79.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-77.ucode.zst"
+expect_rc 0 'ok iwlwifi-fw-file found=iwlwifi-ma-b0-gf-a0-77.ucode.zst api=77 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+rg -q -F 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=77 expected=recorded' "$tmpdir/last.out" \
+  || fail "compressed ucode was not classed: $(cat "$tmpdir/last.out")"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-77.ucode.zst"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-79.ucode" "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+rg -q -F 'ok iwlwifi-ftm-older-file found=79 expected=recorded' "$tmpdir/last.out" \
+  || fail "older ucode was hidden: $(cat "$tmpdir/last.out")"
+
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-zz.ucode"
+expect_rc 1 'FAIL iwlwifi-fw-file found=iwlwifi-ma-b0-gf-a0-zz.ucode expected=api-number' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi" --require-firmware
+
+sysfw=$tmpdir/sys/kernel/debug/iwlwifi/0000:00:14.3/iwlmvm
+mkdir -p "$sysfw" "$tmpdir/sys/kernel/debug/iwlwifi/second/iwlmvm"
+printf '79.5a2f6267.0\n' >"$sysfw/fw_ver"
+printf '89.a3e773c0.0\n' >"$tmpdir/sys/kernel/debug/iwlwifi/second/iwlmvm/fw_ver"
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=79 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi" --sys-root "$tmpdir/sys"
+rg -q -F 'ok iwlwifi-fw-loaded found=79.5a2f6267.0 api=79 expected=recorded' "$tmpdir/last.out" \
+  || fail "loaded firmware 79 was not recorded: $(cat "$tmpdir/last.out")"
+rg -q -F 'ok iwlwifi-fw-loaded found=89.a3e773c0.0 api=89 expected=recorded' "$tmpdir/last.out" \
+  || fail "loaded firmware 89 was not recorded: $(cat "$tmpdir/last.out")"
+
+printf 'fw version: 81.abcdef.0\n' >"$sysfw/fw_ver"
+rm -f "$tmpdir/sys/kernel/debug/iwlwifi/second/iwlmvm/fw_ver"
+rm -f "$fwapi"/*
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=81 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/sys"
+
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-so-a0-gf-a0-81.ucode"
+expect_rc 0 'ok iwlwifi-fw-file found=iwlwifi-so-a0-gf-a0-81.ucode api=81 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+rg -q -F 'ok iwlwifi-ftm-firmware found=api-81-plus api=81 expected=recorded' "$tmpdir/last.out" \
+  || fail "so ucode was not classed: $(cat "$tmpdir/last.out")"
+
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-so-a0-gf-a0-77.ucode.zst"
+expect_rc 0 'ok iwlwifi-fw-file found=iwlwifi-so-a0-gf-a0-77.ucode.zst api=77 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-so-a0-gf-a0-83.ucode.gz"
+expect_rc 0 'ok iwlwifi-fw-file found=iwlwifi-so-a0-gf-a0-83.ucode.gz api=83 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-so-a0-gf-a0-08.ucode" "$fwapi/iwlwifi-ma-b0-gf-a0-09.ucode"
+expect_rc 0 'ok iwlwifi-fw-file found=iwlwifi-so-a0-gf-a0-08.ucode api=8 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+rg -q -F 'ok iwlwifi-fw-file found=iwlwifi-ma-b0-gf-a0-09.ucode api=9 expected=recorded' "$tmpdir/last.out" \
+  || fail "api 09 was not decimal: $(cat "$tmpdir/last.out")"
+rg -q -F 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=9 expected=recorded' "$tmpdir/last.out" \
+  || fail "leading-zero apis were not classed: $(cat "$tmpdir/last.out")"
+rg -q 'value too great' "$tmpdir/last.out" && fail "octal arithmetic leaked: $(cat "$tmpdir/last.out")"
+
+rm -f "$fwapi"/*
+printf 'FW prefix: iwlwifi-ma-b0-gf-a0-\nFW: 89.a3e773c0.0\n' >"$sysfw/fw_ver"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/sys"
+rg -q 'api=0' "$tmpdir/last.out" && fail "FW prefix became api 0: $(cat "$tmpdir/last.out")"
+
+printf 'FW id: 89.a3e773c0.0 so-a0-gf-a0-89.ucode' >"$sysfw/fw_ver"
+expect_rc 0 'ok iwlwifi-fw-loaded found=FW id: 89.a3e773c0.0 so-a0-gf-a0-89.ucode api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/sys"
+
+printf 'FW id: 89.a3e773c0.0 so-a0-gf-a0-89.ucode\nFW: 1.2.3\n' >"$sysfw/fw_ver"
+expect_rc 0 'ok iwlwifi-fw-loaded found=FW id: 89.a3e773c0.0 so-a0-gf-a0-89.ucode api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/sys"
+rg -q 'api=1([^0-9]|$)' "$tmpdir/last.out" && fail "later FW: replaced FW id: $(cat "$tmpdir/last.out")"
+
+linkdir=$tmpdir/sys/kernel/debug/ieee80211
+mkdir -p "$linkdir"
+ln -sfn ../iwlwifi/0000:00:14.3/iwlmvm/fw_ver "$linkdir/fw_ver"
+printf 'FW id: 77.abc.0\n' >"$sysfw/fw_ver"
+expect_rc 0 'ok iwlwifi-fw-loaded found=FW id: 77.abc.0 api=77 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/sys"
+loaded_rows=$(grep -c '^ok iwlwifi-fw-loaded ' "$tmpdir/last.out")
+[[ $loaded_rows -eq 1 ]] || fail "fw_ver recorded $loaded_rows times: $(cat "$tmpdir/last.out")"
+rm -f "$linkdir/fw_ver"
+
+chmod 000 "$sysfw/fw_ver"
+if [[ ! -r $sysfw/fw_ver ]]; then
+  expect_rc 2 'SKIP iwlwifi-fw-loaded found=needs-root' \
+    "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+    --sys-root "$tmpdir/sys"
+  rg -q -i 'permission denied' "$tmpdir/last.out" && fail "unreadable fw_ver leaked stderr: $(cat "$tmpdir/last.out")"
+fi
+chmod 644 "$sysfw/fw_ver"
+
+printf 'iwlwifi 0000:00:14.3: loaded firmware version 76.abcdef.0 so-a0-gf-a0-76.ucode\n' \
+  >"$tmpdir/klog"
+rm -rf "$tmpdir/empty-sys"
+mkdir -p "$tmpdir/empty-sys/kernel/debug"
+RGX1GEN11_KERNEL_LOG=$tmpdir/klog \
+  expect_rc 0 'ok iwlwifi-fw-loaded found=kernel-log api=76 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/empty-sys"
+rg -q -F 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=76 expected=recorded' "$tmpdir/last.out" \
+  || fail "kernel log was not classed: $(cat "$tmpdir/last.out")"
+
+printf '[    4.123456] iwlwifi 0000:00:14.3: loaded firmware version 89.a3e773c0.0 so-a0-gf-a0-89.ucode\n[ 12.345678] usb 3-1.2: new full-speed USB device\n' \
+  >"$tmpdir/klog"
+RGX1GEN11_KERNEL_LOG=$tmpdir/klog \
+  expect_rc 0 'ok iwlwifi-fw-loaded found=kernel-log api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/empty-sys"
+rg -q 'api=12([^0-9]|$)' "$tmpdir/last.out" && fail "dmesg timestamp became the api: $(cat "$tmpdir/last.out")"
+rg -q -F 'ok iwlwifi-ftm-firmware found=api-81-plus api=89 expected=recorded' "$tmpdir/last.out" \
+  || fail "timestamped kernel log was not classed: $(cat "$tmpdir/last.out")"
+
+printf 'Linux version 7.3.11-1-rg\neth0: IPv4 address 192.168.1.5\n' >"$tmpdir/klog"
+RGX1GEN11_KERNEL_LOG=$tmpdir/klog \
+  expect_rc 0 'ok config-source' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/empty-sys"
+rg -q 'api=192' "$tmpdir/last.out" && fail "an address became the api: $(cat "$tmpdir/last.out")"
+rg -q 'iwlwifi-ftm-firmware' "$tmpdir/last.out" && fail "a non-iwlwifi log was classed: $(cat "$tmpdir/last.out")"
+rg -q 'iwlwifi-fw-loaded' "$tmpdir/last.out" && fail "a non-iwlwifi log was recorded: $(cat "$tmpdir/last.out")"
+
+soonly=$tmpdir/soonly
+mkdir -p "$soonly/intel"
+touch "$soonly/iwlwifi-so-a0-gf-a0-81.ucode" \
+  "$soonly/iwlwifi-so-a0-gf-a0.pnvm" "$soonly/iwlwifi-ma-b0-gf-a0.pnvm" \
+  "$soonly/intel/ibt-0040-0041.sfi" "$soonly/intel/ibt-0040-0041.ddc"
+expect_rc 0 'ok firmware-iwlwifi-so-a0-gf-a0-*.ucode*' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --modules-dir "$modules" --firmware-root "$soonly" --require-firmware
+rm -f "$soonly/iwlwifi-so-a0-gf-a0.pnvm"
+expect_rc 1 'FAIL firmware-iwlwifi-so-a0-gf-a0.pnvm* found=missing' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --modules-dir "$modules" --firmware-root "$soonly" --require-firmware
+touch "$soonly/iwlwifi-so-a0-gf-a0.pnvm"
+
+maonly=$tmpdir/maonly
+mkdir -p "$maonly/intel"
+touch "$maonly/iwlwifi-ma-b0-gf-a0-81.ucode" \
+  "$maonly/iwlwifi-so-a0-gf-a0.pnvm" "$maonly/iwlwifi-ma-b0-gf-a0.pnvm" \
+  "$maonly/intel/ibt-0040-0041.sfi" "$maonly/intel/ibt-0040-0041.ddc"
+expect_rc 1 'FAIL firmware-iwlwifi-so-a0-gf-a0-*.ucode* found=missing' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --modules-dir "$modules" --firmware-root "$maonly" --require-firmware
+
+set +e
+out=$("$checker" --sys-root 2>&1)
+rc=$?
+set -e
+printf '%s\n' "$out" >"$tmpdir/last.out"
+[[ $rc -eq 2 ]] || fail "expected exit 2 for --sys-root without a path (rc=$rc): $out"
+rg -q -i 'unbound variable' <<<"$out" && fail "--sys-root without a path hit set -u: $out"
+rg -q -F 'missing argument for --sys-root' <<<"$out" || fail "usage was not printed: $out"
 
 printf 'ok\n'

@@ -25,6 +25,8 @@
 #include <net/if.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,6 +39,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "fence.h"
+#include "mountinfo.h"
 #include "egress.skel.h"
 #include "radio.skel.h"
 
@@ -55,6 +58,7 @@ static const char *const ways[WAY_COUNT] = {
 	[WAY_EGRESS] = "egress",
 	[WAY_GROUP_JOIN] = "group-join",
 	[WAY_SOCKET_FAMILY] = "socket-family",
+	[WAY_FTM_START] = "ftm-start",
 };
 
 static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *format, ...)
@@ -72,6 +76,7 @@ static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *form
 static void __attribute__((noreturn)) usage(int status)
 {
 	fputs("usage: linux-rg-fence radio [--audit] [--exempt-uid UID]...\n"
+	      "                             [--allow-ftm-bin PATH]...\n"
 	      "       linux-rg-fence egress --name NAME --cgroup DIR [--allow INTERFACE]...\n"
 	      "                             [--bind INTERFACE] [--audit]\n"
 	      "       linux-rg-fence status\n"
@@ -437,16 +442,117 @@ static bool fence_works(int map, bool audit)
 	       hits(map, WAY_WEXT_IOCTL) > before;
 }
 
+/* glibc 2.39's struct statx has no stx_mnt_id. The kernel writes it at
+ * byte 0x90, immediately after stx_dev_minor.
+ */
+struct fence_statx {
+	__u32 stx_mask;
+	__u32 stx_blksize;
+	__u64 stx_attributes;
+	__u32 stx_nlink;
+	__u32 stx_uid;
+	__u32 stx_gid;
+	__u16 stx_mode;
+	__u16 spare0;
+	__u64 stx_ino;
+	__u64 stx_size;
+	__u64 stx_blocks;
+	__u64 stx_attributes_mask;
+	struct {
+		__s64 tv_sec;
+		__u32 tv_nsec;
+		__s32 reserved;
+	} stx_atime, stx_btime, stx_ctime, stx_mtime;
+	__u32 stx_rdev_major;
+	__u32 stx_rdev_minor;
+	__u32 stx_dev_major;
+	__u32 stx_dev_minor;
+	__u64 stx_mnt_id;
+	__u64 spare[16];
+};
+
+_Static_assert(offsetof(struct fence_statx, stx_dev_major) == 0x88, "stx_dev_major");
+_Static_assert(offsetof(struct fence_statx, stx_mnt_id) == 0x90, "stx_mnt_id");
+
+static int mountinfo_super_dev(unsigned long long mnt_id, __u32 *dev)
+{
+	FILE *file;
+	char *line = NULL;
+	size_t cap = 0;
+	int found = 0;
+
+	file = fopen("/proc/self/mountinfo", "r");
+	if (!file)
+		return -1;
+	while (getline(&line, &cap, file) != -1) {
+		if (fence_mountinfo_line(line, mnt_id, dev)) {
+			found = 1;
+			break;
+		}
+	}
+	free(line);
+	fclose(file);
+	return found ? 0 : -1;
+}
+
+/* The installed supplicants, plus every --allow-ftm-bin. A missing default
+ * is skipped. An explicit path has to exist. The device is the superblock
+ * from mountinfo, not stat.st_dev: on a Btrfs subvolume those differ.
+ * makedev(stx_dev_major, stx_dev_minor) is used only when that lookup fails.
+ */
+static int allow_ftm_bin(struct bpf_map *map, const char *path, bool required, int noted)
+{
+	struct fence_statx stx;
+	struct ftm_bin key = {};
+	__u32 one = 1;
+	__u32 dev = 0;
+	unsigned long long encoded;
+	long rc;
+
+	memset(&stx, 0, sizeof(stx));
+	rc = syscall(__NR_statx, AT_FDCWD, path, 0, STATX_MNT_ID | STATX_INO | STATX_TYPE, &stx);
+	if (rc < 0) {
+		if (!required && errno == ENOENT)
+			return noted;
+		die("cannot stat %s: %s", path, strerror(errno));
+	}
+	if (!(stx.stx_mask & STATX_TYPE) || !S_ISREG(stx.stx_mode))
+		die("%s is not a regular file", path);
+	if (!(stx.stx_mask & STATX_INO) || !stx.stx_ino)
+		die("%s has no inode the fence can name", path);
+	if (noted == FENCE_FTM_BINS)
+		die("more than %d fine timing binaries", FENCE_FTM_BINS);
+	if ((stx.stx_mask & STATX_MNT_ID) && mountinfo_super_dev(stx.stx_mnt_id, &dev) == 0) {
+		key.dev = dev;
+	} else {
+		encoded = makedev(stx.stx_dev_major, stx.stx_dev_minor);
+		if (encoded > UINT32_MAX)
+			die("%s device does not fit the fence key", path);
+		key.dev = (__u32)encoded;
+		fprintf(stderr,
+			"noted: %s: mountinfo has no mount id %llu, using device %u:%u\n",
+			path, (unsigned long long)stx.stx_mnt_id, stx.stx_dev_major,
+			stx.stx_dev_minor);
+	}
+	key.ino = stx.stx_ino;
+	if (bpf_map__update_elem(map, &key, sizeof(key), &one, sizeof(one), BPF_ANY))
+		die("cannot allow %s: %s", path, strerror(errno));
+	printf("ftm binary %s dev %u ino %llu\n", path, key.dev, (unsigned long long)key.ino);
+	return noted + 1;
+}
+
 static int load_radio(int argc, char **argv)
 {
 	static const struct option options[] = {
 		{ "audit", no_argument, NULL, 'a' },
 		{ "exempt-uid", required_argument, NULL, 'e' },
+		{ "allow-ftm-bin", required_argument, NULL, 'f' },
 		{},
 	};
+	const char *extra[FENCE_FTM_BINS];
 	struct radio_bpf *skel = radio_bpf__open();
 	char generation[16], *dir;
-	int option, id;
+	int option, id, extra_count = 0, noted = 0;
 	bool gone;
 
 	if (!skel)
@@ -462,6 +568,10 @@ static int load_radio(int argc, char **argv)
 			if (skel->rodata->exempt_count == FENCE_EXEMPT)
 				die("more than %d exempt users", FENCE_EXEMPT);
 			skel->rodata->exempt_uids[skel->rodata->exempt_count++] = uid;
+		} else if (option == 'f') {
+			if (extra_count == FENCE_FTM_BINS)
+				die("more than %d fine timing binaries", FENCE_FTM_BINS);
+			extra[extra_count++] = optarg;
 		} else {
 			usage(2);
 		}
@@ -472,6 +582,21 @@ static int load_radio(int argc, char **argv)
 	open_root(LOCK_EX);
 	if (radio_bpf__load(skel))
 		die("the kernel refuses the programs: %s", strerror(errno));
+	noted = allow_ftm_bin(skel->maps.ftm_bins, "/usr/bin/wpa_supplicant", false, noted);
+	noted = allow_ftm_bin(skel->maps.ftm_bins, "/usr/lib/iwd/iwd", false, noted);
+	for (option = 0; option < extra_count; option++)
+		noted = allow_ftm_bin(skel->maps.ftm_bins, extra[option], true, noted);
+	{
+		int frozen = bpf_map_freeze(bpf_map__fd(skel->maps.ftm_bins));
+
+		if (frozen) {
+			int err = errno ? errno : -frozen;
+
+			/* An older kernel has no BPF_MAP_FREEZE. The map stays writable. */
+			if (err != ENOTSUP && err != EOPNOTSUPP && err != EINVAL)
+				die("cannot freeze the fine timing allowlist: %s", strerror(err));
+		}
+	}
 	dir = new_generation(RADIO, generation, sizeof(generation));
 	if (!pin_maps(skel->obj, dir) || !attach(skel->obj, dir, -1))
 		give_up(RADIO, dir, "cannot attach");
@@ -491,7 +616,8 @@ static int load_radio(int argc, char **argv)
 	if (!fence_works(bpf_map__fd(skel->maps.hits), skel->rodata->audit))
 		give_up(RADIO, dir, "the hooks do not run");
 	gone = drop_generations(RADIO, generation);
-	printf("radio: %s, nl80211 is family %d\n", skel->rodata->audit ? "audit" : "enforce", id);
+	printf("radio: %s, nl80211 is family %d, ftm binaries %d\n",
+	       skel->rodata->audit ? "audit" : "enforce", id, noted);
 	return !gone;
 }
 

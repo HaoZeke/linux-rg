@@ -1,0 +1,127 @@
+#+TITLE: Warp userspace
+#+DATE: [2026-12-25 Thu]
+
+=warpctl= builds the interactive plane. =warp-portal= answers it from the
+underlay plane. The kernel side is =0043-warp-lsm-underlay-allowlist.patch=. The built-in
+LSM list must name =warp=, or the kernel command line must include =warp=
+in its =lsm= list. Without that the seal and underlay nodes are not created.
+
+* Planes
+
+The underlay plane holds the physical device and the WireGuard socket. The
+interactive plane is a new network namespace, =Net_W=, joined to the underlay
+by a veth pair. After the seal, a root shell in =Net_W= keeps the tunnel and
+loses the physical device, packet sockets, wireless control, keyring requests,
+bpf, raw device nodes, mounts, and the ability to set the clock.
+
+* warpctl
+
+=warpctl keygen= writes an X25519 key pair. =--selftest= checks the RFC 7748
+vector. =warpctl wg-set= programs one WireGuard device through generic
+netlink. =warpctl wg-public= prints the device public key.
+
+=warpctl boot= brings the tunnel up, registers the underlay socket, starts
+=warp-portal=, and execs the session:
+
+| Flag | Meaning |
+| =--phys= | Physical device that carries the WireGuard UDP. |
+| =--endpoint= | Peer address and port, =ipv4:port=. |
+| =--private-key-file= =--peer-key-file= | Hex keys, one per file. |
+| =--wg-addr= =--tunnel-peer= | Address on the local WireGuard device and the route into it. |
+| =--warp-addr= =--warp-gw= | Address inside =Net_W= and the veth gateway. |
+| =--origin= | Short name published by the portal. No spaces. |
+| =--exec= | Program of the sealed session. Arguments follow =--=. |
+| =--root= | Real root to move onto =/= before the seal. The initramfs hook sets it. |
+| =--conf= | =key=value= file. A flag after the file replaces that key. |
+
+The underlay node is =/sys/kernel/security/warp/underlay=. =warpctl= writes
+=enable= for the physical device, =add_udp= for the peer address and port,
+=reg_kern_udp= for the local WireGuard listen port, and =reg_sock= for a UDP
+socket it holds open in the initial network namespace. =reg_kern_udp= is
+written before the global seal. After that seal the allowlist admits a
+kernel UDP socket only when its source port was registered.
+
+The seal node is =/sys/kernel/security/warp/seal=. =underlay= marks the
+calling task as the underlay role. That task must stay in the initial
+network namespace, must be the only task using its file table, and must not
+exec after the global seal. =global_seal= is the irreversible freeze of the
+underlay rules. After it, the underlay role keeps =CAP_NET_ADMIN=,
+=CAP_NET_RAW= and =CAP_NET_BIND_SERVICE=, and loses =CAP_SYS_ADMIN=,
+=CAP_SYS_MODULE=, =CAP_SYS_PTRACE=, =CAP_BPF= and the other administrative
+capabilities. =seal=, written from the session after it has its own network
+namespace, is the interactive plane. The session must be single threaded,
+must not have an active =io_uring=, and must not hold a disallowed file or
+mapping, or the write fails with =EBUSY=. The exec'd program has empty
+capabilities and =SECBIT_NOROOT_LOCKED=.
+
+The session mount namespace is private. It has a fresh =proc=, the sysfs of
+=Net_W=, securityfs, devtmpfs, tmpfs covers on =/sys/devices=,
+=/sys/firmware=, =/sys/class/dmi=, =/sys/kernel/debug= and =/sys/fs/bpf=,
+and a fresh tmpfs on =/run= and =/tmp=. Those tmpfs mounts hide the
+underlay's private key and the files under =/run=. =warpctl boot= does not
+create =/dev/mem= or =/dev/vfio/vfio=. It closes every descriptor except
+standard input, output and error before the seal, including network
+namespace descriptors. Opening =/proc/self/ns/net= from the sealed session
+is refused.
+
+* Portal
+
+The generic netlink family is =warp=, version 1.
+
+| Command | Value | Who | Body |
+| =WARP_PORTAL_GET= | 1 | underlay publishes, session reads | state, origin, field list =user token= |
+| =WARP_PORTAL_SUBMIT= | 2 | sealed session only | one =name=value= string |
+| =WARP_PORTAL_STATUS= | 3 | underlay publishes, session reads | associated and tunnel, each 0 or 1 |
+
+=WARP_PORTAL_SUBMIT= requires the sealed interactive plane. Publishing on
+=WARP_PORTAL_GET= or =WARP_PORTAL_STATUS=, and reading
+=WARP_ATTR_PORTAL_VALUES=, require the underlay role in the initial network
+namespace once the global seal is set. An unsealed task in that namespace
+may publish only while it still holds =CAP_NET_ADMIN= and the global seal is
+not set.
+
+Attributes are =WARP_ATTR_PORTAL_STATE= 1, =WARP_ATTR_PORTAL_ORIGIN= 2,
+=WARP_ATTR_PORTAL_FIELDS= 3, =WARP_ATTR_PORTAL_VALUES= 4,
+=WARP_ATTR_ASSOCIATED= 5, =WARP_ATTR_TUNNEL_UP= 6,
+=WARP_ATTR_SUBMIT_SEQ= 7 and =WARP_ATTR_PAD= 8. The pad aligns the 64-bit
+sequence and is not a value. States are =NONE= 0, =REQUIRED= 1,
+=SUBMITTED= 2 and =READY= 3. Replies carry no scan list, no BSSID and no
+peer address. A sealed session may resolve only the =warp= family.
+
+=warp-portal= resolves the family before the seal and stores the id in
+=/run/warp.family= on the underlay. The sealed session has its own =/run=,
+so it resolves the family on the wire. The portal publishes only after the
+seal. =warpctl portal get= and =status= are the session side.
+=warpctl portal submit --name NAME= reads the value from =--stdin= or
+=--value-fd=, not from the argument list.
+
+* Initramfs
+
+=warp/initcpio/install/warp= installs =warpctl=, =warp-portal=, =ip=, the
+=wireguard= and =veth= modules, and =/etc/warp.conf= when that file exists.
+It also copies the =private_key_file= (mode 0600) and =peer_key_file= named
+in that file. After the private key is loaded, =warpctl= removes it only
+when the file is on a tmpfs or ramfs, which is the initramfs copy. A key
+on a persistent filesystem is left in place.
+=warp/initcpio/hooks/warp= runs as a late hook only when the kernel command
+line contains warp=1 and =/etc/warp.conf= is present:
+
+: warpctl boot --conf /etc/warp.conf --root /new_root --exec /sbin/init
+
+=/etc/warp.conf= uses the keys =phys=, =endpoint=, =private_key_file=,
+=peer_key_file=, =listen_port=, =wg_addr=, =tunnel_peer=, =warp_addr=,
+=warp_gw= and =origin=.
+
+* Guest check
+
+=scripts/linux-rg-warp-userspace-test= builds the patched tree and boots
+=scripts/linux-rg-warp-userspace-guest=. From a root shell inside the sealed
+session the check requires all of the following. No clear copy of the tunnel
+payload on the physical veth, while the WireGuard path itself carries
+traffic. Opening the initial network namespace, =AF_PACKET=, =AF_XDP=,
+=AF_BLUETOOTH=, an nl80211 regulatory request, =request_key=, =bpf=,
+=/dev/vfio/vfio=, =/dev/mem=, a pathname socket in the initial namespace,
+unmounting a sysfs cover, mounting sysfs, and =clock_settime= all fail.
+=/run/local.priv= is not visible. Portal get, submit and status succeed.
+=clock_gettime= still returns the host clock. The plain guest and the KASAN
+guest both end with =ok warp-userspace= and no kernel fault.

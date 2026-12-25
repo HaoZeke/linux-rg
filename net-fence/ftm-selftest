@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The allowlist, the command number, and the bytes a peer-measurement request
+# puts after the netlink header. No kernel and no privileges.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/allow" "$here/ftm-selftest.c"
+"$tmp/allow"
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/probe" "$repo/ci/net-fence/probe.c"
+got=$("$tmp/probe" layout)
+[[ $got == 'cmd=131 offset=16' ]] || fail "layout: $got"
+
+grep -q 'WAY_FTM_START' "$here/radio.bpf.c" || fail "the radio program does not count ftm"
+grep -q 'exe_file' "$here/radio.bpf.c" || fail "the radio program does not read the executable"
+grep -q 'ftm_bins' "$here/radio.bpf.c" || fail "the radio program has no inode map"
+grep -q 'fence_encode_dev' "$here/radio.bpf.c" || fail "the radio program does not encode s_dev"
+grep -q 'FENCE_NL80211_GET_FTM_RESPONDER_STATS' "$here/radio.bpf.c" || fail "responder stats are open"
+! grep -q 'fence_is_supplicant' "$here/radio.bpf.c" || fail "the allowlist still trusts the process name"
+grep -q 'ftm-start' "$here/linux-rg-fence.c" || fail "status has no ftm-start name"
+grep -q 'allow-ftm-bin' "$here/linux-rg-fence.c" || fail "the loader has no --allow-ftm-bin"
+grep -q '/usr/bin/wpa_supplicant' "$here/linux-rg-fence.c" || fail "wpa_supplicant is not a default"
+grep -q '/usr/lib/iwd/iwd' "$here/linux-rg-fence.c" || fail "iwd is not a default"
+grep -q 'mountinfo' "$here/linux-rg-fence.c" || fail "the loader does not read mountinfo"
+grep -q 'bpf_map_freeze' "$here/linux-rg-fence.c" || fail "the allowlist is not frozen"
+
+echo 'net-fence ftm selftest: pass'

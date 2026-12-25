@@ -3,6 +3,27 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## 7.3.11.arch1-6
+
+### Tools
+
+- The radio fence refuses `NL80211_CMD_PEER_MEASUREMENT_START` and
+  `NL80211_CMD_GET_FTM_RESPONDER_STATS` unless the executable inode was
+  registered and the process has `CAP_NET_ADMIN` in the initial user
+  namespace. The loader registers `/usr/bin/wpa_supplicant` and
+  `/usr/lib/iwd/iwd` when those files exist. The key is the superblock
+  device and the inode. The process name is not consulted.
+- `rgx1gen11-ax211-check` records the AX211 ucode API from
+  `iwlwifi-so-a0-gf-a0-<api>.ucode` and `iwlwifi-ma-b0-gf-a0-<api>.ucode`,
+  including compressed names. API 81 and newer is `api-81-plus`. An older
+  API is `ftm-capable-older`. `--require-firmware` asks for the
+  `so-a0-gf-a0` ucode and for both `iwlwifi-so-a0-gf-a0.pnvm` and
+  `iwlwifi-ma-b0-gf-a0.pnvm`.
+- `warpctl` brings a WireGuard tunnel up and seals the interactive plane.
+  `warp-portal` answers from the underlay. The package installs both
+  programs and the initramfs hook. `iproute2` is optional, for
+  `warpctl boot`.
+
 ## 7.3.11.arch1-5 - 2026-12-25
 
 ### Package

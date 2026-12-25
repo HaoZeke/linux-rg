@@ -29,6 +29,7 @@ It holds for the whole machine. These get =EPERM=, or do not see the message:
 | What | Hook |
 |------+------|
 | nl80211 requests, in any message of a buffer | =netlink_send= |
+| =NL80211_CMD_PEER_MEASUREMENT_START= and =NL80211_CMD_GET_FTM_RESPONDER_STATS=, in any message of a buffer | =netlink_send= |
 | nl80211 answers and multicast events | =socket_sock_rcv_skb= |
 | =IFLA_WIRELESS= in =RTM_NEWLINK=, the events of the wireless extensions | =socket_sock_rcv_skb= |
 | ioctls =0x8b00= to =0x8bff= on sockets, 64-bit and 32-bit | =file_ioctl=, =file_ioctl_compat= |
@@ -39,12 +40,36 @@ Privileged is who has =CAP_NET_ADMIN= in the initial user namespace, or whose
 effective user is one of =--exempt-uid=. For the last two rows =CAP_NET_RAW= is enough. Root in a
 user namespace of its own is not privileged.
 
+Fine timing measurement is narrower. =NL80211_CMD_PEER_MEASUREMENT_START=
+and =NL80211_CMD_GET_FTM_RESPONDER_STATS= are refused unless the executable
+inode was registered and the process has =CAP_NET_ADMIN= in the initial user
+namespace. The loader registers =/usr/bin/wpa_supplicant= and
+=/usr/lib/iwd/iwd= when those files exist, and every =--allow-ftm-bin PATH=.
+The key is the superblock device and the inode. The device is
+=new_encode_dev= of =inode->i_sb->s_dev=. On Btrfs a subvolume's =stat=
+device is anonymous and is not that value, so the loader reads the
+superblock =MAJOR:MINOR= from =/proc/self/mountinfo=, the row whose mount id
+is the file's =statx= mount id. The process name is not consulted, so
+=prctl= and a symlink to some other binary do not pass. A symlink to a
+registered binary is that binary. An exempt uid is not enough. =--audit=
+counts the command and still allows it. The allowlist is frozen after it
+is filled.
+
+=NL80211_CMD_PEER_MEASUREMENT_RESULT= and =COMPLETE= are replies the kernel
+sends to the socket that started the measurement. An unprivileged socket
+already drops every nl80211 message on the way in, and a caller that cannot
+start a measurement gets no reply. A non-supplicant with =CAP_NET_ADMIN= can
+still set an FTM responder on its own access point and can still send action
+frames. Those are not this command.
+
 nl80211 gets another family number each time cfg80211 loads. A program on
 =genl_register_family= follows that, so the fence holds after a reload.
 
 =net-fence/linux-rg-fence.service= loads it at boot. The radio daemons require
-the unit: they do not start when it fails. Use =systemctl reload= for new
-options, because a restart also restarts the daemons. Options go in a drop-in:
+the unit: they do not start when it fails. Use
+=systemctl reload linux-rg-fence= for new options, and again after a package
+upgrade of =wpa_supplicant= or =iwd=, because the new binary has a new inode.
+A restart also restarts the daemons. Options go in a drop-in:
 
 #+begin_src conf
 [Service]
@@ -151,7 +176,10 @@ all the same, next to the old one.
 each attack before and after the load. The radios are mac80211_hwsim and a
 virtual Bluetooth controller, the wire and the tunnel are veth pairs with
 tcpdump at the other end. =.github/workflows/net-fence.yml= runs it on a plain
-kernel and on one with KASAN.
+kernel and on one with KASAN. The guest starts a fine timing measurement
+from a binary that is not registered, including one that has named itself
+=iwd=, and from the registered inode, and records whether
+=nl80211_pmsr_start= runs. The refused send is =EPERM=.
 =ci/tailscale/run.sh TREE WORKDIR= builds the same egress fence beside the
 policy rules a Tailscale client installs, and checks that traffic for the
 tunnel still leaves by the tun. =docs/tailscale.org= has the rules and what

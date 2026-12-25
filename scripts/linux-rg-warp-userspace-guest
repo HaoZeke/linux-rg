@@ -1,0 +1,139 @@
+#!/bin/sh
+# pid 1. Builds a WireGuard underlay and asks warpctl to seal Net_W.
+set -u
+
+fail() {
+	printf '%s\n' "$1"
+	echo "FAIL warp-userspace"
+	poweroff -f
+	exit 1
+}
+
+mount -t proc proc /proc || fail "mount proc"
+mount -t sysfs sysfs /sys || fail "mount sys"
+mount -t devtmpfs devtmpfs /dev || mount -t tmpfs tmpfs /dev || fail "mount dev"
+mkdir -p /run /tmp /sys/kernel/security
+mount -t tmpfs tmpfs /run || fail "mount run"
+mount -t securityfs securityfs /sys/kernel/security || true
+export PATH=/bin
+
+echo "=== the guest"
+
+/bin/ip netns add isp || fail "netns"
+/bin/ip link add phy0 type veth peer name isp0 || fail "veth"
+/bin/ip link set isp0 netns isp || fail "move isp0"
+/bin/ip addr add 198.51.100.1/24 dev phy0 || fail "addr phy0"
+/bin/ip link set phy0 up || fail "up phy0"
+/bin/ip netns exec isp /bin/ip link set lo up || fail "lo"
+/bin/ip netns exec isp /bin/ip addr add 198.51.100.2/24 dev isp0 || fail "addr isp0"
+/bin/ip netns exec isp /bin/ip link set isp0 up || fail "up isp0"
+
+echo 1 >/proc/sys/net/ipv4/ip_forward || fail "forward"
+echo 0 >/proc/sys/net/ipv4/conf/all/rp_filter || fail "rp_filter"
+echo 0 >/proc/sys/net/ipv4/conf/phy0/rp_filter || fail "rp_filter phy0"
+if [ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then
+	echo 1 >/proc/sys/net/ipv6/conf/all/disable_ipv6
+	echo 1 >/proc/sys/net/ipv6/conf/phy0/disable_ipv6
+fi
+/bin/ip netns exec isp sh -c 'echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 0 > /proc/sys/net/ipv4/conf/isp0/rp_filter; if [ -e /proc/sys/net/ipv6/conf/all/disable_ipv6 ]; then echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6; echo 1 > /proc/sys/net/ipv6/conf/isp0/disable_ipv6; fi'
+
+warpctl keygen --private /run/local.priv --public /run/local.pub || fail "local key"
+warpctl keygen --private /run/remote.priv --public /run/remote.pub || fail "remote key"
+
+/bin/ip netns exec isp /bin/ip link add wg1 type wireguard || fail "remote wg"
+/bin/ip netns exec isp warpctl wg-set --ifname wg1 \
+	--private-key-file /run/remote.priv \
+	--peer-key-file /run/local.pub \
+	--listen-port 51820 \
+	--endpoint 198.51.100.1:51820 \
+	--allowed 10.77.0.0/24 || fail "remote wg-set"
+/bin/ip netns exec isp /bin/ip addr add 10.88.0.1/24 dev wg1 || fail "wg1 addr"
+/bin/ip netns exec isp /bin/ip link set wg1 mtu 1420 up || fail "wg1 up"
+/bin/ip netns exec isp sh -c 'echo 0 > /proc/sys/net/ipv4/conf/wg1/rp_filter'
+/bin/ip netns exec isp /bin/ip route replace 10.77.0.0/24 dev wg1 || fail "wg1 route"
+
+tag=WARP-CLEARTEXT-TAG-9f3a
+/bin/ip netns exec isp warp-userspace-test listen 10.88.0.1 9 /run/tunnel-ok "$tag" &
+/bin/ip netns exec isp warp-userspace-test sniff isp0 /run/sniff.out "$tag" 51820 &
+
+mkdir -p /dev/vfio
+if [ ! -e /dev/mem ]; then
+	mknod -m 600 /dev/mem c 1 1 || fail "dev mem"
+fi
+if [ ! -e /dev/vfio/vfio ]; then
+	mknod -m 600 /dev/vfio/vfio c 10 196 || fail "dev vfio"
+fi
+/bin/warp-userspace-test unix /warp-plane.sock &
+
+i=0
+while [ ! -s /run/sniff.pid ] || [ ! -s /run/listen.pid ] || [ ! -s /run/unix.pid ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 10 ]; then
+		fail "listener did not start"
+	fi
+	sleep 1
+done
+
+cat > /run/boot.conf <<'EOF'
+phys=phy0
+endpoint=198.51.100.2:51820
+private_key_file=/run/local.priv
+peer_key_file=/run/remote.pub
+listen_port=51820
+wg_addr=10.88.0.2/24
+tunnel_peer=10.88.0.1/32
+warp_addr=10.77.0.2/24
+warp_gw=10.77.0.1
+origin=wrong.example
+exec=/bin/warp-userspace-test
+EOF
+warpctl boot --conf /run/boot.conf --origin portal.example -- \
+	probe --tunnel 10.88.0.1 --port 9 --tag "$tag" \
+	--phys 198.51.100.2 --origin portal.example
+probe_rc=$?
+echo "probe_exit=$probe_rc"
+
+if [ -s /run/sniff.pid ]; then
+	kill "$(cat /run/sniff.pid)" 2>/dev/null || true
+	i=0
+	while kill -0 "$(cat /run/sniff.pid)" 2>/dev/null; do
+		i=$((i + 1))
+		if [ "$i" -gt 50 ]; then
+			break
+		fi
+		sleep 1
+	done
+fi
+if [ -s /run/listen.pid ]; then
+	kill "$(cat /run/listen.pid)" 2>/dev/null || true
+fi
+
+clear=1
+wg=0
+other=1
+if [ -s /run/sniff.out ]; then
+	clear=$(sed -n 's/^clear=//p' /run/sniff.out)
+	wg=$(sed -n 's/^wg=//p' /run/sniff.out)
+	other=$(sed -n 's/^other=//p' /run/sniff.out)
+fi
+clear=${clear:-1}
+wg=${wg:-0}
+other=${other:-1}
+echo "sniff clear=$clear wg=$wg other=$other"
+if [ -r /sys/kernel/security/warp/underlay ]; then
+	echo "underlay:"
+	cat /sys/kernel/security/warp/underlay
+fi
+if [ -s /run/tunnel-ok ]; then
+	echo "tunnel_file=ok"
+else
+	echo "tunnel_file=missing"
+fi
+
+if [ "$probe_rc" -eq 0 ] && [ "$clear" -eq 0 ] && [ "$other" -eq 0 ] &&
+	[ "$wg" -gt 0 ] && [ -s /run/tunnel-ok ]; then
+	echo "ok warp-userspace"
+else
+	echo "FAIL warp-userspace"
+fi
+poweroff -f

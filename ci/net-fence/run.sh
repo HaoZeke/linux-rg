@@ -67,7 +67,8 @@ pack() {
     rm -f "$stage/bin/${name##*/}"
     add "$name"
   done
-  gcc -O2 -Wall -Wextra -Werror -static -o "$stage/bin/probe" "$here/probe.c"
+  gcc -O2 -Wall -Wextra -Werror -static -I"$repo/net-fence" \
+    -o "$stage/bin/probe" "$here/probe.c"
   printf '%s\n' interface=wlan0 driver=nl80211 ssid=fence-net hw_mode=g channel=6 \
     >"$stage/etc/ap.conf"
   install "$here/guest" "$stage/init"
