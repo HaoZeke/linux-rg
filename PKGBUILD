@@ -84,6 +84,7 @@ _patches=(
   0068-kernel-keyed-siphash-futex-posix-timers.patch
   0070-fs-inotify-restrict-unreadable-child.patch
   0071-drm-rust-edid-privacy-scrubber.patch
+  0073-fuse-userns-mounts-disabled-sysctl.patch
   0074-landlock-tsync-drop-exec-update-lock.patch
   0075-mm-memcontrol-memory-high-kthread-zswap-fix.patch
   0077-fs-device-sidechannel-restrict.patch
