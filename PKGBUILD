@@ -3,7 +3,7 @@
 
 pkgbase=linux-rg
 pkgver=7.3.11.arch1
-pkgrel=6
+pkgrel=7
 pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
@@ -328,6 +328,7 @@ _package() {
     case $name in
       *-selftest) ;;
       *.conf) install -Dt "$pkgdir/usr/lib/modprobe.d" -m644 "$file" ;;
+      *.profile) install -Dt "$pkgdir/usr/lib/linux-rg" -m644 "$file" ;;
       *.rules) install -Dm644 "$file" "$pkgdir/usr/lib/udev/rules.d/$name" ;;
       *.service) install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$file" ;;
       *) install -Dt "$pkgdir/usr/bin" -m755 "$file" ;;

@@ -1,0 +1,81 @@
+name: sandbox
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.patch'
+      - PKGBUILD
+      - 'sandbox/**'
+      - 'ci/sandbox/**'
+      - ci/kasan.config
+      - .github/workflows/sandbox.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: kvm
+            memory: 2G
+            timeout: 2400
+          - name: kvm-kasan
+            memory: 4G
+            timeout: 3600
+            fragment: ci/kasan.config
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: sandbox-${{ matrix.name }}-${{ hashFiles('*.patch', '.SRCINFO', 'ci/sandbox/guest.config', 'ci/sandbox/rg-sandbox-fixture.c', 'ci/kasan.config') }}
+          restore-keys: sandbox-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev zlib1g-dev \
+            dwarves zstd cpio kmod clang llvm busybox-static qemu-system-x86 ccache \
+            build-essential
+          if [ ! -e /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay-work
+      - name: Build and run the guest
+        env:
+          MEMORY: ${{ matrix.memory }}
+          TIMEOUT: ${{ matrix.timeout }}
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/sandbox/run.sh \
+            ~/replay-work/linux-* ~/sandbox-work ${{ matrix.fragment }}
+      - name: Keep the compiled objects
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sandbox-serial-${{ matrix.name }}
+          path: ~/sandbox-work/serial.log

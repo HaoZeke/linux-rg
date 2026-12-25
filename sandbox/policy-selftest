@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# The allow list names READ and WRITE, and the three opcodes a sandbox refuses
+# are not on it. This does not call io_uring_register: the host kernel is not
+# the one under test.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -Wconversion -DSANDBOX_POLICY_ONLY -DSANDBOX_ENTER_DRYRUN \
+  -I"$here" -o "$tmp/sandbox" "$here/linux-rg-sandbox.c"
+gcc -O2 -Wall -Wextra -Werror -Wconversion -I"$here" \
+  -o "$tmp/probe" "$here/../ci/sandbox/probe.c"
+
+out=$("$tmp/sandbox" policy)
+while IFS= read -r line; do
+  [[ $line =~ ^(allowed|denied)\ IORING_(OP|REGISTER|UNREGISTER)_[A-Z0-9_]+\ [0-9]+$ ]] ||
+    fail "bad policy line: $line"
+done <<<"$out"
+
+for line in \
+  'allowed IORING_OP_READ 22' \
+  'allowed IORING_OP_WRITE 23' \
+  'denied IORING_OP_MSG_RING 40' \
+  'denied IORING_OP_FUTEX_WAIT 51' \
+  'denied IORING_OP_FUTEX_WAITV 53' \
+  'allowed IORING_REGISTER_BUFFERS 0' \
+  'allowed IORING_REGISTER_PROBE 8' \
+  'allowed IORING_REGISTER_ENABLE_RINGS 12' \
+  'denied IORING_REGISTER_SEND_MSG_RING 31' \
+  'denied IORING_REGISTER_RESTRICTIONS 11'
+do
+  grep -qxF "$line" <<<"$out" || fail "missing $line"
+done
+
+while read -r kind name num; do
+  [[ $kind == denied ]] || continue
+  family=$(printf '%s' "$name" | sed -E 's/^(IORING_(OP|REGISTER|UNREGISTER))_.*/\1/')
+  grep -q "^allowed ${name} " <<<"$out" && fail "$name is allowed"
+  grep -q "^allowed ${family}_.* ${num}$" <<<"$out" && fail "$family $num is allowed"
+done <<<"$out"
+
+enter=$("$tmp/sandbox" enter --uid 65534 -- /bin/sh -c 'printf hi')
+[[ $enter == $'uid 65534\ncmd /bin/sh -c printf hi' ]] || fail "enter did not parse: $enter"
+keep=$("$tmp/sandbox" enter -- /bin/true)
+[[ $keep == $'uid keep\ncmd /bin/true' ]] || fail "enter without uid: $keep"
+status=0
+"$tmp/sandbox" enter >/dev/null 2>"$tmp/err" || status=$?
+[[ $status -eq 2 ]] || fail "bare enter exited $status"
+status=0
+"$tmp/sandbox" enter --bogus /bin/true >/dev/null 2>"$tmp/err" || status=$?
+[[ $status -eq 2 ]] || fail "unknown enter option exited $status"
+status=0
+"$tmp/sandbox" enter --uid 65534 >/dev/null 2>"$tmp/err" || status=$?
+[[ $status -eq 2 ]] || fail "enter without a command exited $status"
+status=0
+"$tmp/sandbox" enter --uid 4294967295 -- /bin/sh >/dev/null 2>"$tmp/err" || status=$?
+[[ $status -eq 1 ]] || fail "uid 4294967295 exited $status"
+grep -q 'not a number' "$tmp/err" || fail "uid 4294967295 said $(cat "$tmp/err")"
+
+mode=$("$tmp/probe" mode /etc/passwd)
+[[ $mode =~ ^[0-7]{4}$ ]] || fail "probe mode printed $mode"
+if "$tmp/probe" >/dev/null 2>&1; then
+  fail "probe without arguments succeeded"
+fi
+
+echo 'sandbox policy selftest: pass'

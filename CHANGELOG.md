@@ -3,6 +3,24 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## 7.3.11.arch1-7
+
+### Tools
+
+- `linux-rg-sandbox` loads a BPF program that refuses unprivileged opens of
+  IIO motion, pressure and light channels, including indexed names, thermal
+  zone temperature, the hwmon `temp*_input` mirror, and `scaling_cur_freq`.
+  `enter` drops to `--uid` and denies `IORING_OP_MSG_RING`,
+  `IORING_OP_FUTEX_WAIT`, `IORING_OP_FUTEX_WAITV` and register opcodes other
+  than buffers, files, provided-buffer rings, probe and enable-rings. Nothing
+  is on until the program is run. `docs/sandbox.org` describes both. The
+  packages do not hold it yet.
+- `rgx1gen11-damon-reclaim` is the opt-in switch for DAMON reclaim on the
+  32 GiB X1. It stays off at boot. `ci/damon-reclaim` records reclaim
+  counters and active-set latency in a KVM guest with the switch off and on.
+  The cold buffer is anonymous. Latency samples cover the hold from
+  `min_age` onward.
+
 ## 7.3.11.arch1-6
 
 ### Tools

@@ -1,0 +1,166 @@
+#+TITLE: Sensor fence and io_uring sandbox
+#+DATE: [2026-12-25 Fri]
+
+A program without privilege can read a local sensor, and a sandboxed program
+can still submit every =io_uring= opcode. =sandbox/= holds =linux-rg-sandbox=,
+which loads one BPF program against the first and registers an allow list
+against the second. The kernel needs no patch.
+
+The packages do not hold these files yet. Nothing is on until the program runs.
+
+* Build
+
+=sandbox/build OUT TREE VMLINUX= takes a kernel tree and its =vmlinux= with
+BTF. It builds bpftool and libbpf from that tree, then =OUT/linux-rg-sandbox=.
+It needs clang, llvm, libelf and zlib.
+
+The kernel has to have =CONFIG_BPF_LSM=y=, BTF, and =bpf= in =CONFIG_LSM= or
+=lsm==. =config.x86_64= has all of them. The loader fails when =bpf= is not in
+=/sys/kernel/security/lsm=, because the program would attach and never run.
+=enter= needs =CONFIG_IO_URING=y=, which is the default.
+
+* The sensor fence
+
+=linux-rg-sandbox sensor [--audit] [--exempt-uid UID]...=
+
+It refuses =open= of three kinds of sysfs file, with =EACCES=:
+
+| File | Where it lives after symlinks |
+|------+-------------------------------|
+| =in_accel*=, =in_anglvel*=, =in_magn*=, =in_pressure*=, =in_illuminance*=, =in_intensity*= | under =iio:device*= |
+| =temp= | under =thermal_zone*= |
+| =temp*_input= | under =hwmon*= |
+| =scaling_cur_freq= | =cpufreq/policy*=, which is what =cpu*/cpufreq/scaling_cur_freq= opens |
+
+An indexed IIO channel has no underscore before the index, so =in_pressure0_raw=
+and =in_accel0_x_raw= are the same kind of file as =in_pressure_raw= and
+=in_accel_x_raw=. =CONFIG_THERMAL_HWMON=y= mirrors a zone at
+=hwmonN/tempM_input=, mode =0444=, and that file is refused with the zone's
+=temp=. The count for both is =thermal=.
+
+=in_voltage*=, the thermal zone's =type=, an hwmon =name=, and
+=cpuinfo_cur_freq= stay as they are. =cpuinfo_cur_freq= is mode =0400= already.
+=energy_uj= is left to the kernel, which does not make it world-readable.
+=perf_event_paranoid= is not changed. =cpufreq/stats/time_in_state= and the
+=cpu MHz= line in =/proc/cpuinfo= stay world-readable.
+
+Root in the initial user namespace can still read these files. Root in a user
+namespace of its own cannot: its capabilities belong to that namespace. An
+exempt uid is an effective uid in the initial namespace, and root is not given
+by number. The same uid in a child user namespace is refused. A value of
+4294967295 is rejected, because =setresuid= treats it as "leave the uid alone".
+
+=chmod= on these files does stick until the attribute is created again. kernfs
+stores the mode, and the permission check uses it. IIO registers a write
+method beside the read (=drivers/iio/industrialio-core.c=), so a channel
+attribute is born =0644= and comes back as =0644=. It is still world-readable.
+A thermal, hwmon or cpufreq attribute is born =0444=. A mode set by udev does
+not survive that, so the fence is the guard. It refuses the open while the
+file is still world-readable. An open from before the load stays usable.
+
+=--audit= counts and allows every open. The default is to enforce. The count
+is in the =hits= map: =iio=, =thermal= and =freq=.
+
+=sandbox/linux-rg-sandbox.service= is a oneshot with no =ExecStop=. The pinned
+link stays when the unit stops. No other unit requires it, and the package
+does not enable it. Options go in a drop-in:
+
+#+begin_src conf
+[Service]
+Environment="SANDBOX_OPTIONS=--exempt-uid 1000"
+#+end_src
+
+* The io_uring sandbox
+
+=linux-rg-sandbox enter [--uid UID] [--] COMMAND...=
+
+It sets =no_new_privs=, then =io_uring_register= with a blind file descriptor
+and =IORING_REGISTER_RESTRICTIONS=. The allow list is the whole set of opcodes
+a ring of this task may submit:
+
+| Opcode | Number |
+|--------+--------|
+| =IORING_OP_NOP= | 0 |
+| =IORING_OP_READV= | 1 |
+| =IORING_OP_WRITEV= | 2 |
+| =IORING_OP_READ_FIXED= | 4 |
+| =IORING_OP_WRITE_FIXED= | 5 |
+| =IORING_OP_READ= | 22 |
+| =IORING_OP_WRITE= | 23 |
+
+=IORING_OP_MSG_RING= (40), =IORING_OP_FUTEX_WAIT= (51) and
+=IORING_OP_FUTEX_WAITV= (53) are not on it. Neither is any other opcode,
+including =IORING_OP_FUTEX_WAKE=. The kernel checks the list before it
+prepares the request, and a miss is =EACCES=. A futex wait therefore cannot
+block. =READ= and =WRITE= of a file the program already holds still complete.
+
+The same registration allows only these =io_uring_register= opcodes: buffers,
+files, provided-buffer rings, probe, and enable-rings. =IORING_REGISTER_SEND_MSG_RING=
+and =IORING_REGISTER_RESTRICTIONS= are not among them, so a blind send cannot
+stand in for =MSG_RING=, and a ring created with =IORING_SETUP_R_DISABLED=
+cannot replace the list before it is enabled. Any other register opcode is
+refused the same way.
+
+With =--uid=, the process drops to that user after the list is registered,
+then execs =COMMAND=. A ring =COMMAND= creates inherits the list, and so does
+a child after =fork= or =exec=. The list can be registered once. A second
+=enter= is refused. A ring that was created before =enter=, or passed in
+afterwards, keeps the rules it was created with.
+
+=linux-rg-sandbox policy= prints both allow lists and the named refusals.
+It does not register anything.
+
+* No lease
+
+The link is pinned below =/sys/fs/bpf/linux-rg-sandbox/=, which only root can
+enter. It has no time limit. When the loader or the unit stops, the fence
+stays. A second =sensor= attaches the new program before it removes the old
+one. If it fails, the old one stays.
+
+=linux-rg-sandbox unload= is the only command that removes the fence, and a
+reboot does. =status= prints the mode and the three counts. It exits 1 when
+nothing is loaded or the link is gone.
+
+* What is still open
+
+- A file descriptor opened before the load can still be read.
+- =cpuinfo_cur_freq= is root-only by its mode. Other cpufreq files, such as
+  =scaling_available_frequencies=, stay world-readable.
+- IIO channels other than acceleration, angular velocity, magnetic field,
+  pressure, illuminance and intensity stay world-readable. =in_voltage*= is
+  one of them. Indexed and plain names of the six are both refused.
+- The thermal zone's =type= and trip points stay world-readable, and so does
+  an hwmon file that is not =temp*_input=. =cpufreq= statistics
+  (=time_in_state=) and =/proc/cpuinfo= stay world-readable.
+- A ring descriptor opened before =enter=, or received later, is not covered
+  by the allow list. The list applies to rings created afterwards.
+- =energy_uj= and =perf_event_paranoid= are not touched.
+- =enter= does not confine =read=, =write= or =open=. It confines =io_uring=
+  opcodes. A program that does not use =io_uring= is unchanged.
+- The cost of the hook is not measured.
+
+* Test
+
+=ci/sandbox/run.sh TREE WORKDIR= builds a kernel, boots it under KVM and runs
+the guest in =ci/sandbox/guest=. The guest loads =ci/sandbox/rg-sandbox-fixture=,
+which makes an IIO device (plain and indexed channels, including light), a
+thermal zone with its hwmon mirror and, when the guest has no cpufreq driver,
+=scaling_cur_freq=. It chmods an IIO attribute, recreates it, and checks that
+the mode is =0644= again. Unprivileged opens then succeed. After
+=linux-rg-sandbox sensor= the same opens, now from =enter --uid 65534 --=,
+are =EACCES= while the file is still world-readable. That includes a bind
+mount and a symlink. Root still reads. Root in a new user namespace does not. An exempt
+uid reads in the initial namespace and does not in a child namespace.
+=in_voltage*=, the zone's =type= and the hwmon =name= still open. =--audit=
+counts an open and allows it. A uid of 4294967295 is refused.
+
+=probe as-user uring= submits =IORING_OP_MSG_RING=, =IORING_OP_FUTEX_WAIT= and
+=IORING_OP_FUTEX_WAITV= without the allow list, and =enter= submits them with
+it. The first result is not =EACCES=. The second is. The same split covers a
+blind =IORING_REGISTER_SEND_MSG_RING=, a try to widen an
+=IORING_SETUP_R_DISABLED= ring, and a child after =fork= and after =exec=.
+=READ= and =WRITE= return a byte count both times.
+
+=.github/workflows/sandbox.yml= runs this on =ubuntu-24.04= with KVM, and
+again with KASAN. =sandbox/policy-selftest= checks the allow list and =enter=
+parsing without a kernel, and =sandbox/unit-selftest= checks the unit.

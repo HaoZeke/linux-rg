@@ -1,0 +1,436 @@
+#!/bin/sh
+# First process of the sandbox guest. Sensors are world-readable until the
+# fence is loaded. io_uring opcodes are unrestricted until enter registers
+# the allow list. Each line that is not what it has to be is one failure.
+export PATH=/bin HOME=/tmp
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+expect() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+# first GLOB...: the first path that exists
+first() {
+	for f in "$@"; do
+		if [ -e "$f" ]; then
+			printf '%s\n' "$f"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# run WANT LABEL COMMAND...: one line from COMMAND, compared with WANT
+run() {
+	want=$1
+	label=$2
+	shift 2
+	echo "\$ $*"
+	got=$("$@") || true
+	printf 'gate-%s\n' "$label $got"
+	expect "$want" "$got" "gate-$label"
+}
+
+# not_denied LABEL COMMAND...: any result but EACCES, and not an empty one
+not_denied() {
+	label=$1
+	shift
+	echo "\$ $*"
+	got=$("$@") || true
+	printf 'gate-%s\n' "off $label $got"
+	if [ "$got" = EACCES ] || [ -z "$got" ]; then
+		expect "not-EACCES" "${got:-empty}" "gate-off $label"
+	else
+		expect "$got" "$got" "gate-off $label"
+	fi
+}
+
+# rejects LABEL COMMAND...: the command refuses the argument
+rejects() {
+	label=$1
+	shift
+	echo "\$ $*"
+	got=$("$@" 2>&1) || true
+	printf 'gate-%s\n' "$label $got"
+	case $got in
+	*"not a number"*)
+		expect ok ok "gate-$label"
+		;;
+	*)
+		expect "not a number" "$got" "gate-$label"
+		;;
+	esac
+}
+
+# holds NEEDLE LABEL COMMAND...: stdout and stderr contain NEEDLE
+holds() {
+	needle=$1
+	label=$2
+	shift 2
+	echo "\$ $*"
+	got=$("$@" 2>&1) || true
+	printf 'gate-%s\n' "$label $got"
+	case $got in
+	*"$needle"*)
+		expect ok ok "gate-$label"
+		;;
+	*)
+		expect "$needle" "$got" "gate-$label"
+		;;
+	esac
+}
+
+need() {
+	if [ -n "$2" ] && [ -e "$2" ]; then
+		echo "using $1 $2"
+		return 0
+	fi
+	echo "FAIL  missing  $1"
+	failed=$((failed + 1))
+	find /sys/bus/iio /sys/class/thermal /sys/class/hwmon \
+		/sys/devices/system/cpu/cpu0 /sys/devices/system/cpu/cpufreq \
+		-name '*cur_freq' -o -name 'in_*' -o -name temp -o -name 'temp*_input' \
+		-o -name type -o -name name 2>/dev/null | head -n 80
+	dmesg | tail -n 40
+	return 1
+}
+
+pick() {
+	iio=$(first /sys/bus/iio/devices/iio:device*/in_accel_x_raw) || true
+	angl=$(first /sys/bus/iio/devices/iio:device*/in_anglvel_x_raw) || true
+	magn=$(first /sys/bus/iio/devices/iio:device*/in_magn_x_raw) || true
+	pres=$(first /sys/bus/iio/devices/iio:device*/in_pressure_raw) || true
+	pres0=$(first /sys/bus/iio/devices/iio:device*/in_pressure0_raw) || true
+	acc0=$(first /sys/bus/iio/devices/iio:device*/in_accel0_x_raw) || true
+	lux=$(first /sys/bus/iio/devices/iio:device*/in_illuminance_input) || true
+	lux0=$(first /sys/bus/iio/devices/iio:device*/in_illuminance0_input) || true
+	inten=$(first /sys/bus/iio/devices/iio:device*/in_intensity_both_raw) || true
+	inten0=$(first /sys/bus/iio/devices/iio:device*/in_intensity0_raw) || true
+	volt=$(first /sys/bus/iio/devices/iio:device*/in_voltage0_raw) || true
+}
+
+hwmon_of() {
+	hwmon=
+	hwname=
+	for n in /sys/class/hwmon/hwmon*/name; do
+		if [ ! -e "$n" ]; then
+			continue
+		fi
+		name=$(cat "$n" 2>/dev/null) || continue
+		if [ "$name" = rg_sandbox ] || [ "$name" = rg-sandbox ]; then
+			hwmon=${n%/*}/temp1_input
+			hwname=$n
+		fi
+	done
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /sys/fs/bpf /sys/kernel/security /tmp
+mount -t tmpfs tmpfs /tmp
+mount -t bpf bpf /sys/fs/bpf
+mount -t securityfs securityfs /sys/kernel/security
+if [ -f /proc/sys/kernel/io_uring_disabled ]; then
+	echo 0 >/proc/sys/kernel/io_uring_disabled
+fi
+
+title "fixture"
+if ! insmod /fixture.ko; then
+	dmesg | tail -n 40
+	echo "FAIL  insmod  fixture"
+	failed=$((failed + 1))
+fi
+
+pick
+hwmon_of
+freq=$(first /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq) || true
+temp=
+kind=
+for z in /sys/class/thermal/thermal_zone*; do
+	if [ -e "$z/type" ] && [ "$(cat "$z/type")" = rg-sandbox ]; then
+		temp=$z/temp
+		kind=$z/type
+	fi
+done
+need iio "$iio" || true
+need anglvel "$angl" || true
+need magn "$magn" || true
+need pressure "$pres" || true
+need pressure0 "$pres0" || true
+need accel0 "$acc0" || true
+need illuminance "$lux" || true
+need illuminance0 "$lux0" || true
+need intensity "$inten" || true
+need intensity0 "$inten0" || true
+need voltage "$volt" || true
+need freq "$freq" || true
+need thermal "$temp" || true
+need type "$kind" || true
+need hwmon "$hwmon" || true
+need hwmon-name "$hwname" || true
+
+# IIO registers a write method, so a channel file is 0644. The others are 0444.
+creation_mode() {
+	case $1 in
+	thermal|hwmon|freq) printf '%s\n' 0444 ;;
+	*) printf '%s\n' 0644 ;;
+	esac
+}
+
+title "born world-readable"
+for pair in \
+	"iio $iio" "anglvel $angl" "magn $magn" "pressure $pres" \
+	"pressure0 $pres0" "accel0 $acc0" "illuminance $lux" \
+	"illuminance0 $lux0" "intensity $inten" "intensity0 $inten0" \
+	"thermal $temp" "hwmon $hwmon" "freq $freq"
+do
+	set -- $pair
+	if [ -e "$2" ]; then
+		got=$(probe mode "$2") || true
+		echo "born $1 $got"
+		expect "$(creation_mode "$1")" "$got" "born $1"
+	fi
+done
+
+title "chmod is honored, and IIO is 0644 again after it is created"
+if [ -e "$iio" ]; then
+	got=$(probe chmod "$iio" 0600) || true
+	echo "chmod iio $got"
+	expect 0600 "$got" "chmod iio"
+fi
+# id -1 registers the device under its name, with no ".N" suffix.
+dev=
+base=/sys/bus/platform/drivers/rg-sandbox-fixture
+if [ -e "$base/rg-sandbox-fixture" ]; then
+	dev=rg-sandbox-fixture
+else
+	for d in "$base"/rg-sandbox-fixture.*; do
+		if [ -e "$d" ]; then
+			dev=${d##*/}
+		fi
+	done
+fi
+if [ -n "$dev" ]; then
+	echo "$dev" >/sys/bus/platform/drivers/rg-sandbox-fixture/unbind
+	echo "$dev" >/sys/bus/platform/drivers/rg-sandbox-fixture/bind
+	pick
+	if [ -e "$iio" ]; then
+		got=$(probe mode "$iio") || true
+		echo "rebind iio $got"
+		expect 0644 "$got" "rebind iio"
+	else
+		echo "FAIL  missing  iio after rebind"
+		failed=$((failed + 1))
+	fi
+	if [ -e "$pres0" ]; then
+		got=$(probe mode "$pres0") || true
+		echo "rebind pressure0 $got"
+		expect 0644 "$got" "rebind pressure0"
+	else
+		echo "FAIL  missing  pressure0 after rebind"
+		failed=$((failed + 1))
+	fi
+else
+	echo "FAIL  missing  platform device"
+	failed=$((failed + 1))
+fi
+for pair in "thermal $temp" "hwmon $hwmon" "freq $freq"; do
+	set -- $pair
+	if [ -e "$2" ]; then
+		got=$(probe chmod "$2" 0600) || true
+		echo "chmod $1 $got"
+		expect 0600 "$got" "chmod $1 down"
+		got=$(probe chmod "$2" 0444) || true
+		echo "chmod $1 $got"
+		expect 0444 "$got" "chmod $1 back"
+	fi
+done
+
+title "sensors before the fence"
+for pair in \
+	"iio $iio" "anglvel $angl" "magn $magn" "pressure $pres" \
+	"pressure0 $pres0" "accel0 $acc0" "illuminance $lux" \
+	"illuminance0 $lux0" "intensity $inten" "intensity0 $inten0" \
+	"thermal $temp" "hwmon $hwmon" "freq $freq" "voltage $volt"
+do
+	set -- $pair
+	if [ -e "$2" ]; then
+		run ok "off $1" probe as-user open "$2"
+	fi
+done
+
+title "sensors after the fence"
+out=$(linux-rg-sandbox sensor) || true
+echo "$out"
+expect "sensor: enforce" "$out" "load"
+for pair in \
+	"iio $iio" "anglvel $angl" "magn $magn" "pressure $pres" \
+	"pressure0 $pres0" "accel0 $acc0" "illuminance $lux" \
+	"illuminance0 $lux0" "intensity $inten" "intensity0 $inten0" \
+	"thermal $temp" "hwmon $hwmon" "freq $freq"
+do
+	set -- $pair
+	if [ -e "$2" ]; then
+		got=$(probe mode "$2") || true
+		echo "fenced $1 $got"
+		expect "$(creation_mode "$1")" "$got" "mode while fenced $1"
+		run EACCES "on $1" linux-rg-sandbox enter --uid 65534 -- probe open "$2"
+	fi
+done
+if [ -e "$iio" ]; then run ok "on root iio" probe open "$iio"; fi
+if [ -e "$iio" ]; then run EACCES "on userns iio" probe userns-root "$iio"; fi
+if [ -e "$volt" ]; then run ok "on voltage" linux-rg-sandbox enter --uid 65534 -- probe open "$volt"; fi
+if [ -e "$kind" ]; then run ok "on type" linux-rg-sandbox enter --uid 65534 -- probe open "$kind"; fi
+if [ -e "$hwname" ]; then run ok "on hwmon name" linux-rg-sandbox enter --uid 65534 -- probe open "$hwname"; fi
+if [ -e "$iio" ]; then
+	: >/tmp/iio-bind
+	if mount -o bind "$iio" /tmp/iio-bind; then
+		run EACCES "on bind" linux-rg-sandbox enter --uid 65534 -- probe open /tmp/iio-bind
+	else
+		echo "FAIL  mount  bind"
+		failed=$((failed + 1))
+	fi
+	ln -s "$iio" /tmp/iio-link
+	run EACCES "on symlink" linux-rg-sandbox enter --uid 65534 -- probe open /tmp/iio-link
+fi
+run 65534 "dropped uid" linux-rg-sandbox enter --uid 65534 -- /bin/sh -c 'probe id'
+linux-rg-sandbox status >/tmp/status || true
+echo "\$ linux-rg-sandbox status"
+cat /tmp/status
+for key in iio thermal freq; do
+	n=$(sed -n "s/^$key //p" /tmp/status | head -n 1)
+	if [ -n "$n" ] && [ "$n" -ge 1 ]; then
+		expect "$n" "$n" "hits $key"
+	else
+		expect ">=1" "${n:-none}" "hits $key"
+	fi
+done
+
+title "io_uring before the sandbox"
+printf 'abcdef' >/tmp/rw
+chmod 666 /tmp/rw
+not_denied msg_ring probe as-user uring msg_ring
+not_denied futex_wait probe as-user uring futex_wait
+not_denied futex_waitv probe as-user uring futex_waitv
+run EINVAL "off send" probe as-user reg send
+run ok "off personality" probe as-user reg personality
+run EBADFD "off enable" probe as-user reg enable
+run ok "off widen" probe as-user uring widen
+run EBADF "off disabled msg" probe as-user uring disabled-msg
+run ok "off read" probe as-user uring read /tmp/rw
+run ok "off write" probe as-user uring write /tmp/rw
+run ok "off disabled read" probe as-user uring disabled-read /tmp/rw
+
+title "io_uring after the sandbox"
+run EACCES "on msg_ring" linux-rg-sandbox enter --uid 65534 -- probe uring msg_ring
+run EACCES "on futex_wait" linux-rg-sandbox enter --uid 65534 -- probe uring futex_wait
+run EACCES "on futex_waitv" linux-rg-sandbox enter --uid 65534 -- probe uring futex_waitv
+run EACCES "on send" linux-rg-sandbox enter --uid 65534 -- probe reg send
+run EACCES "on personality" linux-rg-sandbox enter --uid 65534 -- probe reg personality
+run EBADFD "on enable" linux-rg-sandbox enter --uid 65534 -- probe reg enable
+run EACCES "on widen" linux-rg-sandbox enter --uid 65534 -- probe uring widen
+run EACCES "on disabled msg" linux-rg-sandbox enter --uid 65534 -- probe uring disabled-msg
+run EACCES "on child fork" linux-rg-sandbox enter --uid 65534 -- probe child-fork msg_ring
+run EACCES "on child exec" linux-rg-sandbox enter --uid 65534 -- probe child-exec msg_ring
+holds "cannot register restrictions" "nested enter" \
+	linux-rg-sandbox enter --uid 65534 -- linux-rg-sandbox enter --uid 65534 -- probe id
+run ok "on read" linux-rg-sandbox enter --uid 65534 -- probe uring read /tmp/rw
+run ok "on write" linux-rg-sandbox enter --uid 65534 -- probe uring write /tmp/rw
+run ok "on disabled read" linux-rg-sandbox enter --uid 65534 -- probe uring disabled-read /tmp/rw
+
+title "what stays closed on its own"
+if [ -f /proc/sys/kernel/perf_event_paranoid ]; then
+	n=$(cat /proc/sys/kernel/perf_event_paranoid)
+	echo "perf_event_paranoid $n"
+	if [ "$n" -ge 2 ]; then
+		expect "$n" "$n" "perf_event_paranoid"
+	else
+		expect ">=2" "$n" "perf_event_paranoid"
+	fi
+fi
+seen=0
+for f in /sys/class/powercap/*/energy_uj /sys/class/powercap/*/*/energy_uj; do
+	if [ ! -e "$f" ]; then
+		continue
+	fi
+	seen=1
+	got=$(probe open-user "$f") || true
+	echo "energy $got $f"
+	if [ "$got" = ok ]; then
+		expect "not-ok" ok "energy_uj"
+	else
+		expect "$got" "$got" "energy_uj"
+	fi
+done
+if [ "$seen" -eq 0 ]; then
+	echo "ok    absent  energy_uj"
+fi
+
+title "audit counts and still opens"
+if linux-rg-sandbox unload; then
+	echo "unload before audit"
+else
+	echo "FAIL  $?  unload before audit"
+	failed=$((failed + 1))
+fi
+out=$(linux-rg-sandbox sensor --audit) || true
+echo "$out"
+expect "sensor: audit" "$out" "audit load"
+if [ -e "$iio" ]; then run ok "audit iio" probe as-user open "$iio"; fi
+linux-rg-sandbox status >/tmp/status || true
+echo "\$ linux-rg-sandbox status"
+cat /tmp/status
+mode=$(sed -n '1p' /tmp/status)
+expect "sensor: audit" "$mode" "audit status"
+n=$(sed -n 's/^iio //p' /tmp/status | head -n 1)
+if [ -n "$n" ] && [ "$n" -ge 1 ]; then
+	expect "$n" "$n" "audit hits iio"
+else
+	expect ">=1" "${n:-none}" "audit hits iio"
+fi
+
+title "enforce again"
+out=$(linux-rg-sandbox sensor) || true
+echo "$out"
+expect "sensor: enforce" "$out" "reload"
+if [ -e "$iio" ]; then
+	run EACCES "reload iio" linux-rg-sandbox enter --uid 65534 -- probe open "$iio"
+fi
+
+title "an exempt user is only exempt in the initial namespace"
+out=$(linux-rg-sandbox sensor --exempt-uid 65534) || true
+echo "$out"
+expect "sensor: enforce" "$out" "exempt load"
+if [ -e "$iio" ]; then
+	run ok "exempt init" probe open-uid 65534 "$iio"
+	run EACCES "exempt other" probe open-uid 65533 "$iio"
+	run EACCES "exempt userns" probe userns-uid 65534 "$iio"
+	run ok "exempt root" probe open "$iio"
+fi
+rejects "bad exempt" linux-rg-sandbox sensor --exempt-uid 4294967295
+rejects "bad uid" linux-rg-sandbox enter --uid 4294967295 -- probe id
+if [ -e "$iio" ]; then
+	run ok "exempt still" probe open-uid 65534 "$iio"
+	run EACCES "reload still" probe open-uid 65533 "$iio"
+fi
+
+title "the fence comes off"
+if linux-rg-sandbox unload; then
+	echo "unload 0"
+else
+	echo "FAIL  $?  unload"
+	failed=$((failed + 1))
+fi
+if [ -e "$iio" ]; then run ok "off again iio" probe as-user open "$iio"; fi
+if [ -e "$hwmon" ]; then run ok "off again hwmon" probe as-user open "$hwmon"; fi
+
+echo
+echo "sandbox test: $failed checks failed"
+poweroff -f

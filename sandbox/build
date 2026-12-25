@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Builds linux-rg-sandbox, the loader with its BPF program inside.
+#
+#   sandbox/build OUT TREE VMLINUX
+#
+# TREE is a kernel source tree. Its bpftool and libbpf are built in OUT, and
+# libbpf becomes a part of the loader. VMLINUX is a kernel with BTF, or
+# /sys/kernel/btf/vmlinux. The types are relocated at load time, so the
+# program also runs on another kernel that has the same fields and hooks.
+#
+# Needs clang, gcc, make, and the headers of libelf and zlib.
+set -euo pipefail
+
+usage='usage: sandbox/build OUT TREE VMLINUX'
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+mkdir -p -- "${1:?$usage}"
+out=$(cd -- "$1" && pwd)
+tree=$(cd -- "${2:?$usage}" && pwd)
+vmlinux=$(realpath -- "${3:?$usage}")
+warnings=(-Wall -Wextra -Werror)
+
+mkdir -p "$out"/{bpftool,libbpf,skel}
+make -s -C "$tree/tools/bpf/bpftool" OUTPUT="$out/bpftool/" VMLINUX_BTF= VMLINUX_H= bootstrap
+make -s -C "$tree/tools/lib/bpf" OUTPUT="$out/libbpf/" DESTDIR="$out/libbpf/" prefix= \
+  "$out/libbpf/libbpf.a" install_headers
+bpftool=$out/bpftool/bootstrap/bpftool
+
+"$bpftool" btf dump file "$vmlinux" format c >"$out/skel/vmlinux.h"
+clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 "${warnings[@]}" \
+  -Wno-unused-parameter -Wno-missing-declarations \
+  -I"$here" -I"$out/skel" -isystem "$out/libbpf/include" \
+  -c "$here/sensor.bpf.c" -o "$out/skel/sensor.bpf.o"
+"$bpftool" gen skeleton "$out/skel/sensor.bpf.o" name sensor_bpf >"$out/skel/sensor.skel.h"
+gcc -O2 -g -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE -pie "${warnings[@]}" \
+  -I"$here" -I"$out/skel" -isystem "$out/libbpf/include" \
+  -o "$out/linux-rg-sandbox" "$here/linux-rg-sandbox.c" "$out/libbpf/libbpf.a" -lelf -lz

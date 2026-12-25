@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+# The X1 DAMON reclaim profile stays off, and the helper can turn it on,
+# turn it off, and roll it back against a fake sysfs.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+helper=$repo/rgx1gen11-damon-reclaim
+apply=$repo/ci/damon-reclaim/apply.sh
+profile=$repo/rgx1gen11-damon-reclaim.profile
+pressure=$repo/ci/damon-reclaim/pressure.profile
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+keys_of() {
+  grep -E '^[A-Za-z0-9_]+=' "$1" | cut -d= -f1 | sort
+}
+
+diff -u <(keys_of "$profile") <(keys_of "$pressure") >/dev/null ||
+  fail "the X1 profile and the guest profile name different keys"
+
+for cfg in config.x86_64 rgx1gen11.config; do
+  for sym in CONFIG_DAMON CONFIG_DAMON_VADDR CONFIG_DAMON_PADDR \
+    CONFIG_DAMON_SYSFS CONFIG_DAMON_RECLAIM; do
+    grep -qx "${sym}=y" "$repo/$cfg" || fail "$cfg missing $sym"
+  done
+  grep -qx '# CONFIG_DAMON_STAT_ENABLED_DEFAULT is not set' "$repo/$cfg" ||
+    fail "$cfg turns DAMON_STAT on at boot"
+done
+
+grep -qx 'enabled=N' "$profile" || fail "profile enables reclaim"
+grep -qx 'min_age=120000000' "$profile" || fail "min_age"
+grep -qx 'quota_ms=5' "$profile" || fail "quota_ms"
+grep -qx 'quota_sz=67108864' "$profile" || fail "quota_sz"
+grep -qx 'wmarks_high=200' "$profile" || fail "wmarks_high"
+grep -qx 'wmarks_mid=120' "$profile" || fail "wmarks_mid"
+grep -qx 'wmarks_low=50' "$profile" || fail "wmarks_low"
+grep -qx 'monitor_region_start=0' "$profile" || fail "monitor start"
+grep -qx 'monitor_region_end=0' "$profile" || fail "monitor end"
+grep -qx 'addr_unit=1' "$profile" || fail "addr_unit"
+grep -qx 'skip_anon=N' "$profile" || fail "skip_anon"
+grep -qx 'enabled=N' "$pressure" || fail "guest profile enables reclaim"
+grep -qx 'min_age=3000000' "$pressure" || fail "guest min_age"
+grep -qx 'wmarks_mid=900' "$pressure" || fail "guest watermark"
+[[ $((200 * 30 * 10 / 1000)) == 60 ]] || fail "high watermark is not 6.0 GiB"
+[[ $((120 * 30 * 10 / 1000)) == 36 ]] || fail "mid watermark is not 3.6 GiB"
+[[ $((50 * 30 * 10 / 1000)) == 15 ]] || fail "low watermark is not 1.5 GiB"
+[[ $((64 * 1024 * 1024)) == 67108864 ]] || fail "quota is not 64 MiB"
+[[ $((120 * 1000000)) == 120000000 ]] || fail "min_age is not 120 seconds"
+grep -q '6.0 GiB' "$profile" || fail "profile does not name 6.0 GiB"
+grep -q '3.6 GiB' "$profile" || fail "profile does not name 3.6 GiB"
+grep -q '1.5 GiB' "$profile" || fail "profile does not name 1.5 GiB"
+grep -q 'activate below this' "$profile" || fail "profile does not say activate below"
+if grep -q 'at or below' "$profile" "$repo/docs/rgx1gen11.org"; then
+  fail "docs say reclaim activates at the middle watermark"
+fi
+
+if grep -q damon "$repo/80-linux-rg.preset"; then
+  fail "preset names damon"
+fi
+if grep -q 'rgx1gen11-damon-reclaim' "$repo/scripts/rgx1gen11-install-refind-root"; then
+  fail "the boot installer enables DAMON reclaim"
+fi
+grep -qx 'ExecStart=/usr/bin/rgx1gen11-damon-reclaim enable' \
+  "$repo/rgx1gen11-damon-reclaim.service" || fail "unit does not enable on start"
+grep -qx 'ExecStop=/usr/bin/rgx1gen11-damon-reclaim disable' \
+  "$repo/rgx1gen11-damon-reclaim.service" || fail "unit does not disable on stop"
+grep -qx 'Type=oneshot' "$repo/rgx1gen11-damon-reclaim.service" || fail "unit type"
+for directive in \
+  'NoNewPrivileges=yes' \
+  'ProtectSystem=strict' \
+  'ProtectKernelTunables=no' \
+  'ReadWritePaths=/run/rgx1gen11-damon-reclaim' \
+  'RuntimeDirectory=rgx1gen11-damon-reclaim' \
+  'PrivateTmp=yes' \
+  'PrivateDevices=yes' \
+  'PrivateNetwork=yes' \
+  'RestrictAddressFamilies=none' \
+  'CapabilityBoundingSet=' \
+  'UMask=0077'; do
+  grep -qxF "$directive" "$repo/rgx1gen11-damon-reclaim.service" ||
+    fail "unit lacks $directive"
+done
+if ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  fail "selftest needs a git checkout"
+fi
+boot_on=$(git -C "$repo" grep -n -I -E -e 'damon_reclaim\.enabled=(Y|y|1|true|on)([^[:alnum:]_]|$)' -- . \
+  ':!rgx1gen11-damon-reclaim-selftest' || true)
+if [[ -n $boot_on ]]; then
+  printf '%s\n' "$boot_on" >&2
+  fail "a file turns damon_reclaim on at boot"
+fi
+
+"$helper" --help >/dev/null || fail "help failed"
+if "$helper" nosuch >/dev/null 2>&1; then
+  fail "unknown command was accepted"
+fi
+
+setup() {
+  sys=$tmpdir/sys-$1
+  run=$tmpdir/run-$1
+  rm -rf -- "$sys" "$run"
+  mkdir -p "$sys/module/damon_reclaim/parameters" "$run"
+  dir=$sys/module/damon_reclaim/parameters
+  local line key
+  while IFS= read -r line; do
+    case $line in
+    '' | '#'*) continue ;;
+    esac
+    key=${line%%=*}
+    printf '%s\n' "${line#*=}" >"$dir/$key"
+  done <"$profile"
+  printf 'N\n' >"$dir/commit_inputs"
+  printf '%s\n' '-1' >"$dir/kdamond_pid"
+  local stat
+  for stat in nr_reclaim_tried_regions bytes_reclaim_tried_regions \
+    nr_reclaimed_regions bytes_reclaimed_regions nr_quota_exceeds; do
+    printf '0\n' >"$dir/$stat"
+  done
+  printf '111\n' >"$dir/quota_sz"
+  mkdir -p "$sys/kernel/mm/damon/admin/kdamonds"
+  printf '0\n' >"$sys/kernel/mm/damon/admin/kdamonds/nr_kdamonds"
+  mkdir -p "$sys/module/damon_lru_sort/parameters" \
+    "$sys/module/damon_stat/parameters"
+  printf 'N\n' >"$sys/module/damon_lru_sort/parameters/enabled"
+  printf 'N\n' >"$sys/module/damon_stat/parameters/enabled"
+}
+
+h() {
+  RGX1GEN11_SYS_ROOT=$sys RGX1GEN11_DAMON_RUNDIR=$run "$helper" "$@"
+}
+
+param() {
+  printf '%s' "$(<"$dir/$1")"
+}
+
+setup main
+before=$(find "$sys" -type f -print0 | sort -z | xargs -0 sha256sum)
+h validate
+after=$(find "$sys" -type f -print0 | sort -z | xargs -0 sha256sum)
+[[ $before == "$after" ]] || fail "validate wrote a parameter"
+status=$(h status)
+grep -qx 'enabled: N' <<<"$status" || fail "status enabled"
+grep -qx 'quota_sz: 111' <<<"$status" || fail "status quota"
+grep -qx 'admin: present' <<<"$status" || fail "status admin"
+grep -qx 'admin_kdamonds: 0' <<<"$status" || fail "status kdamonds"
+grep -qx 'rollback: absent' <<<"$status" || fail "status rollback"
+grep -qx 'kdamond_pid: -1' <<<"$status" || fail "status pid"
+
+h enable >/dev/null
+[[ $(param enabled) == Y ]] || fail "enable did not set Y"
+[[ $(param quota_sz) == 67108864 ]] || fail "enable did not write quota_sz"
+[[ $(param min_age) == 120000000 ]] || fail "enable did not write min_age"
+[[ $(param wmarks_high) == 200 && $(param wmarks_mid) == 120 &&
+  $(param wmarks_low) == 50 ]] || fail "enable did not write watermarks"
+[[ $(param monitor_region_start) == 0 && $(param monitor_region_end) == 0 ]] ||
+  fail "fake sysfs monitor region changed"
+grep -qx 'quota_sz=111' "$run/rollback" || fail "snapshot lost the old quota"
+status=$(h status)
+grep -qx 'rollback: saved' <<<"$status" || fail "status missed the snapshot"
+grep -qx 'enabled: Y' <<<"$status" || fail "status missed enabled"
+
+h enable >/dev/null
+[[ $(param commit_inputs) == Y ]] || fail "a second enable did not commit"
+grep -qx 'quota_sz=111' "$run/rollback" || fail "second enable rewrote the snapshot"
+
+h disable >/dev/null
+[[ $(param enabled) == N ]] || fail "disable left reclaim on"
+[[ $(param quota_sz) == 67108864 ]] || fail "disable cleared the profile"
+
+h rollback >/dev/null
+[[ $(param quota_sz) == 111 ]] || fail "rollback did not restore quota_sz"
+[[ $(param enabled) == N ]] || fail "rollback left reclaim on"
+[[ ! -e $run/rollback ]] || fail "rollback left the snapshot"
+
+h rollback >/dev/null
+[[ $(param quota_sz) == 134217728 ]] || fail "default rollback quota"
+[[ $(param enabled) == N ]] || fail "default rollback enabled"
+[[ $(param quota_ms) == 10 ]] || fail "default rollback quota_ms"
+[[ $(param wmarks_high) == 500 ]] || fail "default rollback watermark"
+
+setup machine
+dmi=$tmpdir/dmi
+mkdir -p "$dmi"
+printf 'OTHER\n' >"$dmi/product_sku"
+if RGX1GEN11_DMI_ROOT=$dmi h enable >"$tmpdir/machine.out" 2>&1; then
+  fail "enable accepted another machine"
+fi
+grep -q '21HM002GUS' "$tmpdir/machine.out" || fail "refusal did not name the machine"
+[[ $(param quota_sz) == 111 ]] || fail "refused enable wrote a parameter"
+printf '21HM002GUS\n' >"$dmi/product_sku"
+RGX1GEN11_DMI_ROOT=$dmi h enable >/dev/null
+[[ $(param enabled) == Y ]] || fail "sku 21HM002GUS was refused"
+h rollback >/dev/null
+rm -f -- "$dmi/product_sku"
+printf 'ThinkPad X1 Carbon Gen 11\n' >"$dmi/product_name"
+RGX1GEN11_DMI_ROOT=$dmi h enable >/dev/null
+[[ $(param enabled) == Y ]] || fail "X1 Carbon Gen 11 was refused"
+
+setup exclusive
+printf 'Y\n' >"$sys/module/damon_lru_sort/parameters/enabled"
+if h enable >"$tmpdir/exclusive.out" 2>&1; then
+  fail "enable ran beside damon_lru_sort"
+fi
+grep -q 'damon_lru_sort is enabled' "$tmpdir/exclusive.out" ||
+  fail "exclusive refusal did not name damon_lru_sort"
+[[ $(param quota_sz) == 111 ]] || fail "exclusive refusal wrote a parameter"
+
+setup admin-missing-count
+rm -f -- "$sys/kernel/mm/damon/admin/kdamonds/nr_kdamonds"
+if h enable >/dev/null 2>&1; then
+  fail "enable accepted a broken admin directory"
+fi
+[[ $(param enabled) == N ]] || fail "broken admin turned reclaim on"
+
+setup admin-absent
+rm -rf -- "$sys/kernel/mm/damon"
+h enable >/dev/null
+status=$(h status)
+grep -qx 'admin: absent' <<<"$status" || fail "status missed a missing admin"
+
+setup bad-profile
+cp "$profile" "$tmpdir/bad.profile"
+sed -i 's/^enabled=N$/enabled=Y/' "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "a profile with enabled=Y was accepted"
+fi
+[[ $(param quota_sz) == 111 ]] || fail "bad profile wrote a parameter"
+sed -i 's/^enabled=Y$/enabled=N/; s/^wmarks_low=50$/wmarks_low=900/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "inverted watermarks were accepted"
+fi
+sed -i 's/^wmarks_low=900$/wmarks_low=50/; s/^min_age=120000000$/min_age=1/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "min_age below one aggregation was accepted"
+fi
+sed -i 's/^min_age=1$/min_age=120000000/; s/^monitor_region_start=0$/monitor_region_start=4096/; s/^monitor_region_end=0$/monitor_region_end=4096/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "an empty monitor region was accepted"
+fi
+[[ $(param quota_sz) == 111 ]] || fail "empty region wrote a parameter"
+sed -i 's/^monitor_region_start=4096$/monitor_region_start=0/; s/^monitor_region_end=4096$/monitor_region_end=0/; s/^wmarks_low=50$/wmarks_low=080/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "a leading zero was accepted"
+fi
+[[ $(param quota_sz) == 111 ]] || fail "leading zero wrote a parameter"
+sed -i 's/^wmarks_low=080$/wmarks_low=50/; s/^min_nr_regions=10$/min_nr_regions=010/; s/^max_nr_regions=1000$/max_nr_regions=9/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "octal min_nr_regions was accepted"
+fi
+
+setup unreadable
+chmod a-r "$dir/enabled"
+if h status >"$tmpdir/status.out" 2>"$tmpdir/status.err"; then
+  fail "status succeeded on an unreadable parameter"
+fi
+grep -q 'not readable' "$tmpdir/status.err" || fail "status did not name the unreadable file"
+if grep -qx 'enabled: ' "$tmpdir/status.out"; then
+  fail "status printed a blank enabled value"
+fi
+
+pdir=$tmpdir/pressure-params
+mkdir -p "$pdir"
+while IFS= read -r line; do
+  case $line in
+  '' | '#'*) continue ;;
+  esac
+  printf '%s\n' "${line#*=}" >"$pdir/${line%%=*}"
+done <"$pressure"
+printf '111\n' >"$pdir/quota_sz"
+printf 'N\n' >"$pdir/commit_inputs"
+"$apply" "$pressure" "$pdir" on
+[[ $(<"$pdir/enabled") == Y ]] || fail "apply did not enable"
+[[ $(<"$pdir/quota_ms") == 100 ]] || fail "apply did not write quota_ms"
+[[ $(<"$pdir/min_age") == 3000000 ]] || fail "apply did not write min_age"
+[[ $(<"$pdir/monitor_region_start") == 0 ]] || fail "apply monitor start"
+"$apply" "$pressure" "$pdir" on
+[[ $(<"$pdir/commit_inputs") == Y ]] || fail "apply did not commit a second time"
+"$apply" "$pressure" "$pdir" off
+[[ $(<"$pdir/enabled") == N ]] || fail "apply off left reclaim on"
+[[ $(<"$pdir/quota_ms") == 100 ]] || fail "apply off cleared quota_ms"
+sed 's/^enabled=N$/enabled=Y/' "$pressure" >"$tmpdir/pressure-on.profile"
+if "$apply" "$tmpdir/pressure-on.profile" "$pdir" on >/dev/null 2>&1; then
+  fail "apply accepted enabled=Y in the profile"
+fi
+sed -e 's/^enabled=Y$/enabled=N/' -e 's/^monitor_region_start=0$/monitor_region_start=4096/' \
+  -e 's/^monitor_region_end=0$/monitor_region_end=4096/' \
+  "$pressure" >"$tmpdir/pressure-empty.profile"
+if "$apply" "$tmpdir/pressure-empty.profile" "$pdir" on >/dev/null 2>&1; then
+  fail "apply accepted an empty monitor region"
+fi
+[[ $(<"$pdir/enabled") == N ]] || fail "rejected apply wrote enabled"
+sed 's/^wmarks_low=100$/wmarks_low=080/' "$pressure" >"$tmpdir/pressure-octal.profile"
+if "$apply" "$tmpdir/pressure-octal.profile" "$pdir" on >/dev/null 2>&1; then
+  fail "apply accepted a leading zero"
+fi
+set +e
+"$repo/ci/damon-reclaim/run.sh" >"$tmpdir/run.out" 2>"$tmpdir/run.err"
+rc=$?
+set -e
+[[ $rc -eq 2 ]] || fail "run.sh missing argument exited $rc"
+if grep -q 'unbound variable' "$tmpdir/run.err"; then
+  fail "run.sh tripped set -u"
+fi
+
+if command -v gcc >/dev/null 2>&1; then
+  gcc -O2 -Wall -Wextra -Werror -std=c11 -o "$tmpdir/pressure" \
+    "$repo/ci/damon-reclaim/pressure.c"
+  sdir=$tmpdir/counters
+  mkdir -p "$sdir"
+  printf '7\n' >"$sdir/nr_reclaim_tried_regions"
+  printf '8\n' >"$sdir/bytes_reclaim_tried_regions"
+  printf '9\n' >"$sdir/nr_reclaimed_regions"
+  printf '10\n' >"$sdir/bytes_reclaimed_regions"
+  printf '11\n' >"$sdir/nr_quota_exceeds"
+  # Counters do not move during the smoke hold, so each delta is 0.
+  # WINDOW_US is inside the 1 second hold, so p95 comes from that window.
+  "$tmpdir/pressure" smoke 4 2 1 "$sdir" 500000 >"$tmpdir/pressure.out"
+  [[ $(grep -cve '^$' "$tmpdir/pressure.out") == 11 ]] || fail "pressure line count"
+  grep -qx 'smoke.nr_reclaim_tried_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure tried regions were not a delta"
+  grep -qx 'smoke.bytes_reclaim_tried_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure tried bytes were not a delta"
+  grep -qx 'smoke.nr_reclaimed_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure reclaimed regions were not a delta"
+  grep -qx 'smoke.bytes_reclaimed_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure reclaimed bytes were not a delta"
+  grep -qx 'smoke.nr_quota_exceeds=0' "$tmpdir/pressure.out" ||
+    fail "pressure quota exceeds were not a delta"
+  grep -qx 'smoke.active_major_faults=0' "$tmpdir/pressure.out" ||
+    fail "smoke active set took a major fault"
+  p95=$(sed -n 's/^smoke.active_p95_ns=//p' "$tmpdir/pressure.out")
+  p99=$(sed -n 's/^smoke.active_p99_ns=//p' "$tmpdir/pressure.out")
+  [[ $p95 -gt 0 && $p95 -le $p99 ]] || fail "pressure percentiles"
+  rm -f -- "$sdir/nr_quota_exceeds"
+  if "$tmpdir/pressure" smoke 4 2 1 "$sdir" >/dev/null 2>&1; then
+    fail "pressure ran without nr_quota_exceeds"
+  fi
+fi
+
+printf 'ok\n'

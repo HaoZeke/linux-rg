@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# The unit loads the sensor fence and nothing in it takes the fence away.
+# No other unit requires it: the fence stays opt-in.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+unit=$here/linux-rg-sandbox.service
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# values KEY: what the unit sets KEY to
+values() { sed -n "s/^$1=//p" "$unit"; }
+
+# systemd-analyze wants the program to exist.
+sed 's|/usr/bin/linux-rg-sandbox|/bin/true|' "$unit" >"$tmp/linux-rg-sandbox.service"
+said=$(systemd-analyze verify --man=no "$tmp/linux-rg-sandbox.service" 2>&1) || fail "$said"
+[[ $said != *linux-rg-sandbox.service* ]] || fail "$said"
+
+[[ -z $(values RequiredBy) ]] || fail "another unit pulls the fence in"
+[[ $(values WantedBy) == multi-user.target ]] || fail "enable has no boot target"
+[[ $(values RequiresMountsFor) == '/sys/fs/bpf /sys/kernel/security' ]] ||
+  fail "the loader can start before its file systems are mounted"
+[[ $(values RemainAfterExit) == yes ]] || fail "the unit is not active after the load"
+! grep -E '^(ExecStop|ExecStopPost|RuntimeMaxSec|Restart)=' "$unit" || fail "the unit ends the fence"
+[[ $(values ExecStart) == '/usr/bin/linux-rg-sandbox sensor $SANDBOX_OPTIONS' ]] ||
+  fail "the unit does not load the sensor fence"
+[[ $(values ExecStart) == "$(values ExecReload)" ]] || fail "a reload loads something else"
+! grep -E 'unload|--audit' <(values 'Exec.*'; values Environment) || fail "the unit does not enforce"
+
+echo 'sandbox unit selftest: pass'
