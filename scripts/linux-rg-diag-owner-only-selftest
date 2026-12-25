@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Compile the diag-owner-only guest probe, run its --selftest, and verify wiring.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/probe" \
+  "$repo/ci/diag-owner-only/probe.c"
+"$tmp/probe" --selftest | grep -qx 'ok diag-owner-only selftest' ||
+  fail "probe --selftest did not print its line"
+
+grep -q '0084-net-owner-only-sock-diag-and-proc-net.patch' "$repo/PKGBUILD" ||
+  fail "PKGBUILD is missing 0084"
+grep -q '0084-net-owner-only-sock-diag-and-proc-net.patch' "$repo/docs/patches.org" ||
+  fail "docs/patches.org is missing 0084"
+grep -q '^CONFIG_INET_DIAG=y$' "$repo/ci/diag-owner-only/guest.config" ||
+  fail "ci/diag-owner-only/guest.config is missing CONFIG_INET_DIAG=y"
+
+# Patch 0084 must stay disjoint from 0061's sysctl/ipv4.h files.
+if grep -qE '^\+\+\+ b/(net/ipv4/sysctl_net_ipv4\.c|include/net/netns/ipv4\.h|include/net/net_namespace\.h)$' \
+  "$repo/0084-net-owner-only-sock-diag-and-proc-net.patch"; then
+  fail "0084 overlaps files owned by 0061"
+fi
+
+printf 'ok diag-owner-only-selftest\n'

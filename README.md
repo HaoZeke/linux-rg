@@ -111,6 +111,7 @@ block does not match.
 | 0055 | HID: i2c-hid: keep the bus of ELAN devices active on the Latitude 5340 | linux-rg <linux-rg@local>: The touchscreen ELAN900C and the touchpad 04F3:328E of the Dell Latitude 5340 freeze when the LPSS I2C controller above them is runtime suspended. |
 | 0056 | privacy: restrict sensor and Wi-Fi scan reads, drop EUI-64 by default | linux-rg <linux-rg@local>: A program without privilege can find out where a machine is from three places that 7.4 leaves open. |
 | 0057 | net: hold sockets to the device or the VRF they are bound to | linux-rg <linux-rg@local>: A program without privilege can leave the device or the VRF that its socket is bound to in four ways. |
+| 0084 | net: add opt-in owner-only visibility for inet_diag and /proc/net | linux-rg <linux-rg@local>: Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact lookups, IPv4 and IPv6) and /proc/net/{tcp,tcp6,udp,udp6,raw,raw6} to sockets owned by the reader's effective UID unless the reader holds CAP_NET_ADMIN in the target network namespace. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

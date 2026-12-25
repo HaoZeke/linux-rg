@@ -1,0 +1,84 @@
+name: diag-owner-only
+
+# Owner-only inet_diag and /proc/net socket visibility (patch 0084) in a KVM
+# guest, before and after the patch.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '00*.patch'
+      - PKGBUILD
+      - 'ci/diag-owner-only/**'
+      - .github/workflows/diag-owner-only.yml
+      - scripts/linux-rg-ci-replay
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  diag-owner-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: diag-owner-only-${{ hashFiles('*.patch', 'ci/diag-owner-only/guest.config') }}
+          restore-keys: diag-owner-only-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends flex bison bc \
+            libelf-dev libssl-dev cpio busybox-static qemu-system-x86 ccache \
+            iproute2
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Build both kernels and run the guest on each
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/diag-owner-only/run.sh \
+            ~/diag-owner-only-work ~/linux-rg-srcdest
+      - name: The touched objects have no warning with W=1
+        run: |
+          tree=$(echo ~/diag-owner-only-work/replay/linux-*)
+          command patch -d "$tree" -Np1 -F0 --batch < 0084-net-owner-only-sock-diag-and-proc-net.patch
+          objects='net/core/sock_diag.o net/ipv4/inet_diag.o net/ipv4/tcp_diag.o
+            net/ipv4/udp_diag.o net/ipv4/raw_diag.o net/ipv4/tcp_ipv4.o
+            net/ipv4/udp.o net/ipv4/raw.o'
+          for object in $objects; do touch "$tree/${object%.o}.c"; done
+          # shellcheck disable=SC2086
+          make -C "$tree" O="$HOME/diag-owner-only-work/build" ARCH=x86 W=1 \
+            $objects 2>&1 | tee ~/w1.log
+          for object in $objects; do grep -q "CC .*$object" ~/w1.log; done
+          ! grep -i 'warning:' ~/w1.log
+      - name: Keep the compiled objects
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Keep the serial logs of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: diag-owner-only-serial
+          path: |
+            ~/diag-owner-only-work/*.log
+            ~/w1.log
