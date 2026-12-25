@@ -58,6 +58,7 @@ _patches=(
   0041-timens-realtime-tcp-ts-warp.patch
   0042-netns-request-key-bt-vhci.patch
   0043-warp-lsm-underlay-allowlist.patch
+  0044-dmi-profile-overwrite.patch
 
 )
 

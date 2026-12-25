@@ -30,6 +30,14 @@ reason for each patch.
   a task seals a warp plane or underlay role via `/sys/kernel/security/warp/seal`
   or marks an underlay device via `/sys/kernel/security/warp/underlay`, leaving
   ordinary boots unaffected.
+- `0044` adds opt-in boot-time DMI/SMBIOS profile overwrite via `dmi_profile=`
+  and `dmi_warp=` (`generic`, `pc`, or `off`/`0`). It is off by default so
+  stock hardware DMI and vendor quirk matching are unchanged. When enabled at
+  early boot, `dmi_setup()` builds a valid, checksummed synthetic SMBIOS 3.0
+  table (Types 0, 1, 2, 3, and 127) and populates `dmi_ident[]`,
+  `/sys/class/dmi/id/*`, `/sys/firmware/dmi/tables/*`, `/sys/firmware/dmi/entries/*`,
+  `dmi_get_system_info()`, and `dmi_walk()` without exposing host hardware
+  identity.
 
 ### Tools
 
@@ -45,6 +53,10 @@ reason for each patch.
   packages do not hold it yet.
 - The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
   without privilege and fails when a frame reaches the other end of the link.
+- The boot test runs `dmi_warp` across both a default boot (verifying host/QEMU
+  DMI stays intact) and warped boots (`dmi_profile=generic`, `dmi_profile=pc`,
+  `dmi_warp=1`, and `dmi_warp=0` override) checking sysfs attributes, raw SMBIOS
+  checksum and structure, `dmi-sysfs` entries, and zero leaked host strings.
 
 ## 7.3.11.arch1-3
 
