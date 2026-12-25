@@ -258,7 +258,10 @@ _package() {
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
     "$startdir/scripts/linux-rg-sysrq-check"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
-  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
+  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
+    "$startdir/asa-router.service" "$startdir/asa-router-power.service"
+  install -Dm644 "$startdir/80-linux-rg-asa.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-asa.rules"
   install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"
   install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
   install -d "$pkgdir/usr/share/linux-rg/profiles"

@@ -259,9 +259,71 @@ for path in "$PATH" "$tmp/bin"; do
 	bgpid=
 done
 
+# A charger or a dock is a new class. A battery percentage is not.
+power_root=$tmp/syspower
+mkdir -p "$power_root/class/power_supply/AC" \
+	"$power_root/class/power_supply/BAT0" \
+	"$power_root/devices/platform/dock.0"
+printf 'Mains\n' >"$power_root/class/power_supply/AC/type"
+printf '0\n' >"$power_root/class/power_supply/AC/online"
+printf 'Battery\n' >"$power_root/class/power_supply/BAT0/type"
+printf '40\n' >"$power_root/class/power_supply/BAT0/capacity"
+printf 'Discharging\n' >"$power_root/class/power_supply/BAT0/status"
+printf '0\n' >"$power_root/devices/platform/dock.0/docked"
+export ASA_POWER_ROOT=$power_root
+export ASA_POWER_STATE=$tmp/power-state
+echo 0 >"$asa/enabled"
+echo scx_bpfland >"$asa/recommended_scheduler"
+: >"$log"
+rm -f "$tmp/running" "$tmp/refuse"
+out=$("$router" --power-source 2>&1) || fail "power on battery: $out"
+grep -qx 'ASA: power battery' <<<"$out" || fail "first class: $out"
+[[ ! -s $log ]] || fail "disabled sampling must not load: $(<"$log")"
+printf '55\n' >"$power_root/class/power_supply/BAT0/capacity"
+printf 'Charging\n' >"$power_root/class/power_supply/BAT0/status"
+out=$("$router" --power-source 2>&1) || fail "capacity tick: $out"
+grep -qx 'ASA: power unchanged' <<<"$out" || fail "capacity tick changed class: $out"
+[[ ! -s $log ]] || fail "capacity tick invoked the loader: $(<"$log")"
+echo 1 >"$asa/enabled"
+printf '1\n' >"$power_root/class/power_supply/AC/online"
+out=$("$router" --power-source 2>&1) || fail "switch to AC: $out"
+grep -qx 'ASA: power ac' <<<"$out" || fail "AC class: $out"
+grep -qx 'ASA: loaded scx_bpfland' <<<"$out" || fail "AC must load: $out"
+grep -qx 'start -s scx_bpfland' "$log" || fail "AC loader log: $(<"$log")"
+out=$("$router" --power-source 2>&1) || fail "same AC again: $out"
+grep -qx 'ASA: power unchanged' <<<"$out" || fail "repeated AC: $out"
+[[ $(wc -l <"$log") -eq 1 ]] || fail "repeated AC loaded again: $(<"$log")"
+printf '1\n' >"$power_root/devices/platform/dock.0/docked"
+out=$("$router" --power-source 2>&1) || fail "dock: $out"
+grep -qx 'ASA: power dock' <<<"$out" || fail "dock class: $out"
+grep -qx 'switch -s scx_bpfland' "$log" || fail "dock must switch: $(<"$log")"
+printf '0\n' >"$power_root/devices/platform/dock.0/docked"
+out=$("$router" --power-source 2>&1) || fail "undock: $out"
+grep -qx 'ASA: power ac' <<<"$out" || fail "undock class: $out"
+rules=$repo/80-linux-rg-asa.rules
+[[ -f $rules ]] || fail "missing udev rules"
+grep -qF 'ENV{SYSTEMD_WANTS}+="asa-router-power.service"' "$rules" \
+	|| fail "udev rules must start the power unit"
+grep -qF 'ENV{POWER_SUPPLY_ONLINE}=="[01]"' "$rules" \
+	|| fail "udev rules must match charger online"
+grep -qF 'ATTR{docked}=="[01]"' "$rules" || fail "udev rules must match a dock"
+if grep -v '^[[:space:]]*#' "$rules" | grep -q 'SUBSYSTEM=="kernel"\|capacity\|RUN+='; then
+	fail "udev rules match more than a power source or a dock"
+fi
+udevadm verify --no-summary "$rules" || fail "udevadm verify"
+grep -q 'asa-router-power.service' "$repo/PKGBUILD" \
+	|| fail "PKGBUILD missing asa-router-power.service"
+grep -q '80-linux-rg-asa.rules' "$repo/PKGBUILD" \
+	|| fail "PKGBUILD missing 80-linux-rg-asa.rules"
+printf 'ok udev-filter\n'
+
 # systemd accepts the unit, and one of the two directories is enough to start it.
 sed "s|/usr/bin/asa-router|$router|" "$unit" >"$tmp/asa-router.service"
 systemd-analyze verify "$tmp/asa-router.service" || fail "systemd-analyze verify"
+sed "s|/usr/bin/asa-router|$router|" "$repo/asa-router-power.service" \
+	>"$tmp/asa-router-power.service"
+systemd-analyze verify "$tmp/asa-router-power.service" \
+	|| fail "systemd-analyze verify power"
 mapfile -t conditions < <(sed -n "/^Condition/s|/sys/kernel|$tmp/kernel|p" "$unit")
 unit_starts() { systemd-analyze condition "${conditions[@]}" &>/dev/null; }
 unit_starts && fail "unit starts without an ASA kernel" || true

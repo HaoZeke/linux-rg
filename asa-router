@@ -23,6 +23,18 @@ fi
 
 # SCX_STATE overrides the kernel's sched_ext state file (mock selftest).
 : "${SCX_STATE:=/sys/kernel/sched_ext/state}"
+: "${SCX_WAIT_ATTEMPTS:=150}"
+
+# ASA_POWER_ROOT is the sysfs root of power supplies and docks (mock selftest).
+# ASA_POWER_STATE is the last class that was acted on.
+: "${ASA_POWER_ROOT:=/sys}"
+if [[ -z ${ASA_POWER_STATE:-} ]]; then
+	if [[ -n ${STATE_DIRECTORY:-} ]]; then
+		ASA_POWER_STATE=$STATE_DIRECTORY/power-source
+	else
+		ASA_POWER_STATE=/var/lib/asa-router/power-source
+	fi
+fi
 
 # Schedulers this program may load. A path, a flag, or any other name is
 # refused. The kernel's "none" means there is nothing to load.
@@ -36,7 +48,7 @@ ASA_SCHEDULERS=(
 usage() {
 	cat <<'EOF'
 Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
-                  [--once] [--probe] [--fair]
+                  [--once] [--probe] [--fair] [--power-source]
 
   --enable         Sample while asa-router runs (with --once: from now on)
   --dry-run        Print recommendations; write nothing and load nothing
@@ -45,6 +57,8 @@ Usage: asa-router [--enable] [--dry-run] [--mapping FILE] [--seat-cgroup PATH]
   --once           Apply the current recommendation and exit
   --probe          Print resolved ASA_SYSFS / SCX_LOADER and exit
   --fair           Stop sched_ext and return to the fair class
+  --power-source   Apply the recommendation when the AC, battery or dock
+                   class changed. The same class again loads nothing.
 
 Only scx_bpfland, scx_lavd, scx_p2dq, and scx_rusty may be loaded. The
 daemon returns to the fair class when it exits. --once leaves the
@@ -100,7 +114,7 @@ validate_mapping() {
 wait_sched_ext_disabled() {
 	local i got
 	[[ -f $SCX_STATE ]] || return 0
-	for ((i = 0; i < 150; i++)); do
+	for ((i = 0; i < SCX_WAIT_ATTEMPTS; i++)); do
 		got=$(<"$SCX_STATE") || true
 		[[ $got == disabled ]] && return 0
 		sleep 0.1
@@ -139,6 +153,88 @@ restore_fair() {
 	return 1
 }
 
+# scxctl has one verb for the first scheduler and one for the next.
+load() {
+	local verb=switch
+	[[ $("${SCX_CMD[@]}" get) != *"no scx scheduler running"* ]] || verb=start
+	"${SCX_CMD[@]}" "$verb" -s "$1"
+}
+
+current=
+refused=
+apply_scheduler() {
+	local sched=$1 out
+	sched=$(trim "$sched")
+	[[ -z $sched || $sched == none || $sched == "$current" ]] && return 0
+	if ! scheduler_allowed "$sched"; then
+		printf 'ASA: scheduler refused: %s\n' "$sched" >&2
+		return 2
+	fi
+	if [[ $dry_run -eq 1 ]]; then
+		echo "[dry-run] would load $sched"
+	elif out=$(load "$sched" 2>&1); then
+		echo "ASA: loaded $sched"
+	else
+		# One message per name, not one per try.
+		[[ $sched == "$refused" ]] || echo "ASA: $sched not loaded: $out" >&2
+		refused=$sched
+		return 1
+	fi
+	current=$sched
+	refused=
+}
+
+# dock beats AC, and AC beats battery. A battery capacity file is not read:
+# it changes while the class stays battery.
+power_class() {
+	local d online type docked ac=0 dock=0
+	for d in "$ASA_POWER_ROOT"/devices/platform/dock* \
+		"$ASA_POWER_ROOT"/bus/platform/devices/dock*; do
+		[[ -d $d && -f $d/docked ]] || continue
+		docked=$(trim "$(<"$d/docked")")
+		[[ $docked == 1 ]] && dock=1
+	done
+	for d in "$ASA_POWER_ROOT"/class/power_supply/*; do
+		[[ -d $d ]] || continue
+		type=
+		[[ -f $d/type ]] && type=$(trim "$(<"$d/type")")
+		# A battery that also exposes online must not look like a charger.
+		[[ $type == Battery ]] && continue
+		[[ -f $d/online ]] || continue
+		online=$(trim "$(<"$d/online")")
+		[[ $online == 1 ]] && ac=1
+	done
+	if [[ $dock -eq 1 ]]; then
+		printf dock
+	elif [[ $ac -eq 1 ]]; then
+		printf ac
+	else
+		printf battery
+	fi
+}
+
+apply_power_source() {
+	local class prev dir
+	class=$(power_class)
+	prev=
+	[[ -f $ASA_POWER_STATE ]] && prev=$(trim "$(<"$ASA_POWER_STATE")")
+	if [[ $class == "$prev" ]]; then
+		printf 'ASA: power unchanged\n'
+		return 0
+	fi
+	dir=$(dirname -- "$ASA_POWER_STATE")
+	mkdir -p -- "$dir"
+	printf '%s\n' "$class" >"$ASA_POWER_STATE"
+	printf 'ASA: power %s\n' "$class"
+	# Sampling stays off until the router is enabled, including on a
+	# headless machine whose preset does not start it.
+	if [[ ! -f ${ASA_SYSFS:-}/enabled || $(<"$ASA_SYSFS/enabled") != 1 ]]; then
+		return 0
+	fi
+	[[ -f $ASA_SYSFS/recommended_scheduler ]] || return 0
+	apply_scheduler "$(<"$ASA_SYSFS/recommended_scheduler")"
+}
+
 on_exit() {
 	local rc=$?
 	if [[ $daemon -eq 1 && $dry_run -eq 0 ]]; then
@@ -152,6 +248,7 @@ dry_run=0
 once=0
 probe=0
 fair=0
+power=0
 daemon=0
 mapping_file=
 seat_cgroup=auto
@@ -163,6 +260,7 @@ while [[ $# -gt 0 ]]; do
 	--once) once=1 ;;
 	--probe) probe=1 ;;
 	--fair) fair=1 ;;
+	--power-source) power=1 ;;
 	--mapping | --seat-cgroup)
 		if [[ -z ${2:-} ]]; then
 			usage >&2
@@ -177,6 +275,16 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 
+exclusive=0
+[[ $probe -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $fair -eq 1 ]] && exclusive=$((exclusive + 1))
+[[ $power -eq 1 ]] && exclusive=$((exclusive + 1))
+if [[ $exclusive -gt 1 ]] || [[ $exclusive -eq 1 && $once -eq 1 ]]; then
+	echo "pass only one action" >&2
+	usage >&2
+	exit 1
+fi
+
 if [[ $probe -eq 1 ]]; then
 	printf 'ASA_SYSFS=%s\n' "$ASA_SYSFS"
 	printf 'SCX_LOADER=%s\n' "${SCX_CMD[*]}"
@@ -186,6 +294,11 @@ fi
 
 if [[ $fair -eq 1 ]]; then
 	restore_fair
+	exit
+fi
+
+if [[ $power -eq 1 ]]; then
+	apply_power_source
 	exit
 fi
 
@@ -220,37 +333,6 @@ if [[ $dry_run -eq 0 ]]; then
 		echo 1 >"$ASA_SYSFS/enabled"
 	fi
 fi
-
-# scxctl has one verb for the first scheduler and one for the next.
-load() {
-	local verb=switch
-	[[ $("${SCX_CMD[@]}" get) != *"no scx scheduler running"* ]] || verb=start
-	"${SCX_CMD[@]}" "$verb" -s "$1"
-}
-
-current=
-refused=
-apply_scheduler() {
-	local sched=$1 out
-	sched=$(trim "$sched")
-	[[ -z $sched || $sched == none || $sched == "$current" ]] && return 0
-	if ! scheduler_allowed "$sched"; then
-		printf 'ASA: scheduler refused: %s\n' "$sched" >&2
-		return 2
-	fi
-	if [[ $dry_run -eq 1 ]]; then
-		echo "[dry-run] would load $sched"
-	elif out=$(load "$sched" 2>&1); then
-		echo "ASA: loaded $sched"
-	else
-		# One message per name, not one per try.
-		[[ $sched == "$refused" ]] || echo "ASA: $sched not loaded: $out" >&2
-		refused=$sched
-		return 1
-	fi
-	current=$sched
-	refused=
-}
 
 if [[ $once -eq 1 ]]; then
 	apply_scheduler "$(cat "$ASA_SYSFS/recommended_scheduler")"

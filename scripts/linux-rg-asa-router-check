@@ -50,6 +50,31 @@ unit_line 'CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN'
 if grep -qx 'ProtectKernelTunables=yes' "$unit"; then
 	fail "$unit must be able to write ASA sysfs"
 fi
+
+if [[ $unit == "$repo/asa-router.service" ]]; then
+	power_unit=$repo/asa-router-power.service
+	rules=$repo/80-linux-rg-asa.rules
+else
+	power_unit=$(dirname "$unit")/asa-router-power.service
+	# /usr/lib/systemd/system -> /usr/lib/udev/rules.d
+	rules=$(cd "$(dirname "$unit")/../.." && pwd)/udev/rules.d/80-linux-rg-asa.rules
+fi
+[[ -f $power_unit ]] || fail "missing asa-router-power.service ($power_unit)"
+grep -qx 'ExecStart=/usr/bin/asa-router --power-source' "$power_unit" \
+	|| fail "$power_unit must run --power-source"
+grep -qx 'Type=oneshot' "$power_unit" || fail "$power_unit must be a oneshot"
+grep -qx 'StateDirectory=asa-router' "$power_unit" \
+	|| fail "$power_unit must keep the power class"
+[[ -f $rules ]] || fail "missing 80-linux-rg-asa.rules ($rules)"
+grep -q 'ENV{SYSTEMD_WANTS}+="asa-router-power.service"' "$rules" \
+	|| fail "$rules must start asa-router-power.service"
+grep -qF 'ENV{POWER_SUPPLY_ONLINE}=="[01]"' "$rules" \
+	|| fail "$rules must match a charger online value"
+grep -qF 'ATTR{docked}=="[01]"' "$rules" \
+	|| fail "$rules must match a dock"
+if grep -v '^[[:space:]]*#' "$rules" | grep -q 'SUBSYSTEM=="kernel"\|capacity\|RUN+='; then
+	fail "$rules matches more than a power source or a dock"
+fi
 # LINUX_RG_CHECK_ROOT prefixes installed paths so a test can stand in
 # for this machine. Empty is the real root.
 root=${LINUX_RG_CHECK_ROOT:-}
