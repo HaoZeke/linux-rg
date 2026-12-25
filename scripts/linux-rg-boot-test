@@ -24,6 +24,10 @@ fragments=("$repo/ci/boot.config" "$@")
 log=$work/serial.log
 libfuse_url=https://github.com/libfuse/libfuse/releases/download/fuse-3.18.3/fuse-3.18.3.tar.gz
 libfuse_sha256=bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee
+# Signed database the guest kernel loads for the simulated radio. The kernel
+# checks the signature, so the file has to be this release.
+regdb_url=https://cdn.kernel.org/pub/software/network/wireless-regdb/wireless-regdb-2026.09.03.tar.xz
+regdb_sha256=b22e0901227b820cd1c280abe681a15b773a5103a5e10dc442e94ebb34cbf58d
 # What the kernel prints about a fault, lockdep, KASAN and UBSAN included. A
 # plain "WARNING:" inside a line also stands in notes on CPU mitigations.
 fault='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
@@ -71,13 +75,22 @@ pack() {
   done
   # install replaces a link, also the one that busybox lists for itself.
   install "$(command -v busybox)" "$stage/bin/busybox"
-  for name in ip tc ethtool wg; do
+  for name in ip tc ethtool wg iw; do
     command -v "$name" >/dev/null || die "missing $name"
     install "$(command -v "$name")" "$stage/bin/$name"
     ldd "$stage/bin/$name" | grep -o '/[^ ]*' | while read -r lib; do
       install -D "$lib" "$stage$lib"
     done
   done
+  local regdb=$work/${regdb_url##*/}
+  [[ -s $regdb ]] || curl -fsSL --retry 3 -o "$regdb" "$regdb_url"
+  echo "$regdb_sha256  $regdb" | sha256sum -c --quiet - ||
+    die "$regdb is not the regulatory database"
+  rm -rf -- "$work/regdb"
+  mkdir "$work/regdb"
+  tar -xf "$regdb" -C "$work/regdb" --strip-components=1
+  install -D -m644 "$work/regdb/regulatory.db" "$stage/lib/firmware/regulatory.db"
+  install -D -m644 "$work/regdb/regulatory.db.p7s" "$stage/lib/firmware/regulatory.db.p7s"
   gcc -O2 -Wall -Werror -static -o "$stage/bin/guest-helper" "$repo/ci/guest-helper.c"
   gcc -O2 -Wall -Wextra -Werror -static -o "$stage/bin/cfg80211-regdom-test" \
     "$repo/ci/cfg80211-regdom-test.c"
@@ -93,10 +106,6 @@ pack() {
     "$repo/ci/netns-isolation-test.c"
   ln -s ../bin/netns-isolation-test "$stage/sbin/request-key"
   gcc -O2 -Wall -Werror -static -pthread -o "$stage/bin/linux-rg-wake" "$repo/bench/linux-rg-wake.c"
-  [[ -r /lib/firmware/regulatory.db && -r /lib/firmware/regulatory.db.p7s ]] ||
-    die "wireless-regdb firmware is missing from /lib/firmware"
-  install -D -m 644 /lib/firmware/regulatory.db "$stage/lib/firmware/regulatory.db"
-  install -D -m 644 /lib/firmware/regulatory.db.p7s "$stage/lib/firmware/regulatory.db.p7s"
   install "$repo/scripts/linux-rg-asa-guest-test" "$stage/bin/"
   install "$repo/scripts/linux-rg-bpf-lsm-guard" "$stage/bin/"
   install "$repo/scripts/linux-rg-tailscale-gro" "$stage/bin/"
@@ -108,6 +117,10 @@ pack() {
   gcc -O2 -Wall -Wextra -Werror -pedantic -static -o "$stage/bin/linux-rg-location-clock" \
     "$repo/ci/linux-rg-location-clock.c"
   install "$repo/scripts/linux-rg-location-audit" "$stage/bin/"
+  install "$repo/scripts/linux-rg-location-profile" \
+    "$repo/scripts/linux-rg-gnss-sim" \
+    "$repo/scripts/linux-rg-location-lib" "$stage/bin/"
+  install -m644 "$repo/scripts/linux-rg-location.awk" "$stage/bin/"
   install "$repo/scripts/linux-rg-boot-guest" "$stage/init"
   install "$work/build/drivers/media/v4l2-core/v4l2loopback.ko" "$work/states/idle-states.ko" "$stage/"
   (cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$work/initramfs.gz"
@@ -125,7 +138,7 @@ boot_run() {
     -display none -monitor none -no-reboot -serial "file:$raw" \
     -kernel "$work/build/arch/x86/boot/bzImage" -initrd "$work/initramfs.gz" \
     -append "console=ttyS0 panic=1 oops=panic null_blk.gb=1 null_blk.memory_backed=1 \
-null_blk.submit_queues=4 null_blk.irqmode=2 null_blk.completion_nsec=100000${extra:+ $extra}" || status=$?
+null_blk.submit_queues=4 null_blk.irqmode=2 null_blk.completion_nsec=100000 mac80211_hwsim.radios=2${extra:+ $extra}" || status=$?
   tr -d '\r' <"$raw" >"$clean"
   if [[ -n $label ]]; then
     printf '\n=== %s (%s) ===\n' "$label" "$extra" >>"$log"
