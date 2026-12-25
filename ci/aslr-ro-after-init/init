@@ -1,0 +1,159 @@
+#!/bin/sh
+# The first process of the guest that ci/aslr-ro-after-init/run.sh starts.
+# Exercises consecutive process launches for brk sub-page randomization,
+# >=1-page bss-to-brk gap, brk expand/shrink round-trip, argv[0] sub-page
+# randomization, stack ASLR, and verifies __ro_after_init / .rodata placement
+# and read-only hardware PTEs for kernel metadata and sysctl constants.
+export PATH=/bin HOME=/tmp
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mkdir -p /sys/kernel/debug
+mount -t debugfs debugfs /sys/kernel/debug
+chmod 1777 /tmp
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+
+title 'userspace ASLR (32 consecutive launches, randomize_va_space=2)'
+echo "randomize_va_space=$(cat /proc/sys/kernel/randomize_va_space)"
+echo "mmap_rnd_bits=$(cat /proc/sys/vm/mmap_rnd_bits)"
+
+: >/tmp/probes.txt
+i=1
+while [ "$i" -le 32 ]; do
+	/bin/probe >>/tmp/probes.txt || true
+	i=$((i + 1))
+done
+
+head -n 8 /tmp/probes.txt
+
+total=$(wc -l </tmp/probes.txt | tr -d ' ')
+check 32 "$total" '32 consecutive probe launches completed'
+
+rw_ok=$(grep -c 'brk_rw=ok$' /tmp/probes.txt || true)
+check 32 "$rw_ok" 'all 32 launches pass unaligned brk expand/write/shrink round-trip'
+
+gap_bad=$(awk '{
+	for (i = 1; i <= NF; i++) {
+		if ($i ~ /^gap=/) {
+			v = substr($i, 5) + 0
+			if (v < 4096) bad++
+		}
+	}
+} END { print bad + 0 }' /tmp/probes.txt)
+check 0 "$gap_bad" 'all 32 launches have brk separated by at least 1 page (>=4096 B) from _end/.bss'
+
+nonzero_brk=$(awk '{
+	for (i = 1; i <= NF; i++) {
+		if ($i ~ /^off=/) {
+			if ($i != "off=0x0") nz++
+		}
+	}
+} END { print nz + 0 }' /tmp/probes.txt)
+uniq_brk=$(awk '{
+	for (i = 1; i <= NF; i++) if ($i ~ /^off=/) print $i
+}' /tmp/probes.txt | sort -u | wc -l | tr -d ' ')
+echo "summary: brk_nonzero_subpage=${nonzero_brk}/32 brk_unique_subpage=${uniq_brk}/32"
+if [ "$nonzero_brk" -ge 28 ]; then got=yes; else got=no; fi
+check yes "$got" 'brk lower sub-page bits are randomized (>=28/32 non-zero)'
+if [ "$uniq_brk" -ge 20 ]; then got=yes; else got=no; fi
+check yes "$got" 'brk sub-page offsets vary across consecutive launches (>=20 unique)'
+
+uniq_argv=$(awk '{
+	for (i = 1; i <= NF; i++) if ($i ~ /^argv_off=/) print $i
+}' /tmp/probes.txt | sort -u | wc -l | tr -d ' ')
+echo "summary: argv0_unique_subpage=${uniq_argv}/32"
+if [ "$uniq_argv" -ge 20 ]; then got=yes; else got=no; fi
+check yes "$got" 'argv[0] lower sub-page bits vary across launches (>=20 unique)'
+
+uniq_stack=$(awk '{
+	for (i = 1; i <= NF; i++) if ($i ~ /^stack=/) print $i
+}' /tmp/probes.txt | sort -u | wc -l | tr -d ' ')
+echo "summary: stack_unique=${uniq_stack}/32"
+if [ "$uniq_stack" -ge 20 ]; then got=yes; else got=no; fi
+check yes "$got" 'stack addresses vary across consecutive launches (>=20 unique)'
+
+title 'ASLR disable toggle (randomize_va_space=0)'
+echo 0 >/proc/sys/kernel/randomize_va_space
+line0=$(/bin/probe)
+echo "$line0"
+got=nonzero
+case "$line0" in
+	*' off=0x0 '*) got=zero ;;
+esac
+check zero "$got" 'randomize_va_space=0 keeps brk page-aligned (off=0x0)'
+echo 2 >/proc/sys/kernel/randomize_va_space
+
+title 'kernel __ro_after_init metadata and hardware PTEs'
+check_ro_after_init() {
+	sym=$1
+	need_align=$2
+	out=$(/bin/probe --check-sym "$sym")
+	echo "$out"
+	sec=other
+	case "$out" in
+		*' section=ro_after_init '*) sec=ro_after_init ;;
+	esac
+	check ro_after_init "$sec" "$sym resides in __ro_after_init"
+	pte=writable
+	case "$out" in
+		*' pte=ro '*) pte=ro ;;
+	esac
+	check ro "$pte" "$sym hardware PTE is read-only"
+	if [ "$need_align" = "1" ]; then
+		al=0
+		case "$out" in
+			*' aligned4k=1') al=1 ;;
+		esac
+		check 1 "$al" "$sym is page-aligned"
+	fi
+}
+
+check_rodata() {
+	sym=$1
+	out=$(/bin/probe --check-sym "$sym")
+	echo "$out"
+	sec=other
+	case "$out" in
+		*' section=rodata '*) sec=rodata ;;
+	esac
+	check rodata "$sec" "$sym resides in .rodata"
+	pte=writable
+	case "$out" in
+		*' pte=ro '*) pte=ro ;;
+	esac
+	check ro "$pte" "$sym hardware PTE is read-only"
+}
+
+check_ro_after_init softirq_vec 1
+for s in kmem_cache slab_state slab_nomerge slub_debug \
+	disable_higher_order_debug slub_min_order slub_max_order \
+	slub_min_objects __supported_pte_mask __default_kernel_pte_mask \
+	pid_max_min; do
+	check_ro_after_init "$s" 0
+done
+
+title 'read-only sysctl constants (.rodata) and hardware PTEs'
+for s in pid_max_max ue_zero ue_int_max sysctl_vals sysctl_long_vals; do
+	check_rodata "$s"
+done
+
+echo
+echo "aslr-ro-after-init test: $failed checks failed"
+poweroff -f

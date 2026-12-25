@@ -5,6 +5,23 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0078` hardens userspace ASLR and moves init-only kernel metadata and sysctl
+  bounds into read-only kernel memory. `arch_randomize_brk()` randomizes the
+  lower sub-page bits of `mm->brk` and guarantees at least one page of gap
+  after `.bss`, `SYSCALL_DEFINE1(brk)` treats an unaligned `min_brk` as an
+  empty heap, `create_init_stack_vma()` randomizes the lower sub-page bits of
+  the initial argument block, and x86 `STACK_RND_MASK` derives stack entropy
+  from `mmap_rnd_bits` / `mmap_rnd_compat_bits` while respecting
+  `kernel.randomize_va_space` and `ADDR_NO_RANDOMIZE`. `softirq_vec` (with
+  `open_softirq()` marked `__init`), `slab_state`, `kmem_cache`,
+  `slab_nomerge`, `slub_debug`, `disable_higher_order_debug`,
+  `slub_min_order`, `slub_max_order`, `slub_min_objects`,
+  `__supported_pte_mask`, `__default_kernel_pte_mask`, and `pid_max_min` move
+  to `__ro_after_init`, and `pid_max_max`, `ue_zero`, and `ue_int_max` become
+  `const` in `.rodata`.
+
 ## 7.4-6 - 2026-12-25
 
 ### Kernel

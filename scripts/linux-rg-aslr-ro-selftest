@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Host selftest for patch 0078 (ASLR hardening and __ro_after_init metadata).
+# No root, no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+patch=0078-hardening-aslr-brk-stack-ro-after-init.patch
+workflow=.github/workflows/aslr-ro-after-init.yml
+guest_dir=ci/aslr-ro-after-init
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qxF "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -qF "=$patch=" docs/patches.org || fail "$patch missing from docs/patches.org"
+scripts/linux-rg-patch-table --check >/dev/null || fail "README patch table out of sync"
+
+# Verify workflow conventions.
+grep -q 'runs-on: ubuntu-24.04' "$workflow" || fail "workflow must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$workflow" || fail "workflow must trigger on branches: ['**']"
+grep -q 'cancel-in-progress: \${{ github.ref != '\''refs/heads/main'\'' }}' "$workflow" ||
+  fail "workflow must auto-cancel non-main runs"
+
+# Verify guest harness syntax and compile/run probe on host.
+bash -n "$guest_dir/run.sh"
+sh -n "$guest_dir/init"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S error "$guest_dir/run.sh" "$guest_dir/init"
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gcc -O2 -Wall -Wextra -Werror "$guest_dir/probe.c" -o "$tmp/probe"
+out=$("$tmp/probe")
+case "$out" in
+  *' brk_rw=ok') ;;
+  *) fail "host probe brk round-trip failed: $out" ;;
+esac
+
+printf 'ok: 0078 ASLR/__ro_after_init selftest passed (%s)\n' "$out"

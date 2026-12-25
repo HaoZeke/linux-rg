@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] hardening: sub-page brk/argv ASLR, stack entropy, and __ro_after_init metadata
+
+Harden userspace ASLR and move init-only kernel metadata and sysctl bounds into
+read-only kernel memory.
+
+Ported from Arch linux-hardened (v7.3.10-hardened1 / CachyOS 7.4 hardened) and
+GrapheneOS read-only sysctl bounds for Linux 7.4:
+
+- Randomize the lower sub-page bits of mm->brk and guarantee at least a one-page
+  gap after .bss in arch_randomize_brk() (x86 and weak generic fallback), and
+  handle an unaligned min_brk as an empty heap in SYSCALL_DEFINE1(brk).
+- Randomize the lower sub-page bits of the initial argument block pointer in
+  create_init_stack_vma() when ASLR is active.
+- Derive x86 STACK_RND_MASK and __STACK_RND_MASK from mmap_rnd_bits (and
+  mmap_rnd_compat_bits under CONFIG_COMPAT) instead of fixed 22-bit / 11-bit
+  masks.
+- Mark softirq_vec as __ro_after_init __aligned(PAGE_SIZE) and open_softirq()
+  as __init.
+- Mark slab_state, kmem_cache, slab_nomerge, slub_debug,
+  disable_higher_order_debug, slub_min_order, slub_max_order, slub_min_objects,
+  __supported_pte_mask, and __default_kernel_pte_mask as __ro_after_init.
+- Harden remaining writable core kernel sysctl bounds (pid_max_min as
+  __ro_after_init; pid_max_max, ue_zero, and ue_int_max as const in .rodata;
+  sysctl_vals, sysctl_long_vals, ngroups_max, cap_last_cap,
+  six_hundred_forty_kb, and hung_task_timeout_max are already const in 7.4).
+
+Respects kernel.randomize_va_space and ADDR_NO_RANDOMIZE for all ASLR changes.
+
+---
+diff --git a/arch/x86/include/asm/elf.h b/arch/x86/include/asm/elf.h
+index 4133c79..3f93440 100644
+--- a/arch/x86/include/asm/elf.h
++++ b/arch/x86/include/asm/elf.h
+@@ -313,8 +313,8 @@ extern unsigned long get_sigframe_size(void);
+ 
+ #ifdef CONFIG_X86_32
+ 
+-#define __STACK_RND_MASK(is32bit) (0x7ff)
+-#define STACK_RND_MASK (0x7ff)
++#define __STACK_RND_MASK(is32bit) ((1UL << mmap_rnd_bits) - 1)
++#define STACK_RND_MASK ((1UL << mmap_rnd_bits) - 1)
+ 
+ #define ARCH_DLINFO		ARCH_DLINFO_IA32
+ 
+@@ -322,8 +322,12 @@ extern unsigned long get_sigframe_size(void);
+ 
+ #else /* CONFIG_X86_32 */
+ 
+-/* 16GB for 64bit, 8MB for 32bit */
+-#define __STACK_RND_MASK(is32bit) ((is32bit) ? 0x7ff : 0x3fffff)
++/* Derive stack entropy from mmap_rnd_bits / mmap_rnd_compat_bits */
++#ifdef CONFIG_COMPAT
++#define __STACK_RND_MASK(is32bit) ((is32bit) ? (1UL << mmap_rnd_compat_bits) - 1 : (1UL << mmap_rnd_bits) - 1)
++#else
++#define __STACK_RND_MASK(is32bit) ((1UL << mmap_rnd_bits) - 1)
++#endif
+ #define STACK_RND_MASK __STACK_RND_MASK(mmap_is_ia32())
+ 
+ #define ARCH_DLINFO							\
+diff --git a/arch/x86/kernel/process.c b/arch/x86/kernel/process.c
+index 346c438..26f884f 100644
+--- a/arch/x86/kernel/process.c
++++ b/arch/x86/kernel/process.c
+@@ -1027,9 +1027,9 @@ unsigned long arch_align_stack(unsigned long sp)
+ unsigned long arch_randomize_brk(struct mm_struct *mm)
+ {
+ 	if (mmap_is_ia32())
+-		return randomize_page(mm->brk, SZ_32M);
++		return mm->brk + get_random_long() % SZ_32M + PAGE_SIZE;
+ 
+-	return randomize_page(mm->brk, SZ_1G);
++	return mm->brk + get_random_long() % SZ_1G + PAGE_SIZE;
+ }
+ 
+ /*
+diff --git a/arch/x86/mm/init_32.c b/arch/x86/mm/init_32.c
+index 0908c44..edf0b9e 100644
+--- a/arch/x86/mm/init_32.c
++++ b/arch/x86/mm/init_32.c
+@@ -499,9 +499,9 @@ static void __init pagetable_init(void)
+ 
+ #define DEFAULT_PTE_MASK ~(_PAGE_NX | _PAGE_GLOBAL)
+ /* Bits supported by the hardware: */
+-pteval_t __supported_pte_mask __read_mostly = DEFAULT_PTE_MASK;
++pteval_t __supported_pte_mask __ro_after_init = DEFAULT_PTE_MASK;
+ /* Bits allowed in normal kernel mappings: */
+-pteval_t __default_kernel_pte_mask __read_mostly = DEFAULT_PTE_MASK;
++pteval_t __default_kernel_pte_mask __ro_after_init = DEFAULT_PTE_MASK;
+ EXPORT_SYMBOL_GPL(__supported_pte_mask);
+ /* Used in PAGE_KERNEL_* macros which are reasonably used out-of-tree: */
+ EXPORT_SYMBOL(__default_kernel_pte_mask);
+diff --git a/arch/x86/mm/init_64.c b/arch/x86/mm/init_64.c
+index 8b6d86f..1979c14 100644
+--- a/arch/x86/mm/init_64.c
++++ b/arch/x86/mm/init_64.c
+@@ -103,9 +103,9 @@ static inline pgprot_t prot_sethuge(pgprot_t prot)
+  */
+ 
+ /* Bits supported by the hardware: */
+-pteval_t __supported_pte_mask __read_mostly = ~0;
++pteval_t __supported_pte_mask __ro_after_init = ~0;
+ /* Bits allowed in normal kernel mappings: */
+-pteval_t __default_kernel_pte_mask __read_mostly = ~0;
++pteval_t __default_kernel_pte_mask __ro_after_init = ~0;
+ EXPORT_SYMBOL_GPL(__supported_pte_mask);
+ /* Used in PAGE_KERNEL_* macros which are reasonably used out-of-tree: */
+ EXPORT_SYMBOL(__default_kernel_pte_mask);
+diff --git a/include/linux/interrupt.h b/include/linux/interrupt.h
+index ee2dd53..68b27a3 100644
+--- a/include/linux/interrupt.h
++++ b/include/linux/interrupt.h
+@@ -608,7 +608,7 @@ static inline void do_softirq_post_smp_call_flush(unsigned int unused)
+ }
+ #endif
+ 
+-extern void open_softirq(int nr, void (*action)(void));
++extern void __init open_softirq(int nr, void (*action)(void));
+ extern void softirq_init(void);
+ extern void __raise_softirq_irqoff(unsigned int nr);
+ 
+diff --git a/kernel/pid.c b/kernel/pid.c
+index adf7216..0fa39ee 100644
+--- a/kernel/pid.c
++++ b/kernel/pid.c
+@@ -60,8 +60,8 @@ struct pid init_struct_pid = {
+ 	}, }
+ };
+ 
+-static int pid_max_min = RESERVED_PIDS + 1;
+-static int pid_max_max = PID_MAX_LIMIT;
++static int pid_max_min __ro_after_init = RESERVED_PIDS + 1;
++static const int pid_max_max = PID_MAX_LIMIT;
+ 
+ /*
+  * PID-map pages start out as NULL, they get allocated upon
+@@ -774,7 +774,7 @@ static const struct ctl_table pid_table[] = {
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec_minmax,
+ 		.extra1		= &pid_max_min,
+-		.extra2		= &pid_max_max,
++		.extra2		= (void *)&pid_max_max,
+ 	},
+ };
+ #endif
+diff --git a/kernel/softirq.c b/kernel/softirq.c
+index 7fc2200..4674f6b 100644
+--- a/kernel/softirq.c
++++ b/kernel/softirq.c
+@@ -58,7 +58,7 @@ DEFINE_PER_CPU_ALIGNED(irq_cpustat_t, irq_stat);
+ EXPORT_PER_CPU_SYMBOL(irq_stat);
+ #endif
+ 
+-static struct softirq_action softirq_vec[NR_SOFTIRQS] __cacheline_aligned_in_smp;
++static struct softirq_action softirq_vec[NR_SOFTIRQS] __ro_after_init __aligned(PAGE_SIZE);
+ 
+ DEFINE_PER_CPU(struct task_struct *, ksoftirqd);
+ 
+@@ -860,7 +860,7 @@ void __raise_softirq_irqoff(unsigned int nr)
+ 	or_softirq_pending(1UL << nr);
+ }
+ 
+-void open_softirq(int nr, void (*action)(void))
++void __init open_softirq(int nr, void (*action)(void))
+ {
+ 	softirq_vec[nr].action = action;
+ }
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 96470ae..f5cb379 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -61,8 +61,8 @@ static struct ctl_table_root set_root = {
+ 	.permissions = set_permissions,
+ };
+ 
+-static long ue_zero = 0;
+-static long ue_int_max = INT_MAX;
++static const long ue_zero = 0;
++static const long ue_int_max = INT_MAX;
+ 
+ #define UCOUNT_ENTRY(name)					\
+ 	{							\
+@@ -70,8 +70,8 @@ static long ue_int_max = INT_MAX;
+ 		.maxlen		= sizeof(long),			\
+ 		.mode		= 0644,				\
+ 		.proc_handler	= proc_doulongvec_minmax,	\
+-		.extra1		= &ue_zero,			\
+-		.extra2		= &ue_int_max,			\
++		.extra1		= (void *)&ue_zero,		\
++		.extra2		= (void *)&ue_int_max,		\
+ 	}
+ static const struct ctl_table user_table[] = {
+ 	UCOUNT_ENTRY("max_user_namespaces"),
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 7618e72..80f88a1 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -154,6 +154,13 @@ SYSCALL_DEFINE1(brk, unsigned long, brk)
+ 
+ 	newbrk = PAGE_ALIGN(brk);
+ 	oldbrk = PAGE_ALIGN(mm->brk);
++	/* Properly handle unaligned min_brk as an empty heap. */
++	if (min_brk & ~PAGE_MASK) {
++		if (brk == min_brk)
++			newbrk -= PAGE_SIZE;
++		if (mm->brk == min_brk)
++			oldbrk -= PAGE_SIZE;
++	}
+ 	if (oldbrk == newbrk) {
+ 		mm->brk = brk;
+ 		goto success;
+diff --git a/mm/slab_common.c b/mm/slab_common.c
+index 363abb4..9198903 100644
+--- a/mm/slab_common.c
++++ b/mm/slab_common.c
+@@ -37,10 +37,10 @@
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/kmem.h>
+ 
+-enum slab_state slab_state;
++enum slab_state slab_state __ro_after_init;
+ LIST_HEAD(slab_caches);
+ DEFINE_MUTEX(slab_mutex);
+-struct kmem_cache *kmem_cache;
++struct kmem_cache *kmem_cache __ro_after_init;
+ 
+ /*
+  * Set of flags that will prevent slab merging.
+@@ -57,7 +57,7 @@ struct kmem_cache *kmem_cache;
+ /*
+  * Merge control. If this is set then no merging of slab caches will occur.
+  */
+-static bool slab_nomerge = !IS_ENABLED(CONFIG_SLAB_MERGE_DEFAULT);
++static bool slab_nomerge __ro_after_init = !IS_ENABLED(CONFIG_SLAB_MERGE_DEFAULT);
+ 
+ static int __init setup_slab_nomerge(char *str)
+ {
+diff --git a/mm/slub.c b/mm/slub.c
+index f6720b9..3d91df5 100644
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -1045,13 +1045,13 @@ static inline void *restore_red_left(struct kmem_cache *s, void *p)
+  * Debug settings:
+  */
+ #if defined(CONFIG_SLUB_DEBUG_ON)
+-static slab_flags_t slub_debug = DEBUG_DEFAULT_FLAGS;
++static slab_flags_t slub_debug __ro_after_init = DEBUG_DEFAULT_FLAGS;
+ #else
+-static slab_flags_t slub_debug;
++static slab_flags_t slub_debug __ro_after_init;
+ #endif
+ 
+ static const char *slub_debug_string __ro_after_init;
+-static int disable_higher_order_debug;
++static int disable_higher_order_debug __ro_after_init;
+ 
+ /*
+  * Object debugging
+@@ -7699,10 +7699,10 @@ EXPORT_SYMBOL(kmem_cache_alloc_bulk_noprof);
+  * and increases the number of allocations possible without having to
+  * take the list_lock.
+  */
+-static unsigned int slub_min_order;
+-static unsigned int slub_max_order =
++static unsigned int slub_min_order __ro_after_init;
++static unsigned int slub_max_order __ro_after_init =
+ 	IS_ENABLED(CONFIG_SLUB_TINY) ? 1 : PAGE_ALLOC_COSTLY_ORDER;
+-static unsigned int slub_min_objects;
++static unsigned int slub_min_objects __ro_after_init;
+ 
+ /*
+  * Calculate the order of allocation given an slab object size.
+diff --git a/mm/util.c b/mm/util.c
+index 80f6c71..8150047 100644
+--- a/mm/util.c
++++ b/mm/util.c
+@@ -391,9 +391,9 @@ unsigned long __weak arch_randomize_brk(struct mm_struct *mm)
+ {
+ 	/* Is the current task 32bit ? */
+ 	if (!IS_ENABLED(CONFIG_64BIT) || is_compat_task())
+-		return randomize_page(mm->brk, SZ_32M);
++		return mm->brk + get_random_long() % SZ_32M + PAGE_SIZE;
+ 
+-	return randomize_page(mm->brk, SZ_1G);
++	return mm->brk + get_random_long() % SZ_1G + PAGE_SIZE;
+ }
+ 
+ unsigned long arch_mmap_rnd(void)
+diff --git a/mm/vma_exec.c b/mm/vma_exec.c
+index 586c521..8337a98 100644
+--- a/mm/vma_exec.c
++++ b/mm/vma_exec.c
+@@ -11,6 +11,7 @@
+  */
+ #include "vma_internal.h"
+ #include "vma.h"
++#include <linux/random.h>
+ 
+ /*
+  * Relocate a VMA downwards by shift bytes. There cannot be any VMAs between
+@@ -160,6 +161,8 @@ int create_init_stack_vma(struct mm_struct *mm, struct vm_area_struct **vmap,
+ 	mmap_write_unlock(mm);
+ 	*vmap = vma;
+ 	*top_mem_p = vma->vm_end - sizeof(void *);
++	if (!(current->personality & ADDR_NO_RANDOMIZE) && randomize_va_space)
++		*top_mem_p ^= get_random_u32() & ~PAGE_MASK;
+ 	return 0;
+ 
+ err:
