@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Fast host-only selftest for patch 0069 (KFENCE SLAB_NO_MERGE exclusion and
+# sample-interval jitter). Verifies repo wiring, config invariants, workflow
+# hygiene, and probe.c parsing/statistics on synthetic fixtures.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+patch_file=$repo/0069-mm-kfence-skip-no-merge-and-jitter.patch
+workflow=$repo/.github/workflows/kfence-parity.yml
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+[[ -f $patch_file ]] || fail "missing $patch_file"
+grep -qx '  0069-mm-kfence-skip-no-merge-and-jitter.patch' "$repo/PKGBUILD" ||
+  fail "PKGBUILD _patches does not include 0069"
+grep -q '=0069-mm-kfence-skip-no-merge-and-jitter.patch=' "$repo/docs/patches.org" ||
+  fail "docs/patches.org does not document 0069"
+grep -q '| 0069 |' "$repo/README.md" ||
+  fail "README.md patch table does not list 0069"
+
+# Confirm CHANGELOG.md entry lives under ## Unreleased before the first release.
+awk '
+  /^## Unreleased$/ { in_unrel = 1; next }
+  /^## / && in_unrel { exit !found }
+  in_unrel && /`0069`/ { found = 1 }
+  END { exit !found }
+' "$repo/CHANGELOG.md" || fail "CHANGELOG.md missing 0069 under ## Unreleased"
+
+# Confirm ASCII-only patch content.
+LC_ALL=C grep -q '[^[:print:][:space:]]' "$patch_file" &&
+  fail "patch 0069 contains non-ASCII bytes" || true
+
+# Confirm config.x86_64 enables KFENCE + slab hardening.
+grep -qx 'CONFIG_KFENCE=y' "$repo/config.x86_64" || fail "CONFIG_KFENCE off in config.x86_64"
+grep -qx 'CONFIG_KMALLOC_PARTITION_CACHES=y' "$repo/config.x86_64" ||
+  fail "CONFIG_KMALLOC_PARTITION_CACHES off in config.x86_64"
+grep -qx '# CONFIG_SLAB_MERGE_DEFAULT is not set' "$repo/config.x86_64" ||
+  fail "SLAB_MERGE_DEFAULT not disabled in config.x86_64"
+
+# Confirm workflow hygiene.
+grep -q 'runs-on: ubuntu-24.04' "$workflow" || fail "workflow missing ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$workflow" || fail "workflow missing branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$workflow" ||
+  fail "workflow missing concurrency cancel-in-progress guard"
+
+# Compile probe.c and test parser/statistics on periodic vs jittered fixtures.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+gcc -O2 -Wall -Wextra -Werror -o "$tmp/probe" "$repo/ci/kfence-parity/probe.c"
+
+cat >"$tmp/before.txt" <<'EOF'
+kfence-#0: 0x00000001-0x000000c0, size=192, cache=cred
+
+allocated by task 10 on cpu 0 at 1.040000s (0.500000s ago):
+---------------------------------
+kfence-#1: 0x00000002-0x00000081, size=128, cache=kmalloc-cg-128
+
+allocated by task 11 on cpu 1 at 1.080000s (0.460000s ago):
+---------------------------------
+kfence-#2: 0x00000003-0x000000c2, size=192, cache=kmalloc-part-06-16
+
+allocated by task 10 on cpu 0 at 1.120000s (0.420000s ago):
+---------------------------------
+kfence-#3: 0x00000004-0x00000103, size=256, cache=filp
+
+allocated by task 11 on cpu 1 at 1.160000s (0.380000s ago):
+---------------------------------
+EOF
+
+out_before=$("$tmp/probe" --parse-file "$tmp/before.txt" --after-us 1000000)
+grep -q 'samples=4 cred_jar=1 isolated_no_merge=2 kmalloc_cg=1 non_isolated=2' <<<"$out_before" ||
+  fail "unexpected before fixture counts: $out_before"
+grep -q 'mean_ms=40.00 stddev_ms=0.00 cv_pct=0.00 distinct_ms=1' <<<"$out_before" ||
+  fail "unexpected before fixture timing: $out_before"
+
+cat >"$tmp/after.txt" <<'EOF'
+kfence-#0: 0x00000001-0x00000080, size=128, cache=kmalloc-cg-128
+
+allocated by task 11 on cpu 0 at 1.031000s (0.500000s ago):
+---------------------------------
+kfence-#1: 0x00000002-0x00000101, size=256, cache=filp
+
+allocated by task 11 on cpu 1 at 1.079000s (0.452000s ago):
+---------------------------------
+kfence-#2: 0x00000003-0x00000082, size=128, cache=dentry
+
+allocated by task 11 on cpu 0 at 1.111000s (0.420000s ago):
+---------------------------------
+kfence-#3: 0x00000004-0x00000103, size=256, cache=filp
+
+allocated by task 11 on cpu 1 at 1.158000s (0.373000s ago):
+---------------------------------
+EOF
+
+out_after=$("$tmp/probe" --parse-file "$tmp/after.txt" --after-us 1000000)
+grep -q 'samples=4 cred_jar=0 isolated_no_merge=0 kmalloc_cg=1 non_isolated=4' <<<"$out_after" ||
+  fail "unexpected after fixture counts: $out_after"
+grep -q 'distinct_ms=3' <<<"$out_after" ||
+  fail "unexpected after fixture distinct_ms: $out_after"
+
+echo "ok: kfence-parity selftest passed"

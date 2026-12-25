@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm/kfence: skip isolated slab caches and jitter sample interval
+
+Exclude SLAB_NO_MERGE caches from the KFENCE pool and jitter the KFENCE
+sample timer to reduce slab-segregation overlap and timing predictability.
+
+When CONFIG_KFENCE is enabled alongside SLAB_NO_MERGE caches (such as
+cred_jar, key_jar, SLAB_BUCKETS, and CONFIG_KMALLOC_PARTITION_CACHES),
+__kfence_alloc() only rejects SLAB_CACHE_DMA and SLAB_CACHE_DMA32, routing
+segregated caches into the single shared untyped KFENCE pool. In addition,
+toggle_allocation_gate() re-arms the sampling timer with a fixed period,
+allowing timing calibration against the pool. "Fence2Pwn: KFENCE-Enabled
+Kernel Exploitation Bypassing Slab Hardening and Memory Tagging" (USENIX
+Security 2026) exploits both properties.
+
+Add two runtime-tunable parameters under /sys/module/kfence/parameters/:
+
+- kfence.skip_no_merge (0..2, default 1): 0 keeps upstream behavior, 1 skips
+  caches carrying SLAB_NO_MERGE, and 2 skips caches carrying SLAB_NO_MERGE
+  or SLAB_ACCOUNT. The check runs before advancing kfence_allocation_gate so
+  skipped allocations do not consume a sampling window.
+- kfence.interval_jitter_pct (0..50, default 25): 0 keeps a fixed periodic
+  interval; 1..50 applies uniform random +/- percentage jitter in jiffies
+  around kfence.sample_interval with overflow-safe clamping and a 1-jiffy
+  floor when re-arming kfence_timer.
+
+Coverage and isolation tradeoffs:
+
+- With CONFIG_MEMCG=y (unless cgroup.memory=nokmem), Linux 7.4
+  new_kmalloc_cache() sets SLAB_NO_MERGE on ordinary KMALLOC_NORMAL
+  (kmalloc-*) caches as well as cred_jar, key_jar, SLAB_BUCKETS,
+  CONFIG_KMALLOC_PARTITION_CACHES, sheaf_capacity caches, and separate
+  KMALLOC_NO_OBJ_EXT caches. At the default skip_no_merge=1, ordinary
+  kmalloc() allocations are therefore excluded from KFENCE bug-detection
+  coverage, and the KFENCE KUnit suite requires kfence.skip_no_merge=0
+  (24 of 27 KFENCE KUnit cases fail at mode 1 vs 25 pass / 2 skip at
+  mode 0).
+- This reduces cross-cache overlap for excluded caches but does not provide
+  complete pool isolation: eligible caches without SLAB_NO_MERGE (such as
+  kmalloc-cg-*, kmalloc-rcl-*, inode_cache, and filp) still share the
+  KFENCE pool at mode 1, and caches without either SLAB_NO_MERGE or
+  SLAB_ACCOUNT still share it at mode 2.
+
+Out-of-range writes return -EINVAL.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index c088285..2f4b436 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -3012,6 +3012,16 @@ Kernel parameters
+ 			oops   - print the error report and oops.
+ 			panic  - print the error report and panic.
+ 
++	kfence.interval_jitter_pct=
++			[MM,KFENCE] Uniform random +/- percentage jitter
++			applied to kfence.sample_interval when re-arming the
++			allocation gate timer, to reduce periodic timing
++			predictability.
++			Format: <unsigned integer> (0..50)
++			 0    - Fixed periodic interval (upstream behavior).
++			 1-50 - +/- percentage random jitter.
++			Default: 25
++
+ 	kfence.sample_interval=
+ 			[MM,KFENCE] KFENCE's sample interval in milliseconds.
+ 			Format: <unsigned integer>
+@@ -3027,6 +3037,27 @@ Kernel parameters
+ 			Format: <unsigned integer>
+ 			Default: 75
+ 
++	kfence.skip_no_merge=
++			[MM,KFENCE] Exclude SLAB_NO_MERGE (and optionally
++			SLAB_ACCOUNT) slab caches from KFENCE sampling.
++			Format: <unsigned integer> (0..2)
++			 0 - Sample all compatible caches (upstream behavior).
++			 1 - Skip SLAB_NO_MERGE caches. Note that with
++			     CONFIG_MEMCG=y (unless cgroup.memory=nokmem), Linux
++			     sets SLAB_NO_MERGE on ordinary KMALLOC_NORMAL
++			     (kmalloc-*) caches as well as cred_jar, key_jar,
++			     SLAB_BUCKETS, kmalloc partition caches,
++			     sheaf_capacity caches, and separate
++			     KMALLOC_NO_OBJ_EXT caches. Mode 1 therefore removes
++			     ordinary kmalloc() from KFENCE bug-detection
++			     coverage, and the KFENCE KUnit suite requires
++			     kfence.skip_no_merge=0. Eligible caches without
++			     SLAB_NO_MERGE (such as kmalloc-cg-*, kmalloc-rcl-*,
++			     inode_cache, and filp) still share the KFENCE pool.
++			 2 - Skip SLAB_NO_MERGE and SLAB_ACCOUNT caches;
++			     caches carrying neither flag still share the pool.
++			Default: 1
++
+ 	kgdbdbgp=	[KGDB,HW,EARLY] kgdb over EHCI usb debug port.
+ 			Format: <Controller#>[,poll interval]
+ 			The controller # is the number of the ehci usb debug
+diff --git a/mm/kfence/core.c b/mm/kfence/core.c
+index 55d5c11..8ca7d67 100644
+--- a/mm/kfence/core.c
++++ b/mm/kfence/core.c
+@@ -13,10 +13,12 @@
+ #include <linux/hash.h>
+ #include <linux/irq_work.h>
+ #include <linux/jhash.h>
++#include <linux/jiffies.h>
+ #include <linux/kasan-enabled.h>
+ #include <linux/kcsan-checks.h>
+ #include <linux/kfence.h>
+ #include <linux/kmemleak.h>
++#include <linux/limits.h>
+ #include <linux/list.h>
+ #include <linux/lockdep.h>
+ #include <linux/log2.h>
+@@ -33,6 +35,7 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
++#include <linux/sysfs.h>
+ 
+ #include <asm/kfence.h>
+ 
+@@ -119,6 +122,65 @@ module_param_named(deferrable, kfence_deferrable, bool, 0444);
+ static bool kfence_check_on_panic __read_mostly;
+ module_param_named(check_on_panic, kfence_check_on_panic, bool, 0444);
+ 
++/*
++ * Skip isolated slab caches:
++ * 0 - sample all compatible caches (upstream behavior)
++ * 1 - skip SLAB_NO_MERGE caches (also ordinary kmalloc-* under CONFIG_MEMCG)
++ * 2 - skip SLAB_NO_MERGE and SLAB_ACCOUNT caches
++ */
++#define KFENCE_SKIP_NO_MERGE_MAX	2U
++static unsigned int kfence_skip_no_merge __read_mostly = 1;
++
++static int param_get_uint_once(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%u\n", READ_ONCE(*((unsigned int *)kp->arg)));
++}
++
++static int param_set_skip_no_merge(const char *val, const struct kernel_param *kp)
++{
++	unsigned int num;
++	int ret = kstrtouint(val, 0, &num);
++
++	if (ret < 0)
++		return ret;
++	if (num > KFENCE_SKIP_NO_MERGE_MAX)
++		return -EINVAL;
++
++	WRITE_ONCE(*((unsigned int *)kp->arg), num);
++	return 0;
++}
++
++static const struct kernel_param_ops skip_no_merge_param_ops = {
++	.set = param_set_skip_no_merge,
++	.get = param_get_uint_once,
++};
++module_param_cb(skip_no_merge, &skip_no_merge_param_ops, &kfence_skip_no_merge, 0644);
++
++/* Uniform random +/- jitter percentage around sample_interval (0..50). */
++#define KFENCE_INTERVAL_JITTER_MAX_PCT	50U
++static unsigned int kfence_interval_jitter_pct __read_mostly = 25;
++
++static int param_set_interval_jitter_pct(const char *val, const struct kernel_param *kp)
++{
++	unsigned int num;
++	int ret = kstrtouint(val, 0, &num);
++
++	if (ret < 0)
++		return ret;
++	if (num > KFENCE_INTERVAL_JITTER_MAX_PCT)
++		return -EINVAL;
++
++	WRITE_ONCE(*((unsigned int *)kp->arg), num);
++	return 0;
++}
++
++static const struct kernel_param_ops interval_jitter_pct_param_ops = {
++	.set = param_set_interval_jitter_pct,
++	.get = param_get_uint_once,
++};
++module_param_cb(interval_jitter_pct, &interval_jitter_pct_param_ops,
++		&kfence_interval_jitter_pct, 0644);
++
+ /* The pool of pages used for guard pages and objects. */
+ char *__kfence_pool __read_mostly;
+ EXPORT_SYMBOL(__kfence_pool); /* Export for test modules. */
+@@ -880,6 +942,34 @@ static void wake_up_kfence_timer(struct irq_work *work)
+ static DEFINE_IRQ_WORK(wake_up_kfence_timer_work, wake_up_kfence_timer);
+ #endif
+ 
++static unsigned long kfence_next_sample_delay(void)
++{
++	unsigned long interval = READ_ONCE(kfence_sample_interval);
++	unsigned int jitter_pct = READ_ONCE(kfence_interval_jitter_pct);
++	unsigned long base, delta, low, high, span;
++
++	if (!interval)
++		return 0;
++
++	base = msecs_to_jiffies(interval);
++	if (!jitter_pct || !base)
++		return base;
++
++	jitter_pct = min(jitter_pct, KFENCE_INTERVAL_JITTER_MAX_PCT);
++	delta = (base / 100) * jitter_pct + ((base % 100) * jitter_pct) / 100;
++	if (!delta)
++		delta = 1;
++	delta = min_t(unsigned long, delta, (U32_MAX - 1) / 2);
++
++	low = base > delta ? base - delta : 1;
++	high = base > MAX_JIFFY_OFFSET - delta ? MAX_JIFFY_OFFSET : base + delta;
++	span = high - low;
++	if (!span)
++		return base;
++
++	return low + get_random_u32_below((u32)span + 1);
++}
++
+ /*
+  * Set up delayed work, which will enable and disable the static key. We need to
+  * use a work queue (rather than a simple timer), since enabling and disabling a
+@@ -909,7 +999,7 @@ static void toggle_allocation_gate(struct work_struct *work)
+ 	static_branch_disable(&kfence_allocation_key);
+ #endif
+ 	queue_delayed_work(system_dfl_wq, &kfence_timer,
+-			   msecs_to_jiffies(kfence_sample_interval));
++			   kfence_next_sample_delay());
+ }
+ 
+ /* === Public interface ===================================================== */
+@@ -1137,6 +1227,17 @@ void kfence_shutdown_cache(struct kmem_cache *s)
+ 	}
+ }
+ 
++static inline bool kfence_should_skip_cache(const struct kmem_cache *s)
++{
++	unsigned int mode = READ_ONCE(kfence_skip_no_merge);
++
++	if (mode >= 2)
++		return !!(s->flags & (SLAB_NO_MERGE | SLAB_ACCOUNT));
++	if (mode == 1)
++		return !!(s->flags & SLAB_NO_MERGE);
++	return false;
++}
++
+ void *__kfence_alloc(struct kmem_cache *s, size_t size, gfp_t flags)
+ {
+ 	unsigned long stack_entries[KFENCE_STACK_DEPTH];
+@@ -1172,6 +1273,11 @@ void *__kfence_alloc(struct kmem_cache *s, size_t size, gfp_t flags)
+ 	if (s->flags & SLAB_SKIP_KFENCE)
+ 		return NULL;
+ 
++	if (kfence_should_skip_cache(s)) {
++		atomic_long_inc(&counters[KFENCE_COUNTER_SKIP_INCOMPAT]);
++		return NULL;
++	}
++
+ 	allocation_gate = atomic_inc_return(&kfence_allocation_gate);
+ 	if (allocation_gate > 1)
+ 		return NULL;
