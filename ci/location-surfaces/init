@@ -1,0 +1,131 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It reads the sensors, the
+# addresses and the scan results with the usual programs, as root and as a user
+# without privilege. Each line that is not what it has to be is a FAIL.
+export PATH=/bin HOME=/tmp
+failed=0
+
+# busybox prefers its own ip, which knows no addrgenmode.
+ip() { /bin/ip "$@"; }
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+# as WHO COMMAND: runs it, shows it with its first lines of output, and leaves
+# the output in /tmp/out
+as() {
+	echo "$1 \$ $2"
+	su -s /bin/sh "$1" -c "$2" >/tmp/out 2>&1
+	head -n 4 /tmp/out
+}
+
+# denied WHO COMMAND TEXT: the kernel refuses it for want of a permission
+denied() {
+	as "$1" "$2"
+	got=allowed
+	grep -qiE 'permission denied|operation not permitted' /tmp/out && got=denied
+	check denied $got "$1: $3"
+}
+
+# finds PATTERN WHO COMMAND TEXT: the output holds PATTERN
+finds() {
+	as "$2" "$3"
+	got=missing
+	grep -qi -- "$1" /tmp/out && got=found
+	check found $got "$2: $4"
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+echo 'root:x:0:0::/tmp:/bin/sh
+nobody:x:65534:65534::/tmp:/bin/sh' >/etc/passwd
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+
+title 'sensors'
+insmod /fixture.ko || check loaded failed 'the driver of the sensors'
+iio=/sys/bus/iio/devices/iio:device0
+ls -l $iio/in_*
+for name in in_accel_x_raw in_anglvel_x_raw in_magn_x_raw in_pressure_raw \
+	in_illuminance_input in_intensity_both_raw; do
+	denied nobody "cat $iio/$name" "$name"
+	finds '^1$' root "cat $iio/$name" "$name"
+done
+denied nobody "unshare -Ur cat $iio/in_magn_x_raw" 'in_magn_x_raw, root of an own user namespace'
+finds '^1$' nobody "cat $iio/in_voltage0_raw" 'in_voltage0_raw, which is no such sensor'
+
+title 'IPv6 addresses'
+mac=52:54:00:12:34:56
+eui64=5054:ff:fe12:3456
+conf=/proc/sys/net/ipv6/conf
+
+# address DEVICE WANTED TEXT: whether the link-local address holds the MAC
+address() {
+	ip link set "$1" up
+	ip -6 -o address show dev "$1" scope link | tee /tmp/address
+	got=none
+	grep -q 'inet6 fe80::' /tmp/address && got=random
+	grep -q "$eui64" /tmp/address && got=eui64
+	check "$2" $got "$3"
+}
+
+for name in all default; do
+	check 3 "$(cat $conf/$name/addr_gen_mode)" "$name/addr_gen_mode"
+done
+check 3 "$(unshare -n cat $conf/default/addr_gen_mode)" \
+	'default/addr_gen_mode in a new network namespace'
+ip link add new0 address $mac type dummy
+check 3 "$(cat $conf/new0/addr_gen_mode)" 'new0/addr_gen_mode'
+address new0 random 'a new interface'
+ip link add link0 address $mac type dummy
+ip link set link0 addrgenmode eui64
+address link0 eui64 'an interface with addrgenmode eui64'
+echo 0 >$conf/default/addr_gen_mode
+ip link add sysctl0 address $mac type dummy
+address sysctl0 eui64 'an interface after default/addr_gen_mode = 0'
+
+title 'Wi-Fi scans'
+# wlan0 sends beacons, and wlan1 hears them.
+iw dev wlan0 set type ibss
+ip link set wlan0 up
+ip link set wlan1 up
+iw dev wlan0 ibss join near-net 2437
+sleep 2
+for _ in 1 2 3 4 5; do
+	iw dev wlan1 scan >/tmp/scan 2>&1
+	grep -q near-net /tmp/scan && break
+	sleep 1
+done
+finds '^BSS ' root 'iw dev wlan1 scan dump' 'NL80211_CMD_GET_SCAN'
+denied nobody 'iw dev wlan1 scan dump' 'NL80211_CMD_GET_SCAN'
+denied nobody 'unshare -Ur iw dev wlan1 scan dump' \
+	'NL80211_CMD_GET_SCAN, root of an own user namespace'
+finds 'Address: ' root 'iwlist wlan1 scanning last' 'SIOCGIWSCAN'
+denied nobody 'iwlist wlan1 scanning last' 'SIOCGIWSCAN'
+denied nobody 'unshare -Ur iwlist wlan1 scanning last' \
+	'SIOCGIWSCAN, root of an own user namespace'
+finds 'Interface wlan1' nobody 'iw dev wlan1 info' 'NL80211_CMD_GET_INTERFACE'
+
+# Linux 7.4 refuses this one by itself. The radio cannot measure, so root gets
+# another error.
+echo '02:00:00:00:00:00 bw=20 cf=2437 ftms_per_burst=1 asap' >/tmp/peers
+denied nobody 'iw dev wlan1 measurement ftm_request /tmp/peers' \
+	'NL80211_CMD_PEER_MEASUREMENT_START'
+finds 'not supported' root 'iw dev wlan1 measurement ftm_request /tmp/peers' \
+	'NL80211_CMD_PEER_MEASUREMENT_START'
+
+echo
+echo "location-surfaces test: $failed checks failed"
+poweroff -f

@@ -1,8 +1,10 @@
 #!/bin/sh
-# First process of the sandbox guest. Sensors are world-readable until the
-# fence is loaded. enter refuses io_uring unless --allow-io-uring is set,
-# and that path registers the allow list. Each line that is not what it has
-# to be is one failure.
+# First process of the sandbox guest. The kernel makes the IIO sensors
+# root-only, so the guest opens them with chmod: the fence has to refuse a file
+# whose mode allows the read. The others are world-readable until the fence is
+# loaded. enter refuses io_uring unless --allow-io-uring is set, and that path
+# registers the allow list. Each line that is not what it has to be is one
+# failure.
 export PATH=/bin HOME=/tmp
 failed=0
 
@@ -177,20 +179,35 @@ need type "$kind" || true
 need hwmon "$hwmon" || true
 need hwmon-name "$hwname" || true
 
-# IIO registers a write method, so a channel file is 0644. The others are 0444.
+# IIO registers a write method, so a channel file has the owner's write bit.
+# The kernel leaves out the read bits of group and others for the sensors that
+# the fence names, and not for a voltage. The others are 0444.
 creation_mode() {
 	case $1 in
 	thermal|hwmon|freq) printf '%s\n' 0444 ;;
-	*) printf '%s\n' 0644 ;;
+	voltage) printf '%s\n' 0644 ;;
+	*) printf '%s\n' 0600 ;;
 	esac
 }
 
-title "born world-readable"
+# open_iio: what an administrator can do to a channel, so that only the fence
+# is left to refuse it
+open_iio() {
+	for f in "$iio" "$angl" "$magn" "$pres" "$pres0" "$acc0" \
+		"$lux" "$lux0" "$inten" "$inten0"; do
+		if [ -e "$f" ]; then
+			got=$(probe chmod "$f" 0644) || true
+			expect 0644 "$got" "chmod ${f##*/}"
+		fi
+	done
+}
+
+title "modes at creation"
 for pair in \
 	"iio $iio" "anglvel $angl" "magn $magn" "pressure $pres" \
 	"pressure0 $pres0" "accel0 $acc0" "illuminance $lux" \
 	"illuminance0 $lux0" "intensity $inten" "intensity0 $inten0" \
-	"thermal $temp" "hwmon $hwmon" "freq $freq"
+	"thermal $temp" "hwmon $hwmon" "freq $freq" "voltage $volt"
 do
 	set -- $pair
 	if [ -e "$2" ]; then
@@ -200,11 +217,13 @@ do
 	fi
 done
 
-title "chmod is honored, and IIO is 0644 again after it is created"
+title "chmod is honored, and IIO is 0600 again after it is created"
 if [ -e "$iio" ]; then
-	got=$(probe chmod "$iio" 0600) || true
+	run EACCES "born iio" probe as-user open "$iio"
+	got=$(probe chmod "$iio" 0644) || true
 	echo "chmod iio $got"
-	expect 0600 "$got" "chmod iio"
+	expect 0644 "$got" "chmod iio"
+	run ok "chmod iio" probe as-user open "$iio"
 fi
 # id -1 registers the device under its name, with no ".N" suffix.
 dev=
@@ -225,7 +244,7 @@ if [ -n "$dev" ]; then
 	if [ -e "$iio" ]; then
 		got=$(probe mode "$iio") || true
 		echo "rebind iio $got"
-		expect 0644 "$got" "rebind iio"
+		expect 0600 "$got" "rebind iio"
 	else
 		echo "FAIL  missing  iio after rebind"
 		failed=$((failed + 1))
@@ -233,7 +252,7 @@ if [ -n "$dev" ]; then
 	if [ -e "$pres0" ]; then
 		got=$(probe mode "$pres0") || true
 		echo "rebind pressure0 $got"
-		expect 0644 "$got" "rebind pressure0"
+		expect 0600 "$got" "rebind pressure0"
 	else
 		echo "FAIL  missing  pressure0 after rebind"
 		failed=$((failed + 1))
@@ -255,6 +274,7 @@ for pair in "thermal $temp" "hwmon $hwmon" "freq $freq"; do
 done
 
 title "sensors before the fence"
+open_iio
 for pair in \
 	"iio $iio" "anglvel $angl" "magn $magn" "pressure $pres" \
 	"pressure0 $pres0" "accel0 $acc0" "illuminance $lux" \
@@ -281,7 +301,11 @@ do
 	if [ -e "$2" ]; then
 		got=$(probe mode "$2") || true
 		echo "fenced $1 $got"
-		expect "$(creation_mode "$1")" "$got" "mode while fenced $1"
+		case $1 in
+		thermal|hwmon|freq) want=0444 ;;
+		*) want=0644 ;;
+		esac
+		expect "$want" "$got" "mode while fenced $1"
 		run EACCES "on $1" linux-rg-sandbox enter --uid 65534 -- probe open "$2"
 	fi
 done

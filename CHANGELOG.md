@@ -5,6 +5,22 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0056` closes three ways in which a program without privilege can find out
+  where the machine is.
+  - Only root can read the acceleration, angular velocity, magnetic field,
+    pressure, illuminance and intensity channels of IIO. A daemon that reads
+    them and is not root needs a `chmod` from a udev rule.
+  - A new network interface gets a random IPv6 identifier in place of one
+    made from its MAC address, so its addresses change with each boot. Set
+    `net.ipv6.conf.default.addr_gen_mode=0`, or `ip link set DEVICE
+    addrgenmode eui64`, where an address has to stay. A network manager that
+    sets the mode itself is not affected.
+  - The cached results of a Wi-Fi scan need `CAP_NET_ADMIN`, through nl80211
+    and through the wireless extensions. `iw dev DEVICE scan dump`,
+    `iw dev DEVICE link` and `iwlist DEVICE scanning last` now need root.
+
 ### Machines
 
 - The `rglat5340`, `rgSURFLat`, and `rgx1gen11` overlays pin `CONFIG_SND_SOC_SOF_ALDERLAKE=m`. Without it,
@@ -47,6 +63,13 @@ reason for each patch.
   A DIMM above 50 C fails. `rgam5terra-nvidia.conf` sets
   `nvidia_drm fbdev=1`. `rgam5terra-nvme.rules` sets `rq_affinity=2` on
   PCI `15b7:5030`.
+
+### Tools
+
+- `ci/location-surfaces` reads the sensors, the scan results and the address of
+  a new interface in a KVM guest, as root and as a user without privilege.
+- The guests of the sensor fence and the radio fence expect the modes and the
+  refusals of `0056`, and test the fences on what is still readable without them.
 
 ## 7.4-4 - 2026-12-25
 

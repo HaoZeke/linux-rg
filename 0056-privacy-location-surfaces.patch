@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] privacy: restrict sensor and Wi-Fi scan reads, drop EUI-64 by default
+
+A program without privilege can find out where a machine is from three
+places that 7.4 leaves open.
+
+- IIO gives every channel file mode 0444, or 0644 when it has a write
+  method. Motion, magnetic field, pressure and light sensors can be read by
+  every user. Leave out the read bits of group and others for IIO_ACCEL,
+  IIO_ANGL_VEL, IIO_MAGN, IIO_PRESSURE, IIO_LIGHT and IIO_INTENSITY. This
+  covers the files of one channel and those of one channel type. A file that
+  all channels of a device share keeps its mode, because its first owner can
+  be a voltage. Other channel types do not change. chmod still opens a file.
+
+- The interface identifier of an IPv6 address holds the MAC address
+  (EUI-64), and a remote server sees it. Make IN6_ADDR_GEN_MODE_RANDOM the
+  default. It takes a random secret for each interface when none is set.
+  IN6_ADDR_GEN_MODE_STABLE_PRIVACY gives no address until user space has
+  written stable_secret, so it cannot be the default at boot. The sysctl
+  addr_gen_mode and IFLA_INET6_ADDR_GEN_MODE still select every mode.
+
+- NL80211_CMD_GET_SCAN gives the results of a scan that somebody else
+  started, with the BSSIDs around the machine, to every program in the
+  network namespace of the radio. NL80211_CMD_TRIGGER_SCAN needs
+  CAP_NET_ADMIN in the user namespace that owns the network namespace. Ask
+  for the same here. SIOCGIWSCAN of the wireless extensions reads the same
+  list, so it gets the same check.
+
+NL80211_CMD_PEER_MEASUREMENT_START has GENL_UNS_ADMIN_PERM in 7.4 already
+and is not changed.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/networking/ip-sysctl.rst b/Documentation/networking/ip-sysctl.rst
+index 0c48c29..181c984 100644
+--- a/Documentation/networking/ip-sysctl.rst
++++ b/Documentation/networking/ip-sysctl.rst
+@@ -3195,12 +3195,13 @@ addr_gen_mode - INTEGER
+ 	Defines how link-local and autoconf addresses are generated.
+ 
+ 	=  =================================================================
+-	0  generate address based on EUI64 (default)
++	0  generate address based on EUI64
+ 	1  do no generate a link-local address, use EUI64 for addresses
+ 	   generated from autoconf
+ 	2  generate stable privacy addresses, using the secret from
+ 	   stable_secret (RFC7217)
+ 	3  generate stable privacy addresses, using a random secret if unset
++	   (default)
+ 	=  =================================================================
+ 
+ drop_unicast_in_l2_multicast - BOOLEAN
+diff --git a/drivers/iio/industrialio-core.c b/drivers/iio/industrialio-core.c
+index d73f254..f90db8f 100644
+--- a/drivers/iio/industrialio-core.c
++++ b/drivers/iio/industrialio-core.c
+@@ -1166,6 +1166,31 @@ static ssize_t iio_write_channel_info(struct device *dev,
+ 	return len;
+ }
+ 
++/*
++ * Motion, magnetic field, pressure and light tell where a machine is and what
++ * its user does. Only root can read these channels. An attribute that all
++ * channels of a device share, such as sampling_frequency, says nothing about
++ * one of them and keeps its mode.
++ */
++static umode_t iio_chan_read_mode(const struct iio_chan_spec *chan,
++				  enum iio_shared_by shared_by)
++{
++	if (shared_by != IIO_SEPARATE && shared_by != IIO_SHARED_BY_TYPE)
++		return 0444;
++
++	switch (chan->type) {
++	case IIO_ACCEL:
++	case IIO_ANGL_VEL:
++	case IIO_MAGN:
++	case IIO_PRESSURE:
++	case IIO_LIGHT:
++	case IIO_INTENSITY:
++		return 0400;
++	default:
++		return 0444;
++	}
++}
++
+ static
+ int __iio_device_attr_init(struct device *dev,
+ 			   struct device_attribute *dev_attr,
+@@ -1197,7 +1222,7 @@ int __iio_device_attr_init(struct device *dev,
+ 		return -ENOMEM;
+ 
+ 	if (readfunc) {
+-		dev_attr->attr.mode |= 0444;
++		dev_attr->attr.mode |= iio_chan_read_mode(chan, shared_by);
+ 		dev_attr->show = readfunc;
+ 	}
+ 
+diff --git a/net/ipv6/addrconf.c b/net/ipv6/addrconf.c
+index 656bf1e..798eed6 100644
+--- a/net/ipv6/addrconf.c
++++ b/net/ipv6/addrconf.c
+@@ -222,25 +222,25 @@ static struct ipv6_devconf ipv6_devconf __read_mostly = {
+ 	.accept_ra_mtu		= 1,
+ 	.stable_secret		= {
+ 		.initialized = false,
+ 	},
+ 	.use_oif_addrs_only	= 0,
+ 	.ignore_routes_with_linkdown = 0,
+ 	.keep_addr_on_down	= 0,
+ 	.seg6_enabled		= 0,
+ #ifdef CONFIG_IPV6_SEG6_HMAC
+ 	.seg6_require_hmac	= 0,
+ #endif
+ 	.enhanced_dad           = 1,
+-	.addr_gen_mode		= IN6_ADDR_GEN_MODE_EUI64,
++	.addr_gen_mode		= IN6_ADDR_GEN_MODE_RANDOM,
+ 	.disable_policy		= 0,
+ 	.rpl_seg_enabled	= 0,
+ 	.ioam6_enabled		= 0,
+ 	.ioam6_id               = IOAM6_DEFAULT_IF_ID,
+ 	.ioam6_id_wide		= IOAM6_DEFAULT_IF_ID_WIDE,
+ 	.ndisc_evict_nocarrier	= 1,
+ 	.ra_honor_pio_life	= 0,
+ 	.ra_honor_pio_pflag	= 0,
+ 	.force_forwarding	= 0,
+ };
+ 
+ static struct ipv6_devconf ipv6_devconf_dflt __read_mostly = {
+@@ -287,25 +287,25 @@ static struct ipv6_devconf ipv6_devconf_dflt __read_mostly = {
+ 	.accept_ra_mtu		= 1,
+ 	.stable_secret		= {
+ 		.initialized = false,
+ 	},
+ 	.use_oif_addrs_only	= 0,
+ 	.ignore_routes_with_linkdown = 0,
+ 	.keep_addr_on_down	= 0,
+ 	.seg6_enabled		= 0,
+ #ifdef CONFIG_IPV6_SEG6_HMAC
+ 	.seg6_require_hmac	= 0,
+ #endif
+ 	.enhanced_dad           = 1,
+-	.addr_gen_mode		= IN6_ADDR_GEN_MODE_EUI64,
++	.addr_gen_mode		= IN6_ADDR_GEN_MODE_RANDOM,
+ 	.disable_policy		= 0,
+ 	.rpl_seg_enabled	= 0,
+ 	.ioam6_enabled		= 0,
+ 	.ioam6_id               = IOAM6_DEFAULT_IF_ID,
+ 	.ioam6_id_wide		= IOAM6_DEFAULT_IF_ID_WIDE,
+ 	.ndisc_evict_nocarrier	= 1,
+ 	.ra_honor_pio_life	= 0,
+ 	.ra_honor_pio_pflag	= 0,
+ 	.force_forwarding	= 0,
+ };
+ 
+ /* Check if link is ready: is it up and is a valid qdisc available */
+diff --git a/net/wireless/nl80211.c b/net/wireless/nl80211.c
+index fea5582..d51aadf 100644
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -20715,6 +20715,7 @@ static const struct genl_small_ops nl80211_small_ops[] = {
+ 		.cmd = NL80211_CMD_GET_SCAN,
+ 		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.dumpit = nl80211_dump_scan,
++		.flags = GENL_UNS_ADMIN_PERM,
+ 	},
+ 	{
+ 		.cmd = NL80211_CMD_START_SCHED_SCAN,
+diff --git a/net/wireless/scan.c b/net/wireless/scan.c
+index 09ed5d7..1112aa7 100644
+--- a/net/wireless/scan.c
++++ b/net/wireless/scan.c
+@@ -4078,6 +4078,10 @@ int cfg80211_wext_giwscan(struct net_device *dev,
+ 	struct cfg80211_registered_device *rdev;
+ 	int res;
+ 
++	/* The same results as NL80211_CMD_GET_SCAN need the same privilege. */
++	if (!ns_capable(dev_net(dev)->user_ns, CAP_NET_ADMIN))
++		return -EPERM;
++
+ 	if (!netif_running(dev))
+ 		return -ENETDOWN;
+ 

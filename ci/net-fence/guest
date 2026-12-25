@@ -83,11 +83,15 @@ events() {
 	grep -i -m 1 -- "$secret" /tmp/events | sed 's/^[[:space:]]*/        /'
 }
 
-# radio WANTED WHO: each way to read what the radios hear
+# radio WANTED WHO: each way to read what the radios hear. The kernel itself
+# refuses the results of a scan to a user without privilege, with the fence and
+# without it. iw link reads them too.
 radio() {
+	scans=$1
+	[ "$2" = root ] || scans=SHUT
 	iw dev wlan1 scan >/dev/null 2>&1
-	try "$1" "$2" "nl80211, access points nearby" "$bssid" iw dev wlan1 scan dump
-	try "$1" "$2" "nl80211, current link" "$bssid" iw dev wlan1 link
+	try "$scans" "$2" "nl80211, access points nearby" "$bssid" iw dev wlan1 scan dump
+	try "$scans" "$2" "nl80211, current link" "$bssid" iw dev wlan1 link
 	try "$1" "$2" "nl80211, interfaces" "ssid fence-net" iw dev
 	try "$1" "$2" "nl80211, stations" "station $bssid" iw dev wlan1 station dump
 	try "$1" "$2" "nl80211, country" "^country" iw reg get
@@ -96,7 +100,7 @@ radio() {
 	events "$1" "$2" "nl80211, multicast events" "$bssid" iw event -f
 	try "$1" "$2" "wireless extensions, iwconfig" "$bssid" iwconfig wlan1
 	try "$1" "$2" "wireless extensions, iwgetid" "$bssid" iwgetid wlan1 --ap
-	try "$1" "$2" "wireless extensions, iwlist" "$bssid" iwlist wlan1 scanning last
+	try "$scans" "$2" "wireless extensions, iwlist" "$bssid" iwlist wlan1 scanning last
 	try "$1" "$2" "wireless extensions, 32-bit call" "$bssid" probe wext32 wlan1
 	events "$1" "$2" "wireless extensions, events of rtnetlink" "$bssid" iwevent
 	try "$1" "$2" "Bluetooth, inquiry" 11:22:33:44:55:66 probe inquiry
@@ -104,7 +108,8 @@ radio() {
 
 # own WANTED WHO: the same by a user who is root only in namespaces of its own
 own() {
-	try "$1" "$2" "own user namespace, nl80211" "$bssid" unshare -Ur iw dev wlan1 scan dump
+	try SHUT "$2" "own user namespace, access points nearby" "$bssid" unshare -Ur iw dev wlan1 scan dump
+	try "$1" "$2" "own user namespace, nl80211" "$bssid" unshare -Ur iw dev wlan1 station dump
 	try "$1" "$2" "own user namespace, wireless extensions" "$bssid" unshare -Ur iwconfig wlan1
 	try "$1" "$2" "own namespaces, packet socket" opened unshare -Urn probe socket packet
 }
@@ -380,7 +385,7 @@ new=$(probe family)
 echo "family $old, then $new"
 expect different "$([ "$old" = "$new" ] && echo same || echo different)" "the family number"
 iw dev wlan1 scan >/dev/null 2>&1
-try SHUT nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+try SHUT nobody "nl80211, stations" "station $bssid" iw dev wlan1 station dump
 events SHUT nobody "nl80211, multicast events" $bssid iw event -f
 try OPEN root "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
 arm_ftm_trace
@@ -469,19 +474,19 @@ ftm_case BLOCKED "exempt registered inode: NL80211_CMD_PEER_MEASUREMENT_START" \
 ftm_counted "$n" increased
 disarm_ftm_trace
 load_radio --exempt-uid 1000 || failed=$((failed + 1))
-try SHUT nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+try SHUT nobody "nl80211, stations" "station $bssid" iw dev wlan1 station dump
 for users in "1000 65534 SHUT" "65534 1000 OPEN"; do
 	# shellcheck disable=SC2086
 	set -- $users
-	expect "$3" "$(leaks "$bssid" probe as "$1" "$2" iw dev wlan1 scan dump)" \
-		"real user $1, effective user $2: nl80211, access points nearby"
+	expect "$3" "$(leaks "$bssid" probe as "$1" "$2" iw dev wlan1 station dump)" \
+		"real user $1, effective user $2: nl80211, stations"
 	expect "$3" "$(leaks "$bssid" probe as "$1" "$2" iwgetid wlan1 --ap)" \
 		"real user $1, effective user $2: wireless extensions, iwgetid"
 done
 
 title "radio: unload opens it again"
 run linux-rg-fence unload radio || failed=$((failed + 1))
-try OPEN nobody "nl80211, access points nearby" $bssid iw dev wlan1 scan dump
+try OPEN nobody "nl80211, stations" "station $bssid" iw dev wlan1 station dump
 try OPEN nobody "wireless extensions, iwconfig" $bssid iwconfig wlan1
 
 # phys0 is the wire in the clear, tun0 stands for the tunnel. The other ends
