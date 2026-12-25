@@ -7,6 +7,10 @@ reason for each patch.
 
 ### Kernel
 
+- `0050` keeps BORE's penalty away from the kernel threads of io_uring and
+  vhost, and bounds that of a thread that runs a KVM guest. Such a thread gets
+  no credit when its guest halts. `kernel.sched_bore_vcpu_penalty_cap` sets the
+  bound: 10 by default, 39 for none.
 - `generic.config` pins the virtual machine drivers a captured module list
   drops: KVM for Intel and AMD, bridge and macvtap, VFIO, virtio guest
   drivers, 9p, e1000, device-mapper snapshots and thin pools, vhost-scsi,
@@ -30,6 +34,8 @@ reason for each patch.
   so it can be linked and loaded.
 - `warpctl session -- CMD` launches CMD in that plane.
 - The boot guest checks the read boundary and the session plane.
+- The boot test starts an io_uring worker and a small KVM guest from a thread
+  with the full penalty, and checks what BORE gives them.
 
 ### Docs
 

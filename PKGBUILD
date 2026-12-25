@@ -67,6 +67,7 @@ _patches=(
   0047-mglru-skip-boosted-aging.patch
   0048-mglru-cap-ttl-priority.patch
   0049-drm-ras-fence-genetlink-to-init-net.patch
+  0050-bore-user-worker-and-vcpu-awareness.patch
   0053-privacy-dmi-and-wireless-read-boundary.patch
   0054-warp-reversible-session-plane.patch
 )

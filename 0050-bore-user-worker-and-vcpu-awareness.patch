@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] sched/bore: exempt user workers and bound the penalty of
+ vCPUs
+
+BORE gives a penalty to each thread that computes without a pause, also to the
+kernel threads that serve a program and to those that run a guest. Neither
+is the program that the penalty is meant for.
+
+A user worker (PF_USER_WORKER) is a kernel thread that a program starts for
+itself: io-wq and SQPOLL of io_uring, and the workers of vhost. It is a
+thread of the program, so it started with the penalty of its parent, and it
+kept a penalty of its own when it had much to do. The disk and network of a
+virtual machine then waited behind the penalty that its CPUs had earned.
+Such a worker now has no penalty, like a kernel thread, and does not count
+in the average that new threads of the program start with. This includes an
+SQPOLL thread that polls without a pause.
+
+A thread that runs a guest computes for all programs in the guest. The host
+sees one burst that ends only when the whole guest is idle, so the penalty
+of a busy virtual CPU only rises. kernel.sched_bore_vcpu_penalty_cap bounds
+it. The default 10 is the score of a task that has run for one second; 39 is
+the highest score and means no bound. When the guest halts, the time until
+the next interrupt looks like the sleep of an interactive program, and
+BORE gave the thread up to 16 ms of credit for it. It gets none now.
+
+PF_VCPU alone does not find these threads. KVM sets it from the entry into
+the guest until the exit, so it is clear when the thread of a halted guest
+sleeps. The preempt notifiers of KVM stay registered during all of KVM_RUN,
+and nothing else uses them, so they show it as well. A thread that leaves
+KVM_RUN is a program like any other from its next burst on. A guest that is
+emulated without KVM is not covered.
+
+The cap holds for the penalty of the last burst too. A thread that inherits
+a high one would otherwise keep it, because it is not lowered while the
+burst goes on, and it would come back when the burst ends.
+
+The boot test raises the scale of the penalty, so that a loop has the score 39
+after a second instead of days, and starts each task from such a loop:
+
+                                                    before   after
+  score of an io-wq worker, new and busy                39       0
+  score of a busy virtual CPU                           39      10
+  largest credit of one that halts for 20 ms, in us  16000       0
+---
+ include/linux/sched.h |  1 +
+ kernel/sched/bore.c   | 67 +++++++++++++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 63 insertions(+), 5 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 92defc6..aa6c240 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -856,4 +856,5 @@ struct bore_ctx {
+ 	bool			stop_update;
+ 	bool			futex_waiting;
++	bool			vcpu;
+ 	struct bore_bc	subtree;
+ 	struct bore_bc	group;
+diff --git a/kernel/sched/bore.c b/kernel/sched/bore.c
+index 6591b79..099c1a4 100644
+--- a/kernel/sched/bore.c
++++ b/kernel/sched/bore.c
+@@ -20,4 +20,8 @@ uint __read_mostly sched_burst_cache_lifetime   = 75000000;
+ uint __read_mostly sched_credit_cap_us = 16000;
+ 
++/* The score of a task that has run for a second. 39 is no limit. */
++static u8  __read_mostly sched_bore_vcpu_penalty_cap = 10;
++
++static int __maybe_unused maxval_score   =   39;
+ static int __maybe_unused maxval_6_bits  =   63;
+ static int __maybe_unused maxval_8_bits  =  255;
+@@ -95,7 +99,31 @@ static inline u32 log2p1_u64_u32fp(u64 v, u8 fp) {
+ }
+ 
++/*
++ * The kernel threads that work for a program, those of vhost and io_uring, get
++ * no penalty, like any other kernel thread.
++ */
++static inline bool task_is_exempt(struct task_struct *p)
++{
++	return p->flags & (PF_KTHREAD | PF_USER_WORKER);
++}
++
++/*
++ * PF_VCPU is set only while the guest runs. When its vCPU halts, KVM clears the
++ * flag and then sleeps, but its preemption notifier stays until KVM_RUN returns.
++ * Nothing but KVM uses these notifiers.
++ */
++static inline bool task_runs_guest(struct task_struct *p)
++{
++#ifdef CONFIG_PREEMPT_NOTIFIERS
++	if (!hlist_empty(&p->preempt_notifiers))
++		return true;
++#endif
++	return p->flags & PF_VCPU;
++}
++
++/* A guest that halts often would get ahead of the tasks of the host each time. */
+ void bore_note_sleep(struct task_struct *p, u64 now)
+ {
+-	p->bore.credit_sleep = now;
++	p->bore.credit_sleep = p->bore.vcpu ? 0 : now;
+ }
+ 
+@@ -176,8 +204,15 @@ static void update_penalty(struct task_struct *p) {
+ 	u8  prev_prio = effective_prio_bore(p);
+ 
++	if (ctx->vcpu) {
++		u16 cap = READ_ONCE(sched_bore_vcpu_penalty_cap) << 8 | 0xff;
++
++		/* Both, so that the cap outlasts the end of the burst. */
++		ctx->curr_penalty = min(ctx->curr_penalty, cap);
++		ctx->prev_penalty = min(ctx->prev_penalty, cap);
++	}
++
+ 	s32 diff = (s32)ctx->curr_penalty - (s32)ctx->prev_penalty;
+ 	u16 max_val = ctx->curr_penalty - (diff & (diff >> 31));
+-	u32 is_kthread = !!(p->flags & PF_KTHREAD);
+-	ctx->penalty = max_val & -(s32)(!is_kthread);
++	ctx->penalty = task_is_exempt(p) ? 0 : max_val;
+ 
+ 	u8 new_prio = effective_prio_bore(p);
+@@ -189,4 +224,10 @@ void update_curr_bore(struct task_struct *p, u64 delta_exec) {
+ 	struct bore_ctx *ctx = &p->bore;
+ 	if (ctx->stop_update) return;
++	if (task_is_exempt(p)) return;
++
++	/* A penalty from before the guest ran, or from a higher cap, ends here. */
++	ctx->vcpu |= task_runs_guest(p);
++	if (ctx->vcpu)
++		update_penalty(p);
+ 
+ 	ctx->burst_time += delta_exec;
+@@ -201,4 +242,6 @@ void restart_burst_bore(struct task_struct *p) {
+ 	u32 new_penalty = binary_smooth(ctx->curr_penalty, ctx->prev_penalty);
+ 	ctx->prev_penalty = new_penalty;
++	/* Outside of KVM_RUN the next burst counts as that of any other task. */
++	ctx->vcpu = task_runs_guest(p);
+ 	ctx->curr_penalty = 0;
+ 	ctx->burst_time = 0;
+@@ -346,5 +389,5 @@ static u32 inherit_from_thread_group(struct task_struct *p, u64 now) {
+ 			if (scan_count++ >= BURST_CACHE_SCAN_LIMIT) break;
+ 
+-			if (!task_is_bore_eligible(sibling)) continue;
++			if (!task_is_bore_eligible(sibling) || task_is_exempt(sibling)) continue;
+ 			count++;
+ 			total += sibling->bore.penalty;
+@@ -365,5 +408,9 @@ void task_fork_bore(struct task_struct *p,
+ 	struct bore_ctx *ctx = &p->bore;
+ 	u32 inherited_penalty;
+-	if (clone_flags & CLONE_THREAD)
++	if (task_is_exempt(p)) {
++		/* fork copied the penalty of the parent. */
++		ctx->prev_penalty = 0;
++		inherited_penalty = 0;
++	} else if (clone_flags & CLONE_THREAD)
+ 		inherited_penalty = inherit_from_thread_group(parent, now);
+ 	else if (static_branch_likely(&sched_burst_inherit_key))
+@@ -379,4 +426,5 @@ void task_fork_bore(struct task_struct *p,
+ 	ctx->burst_time    = 0;
+ 	ctx->credit_sleep  = 0;
++	ctx->vcpu          = false;
+ 	ctx->stop_update   = false;
+ 	ctx->futex_waiting = false;
+@@ -569,4 +617,13 @@ static struct ctl_table sched_bore_sysctls[] = {
+ 		.extra2		= &maxval_1_million,
+ 	},
++	{
++		.procname	= "sched_bore_vcpu_penalty_cap",
++		.data		= &sched_bore_vcpu_penalty_cap,
++		.maxlen		= sizeof(u8),
++		.mode		= 0644,
++		.proc_handler = proc_dou8vec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= &maxval_score,
++	},
+ };
+ 

@@ -380,6 +380,126 @@ check_bore() {
 	rmdir $groups/first $groups/second
 }
 
+# The value of NAME=VALUE in a line of bore-worker-vcpu-test.
+field() {
+	sed -n "s/.*\b$1=\([^ ]*\).*/\1/p" "$2"
+}
+
+# How often BORE gave a credit to the thread $1, and the largest one in us.
+credit() {
+	awk -v tid="$1" '
+		$0 ~ (" pid=" tid " ") {
+			sub(/.* ns=/, "")
+			wakeups++
+			if ($1 > 0) given++
+			if ($1 > most) most = $1
+		}
+		END { printf "wakeups=%d credits=%d credit_us=%d\n", wakeups, given, most / 1000 }
+	' /tmp/trace
+}
+
+bore_tasks_cleanup() {
+	echo $offset >$sysctl/sched_burst_penalty_offset
+	echo $scale >$sysctl/sched_burst_penalty_scale
+	[ ! -e $cap ] || echo $default >$cap
+	echo 0 >$trace/events/kprobes/enable 2>/dev/null || :
+	echo >$trace/kprobe_events
+}
+
+# BORE gives no penalty to a kernel thread that works for a program, and a
+# bounded one and no credit to a virtual CPU. All results are printed before the
+# part fails, so that a kernel without this shows each of them.
+check_bore_tasks() {
+	sysctl=/proc/sys/kernel
+	cap=$sysctl/sched_bore_vcpu_penalty_cap
+	trace=/sys/kernel/tracing
+	offset=$(cat $sysctl/sched_burst_penalty_offset)
+	scale=$(cat $sysctl/sched_burst_penalty_scale)
+	default=10
+	shown=none
+	if [ -e $cap ]; then
+		default=$(cat $cap)
+		shown=$default
+	fi
+	[ -e $trace/kprobe_events ] || mount -t tracefs tracefs $trace ||
+		fail "tracefs did not mount"
+	trap bore_tasks_cleanup EXIT
+	wrong=
+	# With these a loop has the full penalty after one second, not after days.
+	echo 20 >$sysctl/sched_burst_penalty_offset
+	echo 4095 >$sysctl/sched_burst_penalty_scale
+
+	bore-worker-vcpu-test worker >/tmp/worker || fail "no worker of io_uring"
+	echo "worker: io_uring $(cat /tmp/worker)"
+	[ "$(field parent /tmp/worker)" -eq 39 ] || fail "the parent has no full penalty"
+	[ "$(field first /tmp/worker)" -eq 0 ] ||
+		wrong="$wrong, a worker of io_uring starts with the penalty of its parent"
+	[ "$(field later /tmp/worker)" -eq 0 ] ||
+		wrong="$wrong, a worker of io_uring gets a penalty"
+
+	if [ ! -e /dev/kvm ]; then
+		echo "SKIP vcpu: this machine offers no virtualization to its guests"
+		[ -z "$wrong" ] || fail "${wrong#, }"
+		return
+	fi
+
+	bore-worker-vcpu-test busy 3 >/tmp/vcpu || fail "the busy guest did not run"
+	echo "vcpu: busy cap=$shown $(tail -n 1 /tmp/vcpu)"
+	[ "$(field parent /tmp/vcpu)" -eq 39 ] || fail "the parent has no full penalty"
+	[ "$(field in_guest /tmp/vcpu)" -gt 0 ] || fail "PF_VCPU was never set"
+	[ "$(field after /tmp/vcpu)" -eq 39 ] ||
+		wrong="$wrong, a thread that left its guest keeps the cap"
+	[ "$(field most /tmp/vcpu)" -le "$default" ] ||
+		wrong="$wrong, a busy vCPU has more than the cap"
+	[ "$(field most /tmp/vcpu)" -gt 0 ] ||
+		wrong="$wrong, a busy vCPU has no penalty"
+
+	# The guest halts for 20 ms at a time. The thread that wakes it sleeps as
+	# long, and it is there to show that the probe sees a credit.
+	echo 'r:bore_credit bore_credit_ns pid=p->pid ns=$retval:u64' >$trace/kprobe_events
+	bore-worker-vcpu-test halt 3 >/tmp/vcpu &
+	pid=$!
+	tries=0
+	until grep -q waker= /tmp/vcpu; do
+		[ $tries -lt 400 ] || fail "the guest that halts did not start"
+		tries=$((tries + 1))
+		usleep 100000
+	done
+	echo >$trace/trace
+	echo 1 >$trace/events/kprobes/bore_credit/enable
+	sleep 2
+	echo 0 >$trace/events/kprobes/bore_credit/enable
+	cat $trace/trace >/tmp/trace
+	wait $pid || fail "the guest that halts did not run"
+	credit "$(field vcpu /tmp/vcpu)" >/tmp/credit
+	credit "$(field waker /tmp/vcpu)" >/tmp/waker
+	echo "vcpu: halt $(tail -n 1 /tmp/vcpu)"
+	echo "vcpu: halt $(cat /tmp/credit), the host thread that wakes it $(cat /tmp/waker)"
+	[ "$(field interrupts /tmp/vcpu)" -gt 50 ] || fail "the guest did not wake"
+	[ "$(field wakeups /tmp/credit)" -gt 20 ] || fail "the probe saw no vCPU"
+	[ "$(field credits /tmp/waker)" -gt 20 ] || fail "the probe saw no credit"
+	[ "$(field most /tmp/vcpu)" -le "$default" ] ||
+		wrong="$wrong, a vCPU that halts has more than the cap"
+	[ "$(field credits /tmp/credit)" -eq 0 ] ||
+		wrong="$wrong, a vCPU that halts gets a credit"
+
+	if [ -e $cap ]; then
+		if echo 40 >$cap 2>/dev/null; then
+			fail "$cap took 40"
+		fi
+		for value in 3 39; do
+			echo $value >$cap
+			bore-worker-vcpu-test busy 1 >/tmp/vcpu || fail "the busy guest did not run"
+			echo "vcpu: busy cap=$value $(tail -n 1 /tmp/vcpu)"
+			[ "$(field most /tmp/vcpu)" -eq $value ] ||
+				wrong="$wrong, a busy vCPU does not follow the cap $value"
+		done
+	else
+		wrong="$wrong, there is no sched_bore_vcpu_penalty_cap"
+	fi
+	[ -z "$wrong" ] || fail "${wrong#, }"
+}
+
 # Forwarded UDP, a WireGuard tunnel, and the fq queue.
 check_gro() {
 	linux-rg-udp-gro-guest
@@ -1025,7 +1145,7 @@ mount -t devtmpfs devtmpfs /dev
 mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
-parts="location bpf userns asa bore tcp gro rules mglru loopback fuse pktinfo regdom idle timens tcpts netns_isolation drm_ras dmi_warp location_profile privacy warp"
+parts="location bpf userns asa bore bore_tasks tcp gro rules mglru loopback fuse pktinfo regdom idle timens tcpts netns_isolation drm_ras dmi_warp location_profile privacy warp"
 read -r cmdline </proc/cmdline
 for arg in $cmdline; do
 	case "$arg" in
