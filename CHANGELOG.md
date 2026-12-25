@@ -5,6 +5,19 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0064` adds `cpu.bore_burst_scale` to the cpu controller of cgroup v2, the
+  BORE penalty of the threads in a cgroup in percent, from 0 to 400. The
+  default 100 changes nothing.
+  - At 0 the threads have no penalty, for example those of a local language
+    model. Above 100 the penalty grows faster, up to the same maximum.
+  - Above 100 the workers of `io_uring` and vhost have a penalty too. `0050`
+    exempts them everywhere else.
+  - A new cgroup starts with the value of its parent.
+  - The penalty counts between the threads of one cgroup. To give a cgroup more
+    of the CPU than its siblings, set `cpu.weight`.
+
 ### Machines
 
 - `80-linux-rg-ethernet-fq.rules` sets the root queue of an Ethernet
@@ -19,6 +32,8 @@ reason for each patch.
 - `linux-rg-net-fq-vsock-test` boots a KVM guest built with
   `rgam5terra.config`. udev applies the Ethernet rule, and
   `vhost_vsock` creates `/dev/vhost-vsock`.
+- `ci/bore-cgroup-scale` compares the scores of the same loop and of a busy
+  `io_uring` worker in cgroups with different scales, in a KVM guest.
 
 ## 7.4-6 - 2026-12-25
 
