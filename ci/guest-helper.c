@@ -13,6 +13,10 @@
  *   guest-helper send ADDRESS PORT
  *	Copy the standard input to a TCP connection. The listener has five
  *	seconds to appear.
+ *   guest-helper udp-listen PORT
+ *	Copy one UDP datagram to the standard output.
+ *   guest-helper udp-send ADDRESS PORT
+ *	Send the standard input as one UDP datagram.
  *   guest-helper drop COMMAND [ARG]...
  *	Run COMMAND as a uid that cannot read a mode of 000.
  *   guest-helper timens-realtime OFFSET_SEC
@@ -164,6 +168,39 @@ static int transmit(const char *address, int port)
 		usleep(100000);
 	}
 	return 1;
+}
+
+static int udp_receive(int port)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+	char buf[2048];
+	ssize_t n;
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+
+	if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof(a)))
+		return 1;
+	n = recv(s, buf, sizeof(buf), 0);
+	if (n < 0 || write(STDOUT_FILENO, buf, n) != n)
+		return 1;
+	return 0;
+}
+
+static int udp_transmit(const char *address, int port)
+{
+	struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+	char buf[2048];
+	ssize_t n;
+	int s;
+
+	if (inet_pton(AF_INET, address, &a.sin_addr) != 1)
+		return 1;
+	n = read(STDIN_FILENO, buf, sizeof(buf));
+	if (n <= 0)
+		return 1;
+	s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s < 0 || sendto(s, buf, n, 0, (struct sockaddr *)&a, sizeof(a)) != n)
+		return 1;
+	return 0;
 }
 
 static int drop(char **argv)
@@ -1765,6 +1802,10 @@ int main(int argc, char **argv)
 		return receive(atoi(argv[2]));
 	if (argc == 4 && !strcmp(argv[1], "send"))
 		return transmit(argv[2], atoi(argv[3]));
+	if (argc == 3 && !strcmp(argv[1], "udp-listen"))
+		return udp_receive(atoi(argv[2]));
+	if (argc == 4 && !strcmp(argv[1], "udp-send"))
+		return udp_transmit(argv[2], atoi(argv[3]));
 	if (argc >= 3 && !strcmp(argv[1], "drop"))
 		return drop(argv + 2);
 	if (argc == 3 && !strcmp(argv[1], "timens-realtime"))

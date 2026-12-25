@@ -101,6 +101,9 @@ reason for each patch.
 - `linux-rg-tailscale-gro` turns on `rx-udp-gro-forwarding` and turns off
   `rx-gro-list` on an uplink that can change both. A link that cannot is
   skipped. udev, networkd, and NetworkManager run that program.
+- The boot guest checks those settings, forwards one UDP datagram, carries
+  another through WireGuard, and checks that a new device takes the `fq`
+  queue.
 
 ## 7.3.11.arch1-3
 
