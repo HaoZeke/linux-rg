@@ -1,0 +1,372 @@
+#!/usr/bin/env bash
+# Prove the rglat5340 machine: the Latitude 5340 pins and the probed devices.
+# Without --live this reads the overlay, the modprobe file, the ELAN udev
+# rule, and the network sysctl. --live also reads proc and sysfs. A CPU that
+# is not this machine is a skip. A matching CPU with the wrong device fails.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+lib=$here/linux-rg-check-lib
+if [[ ! -r $lib ]]; then
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=linux-rg-check-lib
+source "$lib"
+
+config_explicit=0
+config_path=${RGLAT5340_CONFIG:-rglat5340.config}
+if [[ -n ${RGLAT5340_CONFIG:-} ]]; then
+  config_explicit=1
+fi
+sys_root=${RGLAT5340_SYS_ROOT:-/sys}
+proc_root=${RGLAT5340_PROC_ROOT:-/proc}
+live=0
+running_tmp=
+
+beside_or_installed() {
+  local name=$1 installed=$2
+  if [[ -f $here/$name ]]; then
+    printf '%s\n' "$here/$name"
+  else
+    printf '%s\n' "$installed"
+  fi
+}
+
+modprobe_file=$(beside_or_installed rglat5340-iwlwifi.conf /usr/lib/modprobe.d/rglat5340-iwlwifi.conf)
+net_file=$(beside_or_installed 51-linux-rg-net-rglat5340.conf /usr/lib/sysctl.d/51-linux-rg-net-rglat5340.conf)
+udev_file=$(beside_or_installed rglat5340-elan-autosuspend.rules /usr/lib/udev/rules.d/rglat5340-elan-autosuspend.rules)
+
+usage() {
+  cat <<'USAGE'
+usage: rglat5340-machine-check [options]
+
+Validate the Latitude 5340 kernel pins and, with --live, the probed
+hardware: i5-1345U, Iris Xe 8086:a7a1 on i915, AX211 8086:51f1 on
+iwlwifi, Bluetooth 8087:0033 on btusb, a KIOXIA NVMe, s2idle only, and
+the ELAN controllers left awake.
+
+Options:
+  --config PATH        Kconfig file (default: rglat5340.config)
+  --modprobe-file PATH iwlwifi drop-in
+  --net-file PATH      Network sysctl drop-in
+  --udev-file PATH     ELAN autosuspend rule
+  --sys-root PATH      sysfs root (default: /sys)
+  --proc-root PATH     procfs root (default: /proc)
+  --live               Read proc and sysfs as well as the files
+  -h, --help           Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config) config_path=$2; config_explicit=1; shift 2 ;;
+    --modprobe-file) modprobe_file=$2; shift 2 ;;
+    --net-file) net_file=$2; shift 2 ;;
+    --udev-file) udev_file=$2; shift 2 ;;
+    --sys-root) sys_root=$2; shift 2 ;;
+    --proc-root) proc_root=$2; shift 2 ;;
+    --live) live=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+cleanup() {
+  if [[ -n $running_tmp ]]; then
+    rm -f -- "$running_tmp"
+  fi
+}
+trap cleanup EXIT
+
+hex_id() {
+  local value=${1,,}
+  value=${value#0x}
+  printf '%s' "$value"
+}
+
+check_symbols() {
+  local path=$1
+  want_config_file "$path" CONFIG_DEFAULT_TCP_CONG 'CONFIG_DEFAULT_TCP_CONG="cubic"'
+  want_config_file "$path" CONFIG_DEFAULT_CUBIC 'CONFIG_DEFAULT_CUBIC=y'
+  want_config_file "$path" CONFIG_TCP_CONG_BBR3 'CONFIG_TCP_CONG_BBR3=m'
+  want_config_file "$path" CONFIG_DELL_LAPTOP 'CONFIG_DELL_LAPTOP=m'
+  want_config_file "$path" CONFIG_DRM_I915 'CONFIG_DRM_I915=m'
+  want_config_file "$path" CONFIG_IWLWIFI 'CONFIG_IWLWIFI=m'
+  want_config_file "$path" CONFIG_IWLMVM 'CONFIG_IWLMVM=m'
+  want_config_file "$path" CONFIG_BTRFS_FS 'CONFIG_BTRFS_FS=y'
+  want_config_file "$path" CONFIG_SND_SOC_INTEL_AVS '# CONFIG_SND_SOC_INTEL_AVS is not set'
+  want_config_file "$path" CONFIG_VIDEO_INTEL_IPU6 '# CONFIG_VIDEO_INTEL_IPU6 is not set'
+  want_config_file "$path" CONFIG_LENOVO_WMI_HOTKEY_UTILITIES '# CONFIG_LENOVO_WMI_HOTKEY_UTILITIES is not set'
+  want_config_file "$path" CONFIG_DRM_AMDGPU '# CONFIG_DRM_AMDGPU is not set'
+}
+
+if [[ $live -eq 1 && $config_explicit -eq 0 ]]; then
+  running_tmp=$(mktemp)
+  if source_path=$(load_running_config "$proc_root" "$running_tmp"); then
+    result ok config-source "$source_path" "running-kernel"
+    check_symbols "$running_tmp"
+  else
+    result SKIP config-source "missing" "running-kernel"
+  fi
+elif [[ ! -r $config_path ]]; then
+  result SKIP config-source "missing" "$config_path"
+else
+  result ok config-source "$config_path" "given-file"
+  check_symbols "$config_path"
+fi
+
+want_modprobe() {
+  local line found=0
+  local -a words=()
+  local word
+  if [[ ! -r $modprobe_file ]]; then
+    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
+    return
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    read -r -a words <<<"$line" || true
+    [[ ${#words[@]} -ge 2 ]] || continue
+    [[ ${words[0]} == options && ${words[1]} == iwlwifi ]] || continue
+    for word in "${words[@]:2}"; do
+      if [[ $word == bt_coex_active=1 ]]; then
+        found=1
+      fi
+    done
+  done <"$modprobe_file"
+  if ((found)); then
+    result ok modprobe-bt_coex_active "bt_coex_active=1" "bt_coex_active=1"
+  else
+    result FAIL modprobe-bt_coex_active "missing" "bt_coex_active=1"
+  fi
+}
+
+want_exact_line() {
+  local name=$1 file=$2 line=$3
+  if [[ ! -r $file ]]; then
+    result FAIL "$name" "missing" "$line"
+    return
+  fi
+  if grep -qxF -- "$line" "$file"; then
+    result ok "$name" "$line" "$line"
+  else
+    result FAIL "$name" "missing" "$line"
+  fi
+}
+
+want_key_unset() {
+  local name=$1 file=$2 key=$3
+  if [[ ! -r $file ]]; then
+    result FAIL "$name" "missing" "unset"
+    return
+  fi
+  if grep -qF -- "${key} =" "$file"; then
+    result FAIL "$name" "set" "unset"
+  else
+    result ok "$name" "unset" "unset"
+  fi
+}
+
+want_net_file() {
+  want_exact_line net-lowat "$net_file" 'net.ipv4.tcp_notsent_lowat = 131072'
+  want_exact_line net-slow-start "$net_file" 'net.ipv4.tcp_slow_start_after_idle = 0'
+  want_exact_line net-budget "$net_file" 'net.core.netdev_budget = 300'
+  want_exact_line net-budget-usecs "$net_file" 'net.core.netdev_budget_usecs = 2000'
+  want_exact_line net-cong "$net_file" 'net.ipv4.tcp_congestion_control = cubic'
+  want_key_unset net-qdisc "$net_file" net.core.default_qdisc
+}
+
+want_udev() {
+  local need
+  if [[ ! -r $udev_file ]]; then
+    result FAIL elan-udev "missing" "power/control=on"
+    return
+  fi
+  for need in 'KERNEL=="0000:00:15.0"' 'KERNEL=="0000:00:15.1"' 'ATTR{power/control}="on"'; do
+    if grep -qF -- "$need" "$udev_file"; then
+      result ok "elan-${need}" "present" "$need"
+    else
+      result FAIL "elan-${need}" "missing" "$need"
+    fi
+  done
+}
+
+want_proc_sysctl() {
+  local key=$1 want=$2 path got
+  [[ $live -eq 1 ]] || return 0
+  path=$proc_root/sys/${key//./\/}
+  if [[ ! -r $path ]]; then
+    result FAIL "proc-${key}" "missing" "$want"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == "$want" ]]; then
+    result ok "proc-${key}" "$got" "$want"
+  else
+    result FAIL "proc-${key}" "${got:-empty}" "$want"
+  fi
+}
+
+cpu_is_this() {
+  local blob family model
+  blob=$(<"$proc_root/cpuinfo")
+  if [[ $blob == *i5-1345U* ]]; then
+    return 0
+  fi
+  family=$(sed -n 's/^cpu family[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
+  model=$(sed -n 's/^model[[:space:]]*:[[:space:]]*//p' <<<"$blob" | head -n 1)
+  [[ $family == 6 && $model == 186 ]]
+}
+
+want_machine() {
+  local name
+  [[ $live -eq 1 ]] || return 0
+  if [[ ! -r $proc_root/cpuinfo ]]; then
+    result SKIP machine "missing" "i5-1345U"
+    finish
+  fi
+  if cpu_is_this; then
+    result ok machine "i5-1345U" "i5-1345U"
+    return 0
+  fi
+  name=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' "$proc_root/cpuinfo" | head -n 1)
+  result SKIP machine "${name:-other}" "i5-1345U"
+  finish
+}
+
+driver_name() {
+  local dir=$1
+  if [[ -L $dir/driver ]]; then
+    basename -- "$(readlink -- "$dir/driver")"
+  else
+    printf 'unbound'
+  fi
+}
+
+want_pci() {
+  local id=$1 driver=$2
+  local vendor device dir got_vendor got_driver
+  [[ $live -eq 1 ]] || return 0
+  vendor=${id%%:*}
+  device=${id##*:}
+  shopt -s nullglob
+  for dir in "$sys_root"/bus/pci/devices/*; do
+    [[ -r $dir/vendor && -r $dir/device ]] || continue
+    got_vendor=$(hex_id "$(read_trimmed "$dir/vendor")")
+    [[ $got_vendor == "$vendor" ]] || continue
+    [[ $(hex_id "$(read_trimmed "$dir/device")") == "$device" ]] || continue
+    got_driver=$(driver_name "$dir")
+    shopt -u nullglob
+    if [[ $got_driver == "$driver" ]]; then
+      result ok "pci-${id}" "$got_driver" "$driver"
+    else
+      result FAIL "pci-${id}" "$got_driver" "$driver"
+    fi
+    return 0
+  done
+  shopt -u nullglob
+  result FAIL "pci-${id}" "missing" "$driver"
+}
+
+want_usb() {
+  local id=$1 driver=$2
+  local vendor product dir got_driver
+  [[ $live -eq 1 ]] || return 0
+  vendor=${id%%:*}
+  product=${id##*:}
+  shopt -s nullglob
+  for dir in "$sys_root"/bus/usb/devices/*; do
+    [[ -r $dir/idVendor && -r $dir/idProduct ]] || continue
+    [[ $(hex_id "$(read_trimmed "$dir/idVendor")") == "$vendor" ]] || continue
+    [[ $(hex_id "$(read_trimmed "$dir/idProduct")") == "$product" ]] || continue
+    got_driver=$(driver_name "$dir")
+    shopt -u nullglob
+    if [[ $got_driver == "$driver" ]]; then
+      result ok "usb-${id}" "$got_driver" "$driver"
+    else
+      result FAIL "usb-${id}" "$got_driver" "$driver"
+    fi
+    return 0
+  done
+  shopt -u nullglob
+  result FAIL "usb-${id}" "missing" "$driver"
+}
+
+want_nvme_model() {
+  local model path found=0
+  [[ $live -eq 1 ]] || return 0
+  shopt -s nullglob
+  for path in "$sys_root"/class/nvme/*/model; do
+    [[ -r $path ]] || continue
+    model=$(read_trimmed "$path")
+    found=1
+    if [[ $model == *KIOXIA* ]]; then
+      result ok nvme-model "$model" "KIOXIA"
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  if ((found)); then
+    result FAIL nvme-model "${model:-empty}" "KIOXIA"
+  else
+    result FAIL nvme-model "missing" "KIOXIA"
+  fi
+}
+
+want_mem_sleep() {
+  local path=$sys_root/power/mem_sleep got
+  [[ $live -eq 1 ]] || return 0
+  if [[ ! -r $path ]]; then
+    result FAIL mem-sleep "missing" "s2idle-only"
+    return
+  fi
+  got=$(read_trimmed "$path")
+  if [[ $got == *deep* || $got == *standby* ]]; then
+    result FAIL mem-sleep "$got" "s2idle-only"
+  elif [[ $got == *s2idle* ]]; then
+    result ok mem-sleep "$got" "s2idle-only"
+  else
+    result FAIL mem-sleep "${got:-empty}" "s2idle-only"
+  fi
+}
+
+want_elan_power() {
+  local addr path got
+  [[ $live -eq 1 ]] || return 0
+  for addr in 0000:00:15.0 0000:00:15.1; do
+    path=$sys_root/bus/pci/devices/$addr/power/control
+    if [[ ! -r $path ]]; then
+      result FAIL "elan-${addr}" "missing" "on"
+      continue
+    fi
+    got=$(read_trimmed "$path")
+    if [[ $got == on ]]; then
+      result ok "elan-${addr}" "$got" "on"
+    else
+      result FAIL "elan-${addr}" "${got:-empty}" "on"
+    fi
+  done
+}
+
+want_modprobe
+want_net_file
+want_udev
+want_machine
+want_pci 8086:a7a1 i915
+want_pci 8086:51f1 iwlwifi
+want_usb 8087:0033 btusb
+want_nvme_model
+want_mem_sleep
+want_elan_power
+want_proc_sysctl net.ipv4.tcp_notsent_lowat 131072
+want_proc_sysctl net.ipv4.tcp_slow_start_after_idle 0
+want_proc_sysctl net.core.netdev_budget 300
+want_proc_sysctl net.core.netdev_budget_usecs 2000
+want_proc_sysctl net.ipv4.tcp_congestion_control cubic
+finish
