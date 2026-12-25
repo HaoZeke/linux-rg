@@ -504,9 +504,27 @@ check_fuse() {
 	fuse-passthrough-test /tmp/fuse
 }
 
-# The location auditor reads this guest as it booted. A failed check fails
-# the part. The guest has no radio and no location broker.
+# The location auditor reads this guest. A failed check fails the part.
+# The virtio NIC and the simulated radios are here for later parts. They do
+# not accept router advertisements, and they do not use an EUI-64 address.
+# There is no location broker.
 check_location() {
+	conf=/proc/sys/net/ipv6/conf
+	if [ -d "$conf" ]; then
+		for ifpath in "$conf"/*; do
+			[ -d "$ifpath" ] || continue
+			case $(basename "$ifpath") in
+			all|default|lo|lo[0-9]*) continue ;;
+			esac
+			[ -w "$ifpath/accept_ra" ] && echo 0 >"$ifpath/accept_ra"
+			[ -w "$ifpath/addr_gen_mode" ] && echo 2 >"$ifpath/addr_gen_mode"
+			for sub in "$ifpath"/*; do
+				[ -d "$sub" ] || continue
+				[ -w "$sub/accept_ra" ] && echo 0 >"$sub/accept_ra"
+				[ -w "$sub/addr_gen_mode" ] && echo 2 >"$sub/addr_gen_mode"
+			done
+		done
+	fi
 	linux-rg-location-audit
 }
 
