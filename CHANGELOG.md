@@ -5,6 +5,27 @@ reason for each patch.
 
 ## Unreleased
 
+### Tools
+
+- `linux-rg-sandbox enter` negotiates Landlock from ABI 6 through 12.
+  ABI 6 and newer still scope abstract Unix sockets and signals.
+  `--allow-abstract-unix` and `--allow-signal-escape` each leave one of
+  those open. On ABI 12 the same domain handles namespace use and refuses
+  `unshare(CLONE_NEWUSER)` with `EPERM` unless `--allow-userns` is set.
+  That opt-out allows `CLONE_NEWUSER` and no other namespace type. ABI 6
+  through 11 still scope IPC and print a notice that user namespaces stay
+  open. Device ioctl, UDP and pathname Unix sockets are not restricted.
+- `linux-rg-sandbox abi` prints the Landlock ABI. `linux-rg-sandbox
+  resident` seals its file-backed read-only and executable mappings and
+  waits. `enter` execs the command, so a seal there would not cover it.
+  `mprotect` of the sealed text returns `EPERM`, and `smaps` shows `sl`.
+  A kernel without `mseal` prints `ENOSYS`. `warp-portal` and the
+  `warpctl` session supervisor seal themselves the same way. So do
+  `linux-rg-fence`, `sensor`, `status` and `unload` while they run.
+- `linux-rg-ctl sandbox run` forwards `--allow-userns`. `audit` still
+  reports `landlock_abi`. Without perl or python it reads that number
+  from `linux-rg-sandbox abi`.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel

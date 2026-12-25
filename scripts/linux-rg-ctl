@@ -8,7 +8,8 @@
 #                 [--allow IFACE]... [--bind IFACE] [--audit]
 #   linux-rg-ctl sandbox sensor on|off|audit|status [--exempt-uid UID]...
 #   linux-rg-ctl sandbox run [--allow-io-uring] [--allow-abstract-unix]
-#                 [--allow-signal-escape] [--uid UID] [--] COMMAND...
+#                 [--allow-signal-escape] [--allow-userns] [--uid UID]
+#                 [--] COMMAND...
 #   linux-rg-ctl net ts-warp PPM|off
 #   linux-rg-ctl net dns-upcall host|block
 #   linux-rg-ctl net regdom CC|00 [--netns NAME]
@@ -33,7 +34,9 @@
 # LINUX_RG_SYSROOT prefixes /proc and /sys, for a fixture.
 # When it is set, audit reads the Landlock ABI from
 # $LINUX_RG_SYSROOT/sys/kernel/security/landlock/abi instead of asking
-# the kernel. The file holds a decimal ABI, or is absent.
+# the kernel. The file holds a decimal ABI, or is absent. Without that
+# root, audit asks the kernel, and uses linux-rg-sandbox abi when perl
+# and python are not installed.
 # LINUX_RG_CONF_DIR is the directory persist writes (default /etc/linux-rg).
 set -euo pipefail
 export LC_ALL=C
@@ -64,7 +67,7 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
       [--allow IFACE]... [--bind IFACE] [--audit]
   sandbox sensor on|off|audit|status [--exempt-uid UID]...
   sandbox run [--allow-io-uring] [--allow-abstract-unix] [--allow-signal-escape]
-      [--uid UID] [--] COMMAND...
+      [--allow-userns] [--uid UID] [--] COMMAND...
   net ts-warp PPM|off
   net dns-upcall host|block
   net regdom CC|00 [--netns NAME]
@@ -814,7 +817,8 @@ cmd_sandbox_sensor() {
 }
 
 cmd_sandbox_run() {
-  local uid= have_uid=0 allow_uring=0 allow_abstract=0 allow_signal=0 bin
+  local uid= have_uid=0 allow_uring=0 allow_abstract=0 allow_signal=0
+  local allow_userns=0 bin
   local -a args
   while [[ $# -gt 0 ]]; do
     case $1 in
@@ -828,6 +832,10 @@ cmd_sandbox_run() {
         ;;
       --allow-signal-escape)
         allow_signal=1
+        shift
+        ;;
+      --allow-userns)
+        allow_userns=1
         shift
         ;;
       --uid)
@@ -856,6 +864,9 @@ cmd_sandbox_run() {
   fi
   if (( allow_signal )); then
     args+=(--allow-signal-escape)
+  fi
+  if (( allow_userns )); then
+    args+=(--allow-userns)
   fi
   if (( have_uid )); then
     args+=(--uid "$uid")
@@ -1193,6 +1204,12 @@ read_landlock_abi() {
   fi
   if command -v python3 >/dev/null 2>&1 &&
     abi=$(python3 -c 'import ctypes,sys; libc=ctypes.CDLL(None, use_errno=True); s=libc.syscall; s.restype=ctypes.c_long; n=s(444, None, 0, 1); sys.exit(1) if n < 0 else sys.stdout.write(str(int(n)))' 2>/dev/null) &&
+    [[ $abi =~ ^[0-9]+$ ]]; then
+    printf '%s' "$abi"
+    return 0
+  fi
+  if command -v linux-rg-sandbox >/dev/null 2>&1 &&
+    abi=$(linux-rg-sandbox abi 2>/dev/null || true) &&
     [[ $abi =~ ^[0-9]+$ ]]; then
     printf '%s' "$abi"
     return 0

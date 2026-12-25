@@ -269,7 +269,8 @@ the radio and sensor fence modes. `audit --json` prints one JSON object.
 A missing value is `absent` in text and `null` in JSON. When
 `LINUX_RG_SYSROOT` is set, the Landlock ABI is the number in
 `sys/kernel/security/landlock/abi` under that root. Otherwise it is read
-from the kernel.
+from the kernel, or from `linux-rg-sandbox abi` when perl and python are
+not installed.
 
 `kvm status` prints those three parameters. `kvm wallclock-shield on`
 and `off` write `hide_host_wallclock`. `kvm low-power on` and `off` write

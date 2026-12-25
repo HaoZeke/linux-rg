@@ -1,6 +1,7 @@
 #include "warp.h"
 
 #include "../include/warp_uapi.h"
+#include "../../sandbox/mseal.h"
 
 #include <errno.h>
 #include <linux/genetlink.h>
@@ -248,6 +249,8 @@ int portal_daemon(const char *origin, int go_fd, int status_fd)
 	char note[32];
 	char line[16];
 
+	/* This process waits in pause() for the rest of its life. */
+	linux_rg_seal_warn("warp-portal");
 	if (!origin_ok(origin)) {
 		write_full(status_fd, "N\n", 2);
 		for (;;)

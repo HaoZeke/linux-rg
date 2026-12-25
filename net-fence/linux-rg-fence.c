@@ -40,6 +40,7 @@
 #include <unistd.h>
 #include "fence.h"
 #include "mountinfo.h"
+#include "../sandbox/mseal.h"
 #include "egress.skel.h"
 #include "radio.skel.h"
 
@@ -842,6 +843,8 @@ int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	umask(077);
+	/* The pins outlive this process. Seal the loader while it still runs. */
+	linux_rg_seal_warn("linux-rg-fence");
 	if (argc < 2)
 		usage(2);
 	if (!strcmp(argv[1], "--help"))

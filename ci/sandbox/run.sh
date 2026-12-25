@@ -67,8 +67,11 @@ pack() {
     ln -s busybox "$stage/bin/$name"
   done
   install "$(command -v busybox)" "$stage/bin/busybox"
-  rm -f "$stage/bin/linux-rg-sandbox" "$stage/bin/probe"
+  rm -f "$stage/bin/linux-rg-sandbox" "$stage/bin/probe" \
+    "$stage/bin/bash" "$stage/bin/linux-rg-ctl"
   install_bin "$work/sandbox/linux-rg-sandbox"
+  install_bin "$(command -v bash)"
+  install -m 0755 "$repo/scripts/linux-rg-ctl" "$stage/bin/linux-rg-ctl"
   gcc -O2 -Wall -Wextra -Werror -static -I"$repo/sandbox" \
     -o "$stage/bin/probe" "$here/probe.c"
   install -D "$work/fixture/rg-sandbox-fixture.ko" "$stage/fixture.ko"

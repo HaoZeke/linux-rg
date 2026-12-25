@@ -758,6 +758,13 @@ static int run(int argc, char **argv)
 		say(buf);
 		return 0;
 	}
+	if (!strcmp(argv[1], "userns") && argc == 2) {
+		if (unshare(CLONE_NEWUSER))
+			say_err(errno);
+		else
+			say("ok");
+		return 0;
+	}
 	if (!strcmp(argv[1], "userns-root") && argc == 3) {
 		userns_open(argv[2], 0);
 		return 0;

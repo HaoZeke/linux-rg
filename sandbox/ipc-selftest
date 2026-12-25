@@ -25,6 +25,7 @@ help=$("$tmp/sandbox" --help)
 grep -q -- '--allow-io-uring' <<<"$help" || fail "help skipped --allow-io-uring"
 grep -q -- '--allow-abstract-unix' <<<"$help" || fail "help skipped --allow-abstract-unix"
 grep -q -- '--allow-signal-escape' <<<"$help" || fail "help skipped --allow-signal-escape"
+grep -q -- '--allow-userns' <<<"$help" || fail "help skipped --allow-userns"
 
 "$tmp/probe" ipc-listen rgipc "$tmp/ready" >/dev/null &
 listener=$!
@@ -46,25 +47,34 @@ run_enter() {
 open_got=$("$tmp/probe" ipc-summary rgipc "$listener")
 [[ $open_got == "$open" ]] || fail "outside the sandbox: $open_got"
 
+# ABI 6 through 11 scope IPC and say that user namespaces stay open.
+# Only an ABI older than 6, or Landlock disabled, leaves IPC open.
+notice_ok() {
+  local err=$1 line
+  [[ -s $err ]] || return 0
+  while IFS= read -r line; do
+    [[ $line == *"has no namespace permission, so user namespaces stay open" ]] || return 1
+  done <"$err"
+}
+
 run_enter >"$tmp/out" 2>"$tmp/err"
 got=$(cat "$tmp/out")
-if [[ -s $tmp/err ]]; then
-  grep -q -E 'Landlock ABI [0-5] has no IPC scope|Landlock is disabled' "$tmp/err" ||
-    fail "notice: $(cat "$tmp/err")"
+if grep -q -E 'Landlock ABI [0-5] has no IPC scope|Landlock is disabled' "$tmp/err"; then
   [[ $got == "$open" ]] || fail "an older Landlock still blocked IPC: $got"
   echo 'sandbox ipc selftest: pass'
   exit 0
 fi
+notice_ok "$tmp/err" || fail "notice: $(cat "$tmp/err")"
 [[ $got == "$scoped" ]] || fail "scoped: $got"
 
 abs_got=$(run_enter --allow-abstract-unix 2>"$tmp/err")
 [[ $abs_got == "$abstract" ]] || fail "abstract opt-out: $abs_got"
-[[ ! -s $tmp/err ]] || fail "abstract opt-out notice: $(cat "$tmp/err")"
+notice_ok "$tmp/err" || fail "abstract opt-out notice: $(cat "$tmp/err")"
 sig_got=$(run_enter --allow-signal-escape 2>"$tmp/err")
 [[ $sig_got == "$signal" ]] || fail "signal opt-out: $sig_got"
-[[ ! -s $tmp/err ]] || fail "signal opt-out notice: $(cat "$tmp/err")"
+notice_ok "$tmp/err" || fail "signal opt-out notice: $(cat "$tmp/err")"
 both_got=$(run_enter --allow-signal-escape --allow-abstract-unix 2>"$tmp/err")
 [[ $both_got == "$open" ]] || fail "both opt-outs: $both_got"
-[[ ! -s $tmp/err ]] || fail "both opt-outs notice: $(cat "$tmp/err")"
+notice_ok "$tmp/err" || fail "both opt-outs notice: $(cat "$tmp/err")"
 
 echo 'sandbox ipc selftest: pass'
