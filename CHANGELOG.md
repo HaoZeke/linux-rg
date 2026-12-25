@@ -71,6 +71,12 @@ reason for each patch.
 - The guests of the sensor fence and the radio fence expect the modes and the
   refusals of `0056`, and test the fences on what is still readable without them.
 
+### Installation and checks
+
+- A newer push cancels the workflow run that the previous push of that
+  ref started, except on `main`. A run on `main` is left to finish.
+  The package workflow is unchanged and still cancels a superseded run.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel
