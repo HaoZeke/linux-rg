@@ -95,6 +95,7 @@ grep -q 'status \[--json\]' "$tmp/help" || fail "help skipped status"
 grep -q 'profile apply' "$tmp/help" || fail "help skipped profile"
 grep -q -- '--dry-run' "$tmp/help" || fail "help skipped dry-run"
 grep -q 'kvm wallclock-shield' "$tmp/help" || fail "help skipped kvm"
+grep -q 'kvm stealtime-shield' "$tmp/help" || fail "help skipped stealtime-shield"
 grep -q 'kvm halt-poll-cap' "$tmp/help" || fail "help skipped halt-poll-cap"
 grep -q 'audit \[--json\]' "$tmp/help" || fail "help skipped audit"
 grep -q -- '--allow-abstract-unix' "$tmp/help" || fail "help skipped abstract sockets"
@@ -113,6 +114,8 @@ refuse "sensor ftm" "$ctl" --dry-run sandbox sensor on --allow-ftm-bin /bin/true
 refuse "run without command" "$ctl" sandbox run
 refuse "status option" "$ctl" status --pretty
 refuse "kvm shield word" "$ctl" kvm wallclock-shield maybe
+refuse "kvm steal word" "$ctl" kvm stealtime-shield maybe
+refuse "kvm steal without a word" "$ctl" kvm stealtime-shield
 refuse "kvm low-power word" "$ctl" kvm low-power maybe
 refuse "kvm cap sign" "$ctl" kvm halt-poll-cap -1
 refuse "kvm cap word" "$ctl" kvm halt-poll-cap fast
@@ -121,6 +124,7 @@ refuse "kvm status option" "$ctl" kvm status --json
 refuse "audit option" "$ctl" audit --strict
 refuse "audit extra" "$ctl" audit --json extra
 refuse "kvm shield absent" "$ctl" kvm wallclock-shield on
+refuse "kvm steal absent" "$ctl" kvm stealtime-shield on
 
 : >"$LINUX_RG_LOG"
 "$ctl" --dry-run profile apply hardened >"$tmp/out"
@@ -217,6 +221,7 @@ assert data["tcp_ts_warp_ppm"] == "0"
 assert data["net_domain_upcall_init_net"] == "0"
 assert data["regdom"] == "00"
 assert data["hide_host_wallclock"] is None
+assert data["hide_host_steal_time"] is None
 assert data["low_power_mode"] is None
 assert data["halt_poll_ns_low_power"] is None
 PY
@@ -226,6 +231,7 @@ grep -qx 'radio: enforce' "$tmp/human" || fail "human status hid the radio"
 grep -qx 'sensor: audit' "$tmp/human" || fail "human status hid the sensor"
 grep -qx 'dmi_profile: generic' "$tmp/human" || fail "human status hid dmi_profile"
 grep -qx 'hide_host_wallclock: absent' "$tmp/human" || fail "human status hid the clock shield"
+grep -qx 'hide_host_steal_time: absent' "$tmp/human" || fail "human status hid the steal-time shield"
 grep -qx 'low_power_mode: absent' "$tmp/human" || fail "human status hid low power"
 grep -qx 'halt_poll_ns_low_power: absent' "$tmp/human" || fail "human status hid the halt cap"
 
@@ -314,10 +320,12 @@ grep -q 'sensor --audit --exempt-uid 1000' "$tmp/out" || fail "sensor audit drop
 
 mkdir -p "$tmp/root/sys/module/kvm/parameters"
 printf 'N\n' >"$tmp/root/sys/module/kvm/parameters/hide_host_wallclock"
+printf 'N\n' >"$tmp/root/sys/module/kvm/parameters/hide_host_steal_time"
 printf 'N\n' >"$tmp/root/sys/module/kvm/parameters/low_power_mode"
 printf '10000\n' >"$tmp/root/sys/module/kvm/parameters/halt_poll_ns_low_power"
 "$ctl" kvm status >"$tmp/kvm"
 grep -qx 'hide_host_wallclock: N' "$tmp/kvm" || fail "kvm status hid the clock shield"
+grep -qx 'hide_host_steal_time: N' "$tmp/kvm" || fail "kvm status hid the steal-time shield"
 grep -qx 'low_power_mode: N' "$tmp/kvm" || fail "kvm status hid low power"
 grep -qx 'halt_poll_ns_low_power: 10000' "$tmp/kvm" || fail "kvm status hid the halt cap"
 "$ctl" status --json >"$tmp/kvm.json"
@@ -325,6 +333,7 @@ python3 - "$tmp/kvm.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 assert data["hide_host_wallclock"] == "N"
+assert data["hide_host_steal_time"] == "N"
 assert data["low_power_mode"] == "N"
 assert data["halt_poll_ns_low_power"] == "10000"
 PY
@@ -335,6 +344,19 @@ grep -qx 'hide_host_wallclock=1' "$tmp/out" || fail "wallclock-shield on did not
 "$ctl" kvm wallclock-shield off >/dev/null
 [[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 0 ]] ||
   fail "wallclock-shield off did not write"
+"$ctl" kvm stealtime-shield on >"$tmp/out"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_steal_time") == 1 ]] ||
+  fail "stealtime-shield on did not write"
+grep -qx 'hide_host_steal_time=1' "$tmp/out" || fail "stealtime-shield on did not report"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 0 ]] ||
+  fail "stealtime-shield changed the clock shield"
+"$ctl" --dry-run kvm stealtime-shield off >"$tmp/out"
+grep -q 'hide_host_steal_time 0' "$tmp/out" || fail "dry-run stealtime-shield hid the write"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_steal_time") == 1 ]] ||
+  fail "dry-run stealtime-shield wrote"
+"$ctl" kvm stealtime-shield off >/dev/null
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_steal_time") == 0 ]] ||
+  fail "stealtime-shield off did not write"
 "$ctl" kvm low-power on >/dev/null
 [[ $(cat "$tmp/root/sys/module/kvm/parameters/low_power_mode") == 1 ]] ||
   fail "low-power on did not write"
@@ -360,6 +382,8 @@ grep -qx 'hide_host_wallclock=1' "$tmp/out" || fail "hardened did not report the
 "$ctl" profile apply audit >/dev/null
 [[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 0 ]] ||
   fail "audit changed the clock shield"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_steal_time") == 0 ]] ||
+  fail "a profile changed the steal-time shield"
 if [[ ${EUID:-0} -ne 0 ]]; then
   chmod 000 "$tmp/root/sys/module/kvm/parameters/low_power_mode"
   "$ctl" kvm status >"$tmp/kvm"
@@ -414,6 +438,7 @@ data = json.load(open(sys.argv[1]))
 assert data["release"] == "7.4.0-linux-rg"
 assert data["hide_host_wallclock"] == "1" or data["hide_host_wallclock"] == "0" or data["hide_host_wallclock"] == "N"
 assert data["hide_host_wallclock"] == "0"
+assert data["hide_host_steal_time"] == "0"
 assert data["low_power_mode"] == "0"
 assert data["halt_poll_ns_low_power"] == "80"
 assert data["sched_bore"] == "1"
@@ -442,8 +467,8 @@ assert data["landlock_abi"] == 6
 assert data["radio"] == "enforce"
 assert data["sensor"] == "audit"
 assert list(data) == [
-    "release", "hide_host_wallclock", "low_power_mode", "halt_poll_ns_low_power",
-    "sched_bore", "sched_bore_vcpu_penalty_cap", "min_ttl_ms", "mglru_enabled",
+    "release", "hide_host_wallclock", "hide_host_steal_time",
+    "low_power_mode", "halt_poll_ns_low_power", "sched_bore", "sched_bore_vcpu_penalty_cap", "min_ttl_ms", "mglru_enabled",
     "dmi_restrict", "privacy_sysfs", "bpf_lsm", "lsm", "net_fence",
     "landlock_abi", "radio", "sensor",
 ]
@@ -451,6 +476,7 @@ PY
 "$ctl" audit >"$tmp/audit.txt"
 grep -qx 'release: 7.4.0-linux-rg' "$tmp/audit.txt" || fail "audit hid the release"
 grep -qx 'hide_host_wallclock: 0' "$tmp/audit.txt" || fail "audit hid the clock shield"
+grep -qx 'hide_host_steal_time: 0' "$tmp/audit.txt" || fail "audit hid the steal-time shield"
 grep -qx 'low_power_mode: 0' "$tmp/audit.txt" || fail "audit hid low power"
 grep -qx 'halt_poll_ns_low_power: 80' "$tmp/audit.txt" || fail "audit hid the halt cap"
 grep -qx 'sched_bore: 1' "$tmp/audit.txt" || fail "audit hid BORE"

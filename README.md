@@ -256,12 +256,13 @@ After the radio moves, its interface is down.
 installs. `status` prints the active LSMs, the radio fence, the egress pins,
 the sensor fence, the boot `dmi_profile` and `dmi_warp` arguments, the TCP
 timestamp slope, the network-domain upcall switch, the regulatory domain,
-and the KVM parameters `hide_host_wallclock`, `low_power_mode`, and
-`halt_poll_ns_low_power`. A missing parameter is `absent`. `status --json`
-prints that report as one JSON object, with `null` for a missing parameter.
+and the KVM parameters `hide_host_wallclock`, `hide_host_steal_time`,
+`low_power_mode`, and `halt_poll_ns_low_power`. A missing parameter is
+`absent`. `status --json` prints that report as one JSON object, with `null`
+for a missing parameter.
 
 `audit` reads the booted machine and does not change it. It prints the
-kernel release, those three KVM parameters, `kernel.sched_bore`,
+kernel release, those four KVM parameters, `kernel.sched_bore`,
 `kernel.sched_bore_vcpu_penalty_cap`, the multi-gen LRU `min_ttl_ms` and
 `enabled` values, `kernel.dmi_restrict`, the mode of the thermal and IIO
 files the privacy rules cover, whether `bpf` is an active LSM, the
@@ -272,9 +273,10 @@ A missing value is `absent` in text and `null` in JSON. When
 `sys/kernel/security/landlock/abi` under that root. Otherwise it is read
 from the kernel.
 
-`kvm status` prints those three parameters. `kvm wallclock-shield on`
-and `off` write `hide_host_wallclock`. `kvm low-power on` and `off` write
-`low_power_mode`. `kvm halt-poll-cap` writes `halt_poll_ns_low_power` in
+`kvm status` prints those four parameters. `kvm wallclock-shield on`
+and `off` write `hide_host_wallclock`. `kvm stealtime-shield on` and `off`
+write `hide_host_steal_time`, which no profile changes. `kvm low-power on`
+and `off` write `low_power_mode`. `kvm halt-poll-cap` writes `halt_poll_ns_low_power` in
 nanoseconds, from 0 through 4294967295. The kernel default for that cap
 is 10000. `LINUX_RG_SYSROOT` prefixes `/proc` and `/sys` when a test has
 to point the command at a fixture. The default root is `/`.

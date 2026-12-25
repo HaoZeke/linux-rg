@@ -14,6 +14,7 @@
 #   linux-rg-ctl net regdom CC|00 [--netns NAME]
 #   linux-rg-ctl kvm status
 #   linux-rg-ctl kvm wallclock-shield on|off
+#   linux-rg-ctl kvm stealtime-shield on|off
 #   linux-rg-ctl kvm low-power on|off
 #   linux-rg-ctl kvm halt-poll-cap NANOSECONDS
 #   linux-rg-ctl profile apply minimal|audit|hardened
@@ -55,8 +56,8 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
   status [--json]
       Live LSMs, radio and sensor fences, egress pins, dmi_profile,
       dmi_warp, tcp_ts_warp_ppm, net_domain_upcall_init_net, regdom,
-      and the kvm parameters hide_host_wallclock, low_power_mode, and
-      halt_poll_ns_low_power. A missing parameter is absent, or null
+      and the kvm parameters hide_host_wallclock, hide_host_steal_time,
+      low_power_mode, and halt_poll_ns_low_power. A missing parameter is absent, or null
       in JSON. --json prints one JSON object.
 
   fence radio on|off|audit|status [--exempt-uid UID]... [--allow-ftm-bin PATH]...
@@ -70,6 +71,7 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
   net regdom CC|00 [--netns NAME]
   kvm status
   kvm wallclock-shield on|off
+  kvm stealtime-shield on|off
   kvm low-power on|off
   kvm halt-poll-cap NANOSECONDS
   profile apply minimal|audit|hardened
@@ -81,7 +83,8 @@ profile apply hardened loads them in enforce mode and sets
 hide_host_wallclock when that parameter exists. profile apply minimal
 unloads both, sets net.ipv4.tcp_ts_warp_ppm to 0, and clears
 hide_host_wallclock when that parameter exists. An absent parameter is
-left alone. profile persist writes /etc/linux-rg/fence.conf and
+left alone. No profile changes hide_host_steal_time.
+profile persist writes /etc/linux-rg/fence.conf and
 /etc/linux-rg/sandbox.conf and prints the systemctl commands. --enable
 runs them. audit and hardened enable the fence units and reload them,
 so an active unit takes the new options. hardened also enables
@@ -548,6 +551,7 @@ cmd_status() {
       printf '"regdom":null,'
     fi
     printf '"hide_host_wallclock":%s,' "$(json_kvm hide_host_wallclock)"
+    printf '"hide_host_steal_time":%s,' "$(json_kvm hide_host_steal_time)"
     printf '"low_power_mode":%s,' "$(json_kvm low_power_mode)"
     printf '"halt_poll_ns_low_power":%s' "$(json_kvm halt_poll_ns_low_power)"
     printf '}\n'
@@ -579,6 +583,7 @@ cmd_status() {
       printf 'regdom: unset\n'
     fi
     printf 'hide_host_wallclock: %s\n' "$(human_kvm hide_host_wallclock)"
+    printf 'hide_host_steal_time: %s\n' "$(human_kvm hide_host_steal_time)"
     printf 'low_power_mode: %s\n' "$(human_kvm low_power_mode)"
     printf 'halt_poll_ns_low_power: %s\n' "$(human_kvm halt_poll_ns_low_power)"
   fi
@@ -1093,12 +1098,13 @@ cmd_profile() {
 
 cmd_kvm() {
   local sub=${1:-}
-  [[ -n $sub ]] || die "kvm needs status, wallclock-shield, low-power, or halt-poll-cap"
+  [[ -n $sub ]] || die "kvm needs status, wallclock-shield, stealtime-shield, low-power, or halt-poll-cap"
   shift
   case $sub in
     status)
       [[ $# -eq 0 ]] || die "kvm status takes no options"
       printf 'hide_host_wallclock: %s\n' "$(human_kvm hide_host_wallclock)"
+      printf 'hide_host_steal_time: %s\n' "$(human_kvm hide_host_steal_time)"
       printf 'low_power_mode: %s\n' "$(human_kvm low_power_mode)"
       printf 'halt_poll_ns_low_power: %s\n' "$(human_kvm halt_poll_ns_low_power)"
       ;;
@@ -1108,6 +1114,14 @@ cmd_kvm() {
         on) write_kvm hide_host_wallclock 1 ;;
         off) write_kvm hide_host_wallclock 0 ;;
         *) die "kvm wallclock-shield needs on or off" ;;
+      esac
+      ;;
+    stealtime-shield)
+      [[ $# -eq 1 ]] || die "kvm stealtime-shield needs on or off"
+      case $1 in
+        on) write_kvm hide_host_steal_time 1 ;;
+        off) write_kvm hide_host_steal_time 0 ;;
+        *) die "kvm stealtime-shield needs on or off" ;;
       esac
       ;;
     low-power)
@@ -1124,7 +1138,7 @@ cmd_kvm() {
       ns=$(check_halt_ns "$1")
       write_kvm halt_poll_ns_low_power "$ns"
       ;;
-    *) die "kvm needs status, wallclock-shield, low-power, or halt-poll-cap" ;;
+    *) die "kvm needs status, wallclock-shield, stealtime-shield, low-power, or halt-poll-cap" ;;
   esac
 }
 
@@ -1326,6 +1340,7 @@ cmd_audit() {
     printf '{'
     printf '"release":%s,' "$(json_word "$rel")"
     printf '"hide_host_wallclock":%s,' "$(json_kvm hide_host_wallclock)"
+    printf '"hide_host_steal_time":%s,' "$(json_kvm hide_host_steal_time)"
     printf '"low_power_mode":%s,' "$(json_kvm low_power_mode)"
     printf '"halt_poll_ns_low_power":%s,' "$(json_kvm halt_poll_ns_low_power)"
     printf '"sched_bore":%s,' "$(json_sysctl kernel.sched_bore)"
@@ -1377,6 +1392,7 @@ cmd_audit() {
   else
     printf 'release: %s\n' "$rel"
     printf 'hide_host_wallclock: %s\n' "$(human_kvm hide_host_wallclock)"
+    printf 'hide_host_steal_time: %s\n' "$(human_kvm hide_host_steal_time)"
     printf 'low_power_mode: %s\n' "$(human_kvm low_power_mode)"
     printf 'halt_poll_ns_low_power: %s\n' "$(human_kvm halt_poll_ns_low_power)"
     printf 'sched_bore: %s\n' "$(human_file "$(root_path /proc/sys/kernel/sched_bore)")"

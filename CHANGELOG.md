@@ -17,6 +17,9 @@ reason for each patch.
 
 ### Tools
 
+- `linux-rg-ctl kvm stealtime-shield on` and `off` write
+  `hide_host_steal_time`. `kvm status`, `status`, and `audit` print it, also
+  with `--json`. No profile changes it.
 - `ci/kvm/run.sh` tests `0062`. The workflow also boots a kernel without
   that patch and checks that the tests tell the two apart.
 
