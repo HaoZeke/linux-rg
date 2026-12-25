@@ -1,104 +1,161 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: linux-rg <linux-rg@local>
 Date: Fri, 25 Dec 2026 00:00:00 +0000
-Subject: [PATCH] firmware: dmi: add opt-in boot-time DMI/SMBIOS profile overwrite
+Subject: [PATCH] firmware: dmi: add opt-in boot-time DMI/SMBIOS profile for userspace
 
 Add opt-in early boot kernel command-line parameters (dmi_profile=<name>
-and dmi_warp=1|0|<name>) that replace dmi_ident[] and the exposed SMBIOS
-table with a valid, checksummed synthetic SMBIOS 3.0 table before sysfs
-and kernel DMI consumers run.
+and dmi_warp=1|0|<name>) that show userspace a synthetic DMI identity
+while the kernel keeps matching the real machine.
 
-When neither parameter is passed (the default), dmi_setup(), dmi_init(),
-dmi_walk(), and all DMI/SMBIOS paths execute identically to stock Linux
-7.4 with zero effect on vendor DMI quirk matching or normal boots.
+With a profile active, dmi_setup() builds a checksummed SMBIOS 3.0 entry
+point (structure table address 0) and a table with Types 0, 1, 2, 3 and
+127 in a __ro_after_init buffer, beside the firmware state and not in
+place of it. The firmware table is scanned as before.
 
-When activated (e.g., dmi_profile=generic, dmi_profile=pc, or dmi_warp=1):
-- Construct a valid SMBIOS 3.0 (64-bit) entry point ("_SM3_", 24 bytes,
-  verified checksum, structure table address 0) and a synthetic table
-  containing Types 0 (BIOS), 1 (System), 2 (Baseboard), 3 (Chassis), and
-  127 (End-of-Table) in a __ro_after_init buffer with strict bounds
-  checking and zero dynamic allocations.
-- Populate dmi_ident[] through the stock dmi_decode_table() parser so
-  /sys/class/dmi/id/*, /sys/firmware/dmi/tables/smbios_entry_point,
-  /sys/firmware/dmi/tables/DMI, /sys/firmware/dmi/entries/*,
-  dmi_get_system_info(), dmi_walk(), and dump_stack_set_arch_desc() all
-  report the selected synthetic profile rather than host DMI strings.
-- Because the synthetic table is installed during dmi_setup() before DMI
-  consumers run, kernel DMI match tables, dmi_get_bios_year() thresholds
-  (date 01/01/2025: PCI E820 _CRS clipping >= 2023, S3 NVS >= 2012, PCI
-  bridge D3 >= 2015, RTC alarm >= 2015/2021, MMCONFIG/ECAM, i8237A DMA
-  >= 2017), desktop chassis_type 3 (atkbd portable detection), empty
-  dmi_memdev (EDAC slot names), and skipped firmware add_device_randomness
-  all follow the synthetic profile while active. EFI systab and kexec
-  retain the firmware SMBIOS physical addresses (older dmidecode skipping
-  _SM3_ and falling back to /dev/mem requires lockdown to block access).
-  These tradeoffs are documented in
-  Documentation/admin-guide/kernel-parameters.txt.
+In-kernel users do not change. dmi_check_system(), dmi_first_match(),
+dmi_match(), dmi_get_system_info(), dmi_name_in_vendors(),
+dmi_find_device(), dmi_walk() and dmi_get_bios_year() work on firmware
+data, so quirk tables, BIOS year cutoffs and platform drivers such as
+dell-laptop and thinkpad_acpi see the machine they run on.
+
+Code that copies DMI data to userspace asks dmi_get_user_info(),
+dmi_walk_user() or dmi_user_synthetic(), which follow the profile:
+- dmi-id: /sys/class/dmi/id/*, its modalias and its uevent.
+- dmi_scan: /sys/firmware/dmi/tables/*, the "DMI:" line of the log and
+  the "Hardware name:" line of stack dumps.
+- dmi-sysfs: /sys/firmware/dmi/entries/*.
+- soc-core: the long name of a sound card, as in /proc/asound/cards.
+- dell-smm-hwmon: the BIOS version and the serial number in /proc/i8k.
+- iwlwifi: the OEM name in debugfs.
+- pci-label: the label and index attributes of a PCI device are absent.
+dmi_memdev stays empty, so there are no DIMM slot names in EDAC, and the
+SPD EEPROMs, which hold serial numbers, are not registered.
+
+The modalias no longer names the machine, so udev does not load a module
+that has only a DMI alias. EFI systab and kexec retain the firmware
+SMBIOS physical addresses. Both are documented in
+Documentation/admin-guide/kernel-parameters.txt.
+
+When neither parameter is passed (the default), every interface shows
+firmware data.
 
 There is no upstream commit.
 
 ---
 diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
---- a/Documentation/admin-guide/kernel-parameters.txt	2026-12-23 09:45:48.000000000 +0000
-+++ b/Documentation/admin-guide/kernel-parameters.txt	2026-12-25 02:10:11.966425028 +0000
-@@ -1323,6 +1323,54 @@
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -1334,6 +1334,47 @@ Kernel parameters
  			The filter can be disabled or changed to another
  			driver later using sysfs.
  
 +	dmi_profile=	[KNL,EARLY]
 +			Format: { generic | pc | off | none }
 +			Default: off (firmware DMI/SMBIOS is used unchanged)
-+			Opt-in boot-time DMI/SMBIOS profile overwrite. When
-+			enabled, dmi_setup() builds a valid, checksummed
-+			synthetic SMBIOS 3.0 ("_SM3_") table (Types 0, 1, 2, 3,
-+			and 127) and populates dmi_ident[], /sys/class/dmi/id/*,
-+			/sys/firmware/dmi/tables/smbios_entry_point,
-+			/sys/firmware/dmi/tables/DMI, /sys/firmware/dmi/entries/*,
-+			dmi_get_system_info(), and dmi_walk() from the selected
-+			built-in profile instead of host firmware tables.
-+			Interaction with early DMI quirks and thresholds: because
-+			replacement occurs inside dmi_setup() before DMI consumers
-+			run, early and late kernel DMI match tables (ACPI OSI and
-+			blacklists, i8042, PCI, thermal, platform, GPU, and audio
-+			quirks) match against the synthetic profile rather than
-+			host firmware DMI. In addition, the built-in profiles use
-+			BIOS date 01/01/2025 (dmi_get_bios_year() == 2025) and
-+			desktop chassis type 3, which affect year-threshold checks
-+			such as PCI host-bridge E820 _CRS clipping (year >= 2023),
-+			ACPI S3 NVS nosave (year >= 2012), PCI bridge runtime D3
-+			(year >= 2015), ACPI RTC alarm quirks (year >= 2015/2021),
-+			MMCONFIG E820 reservation (year < 2016) and >4GB ECAM
-+			acceptance (year >= 2010), legacy i8237A DMA init
-+			(year >= 2017), and portable AT keyboard detection
-+			(atkbd_is_portable_device() treats type 3 as desktop).
-+			Because no Type 16/17 memory structures are emitted,
-+			dmi_memdev_*() reports zero DIMM slots (omitting EDAC
-+			slot names) and firmware SMBIOS bytes are not fed into
-+			add_device_randomness(). Keep this parameter unset on
-+			bare-metal hardware that relies on vendor DMI quirks or
-+			firmware BIOS-year thresholds.
-+			Scope note: EFI systab (/sys/firmware/efi/systab) and
-+			kexec still retain the firmware efi.smbios / efi.smbios3
-+			physical addresses; legacy userspace tools that ignore
-+			the sysfs _SM3_ entry point and fall back to /dev/mem
-+			would read the firmware table unless /dev/mem is blocked
-+			(for example via lockdown=confidentiality).
++			Opt-in boot-time DMI/SMBIOS profile for userspace.
++			dmi_setup() builds a checksummed synthetic SMBIOS 3.0
++			("_SM3_") table (Types 0, 1, 2, 3, and 127) from the
++			selected built-in profile. These show it in place of the
++			firmware data: /sys/class/dmi/id/* with its modalias and
++			uevent, /sys/firmware/dmi/tables/*,
++			/sys/firmware/dmi/entries/*, the long name of an ASoC
++			sound card, /proc/i8k, the "DMI:" line of the log, and
++			the "Hardware name:" line of a stack dump. The label and
++			index of a PCI device are absent. DIMM slot names are
++			absent, and SPD EEPROMs are not registered.
++			The kernel itself keeps the firmware data.
++			dmi_check_system(), dmi_first_match(), dmi_match(),
++			dmi_get_system_info(), dmi_find_device(), dmi_walk() and
++			dmi_get_bios_year() do not change, so quirks and
++			platform drivers match the real machine.
++			udev loads a module that has only a DMI alias, such as
++			dell-laptop or dell-pc, from the modalias, which no
++			longer names the machine. List such a module in
++			modules-load.d.
++			Scope note: the drivers that bind, and what they log,
++			can still tell the vendor or the model. EFI systab
++			(/sys/firmware/efi/systab) and kexec still retain the
++			firmware efi.smbios / efi.smbios3 physical addresses;
++			legacy userspace tools that ignore the sysfs _SM3_ entry
++			point and fall back to /dev/mem would read the firmware
++			table unless /dev/mem is blocked (for example via
++			lockdown=confidentiality).
 +
 +	dmi_warp=	[KNL,EARLY]
 +			Format: { 0 | 1 | off | on | none | generic | pc }
 +			Default: 0 (disabled)
 +			Alias for dmi_profile=. Setting dmi_warp=1 or dmi_warp=on
 +			selects the built-in "generic" profile; 0, off, or none
-+			disables profile overwrite and restores stock firmware DMI.
++			disables it, and userspace sees the firmware DMI.
 +			When both dmi_profile= and dmi_warp= appear on the command
 +			line, the last valid setting wins.
 +
  	reg_file_data_sampling=
  			[X86] Controls mitigation for Register File Data
  			Sampling (RFDS) vulnerability. RFDS is a CPU
+diff --git a/drivers/firmware/dmi-id.c b/drivers/firmware/dmi-id.c
+--- a/drivers/firmware/dmi-id.c
++++ b/drivers/firmware/dmi-id.c
+@@ -25,7 +25,7 @@ static ssize_t sys_dmi_field_show(struct device *dev,
+ {
+ 	int field = to_dmi_dev_attr(attr)->field;
+ 	ssize_t len;
+-	len = scnprintf(page, PAGE_SIZE, "%s\n", dmi_get_system_info(field));
++	len = scnprintf(page, PAGE_SIZE, "%s\n", dmi_get_user_info(field));
+ 	page[len-1] = '\n';
+ 	return len;
+ }
+@@ -111,7 +111,7 @@ static ssize_t get_modalias(char *buffer, size_t buffer_size)
+ 		const char *c;
+ 		char *t;
+ 
+-		c = dmi_get_system_info(f->field);
++		c = dmi_get_user_info(f->field);
+ 		if (!c)
+ 			continue;
+ 
+@@ -186,7 +186,7 @@ static struct device *dmi_dev;
+ /* Initialization */
+ 
+ #define ADD_DMI_ATTR(_name, _field) \
+-	if (dmi_get_system_info(_field)) \
++	if (dmi_get_user_info(_field)) \
+ 		sys_dmi_attributes[i++] = &sys_dmi_##_name##_attr.dev_attr.attr;
+ 
+ /* In a separate function to keep gcc 3.2 happy - do NOT merge this in
+@@ -228,7 +228,7 @@ static int __init dmi_id_init(void)
+ {
+ 	int ret;
+ 
+-	if (!dmi_available)
++	if (!dmi_user_available())
+ 		return -ENODEV;
+ 
+ 	dmi_id_init_attr_table();
+diff --git a/drivers/firmware/dmi-sysfs.c b/drivers/firmware/dmi-sysfs.c
+--- a/drivers/firmware/dmi-sysfs.c
++++ b/drivers/firmware/dmi-sysfs.c
+@@ -168,7 +168,7 @@ static ssize_t find_dmi_entry(struct dmi_sysfs_entry *entry,
+ 	};
+ 	int ret;
+ 
+-	ret = dmi_walk(find_dmi_entry_helper, &data);
++	ret = dmi_walk_user(find_dmi_entry_helper, &data);
+ 	/* This shouldn't happen, but just in case. */
+ 	if (ret)
+ 		return -EINVAL;
+@@ -664,7 +664,7 @@ static int __init dmi_sysfs_init(void)
+ 	}
+ 
+ 	val = 0;
+-	error = dmi_walk(dmi_sysfs_register_handle, &val);
++	error = dmi_walk_user(dmi_sysfs_register_handle, &val);
+ 	if (error)
+ 		goto err;
+ 	if (val) {
 diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
---- a/drivers/firmware/dmi_scan.c	2026-12-23 09:45:48.000000000 +0000
-+++ b/drivers/firmware/dmi_scan.c	2026-12-25 01:39:54.796931114 +0000
+--- a/drivers/firmware/dmi_scan.c
++++ b/drivers/firmware/dmi_scan.c
 @@ -2,6 +2,7 @@
  
  #define pr_fmt(fmt) "DMI: " fmt
@@ -107,21 +164,7 @@ diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
  #include <linux/types.h>
  #include <linux/string.h>
  #include <linux/init.h>
-@@ -89,11 +90,11 @@
-  *	We have to be cautious here. We have seen BIOSes with DMI pointers
-  *	pointing to completely the wrong place for example
-  */
--static void dmi_decode_table(u8 *buf,
-+static void dmi_decode_table(const u8 *buf,
- 			     void (*decode)(const struct dmi_header *, void *),
- 			     void *private_data)
- {
--	u8 *data = buf;
-+	const u8 *data = buf;
- 	int i = 0;
- 
- 	/*
-@@ -148,6 +149,97 @@
+@@ -148,6 +149,105 @@ static void dmi_decode_table(u8 *buf,
  		dmi_len = data - buf;
  }
  
@@ -213,25 +256,59 @@ diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
 +};
 +
 +static int dmi_warp_profile_idx __initdata = -1;
++
++/*
++ * What userspace sees while a profile is active. The firmware state above
++ * stays as scanned, because in-kernel quirks and platform drivers match it.
++ */
 +static u8 dmi_synthetic_table[DMI_SYNTH_MAX_LEN] __ro_after_init;
++static u32 dmi_synthetic_len __ro_after_init;
++static u8 dmi_synthetic_entry_point[24] __ro_after_init;
++static const char *dmi_synthetic_ident[DMI_STRING_MAX] __ro_after_init;
 +static bool dmi_synthetic_active __ro_after_init;
 +
  static phys_addr_t dmi_base;
  
  static int __init dmi_walk_early(void (*decode)(const struct dmi_header *,
-@@ -156,6 +248,11 @@
- 	u8 *buf;
- 	u32 orig_dmi_len = dmi_len;
+@@ -551,28 +651,32 @@ static int __init print_filtered(char *buf, size_t len, const char *info)
+ 	return c;
+ }
  
-+	if (dmi_synthetic_active) {
-+		dmi_decode_table(dmi_synthetic_table, decode, NULL);
-+		return 0;
-+	}
-+
- 	buf = dmi_early_remap(dmi_base, orig_dmi_len);
- 	if (buf == NULL)
- 		return -ENOMEM;
-@@ -674,11 +771,307 @@
++/*
++ * These strings reach the kernel log and the "Hardware name:" line of every
++ * stack dump, so they follow the profile.
++ */
+ static void __init dmi_format_ids(char *buf, size_t len)
+ {
+ 	int c = 0;
+ 	const char *board;	/* Board Name is optional */
+ 
+ 	c += print_filtered(buf + c, len - c,
+-			    dmi_get_system_info(DMI_SYS_VENDOR));
++			    dmi_get_user_info(DMI_SYS_VENDOR));
+ 	c += scnprintf(buf + c, len - c, " ");
+ 	c += print_filtered(buf + c, len - c,
+-			    dmi_get_system_info(DMI_PRODUCT_NAME));
++			    dmi_get_user_info(DMI_PRODUCT_NAME));
+ 
+-	board = dmi_get_system_info(DMI_BOARD_NAME);
++	board = dmi_get_user_info(DMI_BOARD_NAME);
+ 	if (board) {
+ 		c += scnprintf(buf + c, len - c, "/");
+ 		c += print_filtered(buf + c, len - c, board);
+ 	}
+ 	c += scnprintf(buf + c, len - c, ", BIOS ");
+ 	c += print_filtered(buf + c, len - c,
+-			    dmi_get_system_info(DMI_BIOS_VERSION));
++			    dmi_get_user_info(DMI_BIOS_VERSION));
+ 	c += scnprintf(buf + c, len - c, " ");
+ 	c += print_filtered(buf + c, len - c,
+-			    dmi_get_system_info(DMI_BIOS_DATE));
++			    dmi_get_user_info(DMI_BIOS_DATE));
+ }
+ 
+ /*
+@@ -674,6 +778,317 @@ static int __init dmi_smbios3_present(const u8 *buf)
  	return 1;
  }
  
@@ -471,16 +548,52 @@ diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
 +	dmi_synth_put_strings(b, NULL, 0);
 +}
 +
-+static int __init dmi_apply_warp_profile(const struct dmi_warp_profile *p)
++/* The strings are literals outside init memory, so they outlive the profile. */
++static void __init dmi_synth_fill_ident(const struct dmi_warp_profile *p)
++{
++	static char release[8] __ro_after_init;
++	static char uuid[UUID_STRING_LEN + 1] __ro_after_init;
++	static char chassis_type[4] __ro_after_init;
++	const char **id = dmi_synthetic_ident;
++
++	snprintf(release, sizeof(release), "%u.%u", p->bios_major,
++		 p->bios_minor);
++	snprintf(uuid, sizeof(uuid), "%pUl", p->product_uuid);
++	snprintf(chassis_type, sizeof(chassis_type), "%u",
++		 p->chassis_type & 0x7F);
++
++	id[DMI_BIOS_VENDOR] = p->bios_vendor;
++	id[DMI_BIOS_VERSION] = p->bios_version;
++	id[DMI_BIOS_DATE] = p->bios_date;
++	id[DMI_BIOS_RELEASE] = release;
++	id[DMI_SYS_VENDOR] = p->sys_vendor;
++	id[DMI_PRODUCT_NAME] = p->product_name;
++	id[DMI_PRODUCT_VERSION] = p->product_version;
++	id[DMI_PRODUCT_SERIAL] = p->product_serial;
++	id[DMI_PRODUCT_UUID] = uuid;
++	id[DMI_PRODUCT_SKU] = p->product_sku;
++	id[DMI_PRODUCT_FAMILY] = p->product_family;
++	id[DMI_BOARD_VENDOR] = p->board_vendor;
++	id[DMI_BOARD_NAME] = p->board_name;
++	id[DMI_BOARD_VERSION] = p->board_version;
++	id[DMI_BOARD_SERIAL] = p->board_serial;
++	id[DMI_BOARD_ASSET_TAG] = p->board_asset_tag;
++	id[DMI_CHASSIS_VENDOR] = p->chassis_vendor;
++	id[DMI_CHASSIS_TYPE] = chassis_type;
++	id[DMI_CHASSIS_VERSION] = p->chassis_version;
++	id[DMI_CHASSIS_SERIAL] = p->chassis_serial;
++	id[DMI_CHASSIS_ASSET_TAG] = p->chassis_asset_tag;
++}
++
++static void __init dmi_apply_warp_profile(const struct dmi_warp_profile *p)
 +{
 +	struct dmi_synth_builder b = {
 +		.buf = dmi_synthetic_table,
 +		.cap = sizeof(dmi_synthetic_table),
 +	};
++	u8 *ep = dmi_synthetic_entry_point;
 +	u8 sum = 0;
 +	int i;
-+
-+	memset(dmi_synthetic_table, 0, sizeof(dmi_synthetic_table));
 +
 +	dmi_synth_emit_bios(&b, p);
 +	dmi_synth_emit_system(&b, p);
@@ -488,58 +601,41 @@ diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
 +	dmi_synth_emit_chassis(&b, p);
 +	dmi_synth_emit_end(&b);
 +
-+	if (b.overflow || !b.len || b.len > sizeof(dmi_synthetic_table)) {
++	if (b.overflow) {
 +		pr_err("failed to build synthetic SMBIOS table for profile '%s'\n",
 +		       p->name);
-+		return -ENOSPC;
++		pr_warn("falling back to firmware DMI\n");
++		return;
 +	}
++	dmi_synthetic_len = b.len;
 +
-+	dmi_ver = 0x030000;
-+	dmi_num = 0;
-+	dmi_len = b.len;
-+	dmi_base = 0;
++	memcpy(ep, "_SM3_", 5);
++	ep[6] = sizeof(dmi_synthetic_entry_point);
++	ep[7] = 3;
++	ep[10] = 1;
++	put_unaligned_le32(dmi_synthetic_len, ep + 12);
++	for (i = 0; i < sizeof(dmi_synthetic_entry_point); i++)
++		sum += ep[i];
++	ep[5] = -sum;
 +
-+	memset(smbios_entry_point, 0, sizeof(smbios_entry_point));
-+	memcpy(smbios_entry_point, "_SM3_", 5);
-+	smbios_entry_point[6] = 24;
-+	smbios_entry_point[7] = 3;
-+	smbios_entry_point[8] = 0;
-+	smbios_entry_point[9] = 0;
-+	smbios_entry_point[10] = 1;
-+	put_unaligned_le32(dmi_len, smbios_entry_point + 12);
-+	put_unaligned_le64(0, smbios_entry_point + 16);
-+	for (i = 0; i < 24; i++)
-+		sum += smbios_entry_point[i];
-+	smbios_entry_point[5] = (u8)(-sum);
-+	smbios_entry_point_size = 24;
-+
++	dmi_synth_fill_ident(p);
 +	dmi_synthetic_active = true;
-+	dmi_decode_table(dmi_synthetic_table, dmi_decode, NULL);
-+
-+	pr_info("SMBIOS 3.0.0 present (profile '%s').\n", p->name);
-+	dmi_format_ids(dmi_ids_string, sizeof(dmi_ids_string));
-+	pr_info("%s\n", dmi_ids_string);
-+	return 0;
++	pr_info("userspace sees profile '%s'\n", p->name);
 +}
 +
  static void __init dmi_scan_machine(void)
  {
  	char __iomem *p, *q;
- 	char buf[32];
+@@ -774,7 +1189,7 @@ static int __init dmi_init(void)
+ 	u8 *dmi_table;
+ 	int ret = -ENOMEM;
  
-+	if (dmi_warp_profile_idx >= 0 &&
-+	    dmi_warp_profile_idx < (int)ARRAY_SIZE(dmi_warp_profiles)) {
-+		if (!dmi_apply_warp_profile(&dmi_warp_profiles[dmi_warp_profile_idx])) {
-+			dmi_available = 1;
-+			return;
-+		}
-+		pr_warn("falling back to firmware DMI\n");
-+	}
-+
- 	if (efi_enabled(EFI_CONFIG_TABLES)) {
- 		/*
- 		 * According to the DMTF SMBIOS reference spec v3.0.0, it is
-@@ -790,9 +1183,13 @@
+-	if (!dmi_available)
++	if (!dmi_user_available())
+ 		return 0;
+ 
+ 	/*
+@@ -790,17 +1205,27 @@ static int __init dmi_init(void)
  	if (!tables_kobj)
  		goto err;
  
@@ -554,9 +650,26 @@ diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
 +			goto err_tables;
 +	}
  
- 	bin_attr_smbios_entry_point.size = smbios_entry_point_size;
- 	bin_attr_smbios_entry_point.private = smbios_entry_point;
-@@ -809,7 +1206,8 @@
+-	bin_attr_smbios_entry_point.size = smbios_entry_point_size;
+-	bin_attr_smbios_entry_point.private = smbios_entry_point;
++	if (dmi_synthetic_active) {
++		bin_attr_smbios_entry_point.size = sizeof(dmi_synthetic_entry_point);
++		bin_attr_smbios_entry_point.private = dmi_synthetic_entry_point;
++		bin_attr_DMI.size = dmi_synthetic_len;
++	} else {
++		bin_attr_smbios_entry_point.size = smbios_entry_point_size;
++		bin_attr_smbios_entry_point.private = smbios_entry_point;
++		bin_attr_DMI.size = dmi_len;
++	}
+ 	ret = sysfs_create_bin_file(tables_kobj, &bin_attr_smbios_entry_point);
+ 	if (ret)
+ 		goto err_unmap;
+ 
+-	bin_attr_DMI.size = dmi_len;
+ 	bin_attr_DMI.private = dmi_table;
+ 	ret = sysfs_create_bin_file(tables_kobj, &bin_attr_DMI);
+ 	if (!ret)
+@@ -809,7 +1234,8 @@ static int __init dmi_init(void)
  	sysfs_remove_bin_file(tables_kobj,
  			      &bin_attr_smbios_entry_point);
   err_unmap:
@@ -566,15 +679,236 @@ diff --git a/drivers/firmware/dmi_scan.c b/drivers/firmware/dmi_scan.c
   err_tables:
  	kobject_del(tables_kobj);
  	kobject_put(tables_kobj);
-@@ -1125,6 +1523,11 @@
- 	if (!dmi_available)
- 		return -ENXIO;
- 
-+	if (dmi_synthetic_active) {
-+		dmi_decode_table(dmi_synthetic_table, decode, private_data);
-+		return 0;
-+	}
+@@ -830,13 +1256,26 @@ subsys_initcall(dmi_init);
+  */
+ void __init dmi_setup(void)
+ {
++	if (dmi_warp_profile_idx >= 0)
++		dmi_apply_warp_profile(&dmi_warp_profiles[dmi_warp_profile_idx]);
 +
- 	buf = dmi_remap(dmi_base, dmi_len);
- 	if (buf == NULL)
- 		return -ENOMEM;
+ 	dmi_scan_machine();
+-	if (!dmi_available)
++	if (!dmi_user_available())
+ 		return;
+ 
+-	dmi_memdev_walk();
+-	pr_info("Memory slots populated: %d/%d\n",
+-		dmi_memdev_populated_nr, dmi_memdev_nr);
++	if (dmi_synthetic_active) {
++		/*
++		 * Leave dmi_memdev empty: its users publish the slot names as
++		 * EDAC labels and register the SPD EEPROMs, which hold the
++		 * serial numbers of the memory modules. Firmware without DMI
++		 * has not formatted the ID string.
++		 */
++		dmi_format_ids(dmi_ids_string, sizeof(dmi_ids_string));
++	} else {
++		dmi_memdev_walk();
++		pr_info("Memory slots populated: %d/%d\n",
++			dmi_memdev_populated_nr, dmi_memdev_nr);
++	}
+ 	dump_stack_set_arch_desc("%s", dmi_ids_string);
+ }
+ 
+@@ -957,6 +1396,41 @@ const char *dmi_get_system_info(int field)
+ }
+ EXPORT_SYMBOL(dmi_get_system_info);
+ 
++/**
++ *	dmi_user_synthetic - does userspace see a profile instead of firmware DMI
++ *
++ *	True when dmi_profile= or dmi_warp= selected a profile. An interface that
++ *	shows SMBIOS data which a profile does not have hides itself then.
++ */
++bool dmi_user_synthetic(void)
++{
++	return dmi_synthetic_active;
++}
++
++/**
++ *	dmi_user_available - is there DMI data to show to userspace
++ */
++bool dmi_user_available(void)
++{
++	return dmi_available || dmi_synthetic_active;
++}
++EXPORT_SYMBOL_GPL(dmi_user_available);
++
++/**
++ *	dmi_get_user_info - return the DMI value that userspace may see
++ *	@field: data index (see enum dmi_field)
++ *
++ *	The value of the active profile, or else the firmware value. Code that
++ *	copies a DMI string to userspace calls this. Code that decides something
++ *	about the hardware calls dmi_get_system_info().
++ */
++const char *dmi_get_user_info(int field)
++{
++	return dmi_synthetic_active ? dmi_synthetic_ident[field] :
++				      dmi_ident[field];
++}
++EXPORT_SYMBOL_GPL(dmi_get_user_info);
++
+ /**
+  * dmi_name_in_serial - Check if string is in the DMI product serial information
+  * @str: string to check for
+@@ -1136,6 +1610,38 @@ int dmi_walk(void (*decode)(const struct dmi_header *, void *),
+ }
+ EXPORT_SYMBOL_GPL(dmi_walk);
+ 
++/**
++ *	dmi_walk_user - Walk the DMI table that userspace may see
++ *	@decode: Callback function
++ *	@private_data: Private data to be passed to the callback function
++ *
++ *	Walks the table of the active profile, or else the firmware table.
++ *
++ *	Returns 0 on success, or the error of dmi_walk().
++ */
++int dmi_walk_user(void (*decode)(const struct dmi_header *, void *),
++		  void *private_data)
++{
++	const u8 *data = dmi_synthetic_table;
++	const u8 *end = data + dmi_synthetic_len;
++
++	if (!dmi_synthetic_active)
++		return dmi_walk(decode, private_data);
++
++	/* dmi_apply_warp_profile() built the table, so it is well formed. */
++	while (data < end) {
++		const struct dmi_header *dm = (const struct dmi_header *)data;
++
++		decode(dm, private_data);
++		data += dm->length;
++		while (data[0] || data[1])
++			data++;
++		data += 2;
++	}
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dmi_walk_user);
++
+ /**
+  * dmi_match - compare a string to the dmi field (if exists)
+  * @f: DMI field identifier
+diff --git a/drivers/hwmon/dell-smm-hwmon.c b/drivers/hwmon/dell-smm-hwmon.c
+--- a/drivers/hwmon/dell-smm-hwmon.c
++++ b/drivers/hwmon/dell-smm-hwmon.c
+@@ -177,9 +177,10 @@ static const char * const docking_labels[] = {
+ 	"Docking Other Fan",
+ };
+ 
++/* For /proc/i8k and the log. The quirk tables match the firmware strings. */
+ static inline const char __init *i8k_get_dmi_data(int field)
+ {
+-	const char *dmi_data = dmi_get_system_info(field);
++	const char *dmi_data = dmi_get_user_info(field);
+ 
+ 	return dmi_data && *dmi_data ? dmi_data : "?";
+ }
+diff --git a/drivers/net/wireless/intel/iwlwifi/mld/debugfs.c b/drivers/net/wireless/intel/iwlwifi/mld/debugfs.c
+--- a/drivers/net/wireless/intel/iwlwifi/mld/debugfs.c
++++ b/drivers/net/wireless/intel/iwlwifi/mld/debugfs.c
+@@ -410,7 +410,7 @@ static ssize_t iwl_dbgfs_tas_get_status_read(struct iwl_mld *mld, char *buf,
+ 		return ret;
+ 
+ 	pos += scnprintf(buf + pos, count - pos, "\nOEM name: %s\n",
+-			 dmi_get_system_info(DMI_SYS_VENDOR) ?: "<unknown>");
++			 dmi_get_user_info(DMI_SYS_VENDOR) ?: "<unknown>");
+ 	pos += scnprintf(buf + pos, count - pos,
+ 			 "\tVendor In Approved List: %s\n",
+ 			 iwl_is_tas_approved() ? "YES" : "NO");
+diff --git a/drivers/net/wireless/intel/iwlwifi/mvm/debugfs.c b/drivers/net/wireless/intel/iwlwifi/mvm/debugfs.c
+--- a/drivers/net/wireless/intel/iwlwifi/mvm/debugfs.c
++++ b/drivers/net/wireless/intel/iwlwifi/mvm/debugfs.c
+@@ -590,7 +590,7 @@ static ssize_t iwl_dbgfs_tas_get_status_read(struct file *file,
+ 				 le16_to_cpu(rsp->block_list[i]));
+ 
+ 	pos += scnprintf(pos, endpos - pos, "\nOEM name: %s\n",
+-			 dmi_get_system_info(DMI_SYS_VENDOR) ?: "<unknown>");
++			 dmi_get_user_info(DMI_SYS_VENDOR) ?: "<unknown>");
+ 	pos += scnprintf(pos, endpos - pos, "\tVendor In Approved List: %s\n",
+ 			 iwl_is_tas_approved() ? "YES" : "NO");
+ 	pos += scnprintf(pos, endpos - pos,
+diff --git a/drivers/pci/pci-label.c b/drivers/pci/pci-label.c
+--- a/drivers/pci/pci-label.c
++++ b/drivers/pci/pci-label.c
+@@ -64,6 +64,10 @@ static size_t find_smbios_instance_string(struct pci_dev *pdev, char *buf,
+ 	int bus = pdev->bus->number;
+ 	int devfn = pdev->devfn;
+ 
++	/* The label is firmware text, and the index comes with it. */
++	if (dmi_user_synthetic())
++		return 0;
++
+ 	dmi = NULL;
+ 	while ((dmi = dmi_find_device(DMI_DEV_TYPE_DEV_ONBOARD,
+ 				      NULL, dmi)) != NULL) {
+diff --git a/include/linux/dmi.h b/include/linux/dmi.h
+--- a/include/linux/dmi.h
++++ b/include/linux/dmi.h
+@@ -120,6 +120,9 @@ extern struct kobject *dmi_kobj;
+ extern int dmi_check_system(const struct dmi_system_id *list);
+ const struct dmi_system_id *dmi_first_match(const struct dmi_system_id *list);
+ extern const char * dmi_get_system_info(int field);
++const char *dmi_get_user_info(int field);
++bool dmi_user_available(void);
++bool dmi_user_synthetic(void);
+ extern const struct dmi_device * dmi_find_device(int type, const char *name,
+ 	const struct dmi_device *from);
+ extern void dmi_setup(void);
+@@ -130,6 +133,8 @@ extern int dmi_name_in_serial(const char *str);
+ extern int dmi_available;
+ extern int dmi_walk(void (*decode)(const struct dmi_header *, void *),
+ 	void *private_data);
++int dmi_walk_user(void (*decode)(const struct dmi_header *, void *),
++		  void *private_data);
+ extern bool dmi_match(enum dmi_field f, const char *str);
+ extern void dmi_memdev_name(u16 handle, const char **bank, const char **device);
+ extern u64 dmi_memdev_size(u16 handle);
+@@ -141,6 +146,7 @@ const char *dmi_string_nosave(const struct dmi_header *dm, u8 s);
+ 
+ static inline int dmi_check_system(const struct dmi_system_id *list) { return 0; }
+ static inline const char * dmi_get_system_info(int field) { return NULL; }
++static inline const char *dmi_get_user_info(int field) { return NULL; }
+ static inline const struct dmi_device * dmi_find_device(int type, const char *name,
+ 	const struct dmi_device *from) { return NULL; }
+ static inline void dmi_setup(void) { }
+diff --git a/sound/soc/soc-core.c b/sound/soc/soc-core.c
+--- a/sound/soc/soc-core.c
++++ b/sound/soc/soc-core.c
+@@ -1455,11 +1455,11 @@ static int snd_soc_set_dmi_name(struct snd_soc_card *card)
+ 	if (card->long_name)
+ 		return 0; /* long name already set by driver or from DMI */
+ 
+-	if (!dmi_available)
++	if (!dmi_user_available())
+ 		return 0;
+ 
+ 	/* make up dmi long name as: vendor-product-version-board */
+-	vendor = dmi_get_system_info(DMI_BOARD_VENDOR);
++	vendor = dmi_get_user_info(DMI_BOARD_VENDOR);
+ 	if (!vendor || !is_dmi_valid(vendor)) {
+ 		dev_warn(card->dev, "ASoC: no DMI vendor name!\n");
+ 		return 0;
+@@ -1472,9 +1472,9 @@ static int snd_soc_set_dmi_name(struct snd_soc_card *card)
+ 	snprintf(dmi_longname, DMI_LONGNAME_LEN, "%s", vendor);
+ 	cleanup_dmi_name(dmi_longname);
+ 
+-	product = dmi_get_system_info(DMI_PRODUCT_NAME);
++	product = dmi_get_user_info(DMI_PRODUCT_NAME);
+ 	if (product && is_dmi_valid(product)) {
+-		const char *product_version = dmi_get_system_info(DMI_PRODUCT_VERSION);
++		const char *product_version = dmi_get_user_info(DMI_PRODUCT_VERSION);
+ 
+ 		append_dmi_string(dmi_longname, product);
+ 
+@@ -1486,7 +1486,7 @@ static int snd_soc_set_dmi_name(struct snd_soc_card *card)
+ 			append_dmi_string(dmi_longname, product_version);
+ 	}
+ 
+-	board = dmi_get_system_info(DMI_BOARD_NAME);
++	board = dmi_get_user_info(DMI_BOARD_NAME);
+ 	if (board && is_dmi_valid(board)) {
+ 		if (!product || strcasecmp(board, product))
+ 			append_dmi_string(dmi_longname, board);

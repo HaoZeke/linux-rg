@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 /*
- * Guest verification helper for opt-in DMI/SMBIOS profile overwrite.
+ * Guest verification helper for opt-in DMI/SMBIOS profile for userspace.
  *
  *   dmi-warp-test default
  *	Verify stock firmware (QEMU/Bochs/SeaBIOS) DMI/SMBIOS is intact when

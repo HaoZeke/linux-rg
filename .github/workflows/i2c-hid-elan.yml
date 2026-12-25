@@ -2,13 +2,17 @@ name: i2c-hid elan
 
 # The kernel and the udev rule of the Latitude 5340 in a KVM guest that has two
 # I2C controllers with ELAN devices. The driver holds the controllers active.
-# In a second guest, which is another machine, it does not.
+# In a second guest, which is another machine, it does not. In a third guest,
+# the Latitude 5340 with dmi_profile=generic, it still does, and userspace sees
+# no DMI string of the firmware.
 on:
   push:
     branches: ['**']
     paths:
       - '00*-hid-*.patch'
+      - '00*-dmi-*.patch'
       - 'ci/i2c-hid-elan/**'
+      - ci/dmi-warp-test.c
       - rglat5340-elan-autosuspend.rules
       - .github/workflows/i2c-hid-elan.yml
   workflow_dispatch:
@@ -58,10 +62,13 @@ jobs:
       - name: The touched objects have no warning with W=1
         run: |
           tree=$(echo ~/replay/linux-*)
-          touch "$tree/drivers/hid/i2c-hid/i2c-hid-core.c"
+          objects="drivers/hid/i2c-hid/i2c-hid-core drivers/firmware/dmi_scan
+            drivers/firmware/dmi-id drivers/firmware/dmi-sysfs drivers/pci/pci-label
+            sound/soc/soc-core drivers/hwmon/dell-smm-hwmon"
+          for object in $objects; do touch "$tree/$object.c"; done
           make -C "$tree" O="$HOME/build" ARCH=x86 W=1 \
-            drivers/hid/i2c-hid/ 2>&1 | tee ~/w1.log
-          grep -q 'CC .*i2c-hid-core.o' ~/w1.log
+            $(printf '%s.o ' $objects) 2>&1 | tee ~/w1.log
+          for object in $objects; do grep -q "CC .*$object.o" ~/w1.log; done
           ! grep -i 'warning:' ~/w1.log
       - name: Latitude 5340
         run: |
@@ -71,12 +78,18 @@ jobs:
         run: |
           ci/i2c-hid-elan/run.sh guest ~/build \
             rglat5340-elan-autosuspend.rules ~/records/other 'Latitude 7430'
+      - name: Latitude 5340 with a DMI profile
+        run: |
+          ci/i2c-hid-elan/run.sh guest ~/build \
+            rglat5340-elan-autosuspend.rules ~/records/profile 'Latitude 5340' dmi_profile=generic
       - name: Check
         run: ci/i2c-hid-elan/run.sh check ~/records/rglat5340 ~/records/other
+      - name: Check the DMI profile
+        run: ci/i2c-hid-elan/run.sh check-profile ~/records/profile ~/records/rglat5340
       - name: Summary
         if: always()
         run: |
-          for name in rglat5340 other; do
+          for name in rglat5340 other profile; do
             [ -f ~/records/$name ] || continue
             { echo "$name"; echo '```'; cat ~/records/$name; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
           done
