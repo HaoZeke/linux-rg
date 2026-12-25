@@ -3,7 +3,7 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
-## Unreleased
+## 7.3.11.arch1-7
 
 ### Tools
 

@@ -3,7 +3,7 @@
 
 pkgbase=linux-rg
 pkgver=7.3.11.arch1
-pkgrel=6
+pkgrel=7
 pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
