@@ -1,0 +1,359 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] usb: add a switch that refuses new devices, gadgets and alternate modes
+
+Adapted from "usb: add toggle for disabling newly added USB devices" of
+linux-hardened (commit 58d1c32d852e, by Daniel Micay, after grsecurity) and
+from two commits of GrapheneOS by Dmitry Muhomor, 7371d1bc1c07 ("extend
+deny_new_usb to USB gadgets") and 47001c1d7fef ("usb: typec: tcpm: add
+option to ignore alt modes").
+
+A USB port gives whoever stands in front of a locked machine a way into the
+descriptor parsers of the USB core and into every driver that a device can
+name. kernel.deny_new_usb=1 closes it while nobody is there to plug
+something in. The default is 0, and nothing changes then. Writing it takes
+CAP_SYS_ADMIN in the initial user namespace.
+
+While it is 1:
+
+- The hub driver leaves a new device without an address. It stops before
+  the first request to the device, so no descriptor is read.
+- A gadget of this machine does not turn on its pullup, so no host sees it.
+- tcpm sends no Discover SVIDs, no Discover Modes and no Enter Mode, so a
+  dock gets no DisplayPort or Thunderbolt mode.
+  tcpm.ignore_alt_modes=1 does this part alone.
+
+What is connected already keeps working, also an alternate mode that was
+entered before. A refused device stays refused until it is plugged in again
+with the switch off. A device that drops off the bus and comes back counts
+as new.
+
+Differences from the originals:
+
+- The switch is in usb-common, which the host side, the gadget side and tcpm
+  all depend on. In usbcore it would tie udc-core to the host side.
+- The hub driver ends with -ENODEV. The original kept the port status there,
+  and an EHCI port then went to its companion controller, which had to
+  refuse the device once more.
+- tcpm ignored every structured message when the option was set. That also
+  dropped the messages of a dock whose mode was active. Now it only leaves
+  out what starts a new mode, and still reads the identity of the partner.
+  When it refuses to enter a mode, it returns the mux to USB.
+- The option of tcpm was a magic value for the number of PDOs, to keep the
+  ABI of Android. Here it is a module parameter.
+
+The USB-C ports of machines with UCSI firmware negotiate alternate modes in
+that firmware. tcpm is not involved there, and this does not stop them. It
+also does not stop PCIe tunnels of Thunderbolt and USB4, which have their own
+authorization.
+---
+ Documentation/admin-guide/sysctl/kernel.rst |   28 ++++++++++++
+ drivers/usb/common/common.c                 |   65 +++++++++++++++++++++++++++
+ drivers/usb/core/hub.c                      |   14 ++++++
+ drivers/usb/gadget/udc/core.c               |    7 +++
+ drivers/usb/typec/tcpm/tcpm.c               |   42 +++++++++++++++++
+ include/linux/usb/ch9.h                     |    1 
+ 6 files changed, 157 insertions(+)
+
+diff --git a/Documentation/admin-guide/sysctl/kernel.rst b/Documentation/admin-guide/sysctl/kernel.rst
+index 608055d..66528e6 100644
+--- a/Documentation/admin-guide/sysctl/kernel.rst
++++ b/Documentation/admin-guide/sysctl/kernel.rst
+@@ -248,10 +248,38 @@ Note:
+   mode, the ctrl-alt-del is intercepted by the program before it
+   ever reaches the kernel tty layer, and it's up to the program
+   to decide what to do with it.
+ 
+ 
++deny_new_usb
++============
++
++This toggle decides whether new USB connections are accepted. Writing it
++takes ``CAP_SYS_ADMIN`` in the initial user namespace.
++
++= ==================================================================
++0 New connections are accepted. This is the default.
++1 New connections are refused:
++
++  - A device plugged into a hub gets no address. Its descriptors are
++    not read, and no driver sees it.
++  - A USB gadget of this machine does not connect to a host, and
++    binding one to a controller fails with ``EPERM``.
++  - The Type-C port manager (``tcpm``) discovers and enters no
++    alternate modes, such as DisplayPort or Thunderbolt.
++= ==================================================================
++
++What is connected already keeps working. That includes a hub, but not what
++is plugged into it later. A device that leaves the bus and comes back, for
++example after a firmware update or a suspend without power, is a new one.
++
++Setting the toggle back to 0 does not look for devices that were refused.
++Plug them in again.
++
++``tcpm.ignore_alt_modes=1`` refuses alternate modes only.
++
++
+ dmesg_restrict
+ ==============
+ 
+ This toggle indicates whether unprivileged users are prevented
+ from using ``dmesg(8)`` to view messages from the kernel's log
+diff --git a/drivers/usb/common/common.c b/drivers/usb/common/common.c
+index fc0845f..721efc8 100644
+--- a/drivers/usb/common/common.c
++++ b/drivers/usb/common/common.c
+@@ -15,10 +15,12 @@
+ #include <linux/usb/ch9.h>
+ #include <linux/usb/of.h>
+ #include <linux/usb/otg.h>
+ #include <linux/of_platform.h>
+ #include <linux/debugfs.h>
++#include <linux/capability.h>
++#include <linux/sysctl.h>
+ #include "common.h"
+ 
+ static const char *const ep_type_names[] = {
+ 	[USB_ENDPOINT_XFER_CONTROL] = "ctrl",
+ 	[USB_ENDPOINT_XFER_ISOC] = "isoc",
+@@ -430,21 +432,84 @@ struct dentry *usb_debug_root;
+ EXPORT_SYMBOL_GPL(usb_debug_root);
+ 
+ DEFINE_MUTEX(usb_dynids_lock);
+ EXPORT_SYMBOL_GPL(usb_dynids_lock);
+ 
++static int deny_new_usb __read_mostly;
++
++/**
++ * usb_deny_new() - whether new USB connections are refused
++ *
++ * True while the sysctl kernel.deny_new_usb is 1. The hub driver then leaves
++ * a newly connected device without an address, a gadget does not connect to a
++ * host, and the Type-C port manager enters no alternate mode. What is
++ * connected already is not affected.
++ */
++bool usb_deny_new(void)
++{
++	return READ_ONCE(deny_new_usb);
++}
++EXPORT_SYMBOL_GPL(usb_deny_new);
++
++#ifdef CONFIG_SYSCTL
++static int deny_new_usb_handler(const struct ctl_table *table, int write,
++				void *buffer, size_t *lenp, loff_t *ppos)
++{
++	/* The file mode alone would let root without capabilities write. */
++	if (write && !capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	return proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++}
++
++static const struct ctl_table usb_common_sysctls[] = {
++	{
++		.procname	= "deny_new_usb",
++		.data		= &deny_new_usb,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= deny_new_usb_handler,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++};
++
++static struct ctl_table_header *usb_common_sysctl_header;
++
++static int __init usb_common_sysctl_init(void)
++{
++	usb_common_sysctl_header = register_sysctl("kernel", usb_common_sysctls);
++	return usb_common_sysctl_header ? 0 : -ENOMEM;
++}
++
++static void usb_common_sysctl_exit(void)
++{
++	unregister_sysctl_table(usb_common_sysctl_header);
++}
++#else
++static inline int usb_common_sysctl_init(void) { return 0; }
++static inline void usb_common_sysctl_exit(void) { }
++#endif
++
+ static int __init usb_common_init(void)
+ {
++	int ret;
++
++	ret = usb_common_sysctl_init();
++	if (ret)
++		return ret;
++
+ 	usb_debug_root = debugfs_create_dir("usb", NULL);
+ 	ledtrig_usb_init();
+ 	return 0;
+ }
+ 
+ static void __exit usb_common_exit(void)
+ {
+ 	ledtrig_usb_exit();
+ 	debugfs_remove_recursive(usb_debug_root);
++	usb_common_sysctl_exit();
+ }
+ 
+ subsys_initcall(usb_common_init);
+ module_exit(usb_common_exit);
+ 
+diff --git a/drivers/usb/core/hub.c b/drivers/usb/core/hub.c
+index 199d3f5..ad844ee 100644
+--- a/drivers/usb/core/hub.c
++++ b/drivers/usb/core/hub.c
+@@ -5464,10 +5464,24 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
+ 
+ 		if (portstatus & USB_PORT_STAT_ENABLE)
+ 			goto done;
+ 		return;
+ 	}
++
++	/*
++	 * Nothing has been sent to the device yet, so its descriptors reach
++	 * no parser and no driver. With -ENODEV an EHCI port is not handed to
++	 * its companion controller, whose root hub would only refuse as well.
++	 */
++	if (usb_deny_new()) {
++		dev_warn_ratelimited(&port_dev->dev,
++				     "denied insert of USB device on port %d\n",
++				     port1);
++		status = -ENODEV;
++		goto done;
++	}
++
+ 	if (hub_is_superspeed(hub->hdev))
+ 		unit_load = 150;
+ 	else
+ 		unit_load = 100;
+ 
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index 577bc15..9e045dc 100644
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -727,10 +727,17 @@ static int usb_gadget_connect_locked(struct usb_gadget *gadget)
+ 		 */
+ 		gadget->connected = true;
+ 		goto out;
+ 	}
+ 
++	if (usb_deny_new()) {
++		dev_warn_ratelimited(&gadget->dev,
++				     "denied connection of USB gadget\n");
++		ret = -EPERM;
++		goto out;
++	}
++
+ 	ret = gadget->ops->pullup(gadget, 1);
+ 	if (!ret)
+ 		gadget->connected = 1;
+ 
+ out:
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index bf7fd63..0a152b8 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -1982,20 +1982,53 @@ static int tcpm_ams_start(struct tcpm_port *port, enum tcpm_ams ams)
+ 	}
+ 
+ 	return ret;
+ }
+ 
++static bool ignore_alt_modes;
++module_param(ignore_alt_modes, bool, 0644);
++MODULE_PARM_DESC(ignore_alt_modes,
++		 "Discover and enter no alternate modes of new partners (default: N)");
++
++static bool tcpm_ignore_alt_modes(void)
++{
++	return READ_ONCE(ignore_alt_modes) || usb_deny_new();
++}
++
++/* Discover SVIDs and Discover Modes serve nothing but alternate modes. */
++static bool tcpm_is_alt_mode_discovery(u32 header)
++{
++	return PD_VDO_SVDM(header) && PD_VDO_CMDT(header) == CMDT_INIT &&
++	       (PD_VDO_CMD(header) == CMD_DISCOVER_SVID ||
++		PD_VDO_CMD(header) == CMD_DISCOVER_MODES);
++}
++
++static void tcpm_update_vdm_discovery_state(struct tcpm_port *port,
++					    enum vdm_discovery_states new_state);
++
+ /*
+  * VDM/VDO handling functions
+  */
+ static void tcpm_queue_vdm(struct tcpm_port *port, const u32 header,
+ 			   const u32 *data, int cnt, enum tcpm_transmit_type tx_sop_type)
+ {
+ 	u32 vdo_hdr = port->vdo_data[0];
+ 
+ 	WARN_ON(!mutex_is_locked(&port->lock));
+ 
++	/*
++	 * End the discovery here, as after a NAK of Discover SVIDs. No
++	 * alternate mode of the partner is registered then, so no driver
++	 * binds to one.
++	 */
++	if (tcpm_is_alt_mode_discovery(header) && tcpm_ignore_alt_modes()) {
++		tcpm_log_force(port, "alternate modes are ignored");
++		tcpm_update_vdm_discovery_state(port, VDM_DISCOVERY_COMPLETE);
++		port->vdm_sm_running = false;
++		return;
++	}
++
+ 	/* If is sending discover_identity, handle received message first */
+ 	if (PD_VDO_SVDM(vdo_hdr) && PD_VDO_CMD(vdo_hdr) == CMD_DISCOVER_IDENT)
+ 		mod_vdm_discovery_delayed_work(port, SEND_DISCOVERY_VDM_RETRY_MS);
+ 	else
+ 		/* Make sure we are not still processing a previous VDM packet */
+@@ -3291,10 +3324,16 @@ static int tcpm_altmode_enter(struct typec_altmode *altmode, u32 *vdo)
+ {
+ 	struct tcpm_port *port = typec_altmode_get_drvdata(altmode);
+ 	int svdm_version;
+ 	u32 header;
+ 
++	if (tcpm_ignore_alt_modes()) {
++		/* typec_altmode_enter() left the mux in the safe state. */
++		typec_altmode_notify(altmode, TYPEC_STATE_USB, NULL);
++		return -EPERM;
++	}
++
+ 	svdm_version = typec_get_negotiated_svdm_version(port->typec_port);
+ 	if (svdm_version < 0)
+ 		return svdm_version;
+ 
+ 	header = VDO(altmode->svid, 1, svdm_version, CMD_ENTER_MODE);
+@@ -3339,10 +3378,13 @@ static int tcpm_cable_altmode_enter(struct typec_altmode *altmode, enum typec_pl
+ {
+ 	struct tcpm_port *port = typec_altmode_get_drvdata(altmode);
+ 	int svdm_version;
+ 	u32 header;
+ 
++	if (tcpm_ignore_alt_modes())
++		return -EPERM;
++
+ 	svdm_version = typec_get_cable_svdm_version(port->typec_port);
+ 	if (svdm_version < 0)
+ 		return svdm_version;
+ 
+ 	header = VDO(altmode->svid, 1, svdm_version, CMD_ENTER_MODE);
+diff --git a/include/linux/usb/ch9.h b/include/linux/usb/ch9.h
+index c93b410..918b11a 100644
+--- a/include/linux/usb/ch9.h
++++ b/include/linux/usb/ch9.h
+@@ -46,10 +46,11 @@ struct device;
+ extern const char *usb_ep_type_string(int ep_type);
+ extern const char *usb_speed_string(enum usb_device_speed speed);
+ extern enum usb_device_speed usb_get_maximum_speed(struct device *dev);
+ extern enum usb_ssp_rate usb_get_maximum_ssp_rate(struct device *dev);
+ extern const char *usb_state_string(enum usb_device_state state);
++bool usb_deny_new(void);
+ unsigned int usb_decode_interval(const struct usb_endpoint_descriptor *epd,
+ 				 enum usb_device_speed speed);
+ 
+ #ifdef CONFIG_TRACING
+ extern const char *usb_decode_ctrl(char *str, size_t size, __u8 bRequestType,

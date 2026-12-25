@@ -83,6 +83,14 @@ reason for each patch.
   `const` in `.rodata`. `vm.mmap_rnd_bits=28` restores gcc-13
   ThreadSanitizer, and `vm.mmap_rnd_compat_bits=8` restores the full
   32-bit contiguous address window while keeping the 8 MiB stack floor.
+- `0076` adds `kernel.deny_new_usb`, 0 by default. While it is 1, a USB
+  device that is plugged in gets no address and no driver, a USB gadget of
+  this machine does not connect to a host, and `tcpm` enters no alternate
+  mode of a USB-C dock. What is connected already keeps working. A refused
+  device has to be plugged in again after the switch is back at 0. Writing it
+  takes `CAP_SYS_ADMIN` in the initial user namespace.
+  `tcpm.ignore_alt_modes=1` refuses alternate modes alone. Neither stops the
+  alternate modes that UCSI firmware negotiates.
 
 ### Tools
 

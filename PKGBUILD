@@ -83,6 +83,7 @@ _patches=(
   0068-kernel-keyed-siphash-futex-posix-timers.patch
   0071-drm-rust-edid-privacy-scrubber.patch
   0074-landlock-tsync-drop-exec-update-lock.patch
+  0076-usb-deny-new-usb-gadget-tcpm.patch
   0077-fs-device-sidechannel-restrict.patch
   0078-hardening-aslr-brk-stack-ro-after-init.patch
   0082-yama-relational-ptrace-mode-read.patch
