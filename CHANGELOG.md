@@ -5,6 +5,26 @@ reason for each patch.
 
 ## Unreleased
 
+### Tools
+
+- `linux-rg-cve-sync` reads the packaged version and kernel.org's latest
+  `7.4.y` release. It reads published CVE 5.x records from the Linux kernel
+  CNA and keeps the ones that affect this package. A fix that is in a newer
+  `7.4.y` names that release and the upstream commit. A fix that is only in
+  mainline names that commit, for a backport before the next `7.4.y`.
+  `programFiles` paths are matched to `config.x86_64` as built-in, module,
+  disabled, or unknown.
+- `linux-rg-stable-bump` checks `sha256sums.asc` for a `7.4.y` release. It
+  checks the OpenPGP signature when the key is on the keyring, and it checks
+  the tarball or `patch-7.4.y.xz` hash either way. The default is `--dry-run`.
+  `--apply` writes `pkgver`, `pkgrel`, the checksums, and `.SRCINFO`. The
+  carried series is replayed with `patch -Np1 -F0`, and each patch is reported
+  as applied, already upstream, or in collision. `--fetch-cve-commit` fetches
+  one upstream fix and prints a candidate diff.
+- `.github/workflows/cve-stable-watch.yml` runs that triage every day and
+  uploads the report. When a newer `7.4.y` tarball is published, it dry-runs
+  the bump so a collision in the series shows up before the package moves.
+
 ## 7.4-7 - 2026-12-25
 
 ### Kernel

@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Preview or apply a 7.4.y point-release bump, and replay the patch series.
+
+  scripts/linux-rg-stable-bump [--dry-run | --apply]
+      [--version VER | --latest] [--fetch-cve-commit SHA]
+      [--offline DIR] [--cache-dir DIR] [--repo DIR] [--output FILE]
+
+--dry-run is the default. It does not change tracked files. --apply writes
+PKGBUILD (pkgver, pkgrel, sha256sums, b2sums) and .SRCINFO when the target
+tarball differs and every carried patch either applies or is already
+upstream. A collision leaves the tree untouched and exits 5.
+
+The target is --version, or the newest release in the packaged series from
+https://www.kernel.org/releases.json with --latest. With neither flag the
+target is --latest, except when the only request is --fetch-cve-commit:
+that checks the fix against the packaged version.
+
+Checksums come from cdn.kernel.org sha256sums.asc. The OpenPGP signature
+is checked when the key is on the keyring. A missing key is a warning and
+the hashes in the file are still checked. A bad signature is an error.
+The linux-VER.tar.xz hash is required. patch-VER.xz is checked when the
+signed list contains it. --offline DIR supplies those files and
+releases.json instead of the network. A CVE patch for --fetch-cve-commit
+is read from DIR/commits/SHA.patch when that file exists.
+
+The series is replayed with patch -Np1 -F0 on a temporary tree, then
+scripts/linux-rg-reject-audit.py --unique. Each patch is apply, merged
+(the reverse patch applies, so upstream already has it), or collide.
+--fetch-cve-commit fetches the fix from git.kernel.org, runs the same
+check against the replayed series, and prints a candidate diff. --output
+with --apply writes that diff and does not add it to _patches.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+RELEASES_URL = "https://www.kernel.org/releases.json"
+PATCH_URLS = (
+    "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/patch/?id={sha}",
+    "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/patch/?id={sha}",
+)
+SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+SUM_RE = re.compile(r"^([0-9a-f]{64})  (\S+)$")
+
+
+def die(msg, code=2):
+    print(f"linux-rg-stable-bump: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def warn(msg):
+    print(f"warning: {msg}", file=sys.stderr)
+
+
+def parse_version(text):
+    if not isinstance(text, str):
+        return None
+    match = re.fullmatch(r"(\d+(?:\.\d+)*)(?:-rc(\d+))?", text.strip())
+    if not match:
+        return None
+    parts = tuple(int(part) for part in match.group(1).split("."))
+    if len(parts) < 3:
+        parts = parts + (0,) * (3 - len(parts))
+    if match.group(2):
+        return (parts, -1, int(match.group(2)))
+    return (parts, 0, 0)
+
+
+def format_version(key):
+    nums = list(key[0])
+    while len(nums) > 2 and nums[-1] == 0:
+        nums.pop()
+    text = ".".join(str(num) for num in nums)
+    if key[1] == -1:
+        text += f"-rc{key[2]}"
+    return text
+
+
+def kernel_version(pkgver):
+    base = pkgver.split(".arch", 1)[0]
+    if parse_version(base) is None:
+        die(f"not a kernel version: {pkgver}")
+    return base
+
+
+def http_bytes(url):
+    request = urllib.request.Request(url, headers={"User-Agent": "linux-rg-stable-bump"})
+    last = None
+    for _ in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return response.read()
+        except (OSError, urllib.error.URLError) as exc:
+            last = exc
+    die(f"cannot fetch {url}: {last}", 1)
+
+
+def download(url, dest):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+    request = urllib.request.Request(url, headers={"User-Agent": "linux-rg-stable-bump"})
+    last = None
+    for _ in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response, part.open("wb") as out:
+                shutil.copyfileobj(response, out)
+            os.replace(part, dest)
+            return
+        except (OSError, urllib.error.URLError) as exc:
+            last = exc
+            part.unlink(missing_ok=True)
+    die(f"cannot fetch {url}: {last}", 1)
+
+
+def file_digest(path, kind):
+    if kind == "sha256":
+        digest = hashlib.sha256()
+    else:
+        digest = hashlib.blake2b(digest_size=64)
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_package(repo):
+    pkgbuild = repo / "PKGBUILD"
+    if not pkgbuild.is_file():
+        die(f"no PKGBUILD in {repo}")
+    script = r"""
+set -euo pipefail
+source "$1"
+printf 'pkgver=%s\n' "$pkgver"
+printf 'pkgrel=%s\n' "$pkgrel"
+kver=${pkgver%.arch*}
+printf 'kver=%s\n' "$kver"
+for sum in "${sha256sums[@]}"; do
+  if [[ $sum != SKIP ]]; then
+    printf 'sha256=%s\n' "$sum"
+    break
+  fi
+done
+for sum in "${b2sums[@]}"; do
+  if [[ $sum != SKIP ]]; then
+    printf 'b2=%s\n' "$sum"
+    break
+  fi
+done
+printf 'patch %s\n' "${_patches[@]}"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "bash", str(pkgbuild)],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if result.returncode != 0:
+        die(f"cannot read PKGBUILD: {result.stderr.strip()}")
+    info = {"patches": []}
+    for line in result.stdout.splitlines():
+        if line.startswith("patch "):
+            info["patches"].append(line[len("patch ") :])
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            info[key] = value
+    for key in ("pkgver", "pkgrel", "kver", "sha256", "b2"):
+        if key not in info or not info[key]:
+            die(f"PKGBUILD did not yield {key}")
+    info["kver"] = kernel_version(info["pkgver"])
+    return info
+
+
+def load_releases(offline):
+    if offline:
+        path = Path(offline) / "releases.json"
+        if not path.is_file():
+            die(f"offline fixture has no {path}")
+        text = path.read_text(encoding="utf-8")
+        source = "offline"
+    else:
+        text = http_bytes(RELEASES_URL).decode("utf-8")
+        source = RELEASES_URL
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        die(f"releases.json is not JSON: {exc}")
+    return doc, source
+
+
+def latest_in_series(doc, series):
+    rows = list(doc.get("releases") or [])
+    latest = doc.get("latest_stable") or {}
+    if isinstance(latest, dict) and latest.get("version"):
+        rows.append({"version": latest["version"]})
+    best = None
+    best_text = None
+    for row in rows:
+        version = row.get("version")
+        key = parse_version(version) if isinstance(version, str) else None
+        if key is None or key[1] == -1 or key[0][:2] != series:
+            continue
+        if best is None or key > best:
+            best = key
+            best_text = format_version(key)
+    if best_text is None:
+        die(f"no {series[0]}.{series[1]}.y release in releases.json")
+    return best_text
+
+
+def sums_body(text):
+    if "-----BEGIN PGP SIGNATURE-----" in text:
+        text = text.split("-----BEGIN PGP SIGNATURE-----", 1)[0]
+    return text
+
+
+def parse_sums(text):
+    found = {}
+    for line in sums_body(text).splitlines():
+        match = SUM_RE.match(line.strip())
+        if match:
+            found[match.group(2)] = match.group(1)
+    if not found:
+        die("sha256sums.asc has no checksum lines", 1)
+    return found
+
+
+def gpg_status(path, text):
+    if "-----BEGIN PGP SIGNED MESSAGE-----" not in text:
+        warn("sha256sums.asc has no OpenPGP signature; using the checksum lines")
+        return "unsigned"
+    if shutil.which("gpg") is None:
+        warn("gpg is not installed; sha256sums.asc signature was not checked")
+        return "no-gpg"
+    result = subprocess.run(
+        ["gpg", "--batch", "--status-fd", "1", "--verify", str(path)],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    status = result.stdout + "\n" + result.stderr
+    if "GOODSIG" in status or "VALIDSIG" in status:
+        return "good"
+    if "BADSIG" in status:
+        die("sha256sums.asc has a bad OpenPGP signature", 1)
+    key = ""
+    match = re.search(r"NO_PUBKEY\s+([0-9A-F]+)", status)
+    if match:
+        key = match.group(1)
+    elif "Can't check signature" in status or "No public key" in status:
+        match = re.search(r"using [A-Z0-9]+ key ([0-9A-F]+)", status)
+        key = match.group(1) if match else ""
+    if key or "NO_PUBKEY" in status or "ERRSIG" in status:
+        warn(
+            "kernel.org signing key "
+            + (key or "is not in the keyring")
+            + " is not in the keyring; sha256sums.asc signature was not checked"
+        )
+        return "no-public-key"
+    warn("sha256sums.asc signature was not checked")
+    return "unverified"
+
+
+def cdn_base(version):
+    major = version.split(".", 1)[0]
+    return f"https://cdn.kernel.org/pub/linux/kernel/v{major}.x"
+
+
+def cache_file(cache, name, url):
+    dest = cache / name
+    if not dest.is_file() or dest.stat().st_size == 0:
+        print(f"fetching {url}", file=sys.stderr)
+        download(url, dest)
+    return dest
+
+
+def verified_file(name, official, offline, cache, base):
+    if name not in official:
+        return None, ""
+    if offline:
+        path = Path(offline) / name
+        if not path.is_file():
+            die(f"offline fixture has no {name}", 1)
+    else:
+        path = cache_file(cache, name, f"{base}/{name}")
+    digest = file_digest(path, "sha256")
+    if digest != official[name]:
+        if not offline and path.is_file():
+            path.unlink()
+            path = cache_file(cache, name, f"{base}/{name}")
+            digest = file_digest(path, "sha256")
+        if digest != official[name]:
+            die(f"{name} sha256 {digest} != official {official[name]}", 1)
+    return path, digest
+
+
+def run_patch(tree, patch, reverse=False, dry=False):
+    cmd = ["patch", "-d", str(tree), "-Np1", "-F0", "--batch"]
+    if reverse:
+        cmd.append("-R")
+    else:
+        cmd.append("--forward")
+    if dry:
+        cmd.append("--dry-run")
+    with patch.open("rb") as handle:
+        return subprocess.run(
+            cmd,
+            stdin=handle,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+
+def unique_note(repo, patch, tree):
+    audit = Path(__file__).resolve().parent / "linux-rg-reject-audit.py"
+    if not audit.is_file():
+        return "unique=skipped"
+    result = subprocess.run(
+        ["python3", str(audit), "--unique", str(patch), str(tree)],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        return "unique=ok"
+    head = lines[0]
+    if len(lines) > 1:
+        head += f" (+{len(lines) - 1})"
+    return "unique=" + head
+
+
+def replay(repo, tree, patches):
+    results = []
+    for name in patches:
+        path = repo / name
+        if not path.is_file():
+            results.append({"name": name, "status": "collide", "unique": "unique=missing", "detail": "missing"})
+            continue
+        note = unique_note(repo, path, tree)
+        forward = run_patch(tree, path, reverse=False, dry=True)
+        if forward.returncode == 0:
+            applied = run_patch(tree, path, reverse=False, dry=False)
+            if applied.returncode != 0:
+                detail = (applied.stderr or applied.stdout).decode("utf-8", "replace").strip().splitlines()
+                results.append(
+                    {
+                        "name": name,
+                        "status": "collide",
+                        "unique": note,
+                        "detail": "; ".join(detail[:3]),
+                    }
+                )
+                continue
+            results.append({"name": name, "status": "apply", "unique": note, "detail": ""})
+            continue
+        reverse = run_patch(tree, path, reverse=True, dry=True)
+        if reverse.returncode == 0:
+            results.append({"name": name, "status": "merged", "unique": note, "detail": ""})
+            continue
+        detail = (forward.stderr or forward.stdout).decode("utf-8", "replace").strip().splitlines()
+        results.append(
+            {
+                "name": name,
+                "status": "collide",
+                "unique": note,
+                "detail": "; ".join(detail[:3]),
+            }
+        )
+    return results
+
+
+def extract_tree(tarball, work, version):
+    subprocess.run(
+        ["tar", "-xJf", str(tarball), "-C", str(work)],
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    tree = work / f"linux-{version}"
+    if tree.is_dir():
+        return tree
+    dirs = [path for path in work.iterdir() if path.is_dir()]
+    if len(dirs) == 1:
+        return dirs[0]
+    die(f"{tarball} did not extract linux-{version}", 1)
+
+
+def clean_diff(text):
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if line.startswith("diff --git ") or line.startswith("--- "):
+            return "".join(lines[index:])
+    return text
+
+
+def looks_like_patch(text):
+    return "diff --git " in text or "\n--- " in text or text.startswith("--- ")
+
+
+def fetch_cve_patch(sha, offline, cache):
+    if not SHA_RE.fullmatch(sha):
+        die(f"not a commit id: {sha}")
+    sha = sha.lower()
+    if offline:
+        for candidate in (
+            Path(offline) / "commits" / f"{sha}.patch",
+            Path(offline) / f"{sha}.patch",
+        ):
+            if candidate.is_file():
+                return candidate.read_text(encoding="utf-8", errors="replace"), "offline"
+        die(f"offline fixture has no patch for {sha}", 1)
+    cache.mkdir(parents=True, exist_ok=True)
+    dest = cache / f"{sha}.patch"
+    if dest.is_file() and dest.stat().st_size > 0:
+        text = dest.read_text(encoding="utf-8", errors="replace")
+        if looks_like_patch(text):
+            return text, "cache"
+    last = "no mirror"
+    for template in PATCH_URLS:
+        url = template.format(sha=sha)
+        request = urllib.request.Request(url, headers={"User-Agent": "linux-rg-stable-bump"})
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                text = response.read().decode("utf-8", "replace")
+        except (OSError, urllib.error.URLError):
+            last = url
+            continue
+        if looks_like_patch(text):
+            dest.write_text(text, encoding="utf-8")
+            return text, url
+        last = url
+    die(f"no patch for {sha} ({last})", 1)
+
+
+def replace_array_hash(text, name, new_hash):
+    match = re.search(rf"{name}=\((.*?)\)", text, re.S)
+    if not match:
+        die(f"PKGBUILD has no {name}")
+    body = match.group(1)
+    new_body, count = re.subn(r"'[0-9a-fA-F]+'", f"'{new_hash}'", body, count=1)
+    if count != 1:
+        die(f"PKGBUILD {name} has no hash")
+    return text[: match.start(1)] + new_body + text[match.end(1) :]
+
+
+def kernel_url(version, suffix):
+    major = version.split(".", 1)[0]
+    return f"https://cdn.kernel.org/pub/linux/kernel/v{major}.x/linux-{version}.tar.{suffix}"
+
+
+def update_srcinfo(text, version, pkgrel, sha256, b2):
+    lines = text.splitlines()
+    replaced = {"pkgver": False, "pkgrel": False, "sha256sums": False, "b2sums": False}
+    out = []
+    for line in lines:
+        if line.startswith("\tpkgver = ") and not replaced["pkgver"]:
+            out.append(f"\tpkgver = {version}")
+            replaced["pkgver"] = True
+            continue
+        if line.startswith("\tpkgrel = ") and not replaced["pkgrel"]:
+            out.append(f"\tpkgrel = {pkgrel}")
+            replaced["pkgrel"] = True
+            continue
+        if line.startswith("\tsource = ") and "cdn.kernel.org" in line and "/linux-" in line:
+            if line.endswith(".tar.xz"):
+                out.append(f"\tsource = {kernel_url(version, 'xz')}")
+            elif line.endswith(".tar.sign"):
+                out.append(f"\tsource = {kernel_url(version, 'sign')}")
+            else:
+                out.append(line)
+            continue
+        if line.startswith("\tsha256sums = ") and not line.endswith("SKIP") and not replaced["sha256sums"]:
+            out.append(f"\tsha256sums = {sha256}")
+            replaced["sha256sums"] = True
+            continue
+        if line.startswith("\tb2sums = ") and not line.endswith("SKIP") and not replaced["b2sums"]:
+            out.append(f"\tb2sums = {b2}")
+            replaced["b2sums"] = True
+            continue
+        out.append(line)
+    missing = [key for key, done in replaced.items() if not done]
+    if missing:
+        die(".SRCINFO is missing " + ", ".join(missing))
+    trailer = "\n" if text.endswith("\n") else ""
+    return "\n".join(out) + trailer
+
+
+def update_pkgbuild(text, version, pkgrel, sha256, b2):
+    text2, count = re.subn(r"(?m)^pkgver=.*$", f"pkgver={version}", text, count=1)
+    if count != 1:
+        die("PKGBUILD has no pkgver")
+    text2, count = re.subn(r"(?m)^pkgrel=.*$", f"pkgrel={pkgrel}", text2, count=1)
+    if count != 1:
+        die("PKGBUILD has no pkgrel")
+    major = version.split(".", 1)[0]
+    text2 = re.sub(
+        r"(https://www\.kernel\.org/pub/linux/kernel/)v\d+\.x(/sha256sums\.asc)",
+        rf"\1v{major}.x\2",
+        text2,
+        count=1,
+    )
+    text2 = replace_array_hash(text2, "sha256sums", sha256)
+    text2 = replace_array_hash(text2, "b2sums", b2)
+    return text2
+
+
+def planned_pkgrel(info, version, sha256, b2):
+    if version != info["kver"]:
+        return "1"
+    if sha256 != info["sha256"] or b2 != info["b2"]:
+        return str(int(info["pkgrel"]) + 1)
+    return info["pkgrel"]
+
+
+def print_preview(info, version, pkgrel, sha256, b2):
+    same = (
+        version == info["kver"]
+        and pkgrel == info["pkgrel"]
+        and sha256 == info["sha256"]
+        and b2 == info["b2"]
+    )
+    if same:
+        print("pkgbuild=unchanged")
+        print(f"pkgver={info['pkgver']}")
+        print(f"pkgrel={info['pkgrel']}")
+        print(f"sha256={sha256} packaged=match")
+        print(f"b2={b2} packaged=match")
+        return
+    print("pkgbuild=would-update")
+    print(f"pkgver: {info['kver']} -> {version}")
+    print(f"pkgrel: {info['pkgrel']} -> {pkgrel}")
+    print(f"sha256: {info['sha256']} -> {sha256}")
+    print(f"b2: {info['b2']} -> {b2}")
+    print(f"source: {kernel_url(info['kver'], 'xz')} -> {kernel_url(version, 'xz')}")
+
+
+def default_cache():
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "linux-rg" / "stable"
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description="Dry-run or apply a stable point-release bump.")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--version", help="target 7.4.y version")
+    parser.add_argument("--latest", action="store_true", help="newest release in the packaged series")
+    parser.add_argument("--fetch-cve-commit", help="upstream fix commit to test against the series")
+    parser.add_argument("--offline", help="fixture directory (no network)")
+    parser.add_argument("--cache-dir", help="download cache")
+    parser.add_argument("--repo", help="package root")
+    parser.add_argument("--output", help="with --apply, write the candidate CVE diff here")
+    args = parser.parse_args(argv)
+    if args.apply and args.dry_run:
+        die("pass only one of --apply and --dry-run")
+    if args.version and args.latest:
+        die("pass only one of --version and --latest")
+    apply = bool(args.apply)
+    repo = Path(args.repo).resolve() if args.repo else Path(__file__).resolve().parent.parent
+    cache = Path(args.cache_dir).resolve() if args.cache_dir else default_cache()
+    info = read_package(repo)
+    if args.version:
+        if parse_version(args.version) is None:
+            die(f"not a kernel version: {args.version}")
+        target = kernel_version(args.version)
+        releases_source = ""
+    elif args.latest or not args.fetch_cve_commit:
+        doc, releases_source = load_releases(args.offline)
+        target = latest_in_series(doc, parse_version(info["kver"])[0][:2])
+    else:
+        target = info["kver"]
+        releases_source = ""
+    print(f"packaged={info['kver']}")
+    print(f"pkgrel={info['pkgrel']}")
+    print(f"target={target}")
+    if releases_source:
+        print(f"releases={releases_source}")
+    base = cdn_base(target)
+    if args.offline:
+        sums_path = Path(args.offline) / "sha256sums.asc"
+        if not sums_path.is_file():
+            die(f"offline fixture has no {sums_path}")
+    else:
+        sums_path = cache / "sha256sums.asc"
+        print(f"fetching {base}/sha256sums.asc", file=sys.stderr)
+        download(f"{base}/sha256sums.asc", sums_path)
+    sums_text = sums_path.read_text(encoding="utf-8", errors="replace")
+    signature = gpg_status(sums_path, sums_text)
+    print(f"signature={signature}")
+    official = parse_sums(sums_text)
+    tarball_name = f"linux-{target}.tar.xz"
+    patch_name = f"patch-{target}.xz"
+    if tarball_name not in official:
+        die(f"{tarball_name} is not in sha256sums.asc", 1)
+    tarball, tarball_sha = verified_file(tarball_name, official, args.offline, cache, base)
+    print(f"tarball={tarball_name}")
+    print(f"tarball_sha256={tarball_sha} official=match")
+    patch_sha = ""
+    if patch_name in official:
+        _patch, patch_sha = verified_file(patch_name, official, args.offline, cache, base)
+        print(f"patch={patch_name}")
+        print(f"patch_sha256={patch_sha} official=match")
+    else:
+        print(f"patch={patch_name} absent")
+    b2 = file_digest(tarball, "b2")
+    pkgrel = planned_pkgrel(info, target, tarball_sha, b2)
+    print_preview(info, target, pkgrel, tarball_sha, b2)
+    work = Path(tempfile.mkdtemp(prefix="linux-rg-bump-"))
+    try:
+        tree = extract_tree(tarball, work, target)
+        print(f"tree={tree.name}")
+        results = replay(repo, tree, info["patches"])
+        tally = {"apply": 0, "merged": 0, "collide": 0}
+        for row in results:
+            tally[row["status"]] += 1
+            line = f"{row['name']} {row['status']} {row['unique']}"
+            if row["detail"]:
+                line += f" detail={row['detail']}"
+            print(line)
+        print(
+            f"series apply={tally['apply']} merged={tally['merged']} collide={tally['collide']}"
+        )
+        cve_text = ""
+        if args.fetch_cve_commit:
+            raw, origin = fetch_cve_patch(args.fetch_cve_commit, args.offline, cache)
+            cve_text = clean_diff(raw)
+            cve_path = work / "cve.patch"
+            cve_path.write_text(cve_text, encoding="utf-8")
+            note = unique_note(repo, cve_path, tree)
+            forward = run_patch(tree, cve_path, reverse=False, dry=True)
+            if forward.returncode == 0:
+                cve_status = "apply"
+            else:
+                reverse = run_patch(tree, cve_path, reverse=True, dry=True)
+                cve_status = "merged" if reverse.returncode == 0 else "collide"
+            print(f"cve_commit={args.fetch_cve_commit.lower()} status={cve_status} {note} source={origin}")
+            if cve_status == "merged":
+                print("candidate diff is empty; the fix is already in the tree")
+            else:
+                print("--- candidate diff ---")
+                sys.stdout.write(cve_text if cve_text.endswith("\n") else cve_text + "\n")
+                print("--- end candidate diff ---")
+        collision = tally["collide"] > 0
+        if apply and not collision:
+            pkg_path = repo / "PKGBUILD"
+            src_path = repo / ".SRCINFO"
+            if not src_path.is_file():
+                die("no .SRCINFO to update")
+            pkg_path.write_text(
+                update_pkgbuild(pkg_path.read_text(encoding="utf-8"), target, pkgrel, tarball_sha, b2),
+                encoding="utf-8",
+            )
+            src_path.write_text(
+                update_srcinfo(src_path.read_text(encoding="utf-8"), target, pkgrel, tarball_sha, b2),
+                encoding="utf-8",
+            )
+            print("pkgbuild=written")
+            if args.output and cve_text:
+                out = Path(args.output)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(cve_text if cve_text.endswith("\n") else cve_text + "\n", encoding="utf-8")
+                print(f"candidate={out}")
+        elif apply and collision:
+            print("pkgbuild=not-written reason=collision")
+        else:
+            print("pkgbuild=dry-run")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if collision:
+        return 5
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
