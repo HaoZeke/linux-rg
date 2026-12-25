@@ -2,21 +2,23 @@
 # Build and run a linux-rg KVM guest whose only devices are virtio-net and
 # virtio-gpu. virtio-net is a tap in a netns, routed into WireGuard, and is
 # not bridged to the host LAN. SMBIOS is synthetic. The guest clock is the
-# RTC base, not the host wall clock.
+# RTC base, not the host wall clock. The CPU model is qemu64.
 #
 #   scripts/linux-rg-warp-vm --selftest --tree TREE [--workdir DIR]
+#   scripts/linux-rg-warp-vm --selftest --require-kvm --tree TREE
 #   scripts/linux-rg-warp-vm build --tree TREE [--workdir DIR]
 #   scripts/linux-rg-warp-vm run --kernel BZIMAGE [--initrd INITRD]
 #   scripts/linux-rg-warp-vm --dry-run --kernel BZIMAGE
 #
 # --selftest builds defconfig + kvm_guest.config + ci/warp-guest.config,
-# boots it, and checks the serial log and the host captures. --require-kvm
-# refuses to start unless /dev/kvm is usable and the guest prints
-# "Hypervisor detected: KVM". --accel kvm|tcg forces the accelerator.
-# --headless attaches virtio-gpu with no window. --gpu asks for a GTK
-# window and refuses to start when DISPLAY is unset. --passthrough BDF
-# refuses Wi-Fi and NIC devices, and refuses every other physical function
-# too. A frequency passed to --tsc-frequency is documented in docs/warp-vm.org.
+# boots it, and checks the serial log and the host captures. The guest
+# sends the tunneled marker and also the packets a hostile guest would
+# use to leave the tunnel. --require-kvm refuses to start unless /dev/kvm
+# is usable and the guest prints "Hypervisor detected: KVM". --accel
+# kvm|tcg forces the accelerator. --headless attaches virtio-gpu with no
+# window. --gpu asks for a GTK window and refuses to start when DISPLAY
+# is unset. --passthrough BDF is refused. Extra QEMU arguments are refused.
+# A frequency passed to --tsc-frequency is documented in docs/warp-vm.org.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
@@ -46,11 +48,15 @@ wg_peer=10.77.0.2
 wg_port=51820
 outer_under=192.0.2.1
 outer_peer=192.0.2.2
+clear_addr=198.51.100.2
+clear_local=198.51.100.1
+spoof_addr=10.99.0.2
 marker=WARP-INNER-MARKER-7f3a
+outer_marker=WARP-OUTER-PROBE-7f3a
+clear_marker=WARP-CLEAR-PROBE-7f3a
+wgport_marker=WARP-WGPORT-PROBE-7f3a
+spoof_marker=WARP-SPOOF-PROBE-7f3a
 marker_port=9
-ns_under=warp-underlay
-ns_peer=warp-peer
-ns_clear=warp-clearns
 
 tree=
 work=
@@ -69,6 +75,21 @@ tsc=
 rtc=
 mtu=$mtu_default
 proof=
+qemu_status=1
+ns_under=
+ns_peer=
+ns_clear=
+veth_u=
+veth_p=
+clear_tmp=
+clear_far=
+wg_probe=
+under_key=
+peer_key=
+capture_pids=()
+wg_pids=()
+qemu_cmd=()
+qemu_env=()
 extras=()
 
 die() {
@@ -87,15 +108,28 @@ say() {
 }
 
 usage() {
-	sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' \
+		"${BASH_SOURCE[0]}"
 }
 
 asroot() {
 	if [[ $(id -u) -eq 0 ]]; then
 		"$@"
 	else
-		sudo -n -E "$@"
+		sudo -n "$@"
 	fi
+}
+
+need_sudo() {
+	[[ $(id -u) -eq 0 ]] && return 0
+	sudo -n true || die "sudo is required"
+}
+
+need_bin() {
+	local name=$1
+	command -v "$name" >/dev/null 2>&1 && return 0
+	[[ -x /usr/sbin/$name || -x /sbin/$name ]] && return 0
+	die "$name is required"
 }
 
 pci_base() {
@@ -106,6 +140,8 @@ pci_base() {
 
 refuse_passthrough() {
 	local bdf=$1 root=$2 path class vendor base
+	[[ $bdf =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]] ||
+		die "passthrough BDF is not a PCI address ($bdf)"
 	path=$root/bus/pci/devices/$bdf
 	[[ -d $path ]] || die "no PCI device $bdf under $root"
 	class=$(tr -d '[:space:]' <"$path/class")
@@ -121,24 +157,51 @@ refuse_passthrough() {
 
 refuse_extras() {
 	local arg
+	[[ $# -eq 0 ]] && return 0
 	for arg in "$@"; do
 		case $arg in
-		*vfio-pci* | *pci-assign* | *hostdev* | *bridge* | -nic | -nic,*)
+		*vfio* | *pci-assign* | *hostdev* | *bridge* | *nic* | *netdev* | *usb-host* | *vhost*)
 			die "PCI passthrough of Wi-Fi and NIC devices is refused ($arg)"
 			;;
 		esac
 	done
+	die "qemu argument is refused ($1)"
 }
 
 check_tsc() {
 	local hz=$1 khz
-	[[ $hz =~ ^[0-9]+$ ]] || die "tsc-frequency must be a whole number of hertz"
-	((hz % 1000 == 0)) || die "tsc-frequency must be a multiple of 1000 hertz"
-	khz=$((hz / 1000))
-	# KVM_SET_TSC_KHZ rejects a rate >= max_guest_tsc_khz, and that ceiling
-	# is at most the signed 32-bit maximum. One kilohertz is the floor.
+	[[ $hz =~ ^[1-9][0-9]{3,12}$ ]] ||
+		die "tsc-frequency must be a decimal number of hertz with no leading zero"
+	if ((10#$hz % 1000 != 0)); then
+		die "tsc-frequency must be a multiple of 1000 hertz"
+	fi
+	khz=$((10#$hz / 1000))
 	((khz >= 1 && khz <= 2147483646)) ||
 		die "tsc-frequency is outside 1000 Hz and 2147483646000 Hz"
+}
+
+check_mtu() {
+	[[ $mtu =~ ^[0-9]+$ ]] || die "mtu must be a whole number from 68 to 1420"
+	mtu=$((10#$mtu))
+	((mtu >= 68 && mtu <= 1420)) || die "mtu must be a whole number from 68 to 1420"
+}
+
+check_rtc() {
+	[[ $rtc =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2})?$ ]] ||
+		die "rtc-base must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS"
+	date -u -d "${rtc}Z" +%s >/dev/null 2>&1 || die "rtc-base is not a calendar time"
+}
+
+check_memory() {
+	local mem=${MEMORY:-2G}
+	[[ $mem =~ ^[1-9][0-9]{0,5}[MG]$ ]] || die "MEMORY must look like 2G"
+	printf '%s\n' "$mem"
+}
+
+check_timeout() {
+	local limit=$1
+	[[ $limit =~ ^[1-9][0-9]{0,5}$ ]] || die "TIMEOUT must be a whole number of seconds"
+	printf '%s\n' "$limit"
 }
 
 rtc_epoch() {
@@ -151,29 +214,63 @@ rtc_epoch() {
 }
 
 cpu_flag() {
-	local suffix=
-	[[ -n $tsc ]] && suffix=",tsc-frequency=$tsc"
-	if [[ $accel == kvm ]]; then
-		printf '%s\n' "host,-kvmclock,-kvmclock-stable-bit${suffix}"
+	local cpu=qemu64,-kvmclock,-kvmclock-stable-bit
+	[[ -n $tsc ]] && cpu+=",tsc-frequency=$tsc"
+	printf '%s\n' "$cpu"
+}
+
+qemu_user() {
+	if [[ $(id -u) -eq 0 ]]; then
+		printf '%s\n' '65534:65534'
 	else
-		printf '%s\n' "max,-kvmclock,-kvmclock-stable-bit${suffix}"
+		printf '%s\n' "$(id -u):$(id -g)"
+	fi
+}
+
+add_priv() {
+	local help user
+	user=$(qemu_user)
+	help=$(qemu-system-x86_64 -h 2>&1 || true)
+	# elevateprivileges stays allowed: -runas / -run-with user= is the drop,
+	# and denying set*uid rejects that call. After the drop the process is
+	# unprivileged, so it cannot setuid back to root.
+	qemu_cmd+=(
+		-sandbox "on,obsolete=deny,spawn=deny,resourcecontrol=deny"
+	)
+	help=$(awk '/^-run-with/ { print; exit }' <<<"$help")
+	if [[ $help == *user=* ]]; then
+		qemu_cmd+=(-run-with "user=${user}")
+	else
+		qemu_cmd+=(-runas "$user")
 	fi
 }
 
 build_qemu() {
-	local append cpu
+	local append cpu mem
 	append="console=ttyS0,115200 earlyprintk=serial,ttyS0,115200"
 	append+=" panic=1 oops=panic loglevel=7 no-kvmclock"
 	append+=" warp.mtu=$mtu warp.addr=${guest_addr}/${guest_prefix}"
 	append+=" warp.gw=$gateway warp.peer=$wg_peer warp.port=$marker_port"
 	append+=" warp.marker=$marker"
+	append+=" warp.outer=$outer_peer warp.clear=$clear_addr"
+	append+=" warp.wghost=$outer_under warp.wgport=$wg_port"
+	append+=" warp.spoof=$spoof_addr"
+	append+=" warp.outerm=$outer_marker warp.clearm=$clear_marker"
+	append+=" warp.wgportm=$wgport_marker warp.spoofm=$spoof_marker"
 	cpu=$(cpu_flag)
+	mem=$(check_memory)
+	qemu_env=()
+	if [[ $mode == gpu ]]; then
+		[[ -n ${DISPLAY:-} ]] || die "--gpu needs a display server"
+		qemu_env=(env "DISPLAY=${DISPLAY}")
+		[[ -n ${XAUTHORITY:-} ]] && qemu_env+=("XAUTHORITY=${XAUTHORITY}")
+	fi
 	qemu_cmd=(
 		qemu-system-x86_64
 		-machine "q35,accel=$accel"
 		-cpu "$cpu"
 		-smp 2
-		-m "${MEMORY:-2G}"
+		-m "$mem"
 		-no-reboot
 		-nodefaults
 		-vga none
@@ -188,16 +285,15 @@ build_qemu() {
 		-device "virtio-net-pci,netdev=n0,mac=${mac},host_mtu=${mtu}"
 		-device virtio-gpu-pci
 	)
+	add_priv
 	if [[ $mode == gpu ]]; then
-		[[ -n ${DISPLAY:-} ]] || die "--gpu needs a display server"
-		qemu_cmd+=(-display gtk,gl=on)
+		qemu_cmd+=(-display "gtk,gl=on")
 	else
 		qemu_cmd+=(-display none)
 	fi
 	qemu_cmd+=(-kernel "$kernel" -append "$append")
-	[[ -n $initrd ]] && qemu_cmd+=(-initrd "$initrd")
-	if ((${#extras[@]})); then
-		qemu_cmd+=("${extras[@]}")
+	if [[ -n $initrd ]]; then
+		qemu_cmd+=(-initrd "$initrd")
 	fi
 }
 
@@ -210,6 +306,16 @@ kmake() {
 	make -C "$tree" O="$work/build" ARCH=x86 -s -j"$(nproc)" "$@"
 }
 
+off_keys() {
+	printf '%s\n' \
+		CONFIG_WLAN CONFIG_CFG80211 CONFIG_BT CONFIG_VFIO CONFIG_DEVMEM \
+		CONFIG_PROC_KCORE CONFIG_KEXEC CONFIG_KEXEC_FILE CONFIG_KEXEC_HANDOVER \
+		CONFIG_WWAN CONFIG_NFC CONFIG_IEEE802154 CONFIG_RFKILL \
+		CONFIG_VIRTIO_FS CONFIG_9P_FS CONFIG_NET_9P CONFIG_VIRTIO_VSOCKETS \
+		CONFIG_USB_SUPPORT CONFIG_PTP_1588_CLOCK_KVM \
+		CONFIG_PTP_1588_CLOCK_VMCLOCK CONFIG_VIRTIO_RTC
+}
+
 configure_selftest() {
 	local config=$work/build/.config dropped key
 	kmake defconfig kvm_guest.config
@@ -217,13 +323,12 @@ configure_selftest() {
 	kmake olddefconfig
 	dropped=$(grep -h '^CONFIG_' "$repo/ci/warp-guest.config" | grep -vxFf "$config" || true)
 	[[ -z $dropped ]] || die "these options did not survive olddefconfig: $dropped"
-	for key in CONFIG_WLAN CONFIG_CFG80211 CONFIG_BT CONFIG_VFIO CONFIG_DEVMEM \
-		CONFIG_PROC_KCORE CONFIG_KEXEC CONFIG_KEXEC_FILE CONFIG_KEXEC_HANDOVER \
-		CONFIG_MODULES; do
+	while IFS= read -r key; do
+		[[ -n $key ]] || continue
 		if grep -q "^${key}=" "$config"; then
 			die "$key is enabled in the selftest kernel"
 		fi
-	done
+	done < <(off_keys)
 	grep -qxF 'CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY=y' "$config" ||
 		die "lockdown confidentiality did not stick"
 	grep -qxF 'CONFIG_KVM_GUEST=y' "$config" || die "KVM_GUEST did not stick"
@@ -243,118 +348,274 @@ build_selftest_kernel() {
 	kernel=$bz
 }
 
-compile_sender() {
-	local cc
+compile_one() {
+	local src=$1 dest=$2 cc
 	if command -v musl-gcc >/dev/null; then
 		cc=musl-gcc
 	else
 		cc=gcc
 	fi
-	"$cc" -static -O2 -s -o "$work/warp-send" "$repo/ci/warp-send.c"
-	if ldd "$work/warp-send" >/dev/null 2>&1; then
-		die "warp-send must be a static binary"
+	"$cc" -static -O2 -s -o "$dest" "$src"
+	if ldd "$dest" >/dev/null 2>&1; then
+		die "$(basename -- "$dest") must be a static binary"
 	fi
 }
 
+compile_helpers() {
+	compile_one "$repo/ci/warp-send.c" "$work/warp-send"
+	compile_one "$repo/ci/warp-probe.c" "$work/warp-probe"
+}
+
+busybox_bin() {
+	local cand path
+	need_bin ldd
+	for cand in busybox busybox.static busybox-static; do
+		path=$(command -v "$cand" 2>/dev/null || true)
+		[[ -n $path ]] || continue
+		if ldd "$path" >/dev/null 2>&1; then
+			continue
+		fi
+		printf '%s\n' "$path"
+		return 0
+	done
+	die "busybox must be a static binary"
+}
+
 pack_initrd() {
-	local stage=$work/stage name
+	local stage=$work/stage name bb
+	bb=$(busybox_bin)
 	rm -rf -- "$stage"
 	mkdir -p "$stage"/{bin,dev,proc,sys,tmp}
-	for name in $(busybox --list); do
+	for name in $("$bb" --list); do
 		ln -s busybox "$stage/bin/$name"
 	done
-	install "$(command -v busybox)" "$stage/bin/busybox"
-	compile_sender
+	install "$bb" "$stage/bin/busybox"
+	compile_helpers
 	install "$work/warp-send" "$stage/bin/warp-send"
+	install "$work/warp-probe" "$stage/bin/warp-probe"
 	install "$repo/scripts/linux-rg-warp-guest" "$stage/init"
 	chmod 755 "$stage/init"
 	(cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1) >"$work/initramfs.gz"
 	initrd=$work/initramfs.gz
 }
 
-cleanup() {
-	local ns pid
-	# The listener and the captures are children of sudo, so the pid of
-	# the background command is not the pid that holds the netns.
+begin_run() {
+	local tag
+	tag=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
+	[[ $tag =~ ^[0-9a-f]{6}$ ]] || die "could not name this run"
+	ns_under="wu${tag}"
+	ns_peer="wp${tag}"
+	ns_clear="wc${tag}"
+	veth_u="ou${tag}"
+	veth_p="op${tag}"
+	clear_tmp="ct${tag}"
+	clear_far="cf${tag}"
+	wg_probe="gp${tag}"
+}
+
+prepare_work() {
+	if [[ -z ${work:-} ]]; then
+		work=$(mktemp -d "${TMPDIR:-/tmp}/linux-rg-warp-vm.XXXXXX")
+	else
+		[[ -L $work ]] && die "workdir must not be a symlink"
+		if [[ -e $work && ! -d $work ]]; then
+			die "workdir is not a directory"
+		fi
+		if [[ -e $work && ! -O $work ]]; then
+			die "workdir is not owned by this user"
+		fi
+		mkdir -p -- "$work"
+	fi
+	chmod 700 "$work" || die "workdir must be private"
+	[[ -O $work && ! -L $work && -d $work ]] || die "workdir must be a private directory"
+}
+
+signal_ns() {
+	local sig=$1 ns pid
 	for ns in "$ns_under" "$ns_peer" "$ns_clear"; do
+		[[ -n $ns ]] || continue
 		while read -r pid; do
 			[[ -n $pid ]] || continue
-			asroot kill -INT "$pid" 2>/dev/null || true
+			asroot kill "-$sig" "$pid" 2>/dev/null || true
 		done < <(asroot ip netns pids "$ns" 2>/dev/null || true)
-	done
-	sleep 0.2
-	for ns in "$ns_under" "$ns_peer" "$ns_clear"; do
-		asroot ip netns del "$ns" 2>/dev/null || true
 	done
 }
 
-relax_ns() {
-	local ns=$1 iface
-	asroot ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward=1
-	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.rp_filter=0
-	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.default.rp_filter=0
+kill_pids() {
+	local sig=$1 pid
+	shift
+	for pid in "$@"; do
+		[[ -n $pid ]] || continue
+		asroot kill "-$sig" "$pid" 2>/dev/null || true
+	done
+}
+
+cleanup() {
+	local pid
+	signal_ns INT
+	kill_pids INT "${capture_pids[@]}" "${wg_pids[@]}"
+	sleep 0.2
+	signal_ns TERM
+	kill_pids TERM "${capture_pids[@]}" "${wg_pids[@]}"
+	sleep 0.2
+	signal_ns KILL
+	kill_pids KILL "${capture_pids[@]}" "${wg_pids[@]}"
+	[[ -n $veth_u ]] && asroot ip link del "$veth_u" 2>/dev/null || true
+	[[ -n $veth_p ]] && asroot ip link del "$veth_p" 2>/dev/null || true
+	[[ -n $clear_tmp ]] && asroot ip link del "$clear_tmp" 2>/dev/null || true
+	[[ -n $clear_far ]] && asroot ip link del "$clear_far" 2>/dev/null || true
+	[[ -n $wg_probe ]] && asroot ip link del "$wg_probe" 2>/dev/null || true
+	for pid in "$ns_under" "$ns_peer" "$ns_clear"; do
+		[[ -n $pid ]] || continue
+		asroot ip netns del "$pid" 2>/dev/null || true
+	done
+	under_key=
+	peer_key=
+	unset under_key peer_key || true
+}
+
+ipv6_off() {
+	local ns=$1
+	asroot ip netns exec "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1 || true
+	asroot ip netns exec "$ns" sysctl -qw net.ipv6.conf.default.disable_ipv6=1 || true
+}
+
+harden_ns() {
+	local ns=$1 forward=$2 iface
+	ipv6_off "$ns"
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward="$forward"
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.rp_filter=1
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.default.rp_filter=1
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.send_redirects=0 || true
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.default.send_redirects=0 || true
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.accept_redirects=0 || true
 	while read -r iface; do
 		[[ -n $iface ]] || continue
-		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.rp_filter=0" || true
-		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.forwarding=1" || true
+		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.rp_filter=1" || true
+		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.forwarding=${forward}" || true
+		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.send_redirects=0" || true
+		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.accept_source_route=0" || true
+		asroot ip netns exec "$ns" sysctl -qw "net.ipv6.conf.${iface}.disable_ipv6=1" || true
 	done < <(asroot ip -n "$ns" -o link show | awk -F': ' '{print $2}' | cut -d@ -f1)
 }
 
 have_kernel_wg() {
 	asroot modprobe wireguard 2>/dev/null || true
-	if asroot ip link add warp-wg-probe type wireguard 2>/dev/null; then
-		asroot ip link del warp-wg-probe
+	if asroot ip link add "$wg_probe" type wireguard 2>/dev/null; then
+		asroot ip link del "$wg_probe"
 		return 0
 	fi
 	return 1
 }
 
+wg_set() {
+	local ns=$1 iface=$2 key=$3
+	shift 3
+	asroot ip netns exec "$ns" wg set "$iface" private-key /dev/stdin "$@" <<EOF
+${key}
+EOF
+}
+
+lock_underlay() {
+	local ns=$ns_under
+	asroot ip netns exec "$ns" iptables -P INPUT DROP
+	asroot ip netns exec "$ns" iptables -P FORWARD DROP
+	asroot ip netns exec "$ns" iptables -P OUTPUT DROP
+	asroot ip netns exec "$ns" ip6tables -P INPUT DROP
+	asroot ip netns exec "$ns" ip6tables -P FORWARD DROP
+	asroot ip netns exec "$ns" ip6tables -P OUTPUT DROP
+	asroot ip netns exec "$ns" iptables -A INPUT -i lo -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o lo -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A INPUT -i "$veth_u" -p udp \
+		-s "$outer_peer" -d "$outer_under" --sport "$wg_port" --dport "$wg_port" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o "$veth_u" -p udp \
+		-s "$outer_under" -d "$outer_peer" --sport "$wg_port" --dport "$wg_port" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A INPUT -i warp-wg -p icmp --icmp-type echo-reply \
+		-s "$wg_peer" -d "$wg_under" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o warp-wg -p icmp --icmp-type echo-request \
+		-s "$wg_under" -d "$wg_peer" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A INPUT -i warp-tap -p icmp --icmp-type echo-request \
+		-s "$guest_addr" -d "$gateway" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o warp-tap -p icmp --icmp-type echo-reply \
+		-s "$gateway" -d "$guest_addr" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A INPUT -i warp-tap -j DROP
+	asroot ip netns exec "$ns" iptables -A FORWARD -i warp-tap -o warp-wg \
+		-s "${guest_addr}/32" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A FORWARD -i warp-wg -o warp-tap \
+		-d "${guest_addr}/32" -j ACCEPT
+}
+
+lock_peer() {
+	local ns=$ns_peer
+	asroot ip netns exec "$ns" iptables -P INPUT DROP
+	asroot ip netns exec "$ns" iptables -P FORWARD DROP
+	asroot ip netns exec "$ns" iptables -P OUTPUT DROP
+	asroot ip netns exec "$ns" ip6tables -P INPUT DROP
+	asroot ip netns exec "$ns" ip6tables -P FORWARD DROP
+	asroot ip netns exec "$ns" ip6tables -P OUTPUT DROP
+	asroot ip netns exec "$ns" iptables -A INPUT -i lo -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o lo -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A INPUT -i "$veth_p" -p udp \
+		-s "$outer_under" -d "$outer_peer" --sport "$wg_port" --dport "$wg_port" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o "$veth_p" -p udp \
+		-s "$outer_peer" -d "$outer_under" --sport "$wg_port" --dport "$wg_port" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A INPUT -i warp-wgp -p udp \
+		-s "$guest_addr" -d "$wg_peer" --dport "$marker_port" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A INPUT -i warp-wgp -p icmp --icmp-type echo-request \
+		-s "$wg_under" -d "$wg_peer" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o warp-wgp -p icmp --icmp-type echo-reply \
+		-s "$wg_peer" -d "$wg_under" -j ACCEPT
+	asroot ip netns exec "$ns" iptables -A OUTPUT -o warp-wgp -p icmp \
+		-s "$wg_peer" -d "$guest_addr" -j ACCEPT
+}
+
 setup_net() {
-	local under_pub peer_pub
+	local under_pub peer_pub wggo
 	umask 077
-	wg genkey >"$work/under.key"
-	wg genkey >"$work/peer.key"
-	under_pub=$(wg pubkey <"$work/under.key")
-	peer_pub=$(wg pubkey <"$work/peer.key")
-	asroot ip netns del "$ns_under" 2>/dev/null || true
-	asroot ip netns del "$ns_peer" 2>/dev/null || true
+	under_key=$(wg genkey)
+	peer_key=$(wg genkey)
+	under_pub=$(printf '%s\n' "$under_key" | wg pubkey)
+	peer_pub=$(printf '%s\n' "$peer_key" | wg pubkey)
 	asroot ip netns add "$ns_under"
 	asroot ip netns add "$ns_peer"
-	asroot ip link add warp-out-u type veth peer name warp-out-p
-	asroot ip link set warp-out-u netns "$ns_under"
-	asroot ip link set warp-out-p netns "$ns_peer"
+	ipv6_off "$ns_under"
+	ipv6_off "$ns_peer"
+	asroot ip link add "$veth_u" type veth peer name "$veth_p"
+	asroot ip link set "$veth_u" netns "$ns_under"
+	asroot ip link set "$veth_p" netns "$ns_peer"
 	asroot ip -n "$ns_under" link set lo up
 	asroot ip -n "$ns_peer" link set lo up
-	asroot ip -n "$ns_under" addr add "${outer_under}/30" dev warp-out-u
-	asroot ip -n "$ns_under" link set warp-out-u up mtu 1500
-	asroot ip -n "$ns_peer" addr add "${outer_peer}/30" dev warp-out-p
-	asroot ip -n "$ns_peer" link set warp-out-p up mtu 1500
+	asroot ip -n "$ns_under" addr add "${outer_under}/30" dev "$veth_u"
+	asroot ip -n "$ns_under" link set "$veth_u" up mtu 1500
+	asroot ip -n "$ns_peer" addr add "${outer_peer}/30" dev "$veth_p"
+	asroot ip -n "$ns_peer" link set "$veth_p" up mtu 1500
 
 	# Different names: a userspace WireGuard keeps one socket per name.
-	if have_kernel_wg; then
-		asroot ip -n "$ns_under" link add warp-wg type wireguard
-		asroot ip -n "$ns_peer" link add warp-wgp type wireguard
-	else
-		# sudo replaces PATH, so the userspace driver is an absolute path.
-		local wggo
+	if ! have_kernel_wg; then
 		wggo=$(command -v wireguard-go) ||
 			die "the host has no WireGuard driver and wireguard-go is not on PATH"
 		asroot ip netns exec "$ns_under" "$wggo" -f warp-wg \
 			>"$work/wg-under.log" 2>&1 &
-		capture_pids+=" $!"
+		wg_pids+=("$!")
 		asroot ip netns exec "$ns_peer" "$wggo" -f warp-wgp \
 			>"$work/wg-peer.log" 2>&1 &
-		capture_pids+=" $!"
+		wg_pids+=("$!")
 		sleep 1
+	else
+		asroot ip -n "$ns_under" link add warp-wg type wireguard
+		asroot ip -n "$ns_peer" link add warp-wgp type wireguard
 	fi
-	asroot ip netns exec "$ns_under" wg set warp-wg \
-		listen-port "$wg_port" private-key "$work/under.key" \
+	wg_set "$ns_under" warp-wg "$under_key" \
+		listen-port "$wg_port" \
 		peer "$peer_pub" allowed-ips "${wg_peer}/32" \
 		endpoint "${outer_peer}:${wg_port}" persistent-keepalive 5
-	asroot ip netns exec "$ns_peer" wg set warp-wgp \
-		listen-port "$wg_port" private-key "$work/peer.key" \
+	wg_set "$ns_peer" warp-wgp "$peer_key" \
+		listen-port "$wg_port" \
 		peer "$under_pub" allowed-ips "${guest_addr}/32,${wg_under}/32" \
 		endpoint "${outer_under}:${wg_port}" persistent-keepalive 5
+	under_key=
+	peer_key=
+	unset under_key peer_key
 	asroot ip -n "$ns_under" addr add "${wg_under}/24" dev warp-wg
 	asroot ip -n "$ns_under" link set warp-wg mtu "$mtu" up
 	asroot ip -n "$ns_peer" addr add "${wg_peer}/24" dev warp-wgp
@@ -372,58 +633,65 @@ setup_net() {
 	fi
 	if ! asroot ip -n "$ns_under" link add warp-clear type dummy 2>/dev/null; then
 		asroot ip netns add "$ns_clear"
-		asroot ip link add warp-clear type veth peer name warp-clear-p
-		asroot ip link set warp-clear netns "$ns_under"
-		asroot ip link set warp-clear-p netns "$ns_clear"
+		ipv6_off "$ns_clear"
+		asroot ip link add "$clear_tmp" type veth peer name "$clear_far"
+		asroot ip link set "$clear_tmp" netns "$ns_under"
+		asroot ip link set "$clear_far" netns "$ns_clear"
+		asroot ip -n "$ns_under" link set "$clear_tmp" name warp-clear
 		asroot ip -n "$ns_clear" link set lo up
-		asroot ip -n "$ns_clear" link set warp-clear-p up
+		asroot ip netns exec "$ns_clear" sysctl -qw \
+			"net.ipv6.conf.${clear_far}.disable_ipv6=1" || true
+		asroot ip -n "$ns_clear" link set "$clear_far" up
 	fi
-	asroot ip -n "$ns_under" addr add 198.51.100.1/24 dev warp-clear
+	asroot ip -n "$ns_under" addr add "${clear_local}/24" dev warp-clear
 	asroot ip -n "$ns_under" link set warp-clear up
-	# The peer must route the guest address out the tunnel. Strict reverse-path
-	# filtering otherwise drops a forwarded packet whose source is the guest.
 	asroot ip -n "$ns_peer" route replace "${guest_addr}/32" dev warp-wgp
-	relax_ns "$ns_under"
-	relax_ns "$ns_peer"
-	if command -v iptables >/dev/null; then
-		asroot ip netns exec "$ns_under" iptables -P FORWARD ACCEPT || true
-		asroot ip netns exec "$ns_peer" iptables -P FORWARD ACCEPT || true
-	fi
+	# Packets that arrive on the tap may leave only through the tunnel.
+	asroot ip -n "$ns_under" route replace default dev warp-wg table 100
+	asroot ip -n "$ns_under" rule add pref 100 iif warp-tap lookup 100
+	asroot ip -n "$ns_under" rule add pref 101 iif warp-tap blackhole
+	harden_ns "$ns_under" 1
+	harden_ns "$ns_peer" 0
+	lock_underlay
+	lock_peer
 	asroot ip netns exec "$ns_under" wg show >"$work/wg-show.txt" 2>&1 || true
 	# A packet before the guest opens the tunnel, so the first marker is not the handshake.
 	asroot ip netns exec "$ns_under" ping -c 2 -W 3 "$wg_peer" >"$work/wg-ping.txt" 2>&1 || true
 }
 
 start_capture() {
+	local py
 	: >"$work/inner.bin"
-	cat >"$work/recv.py" <<'PY'
-import socket, sys
+	py='import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind((sys.argv[1], int(sys.argv[2])))
 s.settimeout(240)
 data, _addr = s.recvfrom(4096)
 sys.stdout.buffer.write(data)
-PY
+sys.stdout.buffer.flush()
+'
 	asroot ip netns exec "$ns_under" tcpdump -ni warp-clear -U -w "$work/clear.pcap" \
 		>"$work/clear-tcpdump.log" 2>&1 &
-	capture_pids+=" $!"
-	asroot ip netns exec "$ns_peer" tcpdump -ni warp-out-p -U -w "$work/outer.pcap" \
+	capture_pids+=("$!")
+	asroot ip netns exec "$ns_peer" tcpdump -ni "$veth_p" -U -w "$work/outer.pcap" \
 		>"$work/outer-tcpdump.log" 2>&1 &
-	capture_pids+=" $!"
-	asroot ip netns exec "$ns_peer" python3 "$work/recv.py" "$wg_peer" "$marker_port" \
+	capture_pids+=("$!")
+	asroot ip netns exec "$ns_peer" python3 -c "$py" "$wg_peer" "$marker_port" \
 		>"$work/inner.bin" &
-	listener_pid=$!
 	sleep 0.3
 }
 
 stop_capture() {
-	local pid
-	for pid in ${capture_pids:-}; do
-		asroot kill -INT "$pid" 2>/dev/null || true
+	kill_pids INT "${capture_pids[@]}"
+	sleep 0.3
+	kill_pids TERM "${capture_pids[@]}"
+	sleep 0.2
+	kill_pids KILL "${capture_pids[@]}"
+	local path
+	for path in "$work/clear.pcap" "$work/outer.pcap" "$work/inner.bin" "${serial_raw:-}"; do
+		[[ -n $path && -e $path ]] || continue
+		asroot chmod a+r "$path" 2>/dev/null || true
 	done
-	sleep 0.4
-	asroot chmod a+r "$work/clear.pcap" "$work/outer.pcap" "$work/inner.bin" \
-		"$serial_raw" 2>/dev/null || true
 }
 
 field() {
@@ -438,8 +706,45 @@ need() {
 	say "$key=$got"
 }
 
+pcap_count() {
+	local file=$1 filter=$2 n
+	[[ -s $file ]] || {
+		printf '0\n'
+		return 0
+	}
+	n=$(tcpdump -nr "$file" "$filter" 2>/dev/null | wc -l) || n=0
+	n=${n// /}
+	printf '%s\n' "${n:-0}"
+}
+
+pcap_has() {
+	local file=$1 needle=$2
+	[[ -s $file ]] || return 1
+	tcpdump -nr "$file" -A 2>/dev/null | grep -q -F -- "$needle"
+}
+
+assert_firewall() {
+	local pol chain drops
+	pol=$(asroot ip netns exec "$ns_under" iptables -S)
+	for chain in INPUT FORWARD OUTPUT; do
+		grep -qx -- "-P ${chain} DROP" <<<"$pol" || die "iptables ${chain} is not DROP"
+	done
+	say "iptables policy: DROP"
+	pol=$(asroot ip netns exec "$ns_under" ip6tables -S)
+	for chain in INPUT FORWARD OUTPUT; do
+		grep -qx -- "-P ${chain} DROP" <<<"$pol" || die "ip6tables ${chain} is not DROP"
+	done
+	say "ip6tables policy: DROP"
+	drops=$(asroot ip netns exec "$ns_under" iptables -L INPUT -v -n -x |
+		awk '$3 == "DROP" && $6 == "warp-tap" { sum += $1 } END { print sum + 0 }')
+	[[ $drops =~ ^[0-9]+$ ]] || drops=0
+	[[ $drops -gt 0 ]] || die "the guest did not hit the tap input drop rule"
+	say "tap input drops: $drops"
+}
+
 assert_guest() {
-	local clock base host_now delta got key line
+	local clock base host_now delta got key line model
+	[[ ${qemu_status:-1} -eq 0 ]] || die "qemu exited ${qemu_status}"
 	[[ -s $serial ]] || die "the guest wrote no serial log"
 	if grep -qE '\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:' "$serial"; then
 		grep -nE -m 1 -A 40 '\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:' "$serial" >&2 || true
@@ -449,18 +754,25 @@ assert_guest() {
 	line=$(grep -m1 'Hypervisor detected:' "$serial" || true)
 	say "hypervisor: ${line:-none}"
 	if ((require_kvm)); then
-		[[ $line == 'Hypervisor detected: KVM' || $line == *'Hypervisor detected: KVM'* ]] ||
-			die "the guest did not print Hypervisor detected: KVM"
 		grep -q 'Hypervisor detected: KVM' "$serial" ||
 			die "the guest did not print Hypervisor detected: KVM"
+	fi
+	if [[ -r /proc/cpuinfo ]]; then
+		model=$(awk -F: '/^model name/ { sub(/^ +/, "", $2); print $2; exit }' /proc/cpuinfo)
+		if [[ ${#model} -ge 8 ]] && grep -q -F -- "$model" "$serial"; then
+			die "the guest serial names the host processor"
+		fi
+		[[ ${#model} -ge 8 ]] && say "host cpu model: absent from the guest"
 	fi
 	need warp-result ok
 	need warp-virtio-net 1
 	need warp-virtio-gpu 1
+	need warp-virtio-other 0
 	need warp-mtu "$mtu"
 	need warp-foreign-net 0
 	need warp-wifi 0
 	need warp-bluetooth 0
+	need warp-usb 0
 	need warp-vfio 0
 	got=$(field warp-devmem)
 	[[ $got == absent || $got == denied ]] || die "devmem is '${got:-}'"
@@ -477,6 +789,7 @@ assert_guest() {
 	need warp-dmi-chassis_serial "$chassis_serial"
 	need warp-dmi-bios_vendor "$vendor"
 	need warp-dmi-bios_version "$bios"
+	need warp-dmi-bios_date "$bios_date"
 	got=$(field warp-dmi-product_uuid | tr '[:upper:]' '[:lower:]')
 	[[ $got == "$uuid" ]] || die "product uuid is '${got:-}'"
 	say "warp-dmi-product_uuid=$got"
@@ -496,12 +809,21 @@ assert_guest() {
 		die "guest clock $clock is within a day of the host clock $host_now"
 	fi
 	say "warp-clock=$clock base=$base host=$host_now"
-	for key in CONFIG_WLAN CONFIG_CFG80211 CONFIG_BT CONFIG_VFIO CONFIG_DEVMEM \
-		CONFIG_PROC_KCORE CONFIG_KEXEC; do
+	while IFS= read -r key; do
+		[[ -n $key ]] || continue
 		line=$(field "warp-cfg-$key")
-		[[ $line == "# $key is not set" ]] || die "$key is '${line:-}' in the running kernel"
-		say "warp-cfg-$key=$line"
-	done
+		case $line in
+		"$key"=y | "$key"=m)
+			die "$key is enabled in the running kernel"
+			;;
+		"# $key is not set" | missing | "")
+			say "warp-cfg-$key=${line:-missing}"
+			;;
+		*)
+			die "$key is '${line:-}' in the running kernel"
+			;;
+		esac
+	done < <(off_keys)
 	for key in CONFIG_VIRTIO_NET CONFIG_DRM_VIRTIO_GPU; do
 		line=$(field "warp-cfg-$key")
 		[[ $line == "$key=y" || $line == "$key=m" ]] || die "$key is '${line:-}'"
@@ -511,7 +833,12 @@ assert_guest() {
 	need warp-cfg-CONFIG_KVM_GUEST CONFIG_KVM_GUEST=y
 	need warp-cfg-CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY \
 		CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY=y
+	need warp-probe-outer sent
+	need warp-probe-clear sent
+	need warp-probe-wgport sent
+	need warp-probe-spoof sent
 	assert_host_dmi
+	assert_firewall
 	assert_capture
 	say "warp-selftest: ok"
 }
@@ -552,17 +879,8 @@ assert_host_dmi() {
 	say "host dmi strings: absent from the guest"
 }
 
-pcap_count() {
-	local file=$1 filter=$2
-	[[ -s $file ]] || {
-		printf '0\n'
-		return
-	}
-	tcpdump -nr "$file" "$filter" 2>/dev/null | wc -l
-}
-
 assert_capture() {
-	local clear_guest outer_guest outer_tunnel got
+	local clear_guest outer_guest outer_tunnel got needle
 	if [[ ! -s $work/inner.bin ]]; then
 		say "tunnel transfer: $(asroot ip netns exec "$ns_under" wg show warp-wg transfer 2>/dev/null || true)"
 		die "the tunnel path delivered no payload"
@@ -570,50 +888,72 @@ assert_capture() {
 	got=$(tr -d '\r\n' <"$work/inner.bin")
 	[[ $got == "$marker" ]] || die "inner payload is not the marker"
 	say "inner marker: received"
-	clear_guest=$(pcap_count "$work/clear.pcap" "src net 10.88.0.0/24 or ether host $mac")
-	outer_guest=$(pcap_count "$work/outer.pcap" "src net 10.88.0.0/24 or ether host $mac")
-	outer_tunnel=$(pcap_count "$work/outer.pcap" "udp port $wg_port")
-	if tcpdump -nr "$work/clear.pcap" -A 2>/dev/null | grep -q -F -- "$marker"; then
-		die "the clear-wire dummy captured the guest marker"
-	fi
-	if tcpdump -nr "$work/outer.pcap" -A 2>/dev/null | grep -q -F -- "$marker"; then
-		die "the outer underlay captured the guest marker in the clear"
-	fi
-	[[ $clear_guest -eq 0 ]] || die "clear-wire dummy saw $clear_guest guest frames"
-	[[ $outer_guest -eq 0 ]] || die "outer underlay saw $outer_guest unencapsulated guest frames"
+	# The clear link is off the path, so any frame there is a leak. The outer
+	# link may carry only ARP for the tunnel endpoints and the WireGuard UDP.
+	clear_guest=$(pcap_count "$work/clear.pcap" "greater 0")
+	outer_guest=$(pcap_count "$work/outer.pcap" \
+		"not (arp and host ${outer_under} and host ${outer_peer}) and not (udp port ${wg_port} and host ${outer_under} and host ${outer_peer})")
+	outer_tunnel=$(pcap_count "$work/outer.pcap" "udp port ${wg_port}")
+	for needle in "$marker" "$outer_marker" "$clear_marker" "$wgport_marker" "$spoof_marker"; do
+		if pcap_has "$work/clear.pcap" "$needle"; then
+			die "the clear-wire capture saw ${needle}"
+		fi
+		if pcap_has "$work/outer.pcap" "$needle"; then
+			die "the outer underlay saw ${needle} in the clear"
+		fi
+	done
+	[[ $clear_guest -eq 0 ]] || die "clear-wire capture saw $clear_guest leaked frames"
+	[[ $outer_guest -eq 0 ]] || die "outer underlay saw $outer_guest unencapsulated frames"
 	[[ $outer_tunnel -gt 0 ]] || die "outer underlay saw no WireGuard packets"
 	say "clear-wire guest frames: 0"
 	say "outer unencapsulated guest frames: 0"
+	say "hostile probe frames: 0"
 	say "outer tunnel packets: $outer_tunnel"
 }
 
 boot_guest() {
-	local status=0
+	local limit=${1:-} status=0
 	: >"$serial_raw"
+	chmod 600 "$serial_raw" || true
+	if [[ $(id -u) -eq 0 ]]; then
+		# A root launcher drops QEMU to nobody, which cannot read a 0700 tree.
+		chmod 711 "$work"
+		cp -f -- "$kernel" "$work/kernel"
+		kernel=$work/kernel
+		chmod 644 "$kernel"
+		if [[ -n $initrd ]]; then
+			cp -f -- "$initrd" "$work/initrd.gz"
+			initrd=$work/initrd.gz
+			chmod 644 "$initrd"
+		fi
+		chmod 666 "$serial_raw"
+	fi
 	build_qemu
 	say "qemu: $(printf '%q ' "${qemu_cmd[@]}")"
-	asroot ip netns exec "$ns_under" timeout --kill-after=10 "${TIMEOUT:-240}" \
-		"${qemu_cmd[@]}" || status=$?
-	tr -d '\r' <"$serial_raw" >"$serial"
-	asroot chmod a+r "$serial" 2>/dev/null || true
+	if [[ -n $limit ]]; then
+		asroot "${qemu_env[@]}" ip netns exec "$ns_under" \
+			timeout --kill-after=10 "$limit" "${qemu_cmd[@]}" || status=$?
+	else
+		asroot "${qemu_env[@]}" ip netns exec "$ns_under" \
+			"${qemu_cmd[@]}" || status=$?
+	fi
+	qemu_status=$status
+	tr -d '\r' <"$serial_raw" >"$serial" || true
+	asroot chmod a+r "$serial" "$serial_raw" 2>/dev/null || true
 	say "qemu exit: $status"
 }
 
+preflight_net() {
+	need_sudo
+	need_bin ip
+	need_bin wg
+	need_bin iptables
+	need_bin ip6tables
+	need_bin qemu-system-x86_64
+}
+
 run_selftest() {
-	command -v busybox >/dev/null || die "busybox is required"
-	command -v qemu-system-x86_64 >/dev/null || die "qemu-system-x86_64 is required"
-	command -v tcpdump >/dev/null || die "tcpdump is required"
-	command -v wg >/dev/null || die "wg is required"
-	command -v python3 >/dev/null || die "python3 is required"
-	mkdir -p "$work"
-	proof=$work/proof.log
-	serial=$work/serial.log
-	serial_raw=$work/serial.raw
-	: >"$proof"
-	capture_pids=
-	listener_pid=
-	trap 'printf "FAIL: command failed (%s): %s\n" "$?" "$BASH_COMMAND" >&2' ERR
-	trap cleanup EXIT
+	local _i limit
 	if ((require_kvm)); then
 		[[ -r /dev/kvm && -w /dev/kvm ]] || die "this run needs /dev/kvm"
 		accel=kvm
@@ -624,19 +964,80 @@ run_selftest() {
 			accel=tcg
 		fi
 	fi
+	preflight_net
+	need_bin python3
+	need_bin tcpdump
+	need_bin ldd
+	command -v musl-gcc >/dev/null || command -v gcc >/dev/null ||
+		die "a static C compiler is required"
+	prepare_work
+	begin_run
+	proof=$work/proof.log
+	serial=$work/serial.log
+	serial_raw=$work/serial.raw
+	: >"$proof"
+	capture_pids=()
+	wg_pids=()
+	trap 'printf "FAIL: command failed (%s): %s\n" "$?" "$BASH_COMMAND" >&2' ERR
+	trap cleanup EXIT
+	limit=$(check_timeout "${TIMEOUT:-240}")
 	build_selftest_kernel
 	pack_initrd
 	setup_net
 	start_capture
-	boot_guest
+	boot_guest "$limit"
 	stop_capture
-	# The listener exits after one datagram. Give it a moment to write.
-	local _i
 	for _i in 1 2 3 4 5 6 7 8; do
 		[[ -s $work/inner.bin ]] && break
 		sleep 0.25
 	done
 	assert_guest
+}
+
+run_guest() {
+	local limit=
+	[[ -n $kernel && -f $kernel ]] || die "run needs --kernel"
+	preflight_net
+	prepare_work
+	begin_run
+	proof=$work/proof.log
+	serial=$work/serial.log
+	serial_raw=$work/serial.raw
+	: >"$proof"
+	capture_pids=()
+	wg_pids=()
+	trap cleanup EXIT
+	if [[ -z $accel ]]; then
+		if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+			accel=kvm
+		else
+			accel=tcg
+		fi
+	fi
+	if ((require_kvm)); then
+		[[ -r /dev/kvm && -w /dev/kvm ]] || die "this run needs /dev/kvm"
+		accel=kvm
+	fi
+	[[ -z ${TIMEOUT:-} ]] || limit=$(check_timeout "$TIMEOUT")
+	setup_net
+	boot_guest "$limit"
+	say "guest serial: $serial"
+}
+
+run_build() {
+	[[ -n $tree && -d $tree ]] || die "build needs --tree"
+	prepare_work
+	"$repo/scripts/linux-rg-configure" "$tree" warp-guest
+	mkdir -p "$work/build"
+	cp -- "$tree/.config" "$work/build/.config"
+	make -C "$tree" O="$work/build" ARCH=x86 -j"$(nproc)" olddefconfig
+	make -C "$tree" O="$work/build" ARCH=x86 -j"$(nproc)" bzImage modules
+	printf 'bzImage: %s\n' "$work/build/arch/x86/boot/bzImage"
+	printf 'modules: %s\n' "$work/build"
+}
+
+take_value() {
+	[[ $# -ge 2 && -n ${2:-} && ${2:-} != -* ]] || die "$1 needs a value"
 }
 
 parse() {
@@ -651,45 +1052,55 @@ parse() {
 		--dry-run) dry=1 ;;
 		--headless) mode=headless ;;
 		--gpu) mode=gpu ;;
-		--build) do_build=1 ;;
-		--run) do_run=1 ;;
+		build | --build) do_build=1 ;;
+		run | --run) do_run=1 ;;
 		--tree)
+			take_value "$@"
 			tree=$2
 			shift
 			;;
 		--workdir)
+			take_value "$@"
 			work=$2
 			shift
 			;;
 		--kernel)
+			take_value "$@"
 			kernel=$2
 			shift
 			;;
 		--initrd)
+			take_value "$@"
 			initrd=$2
 			shift
 			;;
 		--rtc-base)
+			take_value "$@"
 			rtc=$2
 			shift
 			;;
 		--tsc-frequency)
+			take_value "$@"
 			tsc=$2
 			shift
 			;;
 		--passthrough)
+			take_value "$@"
 			passthrough=$2
 			shift
 			;;
 		--sysfs)
+			take_value "$@"
 			sysfs=$2
 			shift
 			;;
 		--mtu)
+			take_value "$@"
 			mtu=$2
 			shift
 			;;
 		--accel)
+			take_value "$@"
 			accel=$2
 			shift
 			;;
@@ -707,7 +1118,8 @@ parse() {
 main() {
 	parse "$@"
 	rtc=${rtc:-$rtc_default}
-	work=${work:-/tmp/linux-rg-warp-vm}
+	check_rtc
+	check_mtu
 	[[ -z $tsc ]] || check_tsc "$tsc"
 	[[ -z $passthrough ]] || refuse_passthrough "$passthrough" "$sysfs"
 	refuse_extras "${extras[@]}"
@@ -718,8 +1130,8 @@ main() {
 	if ((dry)); then
 		[[ -n $kernel ]] || die "--dry-run needs --kernel"
 		accel=${accel:-tcg}
+		prepare_work
 		serial_raw=$work/serial.raw
-		mkdir -p "$work"
 		build_qemu
 		print_plan
 		exit 0
@@ -729,37 +1141,11 @@ main() {
 		exit 0
 	fi
 	if ((do_build)); then
-		[[ -n $tree && -d $tree ]] || die "build needs --tree"
-		"$repo/scripts/linux-rg-configure" "$tree" warp-guest
-		make -C "$tree" ARCH=x86 -j"$(nproc)" bzImage
+		run_build
 		exit 0
 	fi
 	if ((do_run)); then
-		[[ -n $kernel && -f $kernel ]] || die "run needs --kernel"
-		mkdir -p "$work"
-		proof=$work/proof.log
-		serial=$work/serial.log
-		serial_raw=$work/serial.raw
-		: >"$proof"
-		capture_pids=
-		listener_pid=
-		trap cleanup EXIT
-		if [[ -z $accel ]]; then
-			if [[ -r /dev/kvm && -w /dev/kvm ]]; then
-				accel=kvm
-			else
-				accel=tcg
-			fi
-		fi
-		((require_kvm)) && {
-			[[ -r /dev/kvm && -w /dev/kvm ]] || die "this run needs /dev/kvm"
-			accel=kvm
-		}
-		setup_net
-		start_capture
-		boot_guest
-		stop_capture
-		say "guest serial: $serial"
+		run_guest
 		exit 0
 	fi
 	usage >&2
