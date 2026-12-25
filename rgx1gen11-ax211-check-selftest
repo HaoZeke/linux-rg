@@ -124,4 +124,72 @@ RGX1GEN11_DMI_ROOT="$tmpdir/dmi" \
   --modules-dir "$modules" --modprobe-file "$tmpdir/good-modprobe.conf" \
   --firmware-root "$fw"
 
+fwapi=$tmpdir/fwapi
+mkdir -p "$fwapi"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-81.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=81 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-81.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-80.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=80 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-80.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-79.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=79 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-79.ucode"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-77.ucode.zst"
+expect_rc 0 'ok iwlwifi-fw-file found=iwlwifi-ma-b0-gf-a0-77.ucode.zst api=77 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+rg -q -F 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=77 expected=recorded' "$tmpdir/last.out" \
+  || fail "compressed ucode was not classed: $(cat "$tmpdir/last.out")"
+
+rm -f "$fwapi/iwlwifi-ma-b0-gf-a0-77.ucode.zst"
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-79.ucode" "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=89 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi"
+rg -q -F 'ok iwlwifi-ftm-older-file found=79 expected=recorded' "$tmpdir/last.out" \
+  || fail "older ucode was hidden: $(cat "$tmpdir/last.out")"
+
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-zz.ucode"
+expect_rc 1 'FAIL iwlwifi-fw-file found=iwlwifi-ma-b0-gf-a0-zz.ucode expected=api-number' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi" --require-firmware
+
+sysfw=$tmpdir/sys/kernel/debug/iwlwifi/0000:00:14.3/iwlmvm
+mkdir -p "$sysfw" "$tmpdir/sys/kernel/debug/iwlwifi/second/iwlmvm"
+printf '79.5a2f6267.0\n' >"$sysfw/fw_ver"
+printf '89.a3e773c0.0\n' >"$tmpdir/sys/kernel/debug/iwlwifi/second/iwlmvm/fw_ver"
+rm -f "$fwapi"/*
+touch "$fwapi/iwlwifi-ma-b0-gf-a0-89.ucode"
+expect_rc 0 'ok iwlwifi-ftm-firmware found=ftm-capable-older api=79 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --firmware-root "$fwapi" --sys-root "$tmpdir/sys"
+rg -q -F 'ok iwlwifi-fw-loaded found=79.5a2f6267.0 api=79 expected=recorded' "$tmpdir/last.out" \
+  || fail "loaded firmware 79 was not recorded: $(cat "$tmpdir/last.out")"
+rg -q -F 'ok iwlwifi-fw-loaded found=89.a3e773c0.0 api=89 expected=recorded' "$tmpdir/last.out" \
+  || fail "loaded firmware 89 was not recorded: $(cat "$tmpdir/last.out")"
+
+printf 'fw version: 81.abcdef.0\n' >"$sysfw/fw_ver"
+rm -f "$tmpdir/sys/kernel/debug/iwlwifi/second/iwlmvm/fw_ver"
+rm -f "$fwapi"/*
+expect_rc 0 'ok iwlwifi-ftm-firmware found=api-81-plus api=81 expected=recorded' \
+  "$checker" --config "$tmpdir/good.config" --modprobe-file "$tmpdir/good-modprobe.conf" \
+  --sys-root "$tmpdir/sys"
+
 printf 'ok\n'
