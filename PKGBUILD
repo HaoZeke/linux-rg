@@ -87,6 +87,7 @@ _patches=(
   0074-landlock-tsync-drop-exec-update-lock.patch
   0077-fs-device-sidechannel-restrict.patch
   0078-hardening-aslr-brk-stack-ro-after-init.patch
+  0079-input-block-evdev-rcu-detach-no-part-scan.patch
   0082-yama-relational-ptrace-mode-read.patch
 )
 

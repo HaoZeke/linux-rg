@@ -98,6 +98,15 @@ reason for each patch.
   ThreadSanitizer, and `vm.mmap_rnd_compat_bits=8` restores the full
   32-bit contiguous address window while keeping the 8 MiB stack floor.
 
+- `0079` frees an `evdev` client with `call_rcu()`, so `close()` of an event
+  device that another program keeps open no longer waits for an RCU grace
+  period. The last close of a device waits for one instead of two.
+- `0079` also adds `block.no_part_scan`, off by default. While
+  `/sys/module/block/parameters/no_part_scan` is 1, the kernel reads no
+  partition table from any disk, so a disk or an image from outside does not
+  reach its parsers. `partx -a` still adds partitions. Do not set it on the
+  command line when the root file system is on a partition.
+
 ### Tools
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
