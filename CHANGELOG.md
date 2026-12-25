@@ -16,6 +16,13 @@ reason for each patch.
 - `0059` also adds level 3 to `kernel.perf_event_paranoid`:
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
+- `0068` replaces unkeyed `jhash2` in global and private futex bucket hashing
+  (`kernel/futex/core.c`) with per-boot `__ro_after_init` keyed SipHash-2-4
+  (HalfSipHash on 32-bit), and replaces raw `struct signal_struct *` hashing
+  in POSIX timer buckets (`kernel/time/posix-timers.c`) with pointer-free keyed
+  `siphash_2u64` over the TGID pidfs inode number and timer ID. Controlled at
+  boot via `rg_keyed_kernel_hash=` (default `1`; `0` restores upstream
+  `jhash2`) and exposed as the read-only sysctl `kernel.rg_keyed_kernel_hash`.
 - `0071` removes what identifies a monitor from `/sys/class/drm/card*-*/edid`
   when the reader has no `CAP_SYS_ADMIN`. A scrubber in safe Rust
   (`CONFIG_DRM_RG_EDID_SCRUB`) blanks the serial numbers, the free text and the

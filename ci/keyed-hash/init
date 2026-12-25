@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tracefs tracefs /sys/kernel/tracing
+
+printf 'kh: version %s\n' "$(cat /proc/version)"
+printf 'kh: cmdline %s\n' "$(cat /proc/cmdline)"
+
+mode=enabled
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	kh_expect=*) mode=${arg#kh_expect=} ;;
+	esac
+done
+
+futex_hs=$(dmesg | sed -n 's/.*futex hash table entries: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+timer_hs=$(dmesg | sed -n 's/.*posixtimers hash table entries: \([0-9][0-9]*\).*/\1/p' | head -n 1)
+[ -n "$futex_hs" ] || futex_hs=512
+[ -n "$timer_hs" ] || timer_hs=1024
+
+status=0
+/bin/probe "$futex_hs" "$timer_hs" "$mode" || status=$?
+printf 'kh: probe_status %s\n' "$status"
+poweroff -f
