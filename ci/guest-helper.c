@@ -8,6 +8,13 @@
  *   guest-helper memhog MIB
  *	Write a number into every page of MIB MiB of memory, then read them.
  *	Exit 1 when a page holds another number.
+ *   guest-helper lock MIB READY
+ *	Lock MIB MiB of memory, create the file READY and wait for a signal.
+ *   guest-helper fragment MIB READY
+ *	The same with memory that is not locked, after every other 64 KiB of it
+ *	went back to the kernel.
+ *   guest-helper pipes MIB
+ *	Put MIB MiB into pipes, whose pages the kernel cannot move, and free them.
  *   guest-helper listen PORT
  *	Copy one TCP connection to the standard output.
  *   guest-helper send ADDRESS PORT
@@ -68,6 +75,7 @@
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -128,6 +136,50 @@ static int memhog(size_t mib)
 		p[i] = i;
 	for (i = 0; i < count; i += step)
 		if (p[i] != i)
+			return 1;
+	return 0;
+}
+
+static int hold(size_t mib, const char *ready, int locked)
+{
+	size_t i, size = mib << 20, piece = 65536;
+	char *p;
+	int fd;
+
+	p = mmap(NULL, size, PROT_READ | PROT_WRITE,
+		 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	if (p == MAP_FAILED)
+		return 1;
+	/* A kernel without huge pages refuses this, and does not need it. */
+	madvise(p, size, MADV_NOHUGEPAGE);
+	if (locked && mlock(p, size))
+		return 1;
+	if (!locked) {
+		memset(p, 1, size);
+		for (i = 0; i < size; i += 2 * piece)
+			if (madvise(p + i, piece, MADV_DONTNEED))
+				return 1;
+	}
+	fd = open(ready, O_CREAT | O_WRONLY, 0600);
+	if (fd < 0)
+		return 1;
+	close(fd);
+	pause();
+	return 1;
+}
+
+static int pipes(size_t mib)
+{
+	/* Two descriptors for each pipe, which the usual limit of 1024 just holds. */
+	struct rlimit files = { 2 * mib + 64, 2 * mib + 64 };
+	static char buf[1 << 20];
+	int fd[2];
+
+	if (setrlimit(RLIMIT_NOFILE, &files))
+		return 1;
+	while (mib--)
+		if (pipe(fd) || fcntl(fd[1], F_SETPIPE_SZ, sizeof(buf)) < 0 ||
+		    write(fd[1], buf, sizeof(buf)) != sizeof(buf))
 			return 1;
 	return 0;
 }
@@ -759,6 +811,46 @@ static int extract_cmsg_ts(struct msghdr *msg, struct timeval *tv_out,
 	return got;
 }
 
+/*
+ * The kernel turns time stamps of received packets on in a work item, some time
+ * after the first socket asks for them, and off again after the last one. TCP
+ * reports nothing for a packet that came before. Returns a socket that asks,
+ * once a packet has a stamp. While it is open, they stay on for every socket.
+ */
+static int keep_rx_timestamps(void)
+{
+	int flags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE;
+	struct sockaddr_in a = { .sin_family = AF_INET };
+	socklen_t alen = sizeof(a);
+	char data, cbuf[256];
+	struct iovec iov = { .iov_base = &data, .iov_len = 1 };
+	struct timespec stamp;
+	int tries, fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (fd < 0 || bind(fd, (struct sockaddr *)&a, sizeof(a)) < 0 ||
+	    getsockname(fd, (struct sockaddr *)&a, &alen) < 0 ||
+	    setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof(flags)) < 0)
+		goto fail;
+	for (tries = 0; tries < 1000; tries++) {
+		struct msghdr msg = {
+			.msg_iov = &iov, .msg_iovlen = 1,
+			.msg_control = cbuf, .msg_controllen = sizeof(cbuf),
+		};
+
+		if (sendto(fd, "k", 1, 0, (struct sockaddr *)&a, sizeof(a)) != 1 ||
+		    recvmsg(fd, &msg, 0) != 1)
+			goto fail;
+		if (extract_cmsg_ts(&msg, NULL, NULL, &stamp) & 4)
+			return fd;
+		usleep(10000);
+	}
+fail:
+	if (fd >= 0)
+		close(fd);
+	return -1;
+}
+
 static int probe_sock_timestamps(struct sock_ts_sample *out)
 {
 	struct sockaddr_in a = { 0 }, dst = { 0 };
@@ -1093,7 +1185,7 @@ static int timens_shield_test(long long offset_sec)
 	struct rtc_wkalrm h_wkalm;
 	long long host_rtc_sec = 0, host_rtc_after_sec = 0;
 	long long host_alm_sec = 0, host_sysfs_rtc = 0, host_proc_rtc = 0;
-	int host_alm_ok = 0, rfd = -1;
+	int host_alm_ok = 0, rfd = -1, keeper = -1;
 	int pipefd[2];
 	pid_t pid;
 	struct shield_sample s;
@@ -1154,6 +1246,11 @@ static int timens_shield_test(long long offset_sec)
 		goto out;
 	}
 
+	keeper = keep_rx_timestamps();
+	if (keeper < 0) {
+		fprintf(stderr, "reason: received packets get no time stamps\n");
+		goto out;
+	}
 	if (probe_sock_timestamps(&host_sock) != 0) {
 		fprintf(stderr, "reason: init_time_ns socket timestamp probe failed\n");
 		goto out;
@@ -1498,6 +1595,8 @@ static int timens_shield_test(long long offset_sec)
 	ret = 0;
 
 out:
+	if (keeper >= 0)
+		close(keeper);
 	if (seeded)
 		restore_host_timex(&saved_tx);
 	return ret;
@@ -1883,6 +1982,12 @@ int main(int argc, char **argv)
 		return waitfor(argv[2], atoi(argv[3]));
 	if (argc == 3 && !strcmp(argv[1], "memhog"))
 		return memhog(atoi(argv[2]));
+	if (argc == 4 && !strcmp(argv[1], "lock"))
+		return hold(atoi(argv[2]), argv[3], 1);
+	if (argc == 4 && !strcmp(argv[1], "fragment"))
+		return hold(atoi(argv[2]), argv[3], 0);
+	if (argc == 3 && !strcmp(argv[1], "pipes"))
+		return pipes(atoi(argv[2]));
 	if (argc == 3 && !strcmp(argv[1], "listen"))
 		return receive(atoi(argv[2]));
 	if (argc == 4 && !strcmp(argv[1], "send"))

@@ -7,7 +7,8 @@
 # same series, the newest Arch tag overall, and kernel.org's stable and
 # mainline versions. Exits 0 when the package is on the newest Arch tag of
 # its series, 10 when Arch has a newer tag in that series, 11 when only a
-# newer series exists, and 2 when a source cannot be read.
+# newer series exists, and 2 when a source cannot be read. A pkgver without
+# .archN is a kernel.org release: any Arch tag of its series is newer.
 #
 # LINUX_RG_ARCH_TAGS: file with one tag per line (default: git ls-remote
 # of archlinux/linux). LINUX_RG_RELEASES_JSON: a kernel.org releases.json
@@ -21,8 +22,10 @@ quiet=0
 pkgver=$(sed -n 's/^pkgver=//p' "$repo/PKGBUILD")
 [[ -n $pkgver ]] || { echo 'no pkgver in PKGBUILD' >&2; exit 2; }
 kver=${pkgver%.arch*}
-archrel=${pkgver##*.}
-series=${kver%.*}
+archrel=
+[[ $pkgver != *.arch* ]] || archrel=-${pkgver##*.}
+[[ $kver =~ ^[0-9]+\.[0-9]+ ]] || { echo "no series in $pkgver" >&2; exit 2; }
+series=${BASH_REMATCH[0]}
 
 if [[ -n ${LINUX_RG_ARCH_TAGS:-} ]]; then
   tags=$(<"$LINUX_RG_ARCH_TAGS")
@@ -47,7 +50,7 @@ print(pick("stable"), pick("mainline"))' <<<"$releases")
 
 series_tip=$(printf '%s\n' "$tags" | grep -E "^v${series//./\\.}(\.[0-9]+)?-arch" | tail -1 || true)
 overall_tip=$(printf '%s\n' "$tags" | tail -1)
-current="v${kver}-${archrel}"
+current="v${kver}${archrel}"
 
 printf 'pkgver=%s\ncurrent=%s\nseries_tip=%s\narch_tip=%s\nstable=%s\nmainline=%s\n' \
   "$pkgver" "$current" "${series_tip:-none}" "$overall_tip" "$stable" "$mainline"
@@ -61,4 +64,10 @@ if [[ $overall_tip != "$current" && $(newest "$overall_tip" "$current") == "$ove
   (( quiet )) || echo "series: Arch has moved on to $overall_tip"
   exit 11
 fi
-(( quiet )) || echo "ok: $current is the newest Arch tag"
+if (( ! quiet )); then
+  if [[ -n $archrel ]]; then
+    echo "ok: $current is the newest Arch tag"
+  else
+    echo "ok: $current is newer than every Arch tag"
+  fi
+fi

@@ -54,7 +54,8 @@ block does not match.
 <!-- linux-rg-patch-table:begin -->
 | Number | What it does | Origin |
 | --- | --- | --- |
-| 0001 | sched/bore: BORE 7.0.6 for Linux 7.3.10 | Masahito Suzuki <firelzrd@gmail.com>: The stable release from https://github.com/firelzrd/bore-scheduler, commit 84da188d86c5, file patches/stable/0001-linux7.3.10-bore-7.0.6.patch. |
+| 0000 | add sysctl to allow disabling unprivileged CLONE_NEWUSER | Serge Hallyn <serge.hallyn@canonical.com>: Arch's kernel carries this switch, and Arch has not tagged Linux 7.4 yet. commit 75745bc7aa13 |
+| 0001 | sched/bore: BORE 7.0.6 for Linux 7.4 | Masahito S <firelzrd@gmail.com>: The stable release from https://github.com/firelzrd/bore-scheduler, commit 84da188d86c5, file patches/stable/0001-linux7.4-rc7-bore-7.0.6.patch. commit a67bbe6714b5 |
 | 0002 | sched/bore: keep the penalty inside of the task's cgroup | linux-rg <linux-rg@local>: BORE lowers se->load.weight of a task that runs without a pause. |
 | 0003 | tcp/bbr3: add BBRv3 congestion control | Oleksandr Natalenko <oleksandr@natalenko.name>: [ naim: Split bbr3 into its own module ] commit 8cf22fefe701 |
 | 0005 | media: add v4l2loopback 0.15.4 | IOhannes m zmoelnig <zmoelnig@iem.at>: The loopback video device of https://github.com/v4l2loopback/v4l2loopback at release 0.15.4, built as part of the media core. commit 0f9ee86760b7 |
@@ -76,6 +77,8 @@ block does not match.
 | 0044 | firmware: dmi: add opt-in boot-time DMI/SMBIOS profile overwrite | linux-rg <linux-rg@local>: Add opt-in early boot kernel command-line parameters (dmi_profile=<name> and dmi_warp=1\|0\|<name>) that replace dmi_ident[] and the exposed SMBIOS table with a valid, checksummed synthetic SMBIOS 3.0 table before sysfs and kernel DMI consumers run. |
 | 0045 | timens, net, rtc: shield adjtimex, socket timestamps, and RTC inside warped time namespaces | linux-rg <linux-rg@local>: Extend 0041-timens-realtime-tcp-ts-warp.patch to close remaining wall-clock and NTP side channels exposed to tasks inside a non-init time namespace while staying completely default-inert in init_time_ns. |
 | 0046 | rust: remap build paths in proc-macro crates | linux-rg <linux-rg@local>: Proc-macro crates are compiled without KBUILD_RUSTFLAGS, so the headers package keeps the build directory in Rust metadata. |
+| 0047 | mm/mglru: skip lru_gen_age_node() during boosted reclaim | Xiang Liu <liuxiang.277@bytedance.com>: Before commit 30d77b7eef01 ("mm/mglru: fix ineffective protection calculation"), lru_gen_age_node() returned early when sc->priority == DEF_PRIORITY. commit 7a623259501a |
+| 0048 | mm/mglru: cap priority in lruvec_is_reclaimable() | Xiang Liu <liuxiang.277@bytedance.com>: lruvec_is_reclaimable() currently evaluates lruvec_is_sizable() using total >> sc->priority. commit 38bc3863359f |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -134,14 +137,18 @@ manual dispatch, and fails when Arch has a newer tag in the packaged series
 or has moved to a newer series.
 
 Changing the version is a `PKGBUILD` edit. The CI job `replay` runs
-`scripts/linux-rg-ci-replay`, which fetches the tarball and Arch patch named
-in `.SRCINFO` and fails unless `scripts/linux-rg-reject-audit` can replay the
-series with `patch -Np1` and no fuzz. The workflow `boot` builds a small kernel
-from the same tree and uses what the series adds in a QEMU guest
+`scripts/linux-rg-ci-replay`, which fetches the tarball, and the Arch patch if
+one is named in `.SRCINFO`, and fails unless `scripts/linux-rg-reject-audit`
+can replay the series with `patch -Np1` and no fuzz. The workflow `boot` builds
+a small kernel from the same tree and uses what the series adds in a QEMU guest
 (`scripts/linux-rg-boot-test`), once plain and once with KASAN. After the patch
 list changes, refresh the table in this file with `scripts/linux-rg-patch-table`.
-`scripts/linux-rg-rebase-fetch` unpacks a tarball, applies the Arch patch and
-then the whole series with `scripts/linux-rg-rebase-apply`.
+`scripts/linux-rg-rebase-fetch` unpacks a tarball, applies the Arch patch if
+the version has one, and then the whole series with
+`scripts/linux-rg-rebase-apply`.
+
+A `pkgver` without `.archN`, such as `7.4`, is a kernel.org release that Arch
+has not tagged yet. `docs/patches.org` says what to change when the tag is there.
 
 ## Measure a setting
 

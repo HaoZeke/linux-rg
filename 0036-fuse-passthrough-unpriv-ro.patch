@@ -43,6 +43,10 @@ is 0, which refuses it as in mainline.
   files than there were when the read started, so a server that opens and
   closes in a loop does not keep the reader busy.
 
+- Linux 7.4 also has connections with 64 bit ids that the server chooses.
+  Their files are in another table, which neither the limits nor the list
+  know, so such a connection takes CAP_SYS_ADMIN as in mainline.
+
 A server with CAP_SYS_ADMIN registers and closes as before. While the
 setting is 0 and a connection holds no such file, one without it gets
 EPERM for every open and close, as in mainline.
@@ -51,13 +55,13 @@ There is no upstream commit.
 
 ---
 diff --git a/Documentation/admin-guide/sysctl/fs.rst b/Documentation/admin-guide/sysctl/fs.rst
-index 9b7f65c3efd8..1366f0df2962 100644
+index e7ac4a38ab3e..8775ab20845d 100644
 --- a/Documentation/admin-guide/sysctl/fs.rst
 +++ b/Documentation/admin-guide/sysctl/fs.rst
-@@ -372,3 +372,18 @@ the set timeout elapses, then the connection to the fuse server will be aborted.
- Please note that the timeouts are not 100% precise (eg you may set 60 seconds but
- the timeout may kick in after 70 seconds). The upper margin of error for the
- timeout is roughly FUSE_TIMEOUT_TIMER_FREQ seconds.
+@@ -379,3 +379,18 @@ because a timeout aborts the connection while the device still owns the
+ request.  Writing ``default_request_timeout`` or ``max_request_timeout``
+ has no effect on a virtiofs mount.  Both files remain writable because they
+ still apply to other FUSE connections.
 +
 +``/proc/sys/fs/fuse/passthrough_unpriv_ro`` is a read/write file that lets a
 +fuse server without ``CAP_SYS_ADMIN`` register backing files for passthrough,
@@ -93,7 +97,7 @@ index c45824589339..b930ec99a053 100644
  ==================
  
 diff --git a/Documentation/filesystems/fuse/fuse-passthrough.rst b/Documentation/filesystems/fuse/fuse-passthrough.rst
-index 2b0e7c2da54a..5b7e21d17e94 100644
+index 2b0e7c2da54a..8be907623391 100644
 --- a/Documentation/filesystems/fuse/fuse-passthrough.rst
 +++ b/Documentation/filesystems/fuse/fuse-passthrough.rst
 @@ -49,8 +49,9 @@ To use FUSE passthrough:
@@ -108,7 +112,7 @@ index 2b0e7c2da54a..5b7e21d17e94 100644
  security and resource management considerations that are actively being
  discussed and worked on. The primary reasons for this restriction are detailed
  below.
-@@ -122,6 +123,50 @@ The ``CAP_SYS_ADMIN`` requirement provides an additional layer of security,
+@@ -122,6 +123,52 @@ The ``CAP_SYS_ADMIN`` requirement provides an additional layer of security,
  ensuring that only privileged users can create these potentially complex
  stacking arrangements.
  
@@ -126,6 +130,8 @@ index 2b0e7c2da54a..5b7e21d17e94 100644
 +    files registered. Otherwise the daemon gets ``EMFILE``.
 +  * The user of the daemon has fewer than ``user.max_fuse_backing_files`` files
 +    registered over all connections. Otherwise the daemon gets ``EMFILE``.
++  * The connection uses ``FUSE_PASSTHROUGH`` and not ``FUSE_PASSTHROUGH_V2``,
++    whose files the limits and the list below do not cover.
 +
 +An ``open(2)`` of a FUSE file that the daemon answers with such a backing file
 +fails with ``EPERM`` when it asks for write access, ``O_TRUNC`` or ``O_APPEND``.
@@ -160,18 +166,20 @@ index 2b0e7c2da54a..5b7e21d17e94 100644
  ------------------------
  
 diff --git a/fs/fuse/backing.c b/fs/fuse/backing.c
-index 3890af6bbef6..afe80de78fe8 100644
+index 7d0199069c3f..3c18dba460b2 100644
 --- a/fs/fuse/backing.c
 +++ b/fs/fuse/backing.c
-@@ -7,8 +7,19 @@
+@@ -7,10 +7,21 @@
  
  #include "dev.h"
  #include "fuse_i.h"
 +#include "sysctl.h"
  
  #include <linux/file.h>
+ #include <linux/dax.h>
 +#include <linux/kdev_t.h>
 +#include <linux/magic.h>
+ #include <linux/rhashtable.h>
 +#include <linux/sched/signal.h>
 +#include <linux/seq_file.h>
 +#include <linux/user_namespace.h>
@@ -181,18 +189,18 @@ index 3890af6bbef6..afe80de78fe8 100644
 +/* How many files a connection may hold when such a server registers one */
 +unsigned int fuse_passthrough_unpriv_max_backing __read_mostly = 4096;
  
- struct fuse_backing *fuse_backing_get(struct fuse_backing *fb)
+ static struct fuse_backing *fuse_backing_get(struct fuse_backing *fb)
  {
-@@ -24,6 +35,8 @@ static void fuse_backing_free(struct fuse_backing *fb)
- 	if (fb->file)
- 		fput(fb->file);
- 	put_cred(fb->cred);
+@@ -37,6 +48,8 @@ static void fuse_backing_free(struct fuse_backing *fb)
+ 		fuse_ext_map_destroy(fb);
+ 		break;
+ 	}
 +	if (fb->ucounts)
 +		dec_ucount(fb->ucounts, UCOUNT_FUSE_BACKING_FILES);
  	kfree_rcu(fb, rcu);
  }
  
-@@ -40,12 +53,33 @@ void fuse_backing_files_init(struct fuse_conn *fc)
+@@ -53,14 +66,34 @@ void fuse_backing_files_init(struct fuse_conn *fc)
  
  static int fuse_backing_id_alloc(struct fuse_conn *fc, struct fuse_backing *fb)
  {
@@ -217,8 +225,10 @@ index 3890af6bbef6..afe80de78fe8 100644
 +	}
  	/* FIXME: xarray might be space inefficient */
 -	id = idr_alloc_cyclic(&fc->backing_files_map, fb, 1, 0, GFP_ATOMIC);
+-	if (id > 0)
 +	id = idr_alloc_cyclic(&fc->backing_files_map, fb, 1, 0, gfp);
 +	if (id > 0) {
+ 		fb->backing_id = id;
 +		fc->backing_files_count++;
 +		fc->backing_files_ro_count += fb->ro_only;
 +		fc->backing_files_opens++;
@@ -227,7 +237,7 @@ index 3890af6bbef6..afe80de78fe8 100644
  	spin_unlock(&fc->lock);
  	idr_preload_end();
  
-@@ -53,13 +87,27 @@ static int fuse_backing_id_alloc(struct fuse_conn *fc, struct fuse_backing *fb)
+@@ -68,13 +101,27 @@ static int fuse_backing_id_alloc(struct fuse_conn *fc, struct fuse_backing *fb)
  	return id;
  }
  
@@ -257,9 +267,9 @@ index 3890af6bbef6..afe80de78fe8 100644
  	spin_unlock(&fc->lock);
  
  	return fb;
-@@ -80,18 +128,57 @@ void fuse_backing_files_free(struct fuse_conn *fc)
- 	idr_destroy(&fc->backing_files_map);
- }
+@@ -129,6 +176,52 @@ static const struct dax_holder_operations fuse_dax_holder_ops = {
+ 	.notify_failure		= fuse_dax_notify_failure,
+ };
  
 +/*
 + * Files that show the state of the kernel have no pages to share with the FUSE
@@ -291,91 +301,115 @@ index 3890af6bbef6..afe80de78fe8 100644
 +	}
 +}
 +
++/* Whether a server without CAP_SYS_ADMIN may have the kernel read this file */
++static int fuse_backing_check_ro(struct file *file)
++{
++	/*
++	 * An O_PATH descriptor is no proof that the server may read the file:
++	 * open() did not check that.
++	 */
++	if (file->f_mode & FMODE_PATH)
++		return -EBADF;
++
++	if ((file->f_mode & (FMODE_READ | FMODE_WRITE)) != FMODE_READ)
++		return -EPERM;
++
++	return fuse_backing_is_virtual(file) ? -EINVAL : 0;
++}
++
+ static int fuse_backing_open_file(struct fuse_conn *fc, struct fuse_backing *fb, struct file *file)
+ {
+ 	struct inode *inode = file_inode(file);
+@@ -140,10 +233,17 @@ static int fuse_backing_open_file(struct fuse_conn *fc, struct fuse_backing *fb,
+ 
+ 	switch (inode->i_mode & S_IFMT) {
+ 	case S_IFREG:
+-		/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
+-		if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
++		if (!fc->passthrough)
+ 			return -EPERM;
+ 
++		if (fb->ro_only) {
++			err = fuse_backing_check_ro(file);
++			if (err)
++				return err;
++		} else if (!capable(CAP_SYS_ADMIN)) {
++			return -EPERM;
++		}
++
+ 		if (inode->i_sb->s_stack_depth >= fc->max_stack_depth)
+ 			return -ELOOP;
+ 
+@@ -183,14 +283,17 @@ static int fuse_backing_open_file(struct fuse_conn *fc, struct fuse_backing *fb,
+ 	}
+ }
+ 
+-static struct fuse_backing *fuse_backing_new(struct fuse_conn *fc, int fd)
++static struct fuse_backing *fuse_backing_new(struct fuse_conn *fc, int fd, bool ro_only)
+ {
+-	struct fuse_backing *fb __free(kfree) = kzalloc_obj(*fb);
++	struct fuse_backing *fb __free(kfree) =
++		kzalloc_obj(*fb, ro_only ? GFP_KERNEL_ACCOUNT : GFP_KERNEL);
+ 	int err;
+ 
+ 	if (!fb)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	fb->ro_only = ro_only;
++
+ 	CLASS(fd_raw, f)(fd);
+ 	if (fd_empty(f))
+ 		return ERR_PTR(-EBADF);
+@@ -215,7 +318,11 @@ int fuse_backing_open_64(struct fuse_conn *fc, struct fuse_backing_create_in *ma
+ 	if (!fc->backing_id_64)
+ 		return -EINVAL;
+ 
+-	fb = fuse_backing_new(fc, map->fd);
++	/*
++	 * Always with CAP_SYS_ADMIN: neither the limits nor fdinfo know the
++	 * files of a connection with 64 bit ids.
++	 */
++	fb = fuse_backing_new(fc, map->fd, false);
+ 	if (IS_ERR(fb))
+ 		return PTR_ERR(fb);
+ 
+@@ -230,6 +337,7 @@ int fuse_backing_open_64(struct fuse_conn *fc, struct fuse_backing_create_in *ma
  int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
  {
- 	struct file *file;
- 	struct super_block *backing_sb;
  	struct fuse_backing *fb = NULL;
-+	bool unpriv_ro = READ_ONCE(fuse_passthrough_unpriv_ro);
 +	bool ro_only;
  	int res;
  
  	pr_debug("%s: fd=%d flags=0x%x\n", __func__, map->fd, map->flags);
+@@ -241,10 +349,25 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
+ 	if (fc->backing_id_64)
+ 		goto out;
  
--	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
- 	res = -EPERM;
--	if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
-+	if (!fc->passthrough)
-+		goto out;
+-	fb = fuse_backing_new(fc, map->fd);
++	/* Without the setting capable() decides, and leaves an audit record */
++	ro_only = READ_ONCE(fuse_passthrough_unpriv_ro) &&
++		  !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN);
 +
-+	/* Leave an audit record only when the capability decides */
-+	if (unpriv_ro)
-+		ro_only = !ns_capable_noaudit(&init_user_ns, CAP_SYS_ADMIN);
-+	else if (capable(CAP_SYS_ADMIN))
-+		ro_only = false;
-+	else
- 		goto out;
- 
- 	res = -EINVAL;
-@@ -103,6 +190,24 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
- 	if (!file)
- 		goto out;
- 
-+	if (ro_only) {
++	fb = fuse_backing_new(fc, map->fd, ro_only);
+ 	res = PTR_ERR(fb);
+ 	if (!IS_ERR(fb)) {
+-		res = fuse_backing_id_alloc(fc, fb);
 +		/*
-+		 * An O_PATH descriptor is no proof that the server may read
-+		 * the file: open() did not check that.
++		 * A user can mount FUSE any number of times in a user namespace,
++		 * so a limit for each connection is none for the user.  This one
++		 * also counts for the users who created the namespaces.
 +		 */
-+		res = -EBADF;
-+		if (file->f_mode & FMODE_PATH)
-+			goto out_fput;
-+
-+		res = -EPERM;
-+		if ((file->f_mode & (FMODE_READ | FMODE_WRITE)) != FMODE_READ)
-+			goto out_fput;
-+
-+		res = -EINVAL;
-+		if (fuse_backing_is_virtual(file))
-+			goto out_fput;
-+	}
-+
- 	backing_sb = file_inode(file)->i_sb;
- 	res = -EINVAL;
- 	if (backing_sb->s_flags & SB_KERNMOUNT)
-@@ -117,16 +222,30 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
- 	if (backing_sb->s_stack_depth >= fc->max_stack_depth)
- 		goto out_fput;
- 
--	fb = kmalloc_obj(struct fuse_backing);
-+	fb = kmalloc_obj(struct fuse_backing,
-+			 ro_only ? GFP_KERNEL_ACCOUNT : GFP_KERNEL);
- 	res = -ENOMEM;
- 	if (!fb)
- 		goto out_fput;
- 
- 	fb->file = file;
- 	fb->cred = get_current_cred();
-+	fb->ro_only = ro_only;
-+	fb->ucounts = NULL;
- 	refcount_set(&fb->count, 1);
- 
--	res = fuse_backing_id_alloc(fc, fb);
-+	/*
-+	 * A user can mount FUSE any number of times in a user namespace, so a
-+	 * limit for each connection is none for the user.  This one also counts
-+	 * for the users who created the namespaces.
-+	 */
-+	if (ro_only) {
-+		fb->ucounts = inc_ucount(current_user_ns(), current_euid(),
-+					 UCOUNT_FUSE_BACKING_FILES);
-+		res = -EMFILE;
-+	}
-+	if (!ro_only || fb->ucounts)
-+		res = fuse_backing_id_alloc(fc, fb);
- 	if (res < 0) {
- 		fuse_backing_free(fb);
- 		fb = NULL;
-@@ -145,23 +264,34 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
++		if (ro_only) {
++			fb->ucounts = inc_ucount(current_user_ns(), current_euid(),
++						 UCOUNT_FUSE_BACKING_FILES);
++			res = -EMFILE;
++		}
++		if (!ro_only || fb->ucounts)
++			res = fuse_backing_id_alloc(fc, fb);
+ 		if (res < 0) {
+ 			fuse_backing_free(fb);
+ 			fb = NULL;
+@@ -259,6 +382,7 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
  int fuse_backing_close(struct fuse_conn *fc, int backing_id)
  {
  	struct fuse_backing *fb = NULL;
@@ -383,6 +417,9 @@ index 3890af6bbef6..afe80de78fe8 100644
  	int err;
  
  	pr_debug("%s: backing_id=%d\n", __func__, backing_id);
+@@ -266,19 +390,29 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
+ 	if (fc->backing_id_64)
+ 		return -EINVAL;
  
 -	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
  	err = -EPERM;
@@ -415,7 +452,7 @@ index 3890af6bbef6..afe80de78fe8 100644
  
  	fuse_backing_put(fb);
  	err = 0;
-@@ -171,6 +301,67 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
+@@ -288,6 +422,72 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
  	return err;
  }
  
@@ -443,6 +480,8 @@ index 3890af6bbef6..afe80de78fe8 100644
 + * shown than there were at the start, which also limits the buffer.  When that
 + * is full, seq_file calls again with a larger one, so formatting the rest would
 + * be wasted.
++ *
++ * A connection with 64 bit ids has no such files, and no IDR to look at.
 + */
 +void fuse_backing_show_fdinfo(struct seq_file *seq, struct fuse_conn *fc)
 +{
@@ -450,6 +489,9 @@ index 3890af6bbef6..afe80de78fe8 100644
 +	unsigned int count, left;
 +	u64 opens;
 +	int id = 1;
++
++	if (fc->backing_id_64)
++		return;
 +
 +	spin_lock(&fc->lock);
 +	count = fc->backing_files_count;
@@ -466,7 +508,7 @@ index 3890af6bbef6..afe80de78fe8 100644
 +		if (!fb)
 +			break;
 +
-+		inode = file_inode(fb->file);
++		inode = d_inode(fb->path.dentry);
 +		seq_printf(seq, "fuse_backing:\t%d %u:%u %llu %s\n", id,
 +			   MAJOR(inode->i_sb->s_dev), MINOR(inode->i_sb->s_dev),
 +			   inode->i_ino, fb->ro_only ? "ro" : "rw");
@@ -480,9 +522,9 @@ index 3890af6bbef6..afe80de78fe8 100644
 +}
 +#endif
 +
- struct fuse_backing *fuse_backing_lookup(struct fuse_conn *fc, int backing_id)
+ bool fuse_backing_is_dax(struct fuse_backing *fb)
  {
- 	struct fuse_backing *fb;
+ 	switch (fb->type) {
 diff --git a/fs/fuse/control.c b/fs/fuse/control.c
 index 21ffde596d61..8a60228e6edd 100644
 --- a/fs/fuse/control.c
@@ -497,10 +539,10 @@ index 21ffde596d61..8a60228e6edd 100644
   * This is non-NULL when the single instance of the control filesystem
   * exists.  Protected by fuse_mutex
 diff --git a/fs/fuse/dev.c b/fs/fuse/dev.c
-index 115841edb11f..411d63fdb4ea 100644
+index e6a9aab17b2d..f22a94618fcd 100644
 --- a/fs/fuse/dev.c
 +++ b/fs/fuse/dev.c
-@@ -2410,6 +2410,8 @@ static void fuse_dev_show_fdinfo(struct seq_file *seq, struct file *file)
+@@ -2307,6 +2307,8 @@ static void fuse_dev_show_fdinfo(struct seq_file *seq, struct file *file)
  		return;
  
  	seq_printf(seq, "fuse_connection:\t%u\n", fuse_conn_get_id(fud->chan->conn));
@@ -510,30 +552,30 @@ index 115841edb11f..411d63fdb4ea 100644
  #endif
  
 diff --git a/fs/fuse/dev.h b/fs/fuse/dev.h
-index f6c47ae0395b..450e6467b1b6 100644
+index dbffd5bed2f5..e231d83e0c2e 100644
 --- a/fs/fuse/dev.h
 +++ b/fs/fuse/dev.h
-@@ -16,6 +16,7 @@ struct fuse_copy_state;
- struct fuse_backing_map;
+@@ -17,6 +17,7 @@ struct fuse_backing_map;
+ struct fuse_backing_create_in;
  struct file;
  struct folio;
 +struct seq_file;
  enum fuse_notify_code;
  
  struct fuse_chan_param {
-@@ -87,6 +88,7 @@ int fuse_notify(struct fuse_conn *fc, enum fuse_notify_code code,
+@@ -88,6 +89,7 @@ int fuse_notify(struct fuse_conn *fc, enum fuse_notify_code code,
  
  int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map);
  int fuse_backing_close(struct fuse_conn *fc, int backing_id);
 +void fuse_backing_show_fdinfo(struct seq_file *seq, struct fuse_conn *fc);
+ int fuse_backing_open_64(struct fuse_conn *fc, struct fuse_backing_create_in *map);
+ int fuse_backing_close_64(struct fuse_conn *fc, u64 backing_id);
  
- int fuse_copy_one(struct fuse_copy_state *cs, void *val, unsigned size);
- int fuse_copy_folio(struct fuse_copy_state *cs, struct folio **foliop,
 diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
-index e3519e554b87..a7158c76be95 100644
+index bc04db28a814..39304ba240c0 100644
 --- a/fs/fuse/fuse_i.h
 +++ b/fs/fuse/fuse_i.h
-@@ -49,6 +49,9 @@
+@@ -50,6 +50,9 @@
  /** Number of dentries for each connection in the control filesystem */
  #define FUSE_CTL_NUM_DENTRIES 5
  
@@ -543,10 +585,11 @@ index e3519e554b87..a7158c76be95 100644
  /*
   * Dentries invalidation workqueue period, in seconds.  The value of this
   * parameter shall be >= FUSE_DENTRY_INVAL_FREQ_MIN seconds, or 0 (zero), in
-@@ -93,6 +96,12 @@ struct fuse_backing {
- 	struct file *file;
- 	const struct cred *cred;
- 
+@@ -119,6 +122,13 @@ struct fuse_backing {
+ 	};
+ 	u64 backing_id;
+ 	struct rhash_head hash_node;
++
 +	/* registered without CAP_SYS_ADMIN, serves only opens for reading */
 +	bool ro_only;
 +
@@ -556,7 +599,7 @@ index e3519e554b87..a7158c76be95 100644
  	/* refcount */
  	refcount_t count;
  	struct rcu_head rcu;
-@@ -420,7 +429,8 @@ struct fuse_conn {
+@@ -449,7 +459,8 @@ struct fuse_conn {
  	/**
  	 * @lock: Lock protecting:
  	 * - polled_files
@@ -566,10 +609,10 @@ index e3519e554b87..a7158c76be95 100644
  	 * - curr_bucket
  	 */
  	spinlock_t lock;
-@@ -763,6 +773,15 @@ struct fuse_conn {
- #ifdef CONFIG_FUSE_PASSTHROUGH
- 	/** @backing_files_map: IDR for backing files ids */
- 	struct idr backing_files_map;
+@@ -821,6 +832,15 @@ struct fuse_conn {
+ 		/** @backing_64_ht: 64 bit ID lookup hash table */
+ 		struct rhashtable backing_64_ht;
+ 	};
 +
 +	/** @backing_files_count: Number of entries in backing_files_map */
 +	unsigned int backing_files_count;
@@ -583,11 +626,11 @@ index e3519e554b87..a7158c76be95 100644
  };
  
 diff --git a/fs/fuse/passthrough.c b/fs/fuse/passthrough.c
-index 295803607e76..1a4dcf490fb8 100644
+index 0ed964c479d9..c97c755529f8 100644
 --- a/fs/fuse/passthrough.c
 +++ b/fs/fuse/passthrough.c
-@@ -144,6 +144,33 @@ ssize_t fuse_passthrough_mmap(struct file *file, struct vm_area_struct *vma)
- 	return backing_file_mmap(backing_file, vma, &ctx);
+@@ -176,6 +176,33 @@ int fuse_passthrough_fadvise(struct file *file, loff_t offset, loff_t len, int a
+ 	return ret;
  }
  
 +/*
@@ -613,35 +656,31 @@ index 295803607e76..1a4dcf490fb8 100644
 +
 +	scoped_with_creds(fb->cred)
 +		backing_file = backing_file_open(file, flags | O_RDONLY,
-+						 &fb->file->f_path, fb->cred);
++						 &fb->path, fb->cred);
 +	return backing_file;
 +}
 +
  /*
   * Setup passthrough to a backing file.
-  *
-@@ -163,9 +190,19 @@ struct fuse_backing *fuse_passthrough_open(struct file *file, int backing_id)
- 	if (!fb)
- 		return ERR_PTR(fuse_EIO("backing not found"));
+  */
+@@ -196,8 +223,16 @@ int fuse_passthrough_open(struct file *file, struct fuse_backing *fb)
+ 	if (IS_DAX(file_inode(file)))
+ 		return fuse_EIO("dax mode on backing file not supported");
  
 +	if (fb->ro_only &&
 +	    ((file->f_mode & (FMODE_READ | FMODE_WRITE)) != FMODE_READ ||
-+	     (file->f_flags & (O_TRUNC | O_APPEND | O_PATH)))) {
-+		fuse_backing_put(fb);
-+		return ERR_PTR(-EPERM);
-+	}
++	     (file->f_flags & (O_TRUNC | O_APPEND | O_PATH))))
++		return -EPERM;
 +
  	/* Allocate backing file per fuse file to store fuse path */
--	backing_file = backing_file_open(file, file->f_flags,
--					 &fb->file->f_path, fb->cred);
+-	backing_file = backing_file_open(file, file->f_flags, &fb->path, fb->cred);
 +	if (fb->ro_only)
 +		backing_file = fuse_backing_file_open_ro(file, fb);
 +	else
-+		backing_file = backing_file_open(file, file->f_flags,
-+						 &fb->file->f_path, fb->cred);
- 	if (IS_ERR(backing_file)) {
- 		fuse_backing_put(fb);
- 		return ERR_PTR(fuse_EIO("failed to open backing file (%ld)", PTR_ERR(backing_file)));
++		backing_file = backing_file_open(file, file->f_flags, &fb->path, fb->cred);
+ 	if (IS_ERR(backing_file))
+ 		return fuse_EIO("failed to open backing file (%ld)", PTR_ERR(backing_file));
+ 
 diff --git a/fs/fuse/sysctl.c b/fs/fuse/sysctl.c
 index 74eca5ce9a2c..6635179dc644 100644
 --- a/fs/fuse/sysctl.c
@@ -698,7 +737,7 @@ index 948d88417133..fd3c52f7f295 100644
  
  #endif /* _FS_FUSE_SYSCTL_H */
 diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
-index e38d9e60569f..7d650b15bac4 100644
+index 91232053775d..b3186b999057 100644
 --- a/include/linux/user_namespace.h
 +++ b/include/linux/user_namespace.h
 @@ -60,6 +60,9 @@ enum ucount_type {

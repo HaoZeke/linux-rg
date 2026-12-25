@@ -2,8 +2,10 @@
 # Contributor: Jan Alexander Steffens (heftig) <heftig@archlinux.org>
 
 pkgbase=linux-rg
-pkgver=7.3.11.arch1
-pkgrel=7
+# Without .archN: a kernel.org release that Arch has not tagged yet. pacman
+# takes 7.4.arch1 as newer than 7.4.
+pkgver=7.4
+pkgrel=1
 pkgdesc="Arch's kernel with BORE, BBRv3, ADIOS and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
@@ -35,10 +37,10 @@ options=(
   !debug
   !strip
 )
-_srcname=linux-${pkgver%.*}
-_srctag=v${pkgver%.*}-${pkgver##*.}
+_srcname=linux-${pkgver%.arch*}
 # The patches of this tree, in the order they are applied.
 _patches=(
+  0000-arch-userns-clone.patch
   0001-bore-cachy.patch
   0002-bore-group-weight.patch
   0003-bbr3-zen.patch
@@ -61,27 +63,22 @@ _patches=(
   0044-dmi-profile-overwrite.patch
   0045-timens-rtc-tai-sock-ts-shield.patch
   0046-rust-remap-proc-macro-paths.patch
-
+  0047-mglru-skip-boosted-aging.patch
+  0048-mglru-cap-ttl-priority.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
 # checksum of every file.
 source=(
   https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/${_srcname}.tar.{xz,sign}
-  https://github.com/archlinux/linux/releases/download/$_srctag/linux-$_srctag.patch.zst{,.sig}
 )
 validpgpkeys=(
   ABAF11C65A2970B130ABE3C479BE3E4300411886  # Linus Torvalds
   647F28654894E3BD457199BE38DBBDC86092693E  # Greg Kroah-Hartman
-  83BC8889351B5DEBBB68416EB8AC08600F108CDF  # Jan Alexander Steffens (heftig)
 )
-sha256sums=('8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e'
-            'SKIP'
-            '14785d889ab2fca72ad3ecb28ea4b6ffb8bce42f9b7bc58a4d6b27c245c98887'
+sha256sums=('59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6'
             'SKIP')
-b2sums=('6fa6e6d31484c33c51e5c3f3952231c9255efacf1e7bbc13dce380eb58f149b1be93a106b5aef7a98c1e7c9393f0b70631028a0118cf4c57d9636d0f22d26e7a'
-        'SKIP'
-        '35da2aadc36735e5895efeaecd5c34ae43c22e27a102613217f4ca323c0c00f2d5eb8b45ea27456596a43bfa9ef6611eefb4c54c8c5eb5004b81d6359df517ee'
+b2sums=('e88137891cdc4faf823dbc675ce05374a32c1f1704206c891834446a6025ff1e75d963caeb5f9014497633e0b4398f1f059b5dc4e87fbc1b891b093453e2cab8'
         'SKIP')
 
 # https://www.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc
@@ -154,13 +151,7 @@ prepare() {
 
   # -F0 rejects context that does not match. Stop at the first failure
   # so a later patch cannot land on a half-applied tree.
-  local src arch_patch
-  arch_patch="linux-${_srctag}.patch"
-  echo "Applying patch $arch_patch..."
-  if ! patch -Np1 -F0 --batch --forward < "../$arch_patch"; then
-    printf 'failed to apply %s\n' "$arch_patch" >&2
-    exit 1
-  fi
+  local src
   # LINUX_RG_TEST_PATCHES names patches that only a measurement needs.
   local -a test_patches
   read -ra test_patches <<< "${LINUX_RG_TEST_PATCHES:-}"

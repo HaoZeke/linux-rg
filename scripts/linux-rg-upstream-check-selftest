@@ -2,24 +2,17 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-checker="$repo/scripts/linux-rg-upstream-check"
+script="$repo/scripts/linux-rg-upstream-check"
 
 fail() {
   printf 'fail: %s\n' "$1" >&2
   exit 1
 }
 
-test -x "$checker" || fail "missing checker: $checker"
+test -x "$script" || fail "missing checker: $script"
 
 tmpdir=$(mktemp -d)
 trap 'rm -rf "$tmpdir"' EXIT
-
-pkgver=$(sed -n 's/^pkgver=//p' "$repo/PKGBUILD")
-kver=${pkgver%.arch*}
-series=${kver%.*}
-major=${series%%.*}
-minor=${series#*.}
-current="v${kver}-${pkgver##*.}"
 
 cat >"$tmpdir/releases.json" <<'JSON'
 {"releases": [
@@ -35,23 +28,48 @@ run() {
   echo "$rc"
 }
 
-printf '%s\nv%s.0-arch1\n' "$current" "$series" >"$tmpdir/tags"
-[[ $(run) == 0 ]] || fail "the current tag should be up to date: $(cat "$tmpdir/out")"
-rg -Fq "current=$current" "$tmpdir/out" || fail "should print the current tag"
-rg -Fq 'stable=99.0.1' "$tmpdir/out" || fail "should print kernel.org stable"
-rg -Fq 'mainline=99.1-rc1' "$tmpdir/out" || fail "should print kernel.org mainline"
+# The checker reads the PKGBUILD above its own directory. The first version is
+# the one of the package, then one with a tag of Arch and one without.
+mkdir "$tmpdir/scripts"
+install "$script" "$tmpdir/scripts/"
+checker="$tmpdir/scripts/linux-rg-upstream-check"
+for pkgver in "$(sed -n 's/^pkgver=//p' "$repo/PKGBUILD")" 7.3.11.arch1 7.4; do
+  printf 'pkgver=%s\n' "$pkgver" >"$tmpdir/PKGBUILD"
+  kver=${pkgver%.arch*}
+  major=${kver%%.*}
+  minor=${kver#*.}
+  minor=${minor%%.*}
+  series=$major.$minor
+  current=v$kver
+  [[ $pkgver != *.arch* ]] || current+=-${pkgver##*.}
 
-printf '%s\nv%s.999-arch1\n' "$current" "$series" >"$tmpdir/tags"
-[[ $(run) == 10 ]] || fail "a newer tag in the series should exit 10: $(cat "$tmpdir/out")"
-rg -Fq "series_tip=v${series}.999-arch1" "$tmpdir/out" || fail "should name the series tip"
+  {
+    [[ $current != *-arch* ]] || printf '%s\nv%s.0-arch1\n' "$current" "$series"
+    printf 'v%s.%s.1-arch1\n' "$major" "$((minor - 1))"
+  } >"$tmpdir/tags"
+  [[ $(run) == 0 ]] || fail "the current tag should be up to date: $(cat "$tmpdir/out")"
+  rg -Fq "current=$current" "$tmpdir/out" || fail "should print the current tag"
+  rg -Fq 'stable=99.0.1' "$tmpdir/out" || fail "should print kernel.org stable"
+  rg -Fq 'mainline=99.1-rc1' "$tmpdir/out" || fail "should print kernel.org mainline"
 
-printf '%s\nv%s.%s.1-arch1\n' "$current" "$major" "$((minor + 1))" >"$tmpdir/tags"
-[[ $(run) == 11 ]] || fail "only a newer series should exit 11: $(cat "$tmpdir/out")"
+  printf '%s\nv%s.999-arch1\n' "$current" "$series" >"$tmpdir/tags"
+  [[ $(run) == 10 ]] || fail "a newer tag in the series should exit 10: $(cat "$tmpdir/out")"
+  rg -Fq "series_tip=v${series}.999-arch1" "$tmpdir/out" || fail "should name the series tip"
 
-printf 'v%s.%s.1-arch1\n%s\n' "$major" "$((minor - 1))" "$current" >"$tmpdir/tags"
-[[ $(run) == 0 ]] || fail "an older series must not count as newer: $(cat "$tmpdir/out")"
+  printf '%s\nv%s.%s.1-arch1\n' "$current" "$major" "$((minor + 1))" >"$tmpdir/tags"
+  [[ $(run) == 11 ]] || fail "only a newer series should exit 11: $(cat "$tmpdir/out")"
 
-printf 'not-a-tag\n' >"$tmpdir/tags"
-[[ $(run) == 2 ]] || fail "no usable tags should exit 2"
+  printf 'v%s.%s.1-arch1\n%s\n' "$major" "$((minor - 1))" "$current" >"$tmpdir/tags"
+  [[ $(run) == 0 ]] || fail "an older series must not count as newer: $(cat "$tmpdir/out")"
+
+  printf 'not-a-tag\n' >"$tmpdir/tags"
+  [[ $(run) == 2 ]] || fail "no usable tags should exit 2"
+done
+
+# Arch's first tag of a release replaces the version without a tag.
+printf 'pkgver=7.4\n' >"$tmpdir/PKGBUILD"
+printf 'v7.4-arch1\nv7.3.11-arch1\n' >"$tmpdir/tags"
+[[ $(run) == 10 ]] || fail "the first tag of the release should exit 10: $(cat "$tmpdir/out")"
+rg -Fq 'series_tip=v7.4-arch1' "$tmpdir/out" || fail "should name the first tag"
 
 printf 'ok\n'

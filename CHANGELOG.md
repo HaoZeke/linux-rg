@@ -3,6 +3,28 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## 7.4-1
+
+### Kernel
+
+- Linux 7.4 from kernel.org, because Arch has not tagged it yet. `0000` is
+  Arch's switch `kernel.unprivileged_userns_clone`, so nothing is lost.
+- `0001`, `0003`, `0018`, `0035`, `0036` and `0040` are ported to 7.4. The other
+  patches changed only in line numbers, context and headers.
+- `0047` and `0048` stop two false kills by the multi-gen LRU with `min_ttl_ms`:
+  one while memory is free but fragmented, one with many small cgroups.
+- Linux 7.4 brings the SMT-aware choice of an idle CPU, so no patch is needed.
+  On these machines it changes nothing by default; `docs/patches.org` has the
+  reason.
+
+### Tools
+
+- The scripts accept a version that Arch has not tagged.
+- The boot test checks both cases of `min_ttl_ms` and the switch for user
+  namespaces.
+- The time namespace test waits until the kernel stamps packets. On a busy
+  machine it failed now and then without a fault of the kernel.
+
 ## 7.3.11.arch1-7
 
 ### Tools

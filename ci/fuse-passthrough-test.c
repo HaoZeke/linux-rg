@@ -622,14 +622,16 @@ static void check_sysctls(void)
 
 /*
  * With the setting at 0 and nothing to give back, every ioctl gets EPERM as in
- * a kernel without the patch, and says nothing about the id.
+ * a kernel without the patch, and says nothing about the id. Since Linux 7.4 an
+ * open looks at the descriptor first, also in that kernel, so one that is not
+ * open gets EBADF.
  */
 static void check_off(void)
 {
 	int fd = backing_file("data", O_RDONLY);
 
 	open_front("read", O_RDONLY, EPERM, "read-only backing file");
-	check_user(backing_open, -1, EPERM, "no backing file at all");
+	check_user(backing_open, -1, EBADF, "no backing file at all");
 	check_user(backing_close, -1, EPERM, "close of id -1");
 	check_user(backing_close, 0, EPERM, "close of id 0");
 	check_user(backing_close, 1, EPERM, "close of id 1, which does not exist");
