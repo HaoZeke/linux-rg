@@ -1,0 +1,79 @@
+name: warp-userspace
+
+on:
+  push:
+    branches: ['**']
+    paths:
+      - '*.patch'
+      - PKGBUILD
+      - 'ci/**'
+      - 'warp/**'
+      - docs/warp.org
+      - scripts/linux-rg-warp-userspace-guest
+      - scripts/linux-rg-warp-userspace-test
+      - .github/workflows/warp-userspace.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  warp-userspace:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: plain
+            memory: 2G
+            timeout: 900
+          - name: kasan
+            memory: 4G
+            timeout: 1800
+            fragment: ci/kasan.config
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: warp-userspace-${{ matrix.name }}-${{ hashFiles('*.patch', 'ci/*.config') }}
+          restore-keys: warp-userspace-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev dwarves \
+            zstd cpio iproute2 busybox-static qemu-system-x86 ccache musl-tools
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay-work
+      - name: Build and boot
+        env:
+          MEMORY: ${{ matrix.memory }}
+          TIMEOUT: ${{ matrix.timeout }}
+        run: |
+          PATH=/usr/lib/ccache:$PATH scripts/linux-rg-warp-userspace-test \
+            ~/replay-work/linux-* ~/warp-work ${{ matrix.fragment }}
+      - name: Keep the compiled objects
+        # Also after a failure: the next run then compiles only what changed.
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: warp-serial-${{ matrix.name }}
+          path: ~/warp-work/serial.log
