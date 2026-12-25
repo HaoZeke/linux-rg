@@ -5,6 +5,16 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0082` adds the sysctl `kernel.yama.read_scope`, which is 0 by default and
+  then changes nothing. With 1, reads of another process follow
+  `kernel.yama.ptrace_scope`. With `ptrace_scope=1` a program can no longer
+  open `/proc/PID/maps`, `environ`, `exe` or `fd` of a process of the same
+  user that is not its descendant, and gets `EACCES`. `CAP_SYS_PTRACE` and
+  `PR_SET_PTRACER` still give access. `ps` still lists every process, but
+  `lsof` and `nsenter` need root for unrelated processes.
+
 ## 7.4-6 - 2026-12-25
 
 ### Kernel
