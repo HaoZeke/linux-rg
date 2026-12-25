@@ -321,12 +321,21 @@ does not match. The helper exits 0 when `kvm` is not loaded or the
 parameter is absent. `generic` and `rgam5terra` do not install the rule.
 `LINUX_RG_SYSFS_ROOT` overrides `/sys` for that helper.
 
+## Workload slices
+
+`linux-rg-seat.slice`, `linux-rg-llm.slice`, and `linux-rg-agent.slice`
+keep the Wayland seat, local inference, and coding-agent swarms on
+separate cgroup v2 budgets. `linux-rg-agent-run` starts a command in
+the agent or inference slice. `docs/ai-workload-slices.org` lists the
+16 GiB, 32 GiB, and 48 GiB drop-ins.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
+- `docs/ai-workload-slices.org` -- seat, inference, and agent cgroup slices
 - `docs/privacy-preset.org` -- the opt-in privacy preset, the host-clock shield, and the supplicant hook
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
 - `docs/sandbox.org` -- BPF fence for local sensors, and the io_uring sandbox

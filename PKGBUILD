@@ -213,6 +213,40 @@ build() {
   "$startdir/sandbox/build" "$srcdir/sandbox-out" "$PWD" "$PWD/vmlinux"
 }
 
+# Workload slices for the seat, local inference, and coding-agent swarms.
+# Every package gets the three units and linux-rg-agent-run. A fleet
+# profile also gets the drop-in for its RAM: 16 GiB, 32 GiB, or the
+# 48 GiB Terra, which adds a CCD pin. The same files are installed for
+# the system manager and the user manager. generic and warp-guest have
+# no drop-in.
+_linux_rg_install_ai_slices() {
+  local profile=$1 tier unit dir
+  install -Dm755 "$startdir/scripts/linux-rg-agent-run" \
+    "$pkgdir/usr/bin/linux-rg-agent-run"
+  install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
+    "$startdir/ai-slices/linux-rg-seat.slice" \
+    "$startdir/ai-slices/linux-rg-llm.slice" \
+    "$startdir/ai-slices/linux-rg-agent.slice"
+  install -Dt "$pkgdir/usr/lib/systemd/user" -m644 \
+    "$startdir/ai-slices/linux-rg-seat.slice" \
+    "$startdir/ai-slices/linux-rg-llm.slice" \
+    "$startdir/ai-slices/linux-rg-agent.slice"
+  case $profile in
+    rglat5340|rgSURFLat) tier=16g ;;
+    rgx1gen11) tier=32g ;;
+    rgam5terra) tier=48g ;;
+    *) return 0 ;;
+  esac
+  for unit in linux-rg-agent.slice linux-rg-llm.slice; do
+    # Source dirs omit the .d suffix. The tree ignores names that end in .d.
+    dir=$startdir/ai-slices/drop-in/$tier/$unit
+    install -Dt "$pkgdir/usr/lib/systemd/system/$unit.d" -m644 "$dir"/*.conf
+    install -Dt "$pkgdir/usr/lib/systemd/user/$unit.d" -m644 "$dir"/*.conf
+  done
+  install -Dm644 "$startdir/ai-slices/attrs/$tier" \
+    "$pkgdir/usr/lib/linux-rg/ai-slices/attrs"
+}
+
 _package() {
   depends=(
     coreutils
@@ -425,6 +459,7 @@ _package() {
   if [[ $profile == rglat5340 || $profile == rgx1gen11 || $profile == rgSURFLat ]]; then
     install -Dt "$pkgdir/usr/bin" -m755 "$startdir/linux-rg-s0ix-preflight"
   fi
+  _linux_rg_install_ai_slices "$profile"
 }
 
 _package-headers() {

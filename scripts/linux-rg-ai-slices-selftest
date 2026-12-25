@@ -1,0 +1,656 @@
+#!/usr/bin/env bash
+# Slice units, per-machine drop-ins, packaging, and linux-rg-agent-run.
+# systemd-analyze verify runs when it is installed. No root, no kernel build.
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+run=$repo/scripts/linux-rg-agent-run
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+umask 022
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+unit_key_ok() {
+  case $1 in
+    Description|Before) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+slice_key_ok() {
+  case $1 in
+    CPUAccounting|MemoryAccounting|IOAccounting|CPUWeight|IOWeight|TasksMax|\
+      CPUQuota|CPUQuotaPeriodSec|MemoryMin|MemoryLow|MemoryHigh|MemoryMax|\
+      MemorySwapMax|ManagedOOMSwap|ManagedOOMMemoryPressure|\
+      ManagedOOMMemoryPressureLimit|ManagedOOMPreference|AllowedCPUs)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Load one unit or drop-in into unit_rows as section, key, value.
+load_unit() {
+  local file=$1 raw line section= key val
+  unit_rows=()
+  [[ -f $file ]] || fail "missing $file"
+  while IFS= read -r raw || [[ -n $raw ]]; do
+    line=${raw%%#*}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    [[ -z $line ]] && continue
+    if [[ $line =~ ^\[([A-Za-z]+)\]$ ]]; then
+      section=${BASH_REMATCH[1]}
+      case $section in
+        Unit|Slice) ;;
+        *) fail "$file: unknown section $section" ;;
+      esac
+      continue
+    fi
+    [[ $line == *=* ]] || fail "$file: not a key: $line"
+    [[ -n $section ]] || fail "$file: key before a section: $line"
+    key=${line%%=*}
+    val=${line#*=}
+    [[ $key != *[[:space:]]* && -n $key ]] || fail "$file: bad key in $line"
+    case $section in
+      Unit) unit_key_ok "$key" || fail "$file: unknown Unit key $key" ;;
+      Slice) slice_key_ok "$key" || fail "$file: unknown Slice key $key" ;;
+    esac
+    unit_rows+=("$section"$'\t'"$key"$'\t'"$val")
+  done <"$file"
+  ((${#unit_rows[@]})) || fail "$file is empty"
+}
+
+value_of() {
+  local row section key val found=
+  REPLY=
+  for row in "${unit_rows[@]}"; do
+    IFS=$'\t' read -r section key val <<<"$row"
+    [[ $section == Slice && $key == "$1" ]] || continue
+    [[ -z $found ]] || fail "$current: two $1"
+    found=$val
+  done
+  REPLY=$found
+}
+
+must() {
+  value_of "$1"
+  [[ $REPLY == "$2" ]] || fail "$current: $1 is ${REPLY:-missing}, want $2"
+}
+
+absent() {
+  value_of "$1"
+  [[ -z $REPLY ]] || fail "$current: $1 is set to $REPLY"
+}
+
+declare -A merged
+merge_reset() {
+  unset merged
+  declare -gA merged
+}
+
+merge_file() {
+  local row section key val
+  load_unit "$1"
+  for row in "${unit_rows[@]}"; do
+    IFS=$'\t' read -r section key val <<<"$row"
+    [[ $section == Slice ]] || continue
+    merged[$key]=$val
+  done
+}
+
+merged_must() {
+  local got
+  [[ -n ${merged[$1]+x} ]] || fail "$current: merged $1 is missing, want $2"
+  got=${merged[$1]}
+  [[ $got == "$2" ]] || fail "$current: merged $1 is $got, want $2"
+}
+
+merged_absent() {
+  if [[ -n ${merged[$1]+x} ]]; then
+    fail "$current: merged $1 is ${merged[$1]}"
+  fi
+}
+
+ascii_file() {
+  if LC_ALL=C grep -n '[^[:print:][:space:]]' "$1"; then
+    fail "$1 is not ASCII"
+  fi
+}
+
+# --- files the package ships ---
+
+current=base
+for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice; do
+  ascii_file "$repo/ai-slices/$unit"
+  load_unit "$repo/ai-slices/$unit"
+  must_before=0
+  for row in "${unit_rows[@]}"; do
+    IFS=$'\t' read -r section key val <<<"$row"
+    if [[ $section == Unit && $key == Before && $val == slices.target ]]; then
+      must_before=1
+    fi
+    if [[ $section == Unit && $key == Description && -z $val ]]; then
+      fail "$unit has an empty Description"
+    fi
+  done
+  [[ $must_before -eq 1 ]] || fail "$unit is not ordered before slices.target"
+done
+
+current=$repo/ai-slices/linux-rg-seat.slice
+load_unit "$current"
+must CPUAccounting yes
+must MemoryAccounting yes
+must IOAccounting yes
+must CPUWeight 200
+must IOWeight 200
+must MemoryMin 256M
+must MemoryLow 1G
+must ManagedOOMPreference omit
+absent CPUQuota
+absent MemoryHigh
+absent AllowedCPUs
+absent TasksMax
+
+current=$repo/ai-slices/linux-rg-llm.slice
+load_unit "$current"
+must CPUAccounting yes
+must MemoryAccounting yes
+must IOAccounting yes
+must CPUWeight 150
+must IOWeight 150
+must MemoryLow 512M
+must ManagedOOMPreference omit
+absent CPUQuota
+absent MemoryHigh
+absent MemoryMax
+absent AllowedCPUs
+
+current=$repo/ai-slices/linux-rg-agent.slice
+load_unit "$current"
+must CPUAccounting yes
+must MemoryAccounting yes
+must IOAccounting yes
+must CPUWeight 50
+must IOWeight 50
+must TasksMax 512
+must CPUQuota 400%
+must CPUQuotaPeriodSec 100ms
+must MemoryHigh 3G
+must MemoryMax 4G
+must MemorySwapMax 2G
+must ManagedOOMSwap kill
+must ManagedOOMMemoryPressure kill
+must ManagedOOMMemoryPressureLimit 60%
+absent AllowedCPUs
+absent ManagedOOMPreference
+
+check_budget_only() {
+  local file=$1 row section key n=0
+  current=$file
+  load_unit "$file"
+  for row in "${unit_rows[@]}"; do
+    IFS=$'\t' read -r section key _ <<<"$row"
+    [[ $section == Slice ]] || continue
+    [[ $key == AllowedCPUs ]] && fail "$file pins CPUs"
+    n=$((n + 1))
+  done
+  ((n > 0)) || fail "$file has no Slice keys"
+}
+
+check_pin_only() {
+  local file=$1 want=$2 row section key val n=0
+  current=$file
+  load_unit "$file"
+  for row in "${unit_rows[@]}"; do
+    IFS=$'\t' read -r section key val <<<"$row"
+    [[ $section == Slice ]] || continue
+    [[ $key == AllowedCPUs ]] || fail "$file has $key"
+    [[ $val == "$want" ]] || fail "$file AllowedCPUs is $val, want $want"
+    n=$((n + 1))
+  done
+  [[ $n -eq 1 ]] || fail "$file has $n Slice keys"
+}
+
+check_budget_only "$repo/ai-slices/drop-in/16g/linux-rg-agent.slice/10-budget.conf"
+check_budget_only "$repo/ai-slices/drop-in/16g/linux-rg-llm.slice/10-budget.conf"
+check_budget_only "$repo/ai-slices/drop-in/32g/linux-rg-agent.slice/10-budget.conf"
+check_budget_only "$repo/ai-slices/drop-in/32g/linux-rg-llm.slice/10-budget.conf"
+check_budget_only "$repo/ai-slices/drop-in/48g/linux-rg-agent.slice/10-budget.conf"
+check_budget_only "$repo/ai-slices/drop-in/48g/linux-rg-llm.slice/10-budget.conf"
+check_pin_only "$repo/ai-slices/drop-in/48g/linux-rg-agent.slice/20-ccd.conf" 8-15,24-31
+check_pin_only "$repo/ai-slices/drop-in/48g/linux-rg-llm.slice/20-ccd.conf" 0-7,16-23
+[[ ! -e $repo/ai-slices/drop-in/16g/linux-rg-agent.slice/20-ccd.conf ]] \
+  || fail "16 GiB agent drop-in pins CPUs"
+[[ ! -e $repo/ai-slices/drop-in/32g/linux-rg-llm.slice/20-ccd.conf ]] \
+  || fail "32 GiB inference drop-in pins CPUs"
+
+expand_cpus() {
+  local spec=$1 part a b i
+  local -a parts
+  IFS=',' read -ra parts <<<"$spec"
+  for part in "${parts[@]}"; do
+    if [[ $part == *-* ]]; then
+      a=${part%%-*}
+      b=${part##*-}
+      for ((i = a; i <= b; i++)); do
+        printf '%s\n' "$i"
+      done
+    else
+      printf '%s\n' "$part"
+    fi
+  done | sort
+}
+
+llm_cpus=$(expand_cpus 0-7,16-23)
+agent_cpus=$(expand_cpus 8-15,24-31)
+overlap=$(comm -12 <(printf '%s\n' "$llm_cpus") <(printf '%s\n' "$agent_cpus"))
+[[ -z $overlap ]] || fail "CCD ranges overlap: $overlap"
+[[ $(expand_cpus 0-7,16-23 | wc -l) -eq 16 ]] || fail "inference CCD is not 16 threads"
+[[ $(expand_cpus 8-15,24-31 | wc -l) -eq 16 ]] || fail "agent CCD is not 16 threads"
+
+merge_tier() {
+  local tier=$1 unit=$2 file
+  merge_reset
+  merge_file "$repo/ai-slices/$unit"
+  if [[ $tier != none ]]; then
+    for file in "$repo/ai-slices/drop-in/$tier/$unit"/*.conf; do
+      [[ -e $file ]] || continue
+      merge_file "$file"
+    done
+  fi
+}
+
+current='16g agent'
+merge_tier 16g linux-rg-agent.slice
+merged_must CPUWeight 40
+merged_must IOWeight 40
+merged_must CPUQuota 400%
+merged_must CPUQuotaPeriodSec 100ms
+merged_must MemoryHigh 3G
+merged_must MemoryMax 4G
+merged_must MemorySwapMax 2G
+merged_must TasksMax 512
+merged_must ManagedOOMSwap kill
+merged_absent AllowedCPUs
+
+current='32g agent'
+merge_tier 32g linux-rg-agent.slice
+merged_must CPUWeight 40
+merged_must IOWeight 40
+merged_must CPUQuota 400%
+merged_must MemoryHigh 8G
+merged_must MemoryMax 10G
+merged_must MemorySwapMax 4G
+merged_must TasksMax 512
+merged_absent AllowedCPUs
+
+current='48g agent'
+merge_tier 48g linux-rg-agent.slice
+merged_must CPUWeight 50
+merged_must IOWeight 50
+merged_must CPUQuota 600%
+merged_must CPUQuotaPeriodSec 100ms
+merged_must MemoryHigh 12G
+merged_must MemoryMax 16G
+merged_must MemorySwapMax 8G
+merged_must TasksMax 512
+merged_must AllowedCPUs 8-15,24-31
+
+current='16g llm'
+merge_tier 16g linux-rg-llm.slice
+merged_must CPUWeight 150
+merged_must IOWeight 150
+merged_must MemoryLow 512M
+merged_must MemoryHigh 4G
+merged_must MemoryMax 6G
+merged_must ManagedOOMPreference omit
+merged_absent CPUQuota
+merged_absent AllowedCPUs
+
+current='32g llm'
+merge_tier 32g linux-rg-llm.slice
+merged_must CPUWeight 150
+merged_must MemoryLow 1G
+merged_must MemoryHigh 10G
+merged_must MemoryMax 14G
+merged_absent CPUQuota
+merged_absent AllowedCPUs
+
+current='48g llm'
+merge_tier 48g linux-rg-llm.slice
+merged_must CPUWeight 150
+merged_must IOWeight 150
+merged_must MemoryLow 2G
+merged_must MemoryHigh 20G
+merged_must MemoryMax 28G
+merged_must AllowedCPUs 0-7,16-23
+merged_absent CPUQuota
+
+current='seat'
+merge_tier none linux-rg-seat.slice
+merged_must CPUWeight 200
+merged_must IOWeight 200
+merged_must MemoryMin 256M
+merged_must MemoryLow 1G
+merged_absent CPUQuota
+merged_absent AllowedCPUs
+
+for tier in 16g 32g 48g; do
+  [[ ! -d $repo/ai-slices/drop-in/$tier/linux-rg-seat.slice ]] \
+    || fail "$tier has a seat drop-in"
+done
+
+attr_has() {
+  grep -qxF -- "$2" "$1" || fail "$1 lacks $2"
+}
+
+for tier in 16g 32g; do
+  ascii_file "$repo/ai-slices/attrs/$tier"
+  attr_has "$repo/ai-slices/attrs/$tier" "linux-rg-seat.slice cpu.uclamp.min 20.00"
+  attr_has "$repo/ai-slices/attrs/$tier" "linux-rg-llm.slice cpu.uclamp.min 50.00"
+  attr_has "$repo/ai-slices/attrs/$tier" "linux-rg-agent.slice cpu.uclamp.max 40.00"
+  attr_has "$repo/ai-slices/attrs/$tier" "linux-rg-agent.slice cpu.max.burst 200000"
+  attr_has "$repo/ai-slices/attrs/$tier" "linux-rg-agent.slice memory.oom.group 1"
+  attr_has "$repo/ai-slices/attrs/$tier" "linux-rg-llm.slice memory.oom.group 1"
+done
+ascii_file "$repo/ai-slices/attrs/48g"
+attr_has "$repo/ai-slices/attrs/48g" "linux-rg-seat.slice cpu.uclamp.min 20.00"
+attr_has "$repo/ai-slices/attrs/48g" "linux-rg-llm.slice cpu.uclamp.min 50.00"
+attr_has "$repo/ai-slices/attrs/48g" "linux-rg-agent.slice cpu.max.burst 200000"
+attr_has "$repo/ai-slices/attrs/48g" "linux-rg-agent.slice memory.oom.group 1"
+if grep -vE '^[[:space:]]*(#|$)' "$repo/ai-slices/attrs/48g" | grep -q 'cpu.uclamp.max'; then
+  fail "48 GiB attrs set cpu.uclamp.max"
+fi
+
+if command -v systemd-analyze >/dev/null; then
+  for tier in none 16g 32g 48g; do
+    root=$tmp/verify-$tier
+    mkdir -p "$root/usr/lib/systemd/system"
+    cp -a "$repo/ai-slices/linux-rg-seat.slice" \
+      "$repo/ai-slices/linux-rg-llm.slice" \
+      "$repo/ai-slices/linux-rg-agent.slice" \
+      "$root/usr/lib/systemd/system/"
+    if [[ $tier != none ]]; then
+      for unit in linux-rg-agent.slice linux-rg-llm.slice; do
+        mkdir -p "$root/usr/lib/systemd/system/$unit.d"
+        cp -a "$repo/ai-slices/drop-in/$tier/$unit/." \
+          "$root/usr/lib/systemd/system/$unit.d/"
+      done
+    fi
+    for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice; do
+      out=$(systemd-analyze verify --root="$root" "$unit" 2>&1) \
+        || fail "systemd-analyze verify $tier $unit: ${out:-failed}"
+      [[ -z $out ]] || fail "systemd-analyze verify $tier $unit: $out"
+    done
+  done
+  printf 'verify ok\n'
+else
+  printf 'verify skipped\n'
+fi
+
+# The tagged notes stay byte-identical. Only Unreleased grows.
+old_notes=$(git -C "$repo" show HEAD:CHANGELOG.md | sed -n '/^## 7\.4-4 - 2026-12-25$/,$p')
+new_notes=$(sed -n '/^## 7\.4-4 - 2026-12-25$/,$p' "$repo/CHANGELOG.md")
+[[ $old_notes == "$new_notes" ]] || fail "CHANGELOG.md below Unreleased changed"
+grep -q 'linux-rg-agent.slice' "$repo/CHANGELOG.md" || fail "CHANGELOG.md does not name the agent slice"
+awk 'BEGIN{p=0} /^## Unreleased$/{p=1} /^## 7\.4-4/{p=0} p' "$repo/CHANGELOG.md" \
+  | grep -q '16 GiB' || fail "Unreleased does not name the 16 GiB drop-in"
+
+# --- packaging ---
+
+mkdir "$tmp/bin"
+cat >"$tmp/bin/make" <<'MAKE'
+#!/bin/sh
+for arg; do
+  case $arg in
+    image_name) echo bzImage ;;
+    INSTALL_MOD_PATH=*)
+      dir=${arg#*=}/lib/modules/$(cat version)
+      mkdir -p "$dir/kernel"
+      : >"$dir/kernel/made-up.ko"
+      ln -s / "$dir/build"
+      ;;
+  esac
+done
+MAKE
+chmod +x "$tmp/bin/make"
+
+install_pkg() {
+  local profile=$1 dest=$2
+  mkdir -p "$dest"
+  (
+    export PATH=$tmp/bin:$PATH LINUX_RG_PROFILE=$profile
+    startdir=$repo
+    srcdir=$(mktemp -d -p "$tmp")
+    pkgdir=$dest
+    # shellcheck source=../PKGBUILD
+    source "$repo/PKGBUILD"
+    cd "$srcdir"
+    mkdir "$_srcname"
+    printf '%s\n' '# CONFIG_DDCCI is not set' >"$_srcname/.config"
+    echo 7.0-rg >"$_srcname/version"
+    touch "$_srcname/bzImage" linux-rg-frame linux-rg-location-clock
+    mkdir -p warp-out fence-out sandbox-out
+    touch warp-out/warpctl warp-out/warp-portal \
+      fence-out/linux-rg-fence sandbox-out/linux-rg-sandbox
+    backup=()
+    provides=()
+    _package >/dev/null
+  )
+}
+
+read_field() {
+  local file=$1 key=$2 line
+  REPLY=
+  [[ -f $file ]] || fail "missing packaged file $file"
+  while IFS= read -r line || [[ -n $line ]]; do
+    case $line in
+      "$key"=*) REPLY=${line#"$key"=} ;;
+    esac
+  done <"$file"
+  [[ -n $REPLY ]] || fail "$file lacks $key"
+}
+
+require_mode() {
+  local mode
+  mode=$(stat -c %a "$1")
+  [[ $mode == "$2" ]] || fail "$1 mode is $mode, want $2"
+}
+
+for need in generic warp-guest rglat5340 rgSURFLat rgx1gen11 rgam5terra; do
+  [[ -f $repo/$need.config ]] || fail "missing $need.config"
+done
+
+for config in "$repo"/*.config; do
+  profile=$(basename -- "$config" .config)
+  case $profile in
+    rglat5340|rgSURFLat) tier=16g ;;
+    rgx1gen11) tier=32g ;;
+    rgam5terra) tier=48g ;;
+    generic|warp-guest) tier=none ;;
+    *)
+      if grep -qx '# include config.seat' "$config"; then
+        fail "$profile includes config.seat and has no slice tier"
+      fi
+      tier=none
+      ;;
+  esac
+  dest=$tmp/pkg-$profile
+  install_pkg "$profile" "$dest"
+  for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice; do
+    for tree in system user; do
+      got=$dest/usr/lib/systemd/$tree/$unit
+      cmp -s "$repo/ai-slices/$unit" "$got" || fail "$profile $tree $unit differs"
+      require_mode "$got" 644
+    done
+  done
+  require_mode "$dest/usr/bin/linux-rg-agent-run" 755
+  cmp -s "$repo/scripts/linux-rg-agent-run" "$dest/usr/bin/linux-rg-agent-run" \
+    || fail "$profile helper differs"
+  if [[ $tier == none ]]; then
+    if find "$dest" -path '*.slice.d/*' -o -path '*/ai-slices/attrs' | grep -q .; then
+      fail "$profile installs a drop-in or an attrs file"
+    fi
+    printf 'tier %s base-only\n' "$profile"
+    continue
+  fi
+  for unit in linux-rg-agent.slice linux-rg-llm.slice; do
+    for tree in system user; do
+      for conf in "$repo/ai-slices/drop-in/$tier/$unit"/*.conf; do
+        base=${conf##*/}
+        got=$dest/usr/lib/systemd/$tree/$unit.d/$base
+        cmp -s "$conf" "$got" || fail "$profile $tree $unit.d/$base differs"
+        require_mode "$got" 644
+      done
+    done
+  done
+  cmp -s "$repo/ai-slices/attrs/$tier" "$dest/usr/lib/linux-rg/ai-slices/attrs" \
+    || fail "$profile attrs differ"
+  require_mode "$dest/usr/lib/linux-rg/ai-slices/attrs" 644
+  read_field "$dest/usr/lib/systemd/system/linux-rg-agent.slice.d/10-budget.conf" MemoryHigh
+  agent_high=$REPLY
+  read_field "$dest/usr/lib/systemd/system/linux-rg-agent.slice.d/10-budget.conf" CPUQuota
+  agent_quota=$REPLY
+  read_field "$dest/usr/lib/systemd/system/linux-rg-llm.slice.d/10-budget.conf" MemoryHigh
+  llm_high=$REPLY
+  case $tier in
+    16g)
+      [[ $agent_high == 3G && $agent_quota == 400% && $llm_high == 4G ]] \
+        || fail "$profile budget is $agent_high $agent_quota $llm_high"
+      ;;
+    32g)
+      [[ $agent_high == 8G && $agent_quota == 400% && $llm_high == 10G ]] \
+        || fail "$profile budget is $agent_high $agent_quota $llm_high"
+      ;;
+    48g)
+      [[ $agent_high == 12G && $agent_quota == 600% && $llm_high == 20G ]] \
+        || fail "$profile budget is $agent_high $agent_quota $llm_high"
+      read_field "$dest/usr/lib/systemd/system/linux-rg-agent.slice.d/20-ccd.conf" AllowedCPUs
+      [[ $REPLY == 8-15,24-31 ]] || fail "$profile agent CPUs are $REPLY"
+      agent_cpus_pkg=$REPLY
+      read_field "$dest/usr/lib/systemd/system/linux-rg-llm.slice.d/20-ccd.conf" AllowedCPUs
+      [[ $REPLY == 0-7,16-23 ]] || fail "$profile inference CPUs are $REPLY"
+      printf 'tier %s %s agent-MemoryHigh %s llm-MemoryHigh %s agent-CPUQuota %s agent-AllowedCPUs %s llm-AllowedCPUs %s\n' \
+        "$profile" "$tier" "$agent_high" "$llm_high" "$agent_quota" "$agent_cpus_pkg" "$REPLY"
+      continue
+      ;;
+  esac
+  printf 'tier %s %s agent-MemoryHigh %s llm-MemoryHigh %s agent-CPUQuota %s\n' \
+    "$profile" "$tier" "$agent_high" "$llm_high" "$agent_quota"
+done
+
+# --- helper ---
+
+[[ -x $run ]] || fail "linux-rg-agent-run is not executable"
+ascii_file "$run"
+ascii_file "$repo/docs/ai-workload-slices.org"
+
+fix=$tmp/cgroup
+for owner in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice; do
+  mkdir -p "$fix/$owner"
+  printf '%s\n' max >"$fix/$owner/memory.high"
+  printf '%s\n' 'max 100000' >"$fix/$owner/cpu.max"
+  printf '%s\n' 0 >"$fix/$owner/cpu.max.burst"
+  printf '%s\n' 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0' \
+    'full avg10=0.00 avg60=0.00 avg300=0.00 total=0' >"$fix/$owner/memory.pressure"
+  printf '%s\n' 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0' \
+    'full avg10=0.00 avg60=0.00 avg300=0.00 total=0' >"$fix/$owner/io.pressure"
+done
+printf '%s\n' 200 >"$fix/linux-rg-seat.slice/cpu.weight"
+printf '%s\n' 150 >"$fix/linux-rg-llm.slice/cpu.weight"
+printf '%s\n' 50 >"$fix/linux-rg-agent.slice/cpu.weight"
+printf '%s\n' '400000 100000' >"$fix/linux-rg-agent.slice/cpu.max"
+printf '%s\n' 3221225472 >"$fix/linux-rg-agent.slice/memory.high"
+printf '%s\n' 'some avg10=0.00 avg60=0.00 avg300=0.00 total=424242' \
+  'full avg10=0.00 avg60=0.00 avg300=0.00 total=0' >"$fix/linux-rg-seat.slice/cpu.pressure"
+printf '%s\n' 'some avg10=0.00 avg60=0.00 avg300=0.00 total=424243' \
+  'full avg10=0.00 avg60=0.00 avg300=0.00 total=0' >"$fix/linux-rg-llm.slice/cpu.pressure"
+printf '%s\n' 'some avg10=0.00 avg60=0.00 avg300=0.00 total=424244' \
+  'full avg10=0.00 avg60=0.00 avg300=0.00 total=0' >"$fix/linux-rg-agent.slice/cpu.pressure"
+
+before=$(find "$fix" -type f -exec cksum {} + | LC_ALL=C sort)
+dry=$(LINUX_RG_CGROUP_ROOT=$fix LINUX_RG_AI_SLICE_ATTRS= \
+  "$run" --system --dry-run -- /bin/true)
+after=$(find "$fix" -type f -exec cksum {} + | LC_ALL=C sort)
+[[ $before == "$after" ]] || fail "dry-run wrote the cgroup fixture"
+grep -qF -- '--slice=linux-rg-agent.slice' <<<"$dry" || fail "dry-run slice: $dry"
+grep -qF -- '--same-dir' <<<"$dry" || fail "dry-run same-dir: $dry"
+grep -qF -- '--system' <<<"$dry" || fail "dry-run system: $dry"
+grep -qF -- '--property=OOMPolicy=kill' <<<"$dry" || fail "dry-run OOMPolicy: $dry"
+grep -qF -- 'tune linux-rg-agent.slice cpu.max.burst 200000' <<<"$dry" \
+  || fail "dry-run burst: $dry"
+grep -qF -- 'tune linux-rg-agent.slice memory.oom.group 1' <<<"$dry" \
+  || fail "dry-run oom.group: $dry"
+
+llm_dry=$(LINUX_RG_AI_SLICE_ATTRS=$repo/ai-slices/attrs/16g \
+  "$run" --user --slice=linux-rg-llm.slice --dry-run -- llama-server -m model.gguf)
+grep -qF -- '--user' <<<"$llm_dry" || fail "llm dry-run user: $llm_dry"
+grep -qF -- '--slice=linux-rg-llm.slice' <<<"$llm_dry" || fail "llm dry-run slice: $llm_dry"
+grep -qF -- '--same-dir' <<<"$llm_dry" || fail "llm dry-run same-dir: $llm_dry"
+grep -qF -- 'tune linux-rg-llm.slice cpu.uclamp.min 50.00' <<<"$llm_dry" \
+  || fail "llm dry-run uclamp: $llm_dry"
+grep -qF -- 'cpu.max.burst' <<<"$llm_dry" && fail "llm dry-run sets burst: $llm_dry"
+
+set +e
+"$run" --system --dry-run --slice=system.slice -- /bin/true >/dev/null 2>&1
+bad=$?
+set -e
+[[ $bad -ne 0 ]] || fail "system.slice was accepted"
+
+tune=$(LINUX_RG_CGROUP_ROOT=$fix LINUX_RG_AI_SLICE_ATTRS=$repo/ai-slices/attrs/16g \
+  "$run" --system --tune)
+[[ $(cat "$fix/linux-rg-agent.slice/cpu.max.burst") == 200000 ]] || fail "burst was not written"
+[[ $(cat "$fix/linux-rg-agent.slice/memory.oom.group") == 1 ]] || fail "oom.group was not written"
+[[ $(cat "$fix/linux-rg-agent.slice/cpu.uclamp.max") == 40.00 ]] || fail "uclamp.max was not written"
+[[ $(cat "$fix/linux-rg-seat.slice/cpu.uclamp.min") == 20.00 ]] || fail "seat uclamp was not written"
+[[ $(cat "$fix/linux-rg-llm.slice/cpu.uclamp.min") == 50.00 ]] || fail "llm uclamp was not written"
+[[ ! -e $fix/linux-rg-agent.slice/cpu.uclamp.min ]] || fail "agent got a uclamp minimum"
+
+fix48=$tmp/cgroup48
+mkdir -p "$fix48/linux-rg-agent.slice" "$fix48/linux-rg-llm.slice" "$fix48/linux-rg-seat.slice"
+LINUX_RG_CGROUP_ROOT=$fix48 LINUX_RG_AI_SLICE_ATTRS=$repo/ai-slices/attrs/48g \
+  "$run" --system --tune >/dev/null
+[[ $(cat "$fix48/linux-rg-agent.slice/cpu.max.burst") == 200000 ]] || fail "48g burst"
+[[ ! -e $fix48/linux-rg-agent.slice/cpu.uclamp.max ]] || fail "48g wrote uclamp.max"
+
+status=$(LINUX_RG_CGROUP_ROOT=$fix "$run" --system --status)
+grep -qxF 'linux-rg-seat.slice cpu.weight 200' <<<"$status" || fail "seat weight: $status"
+grep -qxF 'linux-rg-llm.slice cpu.weight 150' <<<"$status" || fail "llm weight: $status"
+grep -qxF 'linux-rg-agent.slice cpu.weight 50' <<<"$status" || fail "agent weight: $status"
+grep -qxF 'linux-rg-agent.slice cpu.max 400000 100000' <<<"$status" || fail "agent quota: $status"
+grep -qxF 'linux-rg-agent.slice memory.high 3221225472' <<<"$status" || fail "agent high: $status"
+grep -qxF 'linux-rg-agent.slice cpu.max.burst 200000' <<<"$status" || fail "agent burst: $status"
+grep -qF 'linux-rg-seat.slice cpu.pressure some avg10=0.00 avg60=0.00 avg300=0.00 total=424242' <<<"$status" \
+  || fail "seat PSI: $status"
+grep -qF 'linux-rg-llm.slice cpu.pressure some avg10=0.00 avg60=0.00 avg300=0.00 total=424243' <<<"$status" \
+  || fail "llm PSI: $status"
+grep -qF 'linux-rg-agent.slice cpu.pressure some avg10=0.00 avg60=0.00 avg300=0.00 total=424244' <<<"$status" \
+  || fail "agent PSI: $status"
+grep -qF 'linux-rg-agent.slice memory.pressure some' <<<"$status" || fail "memory PSI: $status"
+grep -qF 'linux-rg-agent.slice io.pressure some' <<<"$status" || fail "io PSI: $status"
+
+rmdir "$fix/linux-rg-seat.slice" 2>/dev/null || rm -rf "$fix/linux-rg-seat.slice"
+set +e
+LINUX_RG_CGROUP_ROOT=$fix "$run" --system --status --slice=linux-rg-seat.slice >/dev/null 2>&1
+missing=$?
+set -e
+[[ $missing -ne 0 ]] || fail "a missing slice exited 0"
+
+bad_attrs=$tmp/bad-attrs
+printf '%s\n' 'not a line' >"$bad_attrs"
+set +e
+LINUX_RG_AI_SLICE_ATTRS=$bad_attrs "$run" --system --tune --dry-run >/dev/null 2>&1
+bad=$?
+set -e
+[[ $bad -ne 0 ]] || fail "a bad attrs line was accepted"
+
+printf 'dry-run\n%s\n' "$dry"
+printf 'tune\n%s\n' "$tune"
+printf 'status\n%s\n' "$status"
+printf 'ok\n'

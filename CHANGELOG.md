@@ -5,6 +5,40 @@ reason for each patch.
 
 ## Unreleased
 
+### Machines
+
+- Every package installs `linux-rg-seat.slice`, `linux-rg-llm.slice`,
+  and `linux-rg-agent.slice` for the system manager and the user
+  manager. The seat weight is 200, the inference weight is 150, and
+  the agent weight is 50. The agent slice caps tasks at 512 and sets
+  a 400% CPU quota over 100 ms, with `MemoryHigh=3G`. That quota is
+  `cpu.max`. It still charges `PF_USER_WORKER` threads, which `0050`
+  does not score under BORE.
+- `rglat5340` and `rgSURFLat` (16 GiB) install a drop-in that keeps
+  the agent quota at 400%, lowers the agent weight to 40, and sets
+  `MemoryHigh=3G` on the agent slice and `MemoryHigh=4G` on the
+  inference slice.
+- `rgx1gen11` (32 GiB) installs the same 400% quota and weight 40,
+  with `MemoryHigh=8G` on the agent slice and `MemoryHigh=10G` on
+  the inference slice.
+- `rgam5terra` (48 GiB) raises the agent quota to 600% and the agent
+  high-water mark to 12G, and sets the inference high-water mark to
+  20G. A second drop-in pins inference to CPUs 0-7 and 16-23 and
+  agents to CPUs 8-15 and 24-31, so the two CCDs do not share an L3.
+  `generic` and `warp-guest` do not install a drop-in.
+
+### Tools
+
+- `linux-rg-agent-run` starts a command in `linux-rg-agent.slice` or
+  `linux-rg-llm.slice` with `systemd-run`, `--slice=`, and
+  `--same-dir`. The transient service sets `OOMPolicy=kill`. A slice
+  has no `OOMPolicy=` key. The agent slice sets `ManagedOOMSwap=kill`
+  and `ManagedOOMMemoryPressure=kill`, and the helper writes
+  `memory.oom.group` and `cpu.max.burst` (200000 us). `--status`
+  prints `cpu.weight`, `cpu.max`, `memory.high`, and the PSI files.
+  `LINUX_RG_CGROUP_ROOT` selects the cgroup tree. `--dry-run` prints
+  the actions and does not run them.
+
 ## 7.4-5 - 2026-12-25
 
 ### Kernel
