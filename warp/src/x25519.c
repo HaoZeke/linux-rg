@@ -23,7 +23,7 @@ sv car25519(gf o)
     o[i]+=(1LL<<16);
     c=o[i]>>16;
     o[(i+1)*(i<15)]+=c-1+37*(c-1)*(i==15);
-    o[i]-=c<<16;
+    o[i]-=c*(1LL<<16);
   }
 }
 
@@ -157,6 +157,7 @@ static int x25519_raw(u8 *q,const u8 *n,const u8 *p)
   inv25519(x+32,x+32);
   M(x+16,x+16,x+32);
   pack25519(q,x+16);
+  explicit_bzero(z, sizeof(z));
   return 0;
 }
 
@@ -209,7 +210,10 @@ int x25519_selftest(void)
 
 	if (parse32(sec_hex, sec) || parse32(pub_hex, expect))
 		return -1;
-	if (x25519_base(pub, sec))
+	if (x25519_base(pub, sec)) {
+		explicit_bzero(sec, sizeof(sec));
 		return -1;
+	}
+	explicit_bzero(sec, sizeof(sec));
 	return memcmp(pub, expect, 32) == 0 ? 0 : -1;
 }

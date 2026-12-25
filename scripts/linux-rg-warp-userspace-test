@@ -81,12 +81,18 @@ boot() {
 		-append "console=ttyS0 panic=1 oops=panic loglevel=5 lsm=landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,ipe,bpf,warp"
 }
 
-make -C "$repo/warp"
-install -D "$repo/warp/warpctl" "$work/warpctl"
-install -D "$repo/warp/warp-portal" "$work/warp-portal"
-musl-gcc -std=c11 -Wall -Wextra -Werror -O2 -static -D_GNU_SOURCE \
-	-idirafter /usr/include/x86_64-linux-gnu -idirafter /usr/include \
-	-o "$work/warp-userspace-test" "$repo/ci/warp-userspace-test.c"
+ccflags=(-std=c11 -Wall -Wextra -Werror -O2 -static -D_GNU_SOURCE)
+if [[ -d /usr/include/x86_64-linux-gnu ]]; then
+	ccflags+=(-idirafter /usr/include/x86_64-linux-gnu)
+fi
+if [[ -d /usr/include ]]; then
+	ccflags+=(-idirafter /usr/include)
+fi
+make -C "$repo/warp" CC=musl-gcc OUT="$work/warp-build" CFLAGS="${ccflags[*]}"
+install -D "$work/warp-build/warpctl" "$work/warpctl"
+install -D "$work/warp-build/warp-portal" "$work/warp-portal"
+musl-gcc "${ccflags[@]}" -o "$work/warp-userspace-test" \
+	"$repo/ci/warp-userspace-test.c"
 
 configure "$@"
 kmake bzImage

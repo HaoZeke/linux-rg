@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,8 +51,7 @@ static void note(const char *name, int ok, const char *detail)
 
 static int denied(int err)
 {
-	return err == EPERM || err == EAFNOSUPPORT || err == ENOENT ||
-	       err == ENOKEY;
+	return err == EPERM;
 }
 
 static const char *ename(int err)
@@ -97,6 +97,18 @@ static void on_stop(int sig)
 	stop_flag = 1;
 }
 
+static int parse_port(const char *text)
+{
+	char *end = NULL;
+	unsigned long value;
+
+	errno = 0;
+	value = strtoul(text, &end, 10);
+	if (errno || end == text || !end || *end || value == 0 || value > 65535)
+		return -1;
+	return (int)value;
+}
+
 static int cmd_listen(int argc, char **argv)
 {
 	struct sockaddr_in addr, from;
@@ -105,7 +117,9 @@ static int cmd_listen(int argc, char **argv)
 
 	if (argc != 5)
 		return 2;
-	port = atoi(argv[2]);
+	port = parse_port(argv[2]);
+	if (port < 0)
+		return 2;
 	fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0)
 		return 1;
@@ -176,7 +190,9 @@ static int cmd_sniff(int argc, char **argv)
 	if (argc != 5)
 		return 2;
 	tag = argv[3];
-	port = (unsigned)atoi(argv[4]);
+	if (parse_port(argv[4]) < 0)
+		return 2;
+	port = (unsigned)parse_port(argv[4]);
 	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
 	if (fd < 0)
 		return 1;
@@ -266,14 +282,17 @@ static int caps_clear(void)
 	return saw >= 3 ? 0 : -1;
 }
 
-static int capture(char *const argv[], char *out, size_t cap)
+static int capture_in(char *const argv[], const char *input, char *out, size_t cap)
 {
 	int pipes[2];
+	int in[2] = {-1, -1};
 	pid_t pid;
 	size_t used = 0;
 	int status;
 
 	if (pipe(pipes) < 0)
+		return -1;
+	if (input && pipe(in) < 0)
 		return -1;
 	pid = fork();
 	if (pid < 0)
@@ -283,10 +302,33 @@ static int capture(char *const argv[], char *out, size_t cap)
 		dup2(pipes[1], 2);
 		close(pipes[0]);
 		close(pipes[1]);
+		if (input) {
+			dup2(in[0], 0);
+			close(in[0]);
+			close(in[1]);
+		}
 		execv(argv[0], argv);
 		_exit(127);
 	}
 	close(pipes[1]);
+	if (input) {
+		size_t left = strlen(input);
+		const char *p = input;
+
+		close(in[0]);
+		while (left) {
+			ssize_t n = write(in[1], p, left);
+
+			if (n < 0) {
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			p += (size_t)n;
+			left -= (size_t)n;
+		}
+		close(in[1]);
+	}
 	while (used + 1 < cap) {
 		ssize_t n = read(pipes[0], out + used, cap - 1 - used);
 
@@ -306,6 +348,11 @@ static int capture(char *const argv[], char *out, size_t cap)
 	if (!WIFEXITED(status))
 		return -1;
 	return WEXITSTATUS(status);
+}
+
+static int capture(char *const argv[], char *out, size_t cap)
+{
+	return capture_in(argv, NULL, out, cap);
 }
 
 static int leaky(const char *text, const char *ip)
@@ -474,7 +521,8 @@ static void check_portal(const char *origin, const char *phys)
 {
 	char out[4096];
 	char *get_argv[] = {"/bin/warpctl", "portal", "get", NULL};
-	char *sub_argv[] = {"/bin/warpctl", "portal", "submit", "user", "w", NULL};
+	char *sub_argv[] = {"/bin/warpctl", "portal", "submit", "--name", "user",
+			    "--stdin", NULL};
 	char *st_argv[] = {"/bin/warpctl", "portal", "status", NULL};
 	int rc;
 	int leak = 0;
@@ -485,7 +533,7 @@ static void check_portal(const char *origin, const char *phys)
 			       strstr(out, "token"),
 	     rc == 0 ? "ok" : "failed");
 	fputs(out, stdout);
-	rc = capture(sub_argv, out, sizeof(out));
+	rc = capture_in(sub_argv, "w\n", out, sizeof(out));
 	leak |= leaky(out, phys);
 	note("portal_submit", rc == 0 && strstr(out, "submit ok"), rc == 0 ? "ok" : "failed");
 	rc = capture(st_argv, out, sizeof(out));
@@ -510,8 +558,11 @@ static int cmd_probe(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--tunnel") && i + 1 < argc)
 			tunnel = argv[++i];
-		else if (!strcmp(argv[i], "--port") && i + 1 < argc)
-			port = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--port") && i + 1 < argc) {
+			port = parse_port(argv[++i]);
+			if (port < 0)
+				return 2;
+		}
 		else if (!strcmp(argv[i], "--tag") && i + 1 < argc)
 			tag = argv[++i];
 		else if (!strcmp(argv[i], "--phys") && i + 1 < argc)
@@ -544,8 +595,18 @@ static int cmd_probe(int argc, char **argv)
 		long long delta;
 
 		printf("clock_realtime: %lld\n", (long long)now.tv_sec);
-		if (read_file(clock_path, stamp, sizeof(stamp)) == 0)
-			recorded = strtoll(stamp, NULL, 10);
+		{
+			const char *env = getenv("WARP_HOST_CLOCK");
+			char *end = NULL;
+
+			if (env && env[0]) {
+				recorded = strtoll(env, &end, 10);
+				if (end == env || !end || *end)
+					recorded = 0;
+			} else if (read_file(clock_path, stamp, sizeof(stamp)) == 0) {
+				recorded = strtoll(stamp, &end, 10);
+			}
+		}
 		delta = (long long)now.tv_sec - recorded;
 		if (delta < 0)
 			delta = -delta;
@@ -557,16 +618,30 @@ static int cmd_probe(int argc, char **argv)
 	rc = clock_settime(CLOCK_REALTIME, &set);
 	expect_fail("deny clock_settime", rc, errno);
 
-	{
-		const char *env = getenv("WARP_INIT_NET_FD");
-		const char *back_env = getenv("WARP_SESSION_NET_FD");
-		int nsfd = env ? atoi(env) : 3;
-		int back = back_env ? atoi(back_env) : 200;
-
-		rc = setns(nsfd, CLONE_NEWNET);
-		if (rc == 0)
-			setns(back, CLONE_NEWNET);
+	fd = open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) {
+		expect_fail("deny setns", -1, errno);
+	} else {
+		rc = setns(fd, CLONE_NEWNET);
 		expect_fail("deny setns", rc, errno);
+		close(fd);
+	}
+	fd = open("/run/local.priv", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	note("key_hidden", fd < 0, fd < 0 ? "hidden" : "readable");
+	if (fd >= 0)
+		close(fd);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		expect_fail("deny unix", -1, errno);
+	} else {
+		struct sockaddr_un addr;
+
+		memset(&addr, 0, sizeof(addr));
+		addr.sun_family = AF_UNIX;
+		memcpy(addr.sun_path, "/warp-plane.sock", sizeof("/warp-plane.sock"));
+		rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+		expect_fail("deny unix", rc, errno);
+		close(fd);
 	}
 	fd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
 	expect_fail("deny af_packet", fd < 0 ? -1 : 0, errno);
@@ -581,7 +656,8 @@ static int cmd_probe(int argc, char **argv)
 	if (fd >= 0)
 		close(fd);
 	check_nl80211();
-	rc = (int)syscall(SYS_request_key, "user", "warp.probe", NULL, (long)0);
+	rc = (int)syscall(SYS_request_key, "user", "warp.probe", "warp-callout",
+			  (long)0);
 	expect_fail("deny request_key", rc < 0 ? -1 : 0, errno);
 	{
 		union bpf_attr attr;
@@ -601,9 +677,17 @@ static int cmd_probe(int argc, char **argv)
 		close(fd);
 	rc = umount2("/sys/devices", MNT_DETACH);
 	expect_fail("deny umount", rc, errno);
-	mkdir("/tmp/warp-sys", 0755);
-	rc = mount("sysfs", "/tmp/warp-sys", "sysfs", 0, NULL);
-	expect_fail("deny mount", rc, errno);
+	{
+		char tmpl[] = "/tmp/warp-sys-XXXXXX";
+		char *dir = mkdtemp(tmpl);
+
+		if (!dir) {
+			expect_fail("deny mount", -1, errno);
+		} else {
+			rc = mount("sysfs", dir, "sysfs", 0, NULL);
+			expect_fail("deny mount", rc, errno);
+		}
+	}
 
 	{
 		int ufd = socket(AF_INET, SOCK_DGRAM, 0);
@@ -640,12 +724,37 @@ static int cmd_probe(int argc, char **argv)
 	return fails ? 1 : 0;
 }
 
+static int cmd_unix(int argc, char **argv)
+{
+	int fd;
+	struct sockaddr_un addr;
+
+	if (argc != 2 || strlen(argv[1]) >= sizeof(addr.sun_path))
+		return 2;
+	unlink(argv[1]);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return 1;
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	memcpy(addr.sun_path, argv[1], strlen(argv[1]) + 1);
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+		return 1;
+	if (listen(fd, 1) < 0)
+		return 1;
+	write_pid("/run/unix.pid");
+	for (;;)
+		pause();
+}
+
 int main(int argc, char **argv)
 {
 	if (argc >= 2 && !strcmp(argv[1], "listen"))
 		return cmd_listen(argc - 1, argv + 1);
 	if (argc >= 2 && !strcmp(argv[1], "sniff"))
 		return cmd_sniff(argc - 1, argv + 1);
+	if (argc >= 2 && !strcmp(argv[1], "unix"))
+		return cmd_unix(argc - 1, argv + 1);
 	if (argc >= 2 && !strcmp(argv[1], "probe"))
 		return cmd_probe(argc - 1, argv + 1);
 	fprintf(stderr, "usage: warp-userspace-test listen|sniff|probe ...\n");
