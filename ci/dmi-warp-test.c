@@ -242,6 +242,25 @@ static const char *smbios_str(const uint8_t *entry, size_t entry_len,
 	return (const char *)p;
 }
 
+static int check_raw_str(const char *label, const uint8_t *entry,
+			 size_t entry_len, uint8_t fmt_len, uint8_t idx,
+			 const char *want)
+{
+	const char *s = smbios_str(entry, entry_len, fmt_len, idx);
+
+	if (!s) {
+		fprintf(stderr, "reason: raw %s string (idx %u) missing\n",
+			label, idx);
+		return 1;
+	}
+	if (strcmp(s, want) != 0) {
+		fprintf(stderr, "reason: raw %s='%s' expected '%s'\n",
+			label, s, want);
+		return 1;
+	}
+	return 0;
+}
+
 static int check_id_field(const char *name, const char *want)
 {
 	char path[128];
@@ -470,70 +489,55 @@ static int check_profile(const struct expected_profile *p)
 		const uint8_t *t1 = dmi + entries[1].start;
 		const uint8_t *t2 = dmi + entries[2].start;
 		const uint8_t *t3 = dmi + entries[3].start;
-		const char *s;
 
-		s = smbios_str(t0, entries[0].total_len, t0[1], t0[4]);
-		if (!s || strcmp(s, p->bios_vendor) != 0)
-			return 1;
-		s = smbios_str(t0, entries[0].total_len, t0[1], t0[5]);
-		if (!s || strcmp(s, p->bios_version) != 0)
-			return 1;
-		s = smbios_str(t0, entries[0].total_len, t0[1], t0[8]);
-		if (!s || strcmp(s, p->bios_date) != 0)
-			return 1;
-
-		s = smbios_str(t1, entries[1].total_len, t1[1], t1[4]);
-		if (!s || strcmp(s, p->sys_vendor) != 0)
-			return 1;
-		s = smbios_str(t1, entries[1].total_len, t1[1], t1[5]);
-		if (!s || strcmp(s, p->product_name) != 0)
-			return 1;
-		s = smbios_str(t1, entries[1].total_len, t1[1], t1[6]);
-		if (!s || strcmp(s, p->product_version) != 0)
-			return 1;
-		s = smbios_str(t1, entries[1].total_len, t1[1], t1[7]);
-		if (!s || strcmp(s, p->product_serial) != 0)
+		if (check_raw_str("type0.bios_vendor", t0, entries[0].total_len,
+				  t0[1], t0[4], p->bios_vendor) ||
+		    check_raw_str("type0.bios_version", t0, entries[0].total_len,
+				  t0[1], t0[5], p->bios_version) ||
+		    check_raw_str("type0.bios_date", t0, entries[0].total_len,
+				  t0[1], t0[8], p->bios_date) ||
+		    check_raw_str("type1.sys_vendor", t1, entries[1].total_len,
+				  t1[1], t1[4], p->sys_vendor) ||
+		    check_raw_str("type1.product_name", t1, entries[1].total_len,
+				  t1[1], t1[5], p->product_name) ||
+		    check_raw_str("type1.product_version", t1, entries[1].total_len,
+				  t1[1], t1[6], p->product_version) ||
+		    check_raw_str("type1.product_serial", t1, entries[1].total_len,
+				  t1[1], t1[7], p->product_serial))
 			return 1;
 		if (memcmp(t1 + 8, p->product_uuid, 16) != 0) {
 			fprintf(stderr, "reason: raw Type 1 UUID mismatch\n");
 			return 1;
 		}
-		s = smbios_str(t1, entries[1].total_len, t1[1], t1[25]);
-		if (!s || strcmp(s, p->product_sku) != 0)
+		if (check_raw_str("type1.product_sku", t1, entries[1].total_len,
+				  t1[1], t1[25], p->product_sku) ||
+		    check_raw_str("type1.product_family", t1, entries[1].total_len,
+				  t1[1], t1[26], p->product_family) ||
+		    check_raw_str("type2.board_vendor", t2, entries[2].total_len,
+				  t2[1], t2[4], p->board_vendor) ||
+		    check_raw_str("type2.board_name", t2, entries[2].total_len,
+				  t2[1], t2[5], p->board_name) ||
+		    check_raw_str("type2.board_version", t2, entries[2].total_len,
+				  t2[1], t2[6], p->board_version) ||
+		    check_raw_str("type2.board_serial", t2, entries[2].total_len,
+				  t2[1], t2[7], p->board_serial) ||
+		    check_raw_str("type2.board_asset_tag", t2, entries[2].total_len,
+				  t2[1], t2[8], p->board_asset_tag) ||
+		    check_raw_str("type3.chassis_vendor", t3, entries[3].total_len,
+				  t3[1], t3[4], p->chassis_vendor))
 			return 1;
-		s = smbios_str(t1, entries[1].total_len, t1[1], t1[26]);
-		if (!s || strcmp(s, p->product_family) != 0)
+		if ((t3[5] & 0x7F) != p->chassis_type) {
+			fprintf(stderr,
+				"reason: raw type3.chassis_type=%u expected %u\n",
+				t3[5] & 0x7F, p->chassis_type);
 			return 1;
-
-		s = smbios_str(t2, entries[2].total_len, t2[1], t2[4]);
-		if (!s || strcmp(s, p->board_vendor) != 0)
-			return 1;
-		s = smbios_str(t2, entries[2].total_len, t2[1], t2[5]);
-		if (!s || strcmp(s, p->board_name) != 0)
-			return 1;
-		s = smbios_str(t2, entries[2].total_len, t2[1], t2[6]);
-		if (!s || strcmp(s, p->board_version) != 0)
-			return 1;
-		s = smbios_str(t2, entries[2].total_len, t2[1], t2[7]);
-		if (!s || strcmp(s, p->board_serial) != 0)
-			return 1;
-		s = smbios_str(t2, entries[2].total_len, t2[1], t2[8]);
-		if (!s || strcmp(s, p->board_asset_tag) != 0)
-			return 1;
-
-		s = smbios_str(t3, entries[3].total_len, t3[1], t3[4]);
-		if (!s || strcmp(s, p->chassis_vendor) != 0)
-			return 1;
-		if ((t3[5] & 0x7F) != p->chassis_type)
-			return 1;
-		s = smbios_str(t3, entries[3].total_len, t3[1], t3[6]);
-		if (!s || strcmp(s, p->chassis_version) != 0)
-			return 1;
-		s = smbios_str(t3, entries[3].total_len, t3[1], t3[7]);
-		if (!s || strcmp(s, p->chassis_serial) != 0)
-			return 1;
-		s = smbios_str(t3, entries[3].total_len, t3[1], t3[8]);
-		if (!s || strcmp(s, p->chassis_asset_tag) != 0)
+		}
+		if (check_raw_str("type3.chassis_version", t3, entries[3].total_len,
+				  t3[1], t3[6], p->chassis_version) ||
+		    check_raw_str("type3.chassis_serial", t3, entries[3].total_len,
+				  t3[1], t3[7], p->chassis_serial) ||
+		    check_raw_str("type3.chassis_asset_tag", t3, entries[3].total_len,
+				  t3[1], t3[8], p->chassis_asset_tag))
 			return 1;
 	}
 
