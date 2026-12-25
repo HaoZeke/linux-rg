@@ -99,6 +99,8 @@ refuse() {
 grep -q 'status \[--json\]' "$tmp/help" || fail "help skipped status"
 grep -q 'profile apply' "$tmp/help" || fail "help skipped profile"
 grep -q -- '--dry-run' "$tmp/help" || fail "help skipped dry-run"
+grep -q 'kvm wallclock-shield' "$tmp/help" || fail "help skipped kvm"
+grep -q 'kvm halt-poll-cap' "$tmp/help" || fail "help skipped halt-poll-cap"
 refuse "no command" "$ctl"
 refuse "json on apply" "$ctl" --json profile apply hardened
 refuse "bad profile" "$ctl" profile apply other
@@ -112,11 +114,19 @@ refuse "radio name" "$ctl" --dry-run fence egress add --name radio --cgroup /cg
 refuse "sensor ftm" "$ctl" --dry-run sandbox sensor on --allow-ftm-bin /bin/true
 refuse "run without command" "$ctl" sandbox run
 refuse "status option" "$ctl" status --pretty
+refuse "kvm shield word" "$ctl" kvm wallclock-shield maybe
+refuse "kvm low-power word" "$ctl" kvm low-power maybe
+refuse "kvm cap sign" "$ctl" kvm halt-poll-cap -1
+refuse "kvm cap word" "$ctl" kvm halt-poll-cap fast
+refuse "kvm cap huge" "$ctl" kvm halt-poll-cap 4294967296
+refuse "kvm status option" "$ctl" kvm status --json
+refuse "kvm shield absent" "$ctl" kvm wallclock-shield on
 
 : >"$LINUX_RG_LOG"
 "$ctl" --dry-run profile apply hardened >"$tmp/out"
 grep -q 'linux-rg-fence radio' "$tmp/out" || fail "dry-run skipped the radio fence"
 grep -q 'linux-rg-sandbox sensor' "$tmp/out" || fail "dry-run skipped the sensor fence"
+grep -q 'hide_host_wallclock 1' "$tmp/out" || fail "dry-run hardened skipped the clock shield"
 [[ ! -s $LINUX_RG_LOG ]] || fail "dry-run ran a command"
 
 : >"$LINUX_RG_LOG"
@@ -124,6 +134,7 @@ grep -q 'linux-rg-sandbox sensor' "$tmp/out" || fail "dry-run skipped the sensor
 [[ $(sed -n '1p' "$LINUX_RG_LOG") == 'radio' ]] || fail "hardened did not load the radio"
 [[ $(sed -n '2p' "$LINUX_RG_LOG") == 'sensor' ]] || fail "hardened did not load the sensor"
 grep -q -- '--audit' "$LINUX_RG_LOG" && fail "hardened loaded audit mode" || true
+grep -qx 'hide_host_wallclock absent' "$tmp/out" || fail "hardened failed when the parameter is absent"
 
 : >"$LINUX_RG_LOG"
 "$ctl" profile apply audit >"$tmp/out"
@@ -137,6 +148,7 @@ grep -qx 'unload' "$LINUX_RG_LOG" || fail "minimal did not unload the sensor"
 [[ $(cat "$tmp/root/proc/sys/net/ipv4/tcp_ts_warp_ppm") == 0 ]] ||
   fail "minimal did not reset the timestamp slope"
 grep -q 'net.ipv4.tcp_ts_warp_ppm=0' "$tmp/out" || fail "minimal did not print the slope"
+grep -qx 'hide_host_wallclock absent' "$tmp/out" || fail "minimal failed when the parameter is absent"
 
 : >"$LINUX_RG_LOG"
 "$ctl" profile persist audit >"$tmp/out"
@@ -146,6 +158,7 @@ grep -qx 'systemctl enable linux-rg-fence.service linux-rg-sandbox.service' "$tm
   fail "persist did not print the enable line"
 grep -qx 'systemctl reload-or-restart linux-rg-fence.service linux-rg-sandbox.service' "$tmp/out" ||
   fail "persist did not print the reload line"
+grep -q 'linux-rg-kvm-wallclock' "$tmp/out" && fail "audit persist named the clock shield" || true
 grep -q 'enable --now' "$tmp/out" && fail "persist still uses enable --now" || true
 [[ ! -s $LINUX_RG_LOG ]] || fail "persist enabled the units"
 
@@ -156,6 +169,10 @@ grep -qx 'systemctl enable linux-rg-fence.service linux-rg-sandbox.service' "$LI
   fail "enable did not enable the units"
 grep -qx 'systemctl reload-or-restart linux-rg-fence.service linux-rg-sandbox.service' "$LINUX_RG_LOG" ||
   fail "enable did not reload the units"
+grep -qx 'systemctl enable linux-rg-kvm-wallclock.service' "$LINUX_RG_LOG" ||
+  fail "enable did not enable the clock shield"
+grep -qx 'systemctl start linux-rg-kvm-wallclock.service' "$LINUX_RG_LOG" ||
+  fail "enable did not start the clock shield"
 grep -q 'enable --now' "$LINUX_RG_LOG" && fail "enable --now leaves an active unit unchanged" || true
 
 : >"$LINUX_RG_LOG"
@@ -168,6 +185,8 @@ grep -qx 'systemctl reload-or-restart linux-rg-fence.service linux-rg-sandbox.se
 grep -q 'Leave the unit disabled' "$tmp/conf/fence.conf" || fail "minimal fence.conf has no note"
 grep -qx 'systemctl disable --now linux-rg-fence.service linux-rg-sandbox.service' "$tmp/out" ||
   fail "minimal did not print the disable line"
+grep -qx 'systemctl disable --now linux-rg-kvm-wallclock.service' "$tmp/out" ||
+  fail "minimal did not print the clock-shield disable line"
 [[ ! -s $LINUX_RG_LOG ]] || fail "minimal persist ran systemctl"
 "$ctl" profile persist --enable minimal >"$tmp/out"
 grep -qx 'systemctl disable --now linux-rg-fence.service linux-rg-sandbox.service' "$LINUX_RG_LOG" ||
@@ -197,12 +216,18 @@ assert data["dmi_warp"] == "0"
 assert data["tcp_ts_warp_ppm"] == "0"
 assert data["net_domain_upcall_init_net"] == "0"
 assert data["regdom"] == "00"
+assert data["hide_host_wallclock"] is None
+assert data["low_power_mode"] is None
+assert data["halt_poll_ns_low_power"] is None
 PY
 
 "$ctl" status >"$tmp/human"
 grep -qx 'radio: enforce' "$tmp/human" || fail "human status hid the radio"
 grep -qx 'sensor: audit' "$tmp/human" || fail "human status hid the sensor"
 grep -qx 'dmi_profile: generic' "$tmp/human" || fail "human status hid dmi_profile"
+grep -qx 'hide_host_wallclock: absent' "$tmp/human" || fail "human status hid the clock shield"
+grep -qx 'low_power_mode: absent' "$tmp/human" || fail "human status hid low power"
+grep -qx 'halt_poll_ns_low_power: absent' "$tmp/human" || fail "human status hid the halt cap"
 
 "$ctl" fence egress status --name app >"$tmp/out"
 grep -qx 'app: audit' "$tmp/out" || fail "egress status hid app"
@@ -277,5 +302,60 @@ grep -q 'sensor --audit --exempt-uid 1000' "$tmp/out" || fail "sensor audit drop
 "$ctl" --dry-run audit --json >"$tmp/out"
 grep -q 'linux-rg-location-audit --json' "$tmp/out" || fail "audit was not delegated"
 [[ ! -s $LINUX_RG_LOG ]] || fail "dry-run audit ran"
+
+mkdir -p "$tmp/root/sys/module/kvm/parameters"
+printf 'N\n' >"$tmp/root/sys/module/kvm/parameters/hide_host_wallclock"
+printf 'N\n' >"$tmp/root/sys/module/kvm/parameters/low_power_mode"
+printf '10000\n' >"$tmp/root/sys/module/kvm/parameters/halt_poll_ns_low_power"
+"$ctl" kvm status >"$tmp/kvm"
+grep -qx 'hide_host_wallclock: N' "$tmp/kvm" || fail "kvm status hid the clock shield"
+grep -qx 'low_power_mode: N' "$tmp/kvm" || fail "kvm status hid low power"
+grep -qx 'halt_poll_ns_low_power: 10000' "$tmp/kvm" || fail "kvm status hid the halt cap"
+"$ctl" status --json >"$tmp/kvm.json"
+python3 - "$tmp/kvm.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+assert data["hide_host_wallclock"] == "N"
+assert data["low_power_mode"] == "N"
+assert data["halt_poll_ns_low_power"] == "10000"
+PY
+"$ctl" kvm wallclock-shield on >"$tmp/out"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 1 ]] ||
+  fail "wallclock-shield on did not write"
+grep -qx 'hide_host_wallclock=1' "$tmp/out" || fail "wallclock-shield on did not report"
+"$ctl" kvm wallclock-shield off >/dev/null
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 0 ]] ||
+  fail "wallclock-shield off did not write"
+"$ctl" kvm low-power on >/dev/null
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/low_power_mode") == 1 ]] ||
+  fail "low-power on did not write"
+"$ctl" kvm low-power off >/dev/null
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/low_power_mode") == 0 ]] ||
+  fail "low-power off did not write"
+"$ctl" kvm halt-poll-cap 00080 >"$tmp/out"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/halt_poll_ns_low_power") == 80 ]] ||
+  fail "halt-poll-cap did not write"
+grep -qx 'halt_poll_ns_low_power=80' "$tmp/out" || fail "halt-poll-cap did not report"
+"$ctl" --dry-run kvm low-power on >"$tmp/out"
+grep -q 'low_power_mode 1' "$tmp/out" || fail "dry-run low-power hid the write"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/low_power_mode") == 0 ]] ||
+  fail "dry-run low-power wrote"
+: >"$LINUX_RG_LOG"
+"$ctl" profile apply hardened >"$tmp/out"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 1 ]] ||
+  fail "hardened did not set the clock shield"
+grep -qx 'hide_host_wallclock=1' "$tmp/out" || fail "hardened did not report the clock shield"
+"$ctl" profile apply minimal >"$tmp/out"
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 0 ]] ||
+  fail "minimal did not clear the clock shield"
+"$ctl" profile apply audit >/dev/null
+[[ $(cat "$tmp/root/sys/module/kvm/parameters/hide_host_wallclock") == 0 ]] ||
+  fail "audit changed the clock shield"
+if [[ ${EUID:-0} -ne 0 ]]; then
+  chmod 000 "$tmp/root/sys/module/kvm/parameters/low_power_mode"
+  "$ctl" kvm status >"$tmp/kvm"
+  grep -qx 'low_power_mode: unreadable' "$tmp/kvm" || fail "kvm status hid an unreadable parameter"
+  chmod 644 "$tmp/root/sys/module/kvm/parameters/low_power_mode"
+fi
 
 printf 'ok\n'

@@ -39,6 +39,12 @@ reason for each patch.
   there.
 - `rglat5340-machine-check` fails when the rule pins a controller. With
   `--live` it wants both controllers active with `power/control=auto`.
+- The laptop packages (`rglat5340`, `rgx1gen11`, `rgSURFLat`) install
+  `80-linux-rg-kvm-low-power.rules`. An add or a change of a Mains supply
+  sets `kvm.low_power_mode` to 1 when every mains adapter is offline and
+  to 0 when one is online. The helper does nothing when `kvm` is not
+  loaded or the parameter is absent. `generic` and `rgam5terra` do not
+  install the rule.
 
 ### Tools
 
@@ -55,6 +61,15 @@ reason for each patch.
 - `ci/i2c-hid-elan` boots the kernel and the rule in a KVM guest. It checks
   that the controllers stay active with an ELAN device, suspend without one
   and on another machine, and reach D3hot in suspend-to-idle.
+- `linux-rg-ctl kvm` reads and writes `hide_host_wallclock`,
+  `low_power_mode`, and `halt_poll_ns_low_power`. `status` prints the
+  same three values, or `absent` when the parameter is missing.
+  `profile apply hardened` sets `hide_host_wallclock` when it exists and
+  continues when it does not. `profile apply minimal` clears it the same
+  way. `profile apply audit` does not change it. `profile persist
+  hardened` enables and starts `linux-rg-kvm-wallclock.service`.
+  `profile persist minimal` disables that unit. `profile persist audit`
+  leaves it alone.
 
 ### Docs
 
@@ -70,6 +85,13 @@ reason for each patch.
   and requires that switch. `LINUX_RG_AUTOFDO_PROFILE` names a readable
   profile. Unset, the GCC build stays as it is. The headers package
   records the toolchain for out-of-tree modules.
+- `linux-rg-kvm-wallclock.service` is installed and not enabled. The
+  example `80-linux-rg-privacy.preset` enables it, together with the
+  radio and sensor units. The unit writes `kvm.hide_host_wallclock=1`.
+  A machine that does not enable the unit leaves the parameter at its
+  default, which is off. When `kvm` is loaded later,
+  `80-linux-rg-kvm-wallclock.rules` applies the same write only if the
+  unit is enabled. Guests already running keep the value from creation.
 
 ## 7.4-2 - 2026-12-25
 
