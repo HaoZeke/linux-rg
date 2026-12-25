@@ -3,7 +3,7 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
-## Unreleased
+## 7.3.11.arch1-4
 
 ### Kernel
 
@@ -24,6 +24,19 @@ reason for each patch.
   to `wiphy_net()`, keeping host Wi-Fi operation in `init_net` intact while
   physical `wiphy` radios continue to enforce the global hardware regulatory
   domain (or their own private domain) for RF safety.
+- `0041` adds `CLOCK_REALTIME` and `CLOCK_REALTIME_COARSE` offsets for one
+  time namespace in `/proc/PID/timens_offsets`, and keeps `CLOCK_TAI` aligned
+  across the syscall, the vDSO and absolute timers. Userspace `stat`, `statx`
+  and `utimes` take that offset. A task outside the initial time namespace
+  cannot set the host clock. `net.ipv4.tcp_ts_warp_ppm` (default 0) warps TCP
+  timestamps on the wire for one network namespace, and only an administrator
+  can set it.
+- `0042` refuses a network-domain `request_key()` upcall, including
+  `dns_resolver`, when the key domain is not `init_net`. A cached key for
+  that namespace still resolves. `kernel.keys.net_domain_upcall_init_net`
+  stays 0 unless an administrator sets it. Bluetooth HCI devices and `vhci`
+  controllers belong to one network namespace. Other Bluetooth sockets stay
+  unavailable outside `init_net`.
 - `0043` adds a compiled-in immutable warp plane LSM (`CONFIG_SECURITY_WARP`,
   named in `CONFIG_LSM`) and an opt-in physical-device underlay TX allowlist
   enforced at `__netdev_start_xmit()`. Both stay inert behind static keys until
@@ -41,6 +54,16 @@ reason for each patch.
   chassis type `3` (affecting kernel DMI match tables, `dmi_get_bios_year()`
   thresholds, portable AT keyboard probing, and EDAC DIMM slot names while
   enabled); EFI systab and kexec retain firmware SMBIOS addresses.
+- `0045` closes the remaining wall-clock and NTP side channels in a time
+  namespace other than the initial one, and changes nothing in `init_time_ns`.
+  `adjtimex` there is read-only and hides the host NTP fields. Software
+  timestamps on sockets, `/dev/rtc` and the RTC sysfs and proc nodes take the
+  namespace offset, and a write to the RTC is refused.
+- `0046` copies `--remap-path-prefix` onto the commands that build Rust
+  proc-macro crates. Those commands do not take `KRUSTFLAGS`, so the headers
+  package kept the build directory in their metadata. `--remap-path-scope` is
+  not copied: an out-of-tree build sets `scope=macro`, and rustc accepts that
+  option only once.
 
 ### Package
 
@@ -67,6 +90,18 @@ reason for each patch.
   systemd's `fq_codel` does not replace that queue on a wired NIC, a
   dock, or a TUN device. Kernel WireGuard is `noqueue` until `tc`
   attaches `fq`. `rglat5340` stays on cubic and does not pin the queue.
+- The EESSI client sets `fs.fuse.passthrough_unpriv_ro=1` in
+  `/usr/lib/sysctl.d/50-linux-rg-eessi-fuse.conf`, so CernVM-FS can hand the
+  kernel files it has open for reading. The line begins with a dash, and
+  sysctl ignores it when `0036` is absent. `linux-rg-eessi-check` requires 1
+  when the knob exists.
+- The headers build rewrites the build directory to `.` in `KCPPFLAGS`,
+  `KCFLAGS`, `KAFLAGS` and `KRUSTFLAGS`, shortest prefix first. `0046` does
+  the same for proc-macro crates. `linux-rg-headers-path-check` rejects a
+  package that still carries that directory in Rust metadata or a vDSO.
+- `rg-terra-power` prints the rgam5terra power profiles and, with `--apply`,
+  writes the package power limit, the GPU cap and the CPU energy-performance
+  preference. A dry run is the default.
 
 ### Tools
 
@@ -90,9 +125,10 @@ reason for each patch.
   Personal prefixes, MagicDNS and marked UDP keep working. After the exit route
   is removed, unmarked traffic still follows main, and the fence drops it.
   Rule 5250 then fails closed for a marked socket, including one that names a
-  device, which is what `0038` changes. The guest also reports whether
-  `IP_PKTINFO` may name a device other than the one the socket is bound to.
-  That check is not a patch in this tree.
+  device, which is what `0038` changes. `0039` is the bound-device check:
+  `IP_PKTINFO` may not name a device other than the one the socket is bound
+  to, and that send gets `EINVAL`. The guest reports the running kernel open
+  or closed, and either result passes.
 - `scripts/linux-rg-tailscale-check` reads the options a Tailscale tunnel needs
   from each machine config, and with `--live` the `tailscale0` device, policy
   rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS, the tun MTU
@@ -107,6 +143,20 @@ reason for each patch.
   virtual route, forwards one UDP datagram, coalesces a segmented UDP
   payload, carries another through WireGuard, and checks that a new
   device takes the `fq` queue.
+- `rgam5terra-boot-check` checks the install: the stock kernel stays, `nvme`
+  is in the initramfs, `i915` is not, and `amd-ucode` is in the image. The
+  NVIDIA modprobe file enables modeset. `--live` refuses the laptop `i915`
+  argument and powersave ASPM.
+- `rglat5340-machine-check` and `rgSURFLat-machine-check` read the overlay,
+  the modprobe file and the network sysctl. The 5340 check also reads the
+  ELAN udev rule. `--live` reads proc and sysfs. A different CPU is a skip,
+  and a matching CPU with the wrong device fails.
+- `rgx1gen11-net-check` reads the network sysctl for that laptop: the Wi-Fi
+  lowat, `fq` and BBRv3.
+- `scripts/linux-rg-archiso-profile` names the profile of an install image.
+  `--profile` selects `generic`, `rgx1gen11`, `rglat5340`, `surf` or
+  `rgam5terra`. `surf` uses the kernel profile `rgSURFLat`. With no argument
+  it reads DMI, and a machine that matches none is `generic`.
 
 ## 7.3.11.arch1-3
 
