@@ -11,16 +11,21 @@
 #   linux-rg-ctl net ts-warp PPM|off
 #   linux-rg-ctl net dns-upcall host|block
 #   linux-rg-ctl net regdom CC|00 [--netns NAME]
+#   linux-rg-ctl kvm status
+#   linux-rg-ctl kvm wallclock-shield on|off
+#   linux-rg-ctl kvm low-power on|off
+#   linux-rg-ctl kvm halt-poll-cap NANOSECONDS
 #   linux-rg-ctl profile apply minimal|audit|hardened
 #   linux-rg-ctl profile persist minimal|audit|hardened [--enable]
 #   linux-rg-ctl audit [ARGS...]
 #
 # status reads the booted system. The other commands call linux-rg-fence,
-# linux-rg-sandbox, or write a sysctl. --dry-run prints those commands and
-# does not run them. profile persist writes /etc/linux-rg/fence.conf and
-# /etc/linux-rg/sandbox.conf for the systemd units and prints the systemctl
-# commands. It does not run them unless --enable is given. audit and
-# hardened reload an active unit; enable --now would leave it unchanged.
+# linux-rg-sandbox, or write a sysctl or a kvm module parameter. --dry-run
+# prints those commands and does not run them. profile persist writes
+# /etc/linux-rg/fence.conf and /etc/linux-rg/sandbox.conf for the systemd
+# units and prints the systemctl commands. It does not run them unless
+# --enable is given. audit and hardened reload an active unit; enable --now
+# would leave it unchanged.
 #
 # LINUX_RG_SYSROOT prefixes /proc and /sys, for a fixture.
 # LINUX_RG_CONF_DIR is the directory persist writes (default /etc/linux-rg).
@@ -43,8 +48,10 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
 
   status [--json]
       Live LSMs, radio and sensor fences, egress pins, dmi_profile,
-      dmi_warp, tcp_ts_warp_ppm, net_domain_upcall_init_net, and regdom.
-      --json prints one JSON object.
+      dmi_warp, tcp_ts_warp_ppm, net_domain_upcall_init_net, regdom,
+      and the kvm parameters hide_host_wallclock, low_power_mode, and
+      halt_poll_ns_low_power. A missing parameter is absent, or null
+      in JSON. --json prints one JSON object.
 
   fence radio on|off|audit|status [--exempt-uid UID]... [--allow-ftm-bin PATH]...
   fence egress add|remove|status --name NAME --cgroup DIR
@@ -54,17 +61,25 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
   net ts-warp PPM|off
   net dns-upcall host|block
   net regdom CC|00 [--netns NAME]
+  kvm status
+  kvm wallclock-shield on|off
+  kvm low-power on|off
+  kvm halt-poll-cap NANOSECONDS
   profile apply minimal|audit|hardened
   profile persist minimal|audit|hardened [--enable]
   audit [ARGS...]
 
 profile apply audit loads the radio and sensor fences in audit mode.
-profile apply hardened loads them in enforce mode. profile apply minimal
-unloads both and sets net.ipv4.tcp_ts_warp_ppm to 0. profile persist
-writes /etc/linux-rg/fence.conf and /etc/linux-rg/sandbox.conf and prints
-the systemctl commands. --enable runs them. audit and hardened enable the
-units and reload them, so an active unit takes the new options.
-minimal disables the units, because enabling them loads the fences.
+profile apply hardened loads them in enforce mode and sets
+hide_host_wallclock when that parameter exists. profile apply minimal
+unloads both, sets net.ipv4.tcp_ts_warp_ppm to 0, and clears
+hide_host_wallclock when that parameter exists. An absent parameter is
+left alone. profile persist writes /etc/linux-rg/fence.conf and
+/etc/linux-rg/sandbox.conf and prints the systemctl commands. --enable
+runs them. audit and hardened enable the fence units and reload them,
+so an active unit takes the new options. hardened also enables
+linux-rg-kvm-wallclock.service. minimal disables the units, because
+enabling them loads the fences, and disables the clock-shield unit.
 --dry-run prints commands and does not run them or write the files.
 EOF
   exit "${1:-0}"
@@ -176,6 +191,70 @@ write_sysctl() {
   printf '%s\n' "$value" >"$path"
   got=$(read_line "$path" || true)
   printf '%s=%s\n' "$key" "$got"
+}
+
+kvm_param_path() {
+  root_path "/sys/module/kvm/parameters/$1"
+}
+
+human_kvm() {
+  local path=$1
+  path=$(kvm_param_path "$path")
+  if [[ -r $path ]]; then
+    read_line "$path"
+  elif [[ -e $path ]]; then
+    printf 'unreadable'
+  else
+    printf 'absent'
+  fi
+}
+
+json_kvm() {
+  local path
+  path=$(kvm_param_path "$1")
+  if [[ -r $path ]]; then
+    json_string "$(read_line "$path")"
+  else
+    printf 'null'
+  fi
+}
+
+write_kvm() {
+  local key=$1 value=$2 path got
+  path=$(kvm_param_path "$key")
+  if (( dry_run )); then
+    dry write "$key" "$value"
+    return 0
+  fi
+  [[ -e $path ]] || die "$path does not exist"
+  printf '%s\n' "$value" >"$path"
+  got=$(read_line "$path" || true)
+  printf '%s=%s\n' "$key" "$got"
+}
+
+# The profile keeps going when the parameter is not in this kernel.
+set_wallclock() {
+  local value=$1 path got
+  path=$(kvm_param_path hide_host_wallclock)
+  if (( dry_run )); then
+    dry write hide_host_wallclock "$value"
+    return 0
+  fi
+  if [[ ! -e $path ]]; then
+    printf 'hide_host_wallclock absent\n'
+    return 0
+  fi
+  printf '%s\n' "$value" >"$path"
+  got=$(read_line "$path" || true)
+  printf 'hide_host_wallclock=%s\n' "$got"
+}
+
+check_halt_ns() {
+  local text=$1
+  [[ $text =~ ^[0-9]+$ ]] || die "halt-poll-cap is not a number of nanoseconds"
+  (( ${#text} <= 10 && 10#$text <= 4294967295 )) ||
+    die "halt-poll-cap is not a number of nanoseconds"
+  printf '%s' "$((10#$text))"
 }
 
 check_ppm() {
@@ -453,10 +532,13 @@ cmd_status() {
     printf '"net_domain_upcall_init_net":%s,' \
       "$(json_sysctl kernel.keys.net_domain_upcall_init_net)"
     if human_regdom=$(regdom_text); then
-      printf '"regdom":%s' "$(json_string "$human_regdom")"
+      printf '"regdom":%s,' "$(json_string "$human_regdom")"
     else
-      printf '"regdom":null'
+      printf '"regdom":null,'
     fi
+    printf '"hide_host_wallclock":%s,' "$(json_kvm hide_host_wallclock)"
+    printf '"low_power_mode":%s,' "$(json_kvm low_power_mode)"
+    printf '"halt_poll_ns_low_power":%s' "$(json_kvm halt_poll_ns_low_power)"
     printf '}\n'
   else
     if (( ${#lsm_items[@]} )); then
@@ -485,6 +567,9 @@ cmd_status() {
     else
       printf 'regdom: unset\n'
     fi
+    printf 'hide_host_wallclock: %s\n' "$(human_kvm hide_host_wallclock)"
+    printf 'low_power_mode: %s\n' "$(human_kvm low_power_mode)"
+    printf 'halt_poll_ns_low_power: %s\n' "$(human_kvm halt_poll_ns_low_power)"
   fi
   rm -rf -- "$work"
   if [[ $radio_mode == error || $sensor_mode == error ]]; then
@@ -836,11 +921,13 @@ apply_profile() {
     hardened)
       run_keep "$fence" radio
       run_keep "$sandbox" sensor
+      set_wallclock 1
       ;;
     minimal)
       tool_unload "$fence" unload radio
       tool_unload "$sandbox" unload
       write_sysctl net.ipv4.tcp_ts_warp_ppm 0
+      set_wallclock 0
       ;;
     *) die "profile must be minimal, audit, or hardened" ;;
   esac
@@ -879,6 +966,24 @@ show_systemctl() {
   fi
 }
 
+# The clock shield is a separate unit. audit does not touch it.
+# hardened enables it; minimal disables it. enable --now is not used:
+# a stopped oneshot needs an explicit start, and the fence units reload.
+issue_kvm_unit() {
+  local profile=$1 do_run=$2
+  case $profile in
+    minimal)
+      show_systemctl "$do_run" disable --now linux-rg-kvm-wallclock.service
+      ;;
+    hardened)
+      show_systemctl "$do_run" enable linux-rg-kvm-wallclock.service
+      show_systemctl "$do_run" start linux-rg-kvm-wallclock.service
+      ;;
+    audit) ;;
+    *) die "profile must be minimal, audit, or hardened" ;;
+  esac
+}
+
 # audit and hardened must reload. enable --now only starts a stopped
 # unit, and a RemainAfterExit oneshot that is already active ignores it.
 issue_units() {
@@ -915,11 +1020,13 @@ persist_profile() {
     dry write "$conf_dir/sandbox.conf"
     conf_text "$profile" SANDBOX_OPTIONS "sensor fence"
     issue_units "$profile" 0
+    issue_kvm_unit "$profile" 0
     return 0
   fi
   conf_text "$profile" FENCE_OPTIONS "radio fence" | write_conf "$conf_dir/fence.conf"
   conf_text "$profile" SANDBOX_OPTIONS "sensor fence" | write_conf "$conf_dir/sandbox.conf"
   issue_units "$profile" "$enable_now"
+  issue_kvm_unit "$profile" "$enable_now"
 }
 
 cmd_profile() {
@@ -949,6 +1056,43 @@ cmd_profile() {
   case $sub in
     apply) apply_profile "$profile" ;;
     persist) persist_profile "$profile" "$enable_now" ;;
+  esac
+}
+
+cmd_kvm() {
+  local sub=${1:-}
+  [[ -n $sub ]] || die "kvm needs status, wallclock-shield, low-power, or halt-poll-cap"
+  shift
+  case $sub in
+    status)
+      [[ $# -eq 0 ]] || die "kvm status takes no options"
+      printf 'hide_host_wallclock: %s\n' "$(human_kvm hide_host_wallclock)"
+      printf 'low_power_mode: %s\n' "$(human_kvm low_power_mode)"
+      printf 'halt_poll_ns_low_power: %s\n' "$(human_kvm halt_poll_ns_low_power)"
+      ;;
+    wallclock-shield)
+      [[ $# -eq 1 ]] || die "kvm wallclock-shield needs on or off"
+      case $1 in
+        on) write_kvm hide_host_wallclock 1 ;;
+        off) write_kvm hide_host_wallclock 0 ;;
+        *) die "kvm wallclock-shield needs on or off" ;;
+      esac
+      ;;
+    low-power)
+      [[ $# -eq 1 ]] || die "kvm low-power needs on or off"
+      case $1 in
+        on) write_kvm low_power_mode 1 ;;
+        off) write_kvm low_power_mode 0 ;;
+        *) die "kvm low-power needs on or off" ;;
+      esac
+      ;;
+    halt-poll-cap)
+      [[ $# -eq 1 ]] || die "kvm halt-poll-cap needs a number of nanoseconds"
+      local ns
+      ns=$(check_halt_ns "$1")
+      write_kvm halt_poll_ns_low_power "$ns"
+      ;;
+    *) die "kvm needs status, wallclock-shield, low-power, or halt-poll-cap" ;;
   esac
 }
 
@@ -984,6 +1128,7 @@ case $command in
   fence) cmd_fence "$@" ;;
   sandbox) cmd_sandbox "$@" ;;
   net) cmd_net "$@" ;;
+  kvm) cmd_kvm "$@" ;;
   profile) cmd_profile "$@" ;;
   audit) cmd_audit "$@" ;;
   *) die "unknown command $command" ;;

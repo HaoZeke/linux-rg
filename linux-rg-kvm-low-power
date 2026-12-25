@@ -1,0 +1,47 @@
+#!/bin/sh
+# Set kvm.low_power_mode from the mains supplies.
+#
+# 1 when every Mains supply is offline, 0 when one of them is online.
+# A machine with no Mains supply is left alone. A missing kvm module or
+# a missing parameter is not an error: the package can boot either way.
+set -eu
+
+root=${LINUX_RG_SYSFS_ROOT:-/sys}
+param=$root/module/kvm/parameters/low_power_mode
+supplies=$root/class/power_supply
+
+if [ ! -e "$param" ] || [ ! -d "$supplies" ]; then
+	exit 0
+fi
+
+found=0
+readable=0
+online=0
+for dir in "$supplies"/*; do
+	if [ ! -d "$dir" ] || [ ! -r "$dir/type" ]; then
+		continue
+	fi
+	IFS= read -r psy_type <"$dir/type" || continue
+	if [ "$psy_type" != Mains ]; then
+		continue
+	fi
+	found=1
+	if [ ! -r "$dir/online" ]; then
+		continue
+	fi
+	IFS= read -r psy_online <"$dir/online" || continue
+	readable=1
+	if [ "$psy_online" = 1 ]; then
+		online=1
+		break
+	fi
+done
+
+if [ "$found" -ne 1 ] || [ "$readable" -ne 1 ]; then
+	exit 0
+fi
+if [ "$online" -eq 1 ]; then
+	printf '0\n' >"$param"
+else
+	printf '1\n' >"$param"
+fi

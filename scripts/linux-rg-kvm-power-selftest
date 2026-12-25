@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# The mains helper follows AC, and the clock-shield helper stays quiet
+# until its unit is enabled. No root and no udev.
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+low=$repo/linux-rg-kvm-low-power
+wall=$repo/linux-rg-kvm-wallclock
+chmod 755 "$low" "$wall"
+low_rule=$repo/80-linux-rg-kvm-low-power.rules
+wall_rule=$repo/80-linux-rg-kvm-wallclock.rules
+service=$repo/linux-rg-kvm-wallclock.service
+preset=$repo/80-linux-rg-privacy.preset
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+grep -q 'ACTION=="add|change"' "$low_rule" || fail "mains rule misses add and change"
+grep -q 'SUBSYSTEM=="power_supply"' "$low_rule" || fail "mains rule misses power_supply"
+grep -q 'ENV{POWER_SUPPLY_TYPE}=="Mains"' "$low_rule" || fail "mains rule misses Mains"
+grep -q 'ENV{POWER_SUPPLY_ONLINE}=="\[01\]"' "$low_rule" || fail "mains rule misses online"
+grep -q 'RUN+="/usr/lib/udev/linux-rg-kvm-low-power"' "$low_rule" || fail "mains rule misses its helper"
+if grep -v '^#' "$low_rule" | grep -q 'Battery'; then
+  fail "mains rule matches a battery"
+fi
+grep -q 'usr/lib/udev/linux-rg-kvm-low-power' "$repo/PKGBUILD" || fail "PKGBUILD misses the mains helper"
+grep -q '80-linux-rg-kvm-low-power.rules' "$repo/PKGBUILD" || fail "PKGBUILD misses the mains rule"
+grep -q 'rgam5terra' "$repo/PKGBUILD" || fail "PKGBUILD does not name the desktop exception"
+
+grep -q 'ACTION=="add"' "$wall_rule" || fail "module rule misses add"
+grep -q 'SUBSYSTEM=="module"' "$wall_rule" || fail "module rule misses the module subsystem"
+grep -q 'KERNEL=="kvm"' "$wall_rule" || fail "module rule misses kvm"
+grep -q 'RUN+="/usr/lib/linux-rg/linux-rg-kvm-wallclock"' "$wall_rule" || fail "module rule misses its helper"
+grep -q 'ExecStart=/usr/lib/linux-rg/linux-rg-kvm-wallclock now' "$service" || fail "unit does not run the helper"
+grep -qx 'enable linux-rg-kvm-wallclock.service' "$preset" || fail "preset does not enable the unit"
+if grep -q 'system-preset/80-linux-rg-privacy.preset' "$repo/PKGBUILD"; then
+  fail "PKGBUILD installs the privacy preset as a system preset"
+fi
+
+root=$tmp/sys
+param=$root/module/kvm/parameters/low_power_mode
+export LINUX_RG_SYSFS_ROOT=$root
+
+supply() {
+  local name=$1 kind=$2 online=$3 dir
+  dir=$root/class/power_supply/$name
+  mkdir -p "$dir"
+  printf '%s\n' "$kind" >"$dir/type"
+  printf '%s\n' "$online" >"$dir/online"
+}
+
+reset_param() {
+  mkdir -p "${param%/*}"
+  printf '9\n' >"$param"
+}
+
+run_low() {
+  LINUX_RG_SYSFS_ROOT=$root "$low"
+}
+
+reset_param
+supply ADP1 Mains 0
+run_low
+[[ $(cat "$param") == 1 ]] || fail "offline mains left low_power_mode at $(cat "$param")"
+
+printf '9\n' >"$param"
+supply ADP1 Mains 1
+run_low
+[[ $(cat "$param") == 0 ]] || fail "online mains left low_power_mode at $(cat "$param")"
+
+printf '9\n' >"$param"
+supply BAT0 Battery 0
+run_low
+[[ $(cat "$param") == 0 ]] || fail "a battery beside an online adapter changed the mode"
+
+rm -rf "$root/class/power_supply"
+mkdir -p "$root/class/power_supply"
+printf '9\n' >"$param"
+supply BAT0 Battery 1
+run_low
+[[ $(cat "$param") == 9 ]] || fail "a battery alone changed the mode"
+
+rm -rf "$root/class/power_supply"
+mkdir -p "$root/class/power_supply"
+printf '9\n' >"$param"
+supply ADP1 Mains 0
+supply ADP2 Mains 1
+run_low
+[[ $(cat "$param") == 0 ]] || fail "one of two adapters online did not clear the mode"
+
+printf '9\n' >"$param"
+supply ADP2 Mains 0
+run_low
+[[ $(cat "$param") == 1 ]] || fail "two offline adapters did not set the mode"
+
+rm -f "$param"
+supply ADP1 Mains 0
+run_low
+[[ ! -e $param ]] || fail "a missing parameter was created"
+
+rm -rf "$root/module"
+mkdir -p "$root/class/power_supply"
+supply ADP1 Mains 0
+run_low
+
+rm -rf "$root/class"
+mkdir -p "${param%/*}"
+printf '9\n' >"$param"
+run_low
+[[ $(cat "$param") == 9 ]] || fail "no supplies changed the mode"
+
+clock=$root/module/kvm/parameters/hide_host_wallclock
+mkdir -p "${clock%/*}"
+printf '0\n' >"$clock"
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${LOG:?}"
+if [ "${1:-}" = is-enabled ]; then
+  [ "${ENABLED:-0}" = 1 ]
+  exit
+fi
+exit 0
+EOF
+chmod 755 "$tmp/bin/systemctl" "$low" "$wall"
+export PATH="$tmp/bin:$PATH"
+export LOG=$tmp/log
+
+: >"$LOG"
+ENABLED=0 "$wall"
+[[ $(cat "$clock") == 0 ]] || fail "a disabled unit turned the shield on"
+grep -q 'is-enabled --quiet linux-rg-kvm-wallclock.service' "$LOG" ||
+  fail "the helper did not ask whether the unit is enabled"
+
+: >"$LOG"
+ENABLED=1 "$wall"
+[[ $(cat "$clock") == 1 ]] || fail "an enabled unit left the shield off"
+
+printf '0\n' >"$clock"
+: >"$LOG"
+ENABLED=0 "$wall" now
+[[ $(cat "$clock") == 1 ]] || fail "the oneshot left the shield off"
+[[ ! -s $LOG ]] || fail "the oneshot asked systemctl"
+
+rm -f "$clock"
+ENABLED=1 "$wall"
+ENABLED=0 "$wall" now
+[[ ! -e $clock ]] || fail "a missing clock parameter was created"
+
+printf 'ok\n'

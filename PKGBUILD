@@ -334,6 +334,15 @@ _package() {
     "$pkgdir/usr/share/libalpm/scripts/linux-rg-fence-reload"
   install -Dm644 "$startdir/80-linux-rg-privacy.preset" \
     "$pkgdir/usr/share/linux-rg/examples/80-linux-rg-privacy.preset"
+  # The unit is installed and not enabled. The example preset is what
+  # turns it on. A boot that does not use that preset leaves
+  # hide_host_wallclock at the kernel default, which is off.
+  install -Dm644 "$startdir/linux-rg-kvm-wallclock.service" \
+    "$pkgdir/usr/lib/systemd/system/linux-rg-kvm-wallclock.service"
+  install -Dm755 "$startdir/linux-rg-kvm-wallclock" \
+    "$pkgdir/usr/lib/linux-rg/linux-rg-kvm-wallclock"
+  install -Dm644 "$startdir/80-linux-rg-kvm-wallclock.rules" \
+    "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-kvm-wallclock.rules"
   install -Dt "$pkgdir/usr/share/linux-rg/refind" -m644 "$startdir/os_linux_rg.png"
   install -d "$pkgdir/usr/share/linux-rg/profiles"
   "$startdir/scripts/linux-rg-configure" --print "$profile" \
@@ -343,9 +352,14 @@ _package() {
   if grep -qx '# include config.seat' "$startdir/$profile.config"; then
     install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-grokos.conf"
     # The preset leaves asa-router off. A headless build host does not
-    # install a seat preset.
+    # install a seat preset. The mains rule is for the laptops only:
+    # rgam5terra has no battery adapter to follow.
     if [[ $profile != rgam5terra ]]; then
       install -Dt "$pkgdir/usr/lib/systemd/system-preset" -m644 "$startdir/80-linux-rg.preset"
+      install -Dm755 "$startdir/linux-rg-kvm-low-power" \
+        "$pkgdir/usr/lib/udev/linux-rg-kvm-low-power"
+      install -Dm644 "$startdir/80-linux-rg-kvm-low-power.rules" \
+        "$pkgdir/usr/lib/udev/rules.d/80-linux-rg-kvm-low-power.rules"
     fi
     install -Dm644 "$startdir/80-linux-rg-grokos-sessiond.conf" \
       "$pkgdir/usr/lib/systemd/user/grokos-sessiond.service.d/linux-rg.conf"

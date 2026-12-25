@@ -250,21 +250,47 @@ After the radio moves, its interface is down.
 `linux-rg-ctl` reads the booted machine and changes the fences the package
 installs. `status` prints the active LSMs, the radio fence, the egress pins,
 the sensor fence, the boot `dmi_profile` and `dmi_warp` arguments, the TCP
-timestamp slope, the network-domain upcall switch, and the regulatory domain.
-`status --json` prints that report as one JSON object.
+timestamp slope, the network-domain upcall switch, the regulatory domain,
+and the KVM parameters `hide_host_wallclock`, `low_power_mode`, and
+`halt_poll_ns_low_power`. A missing parameter is `absent`. `status --json`
+prints that report as one JSON object, with `null` for a missing parameter.
 
-`profile apply audit` loads the radio and sensor fences in audit mode.
-`profile apply hardened` loads them in enforce mode. `profile apply minimal`
-unloads both and sets `net.ipv4.tcp_ts_warp_ppm` to 0. The package installs
-`linux-rg-fence.service` and `linux-rg-sandbox.service` and does not enable
-them. `profile persist` writes `/etc/linux-rg/fence.conf` and
+`kvm status` prints those three parameters. `kvm wallclock-shield on`
+and `off` write `hide_host_wallclock`. `kvm low-power on` and `off` write
+`low_power_mode`. `kvm halt-poll-cap` writes `halt_poll_ns_low_power` in
+nanoseconds, from 0 through 4294967295. The kernel default for that cap
+is 10000. `LINUX_RG_SYSROOT` prefixes `/proc` and `/sys` when a test has
+to point the command at a fixture. The default root is `/`.
+
+`profile apply audit` loads the radio and sensor fences in audit mode and
+does not change the clock shield. `profile apply hardened` loads the fences
+in enforce mode and sets `hide_host_wallclock` when that parameter exists.
+`profile apply minimal` unloads both, sets `net.ipv4.tcp_ts_warp_ppm` to 0,
+and clears `hide_host_wallclock` when it exists. An absent parameter does
+not fail the profile. The package installs `linux-rg-fence.service`,
+`linux-rg-sandbox.service`, and `linux-rg-kvm-wallclock.service`, and does
+not enable them. `profile persist` writes `/etc/linux-rg/fence.conf` and
 `/etc/linux-rg/sandbox.conf` and prints the `systemctl` commands. `--enable`
-runs them. `audit` and `hardened` enable the units and reload them, so a unit
-that is already active takes the new options. `minimal` disables the units,
-because enabling them loads the fences.
+runs them. `audit` and `hardened` enable the fence units and reload them,
+so a unit that is already active takes the new options. `hardened` also
+enables and starts the clock-shield unit. `minimal` disables the fence
+units, because enabling them loads the fences, and disables the clock-shield
+unit. `audit` leaves that unit alone.
 
-`docs/net-fence.org` and `docs/sandbox.org` describe the programs the command
-calls.
+The clock shield stays off until the unit is enabled. The example
+`80-linux-rg-privacy.preset` is what enables it. A guest keeps the value
+from the moment it was created. `docs/privacy-preset.org` describes the
+preset. `docs/net-fence.org` and `docs/sandbox.org` describe the programs
+the fence commands call.
+
+The laptop packages (`rglat5340`, `rgx1gen11`, `rgSURFLat`) install
+`80-linux-rg-kvm-low-power.rules` and
+`/usr/lib/udev/linux-rg-kvm-low-power`. An add or a change of a supply
+whose type is Mains runs that helper. It writes `low_power_mode` 1 when
+every mains adapter is offline and 0 when one is online. A battery update
+does not match. The helper exits 0 when `kvm` is not loaded or the
+parameter is absent. `generic` and `rgam5terra` do not install the rule.
+`LINUX_RG_SYSFS_ROOT` overrides `/sys` for that helper.
 
 ## Where the rest is
 
@@ -272,7 +298,7 @@ calls.
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
-- `docs/privacy-preset.org` -- the opt-in radio and sensor preset, and the supplicant hook
+- `docs/privacy-preset.org` -- the opt-in privacy preset, the host-clock shield, and the supplicant hook
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
 - `docs/sandbox.org` -- BPF fence for local sensors, and the io_uring sandbox
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
