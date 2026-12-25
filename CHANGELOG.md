@@ -93,8 +93,9 @@ and other package contents.
   sets `fq_codel` at boot, and BBRv3 paces by itself. The machine overlays
   keep `fq` as the kernel default.
 - `rgam5terra` and `rgSURFLat` set `net.core.default_qdisc` to `fq`, so
-  systemd's `fq_codel` does not replace that queue on a wired device or a
-  WireGuard tunnel. `rglat5340` stays on cubic and does not pin the queue.
+  systemd's `fq_codel` does not replace that queue on a wired NIC, a
+  dock, or a TUN device. Kernel WireGuard is `noqueue` until `tc`
+  attaches `fq`. `rglat5340` stays on cubic and does not pin the queue.
 - What the overlays share stands in `generic.config` and `config.seat`, and an
   overlay holds only what its machine needs.
 - A package holds the programs and settings of its own profile. Until now it
