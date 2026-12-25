@@ -56,8 +56,8 @@ add_pci() {
 }
 add_pci 0000:00:02.0 8086 46a8 i915
 add_pci 0000:00:14.3 8086 51f0 iwlwifi
-add_pci 0000:00:1f.3 8086 51c8 snd_sof_pci_intel_tgl
-add_pci 0000:00:12.0 8086 51fc intel_ishtp_hid
+add_pci 0000:00:1f.3 8086 51c8 sof-audio-pci-intel-tgl
+add_pci 0000:00:12.0 8086 51fc intel_ish_ipc
 add_pci 0000:01:00.0 1e0f 000d nvme
 add_pci 0000:00:04.0 8086 461d int3400_thermal
 printf '131072\n' >"$proc/sys/net/ipv4/tcp_notsent_lowat"
@@ -80,16 +80,16 @@ live() {
 expect_rc 0 'ok machine found=i7-1255U expected=i7-1255U' live
 rg -q -F 'ok pci-8086:46a8 found=i915 expected=i915' "$tmpdir/last.out"
 rg -q -F 'ok pci-8086:51f0 found=iwlwifi expected=iwlwifi' "$tmpdir/last.out"
-rg -q -F 'ok pci-8086:51c8 found=snd_sof_pci_intel_tgl expected=snd_hda_intel|snd_sof_pci_intel_tgl' "$tmpdir/last.out"
-rg -q -F 'ok pci-8086:51fc found=intel_ishtp_hid expected=intel_ishtp_hid' "$tmpdir/last.out"
+rg -q -F 'ok pci-8086:51c8 found=sof-audio-pci-intel-tgl expected=snd_hda_intel|sof-audio-pci-intel-tgl' "$tmpdir/last.out"
+rg -q -F 'ok pci-8086:51fc found=intel_ish_ipc expected=intel_ish_ipc' "$tmpdir/last.out"
 rg -q -F 'ok pci-1e0f:000d found=nvme expected=nvme' "$tmpdir/last.out"
 rg -q -F 'ok pci-8086:461d found=int3400_thermal expected=bound' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_congestion_control found=bbr3 expected=bbr3' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_notsent_lowat found=131072 expected=131072' "$tmpdir/last.out"
 
 ln -sf ../drivers/snd_hda_intel "$pci/0000:00:1f.3/driver"
-expect_rc 0 'ok pci-8086:51c8 found=snd_hda_intel expected=snd_hda_intel|snd_sof_pci_intel_tgl' live
-ln -sf ../drivers/snd_sof_pci_intel_tgl "$pci/0000:00:1f.3/driver"
+expect_rc 0 'ok pci-8086:51c8 found=snd_hda_intel expected=snd_hda_intel|sof-audio-pci-intel-tgl' live
+ln -sf ../drivers/sof-audio-pci-intel-tgl "$pci/0000:00:1f.3/driver"
 
 rm "$pci/0000:01:00.0/driver"
 expect_rc 1 'FAIL pci-1e0f:000d found=unbound expected=nvme' live
@@ -99,7 +99,24 @@ printf 'cubic\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
 expect_rc 1 'FAIL proc-net.ipv4.tcp_congestion_control found=cubic expected=bbr3' live
 printf 'bbr3\n' >"$proc/sys/net/ipv4/tcp_congestion_control"
 
-printf 'model name\t: Intel(R) Core(TM) i5-1345U\n' >"$proc/cpuinfo"
+cat >"$proc/cpuinfo" <<'EOF'
+processor	: 0
+cpu family	: 6
+model		: 154
+model name	: Intel(R) Core(TM) i5-1345U
+EOF
 expect_rc 2 'SKIP machine found=Intel(R) Core(TM) i5-1345U expected=i7-1255U' live
+printf 'CONFIG_USB4 is not set\n' | gzip -c >"$proc/config.gz"
+expect_rc 2 'SKIP machine found=Intel(R) Core(TM) i5-1345U expected=i7-1255U' \
+  "$checker" --sys-root "$sys" --proc-root "$proc" --live
+rg -q -F 'FAIL config-' "$tmpdir/last.out" && fail "wrong CPU must skip before symbol checks"
+
+cp "$repo/51-linux-rg-net-rgSURFLat.conf" "$tmpdir/comment-net.conf"
+printf '# net.ipv4.tcp_congestion_control = cubic\n' >>"$tmpdir/comment-net.conf"
+expect_rc 0 'ok net-cong found=unset expected=unset' \
+  "$checker" --config "$repo/rgSURFLat.config" --net-file "$tmpdir/comment-net.conf"
+printf 'net.ipv4.tcp_congestion_control=cubic\n' >>"$tmpdir/comment-net.conf"
+expect_rc 1 'FAIL net-cong found=set expected=unset' \
+  "$checker" --config "$repo/rgSURFLat.config" --net-file "$tmpdir/comment-net.conf"
 
 printf 'ok\n'
