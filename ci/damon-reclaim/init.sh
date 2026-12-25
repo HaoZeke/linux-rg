@@ -69,9 +69,21 @@ mem() {
 	echo "guest: $1 $(awk '/^(MemTotal|MemFree|MemAvailable):/ {printf "%s=%s ", $1, $2}' /proc/meminfo) enabled=$(cat "$param/enabled") pid=$(cat "$param/kdamond_pid") region=$(cat "$param/monitor_region_start"),$(cat "$param/monitor_region_end")"
 }
 
+# Both arms score latency from this age onward, so the off arm uses the
+# same window as the on arm. The cold buffer is anonymous.
+window=
+while IFS= read -r line; do
+	case $line in
+	min_age=*) window=${line#min_age=} ;;
+	esac
+done </pressure.profile
+[ -n "$window" ] || {
+	echo "guest: profile has no min_age" >&2
+	exit 1
+}
 mem before-off
 echo "guest: arm off"
-/pressure off "$cold" "$hot" "$hold" >/dev/ttyS1
+/pressure off "$cold" "$hot" "$hold" "$param" "$window" >/dev/ttyS1
 mem after-off
 
 echo "guest: arm on"
@@ -82,7 +94,7 @@ pid=$(cat "$param/kdamond_pid")
 	exit 1
 }
 mem before-on
-/pressure on "$cold" "$hot" "$hold" >/dev/ttyS1
+/pressure on "$cold" "$hot" "$hold" "$param" "$window" >/dev/ttyS1
 mem after-on
 
 /apply.sh /pressure.profile "$param" off

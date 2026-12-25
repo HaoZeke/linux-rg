@@ -150,26 +150,34 @@ validate_values() {
       ;;
     *)
       [[ ${prof[$key]} =~ ^[0-9]+$ ]] || die "bad number: $key"
+      # A leading zero is octal to bash and to kstrtoul base 0. 080 is
+      # not a decimal 80, and 010 is decimal 8.
+      [[ ${prof[$key]} =~ ^0[0-9] ]] && die "leading zero: $key"
       ;;
     esac
   done
-  [[ ${prof[wmarks_low]} -lt ${prof[wmarks_mid]} &&
-    ${prof[wmarks_mid]} -lt ${prof[wmarks_high]} &&
-    ${prof[wmarks_high]} -le 1000 ]] ||
+  [[ 10#${prof[wmarks_low]} -lt 10#${prof[wmarks_mid]} &&
+    10#${prof[wmarks_mid]} -lt 10#${prof[wmarks_high]} &&
+    10#${prof[wmarks_high]} -le 1000 ]] ||
     die "watermarks must rise and stay within 1000"
-  [[ ${prof[min_nr_regions]} -ge 3 &&
-    ${prof[min_nr_regions]} -le ${prof[max_nr_regions]} ]] ||
+  [[ 10#${prof[min_nr_regions]} -ge 3 &&
+    10#${prof[min_nr_regions]} -le 10#${prof[max_nr_regions]} ]] ||
     die "min_nr_regions must be at least 3 and not above max_nr_regions"
-  [[ ${prof[sample_interval]} -ge 1 &&
-    ${prof[aggr_interval]} -ge ${prof[sample_interval]} ]] ||
+  [[ 10#${prof[sample_interval]} -ge 1 &&
+    10#${prof[aggr_interval]} -ge 10#${prof[sample_interval]} ]] ||
     die "aggr_interval must cover sample_interval"
-  [[ ${prof[min_age]} -ge ${prof[aggr_interval]} ]] ||
+  [[ 10#${prof[min_age]} -ge 10#${prof[aggr_interval]} ]] ||
     die "min_age is shorter than one aggregation interval"
-  [[ ${prof[wmarks_interval]} -ge 1 && ${prof[quota_reset_interval_ms]} -ge 1 ]] ||
+  [[ 10#${prof[wmarks_interval]} -ge 1 && 10#${prof[quota_reset_interval_ms]} -ge 1 ]] ||
     die "watermark and quota intervals must be at least 1"
-  [[ ${prof[addr_unit]} -ge 1 ]] || die "addr_unit must be at least 1"
-  [[ ${prof[monitor_region_end]} -ge ${prof[monitor_region_start]} ]] ||
-    die "monitor_region_end is below monitor_region_start"
+  [[ 10#${prof[addr_unit]} -ge 1 ]] || die "addr_unit must be at least 1"
+  if [[ ${prof[monitor_region_start]} == 0 && ${prof[monitor_region_end]} == 0 ]]; then
+    :
+  elif [[ 10#${prof[monitor_region_end]} -gt 10#${prof[monitor_region_start]} ]]; then
+    :
+  else
+    die "monitor region ${prof[monitor_region_start]},${prof[monitor_region_end]} is empty"
+  fi
 }
 
 machine_is_x1() {
@@ -422,13 +430,15 @@ cmd_validate() {
 cmd_status() {
   local key admin value
   require_param_files || die "damon_reclaim parameters are incomplete"
-  printf 'enabled: %s\n' "$(read_param enabled)"
-  printf 'kdamond_pid: %s\n' "$(read_param kdamond_pid)"
-  for key in "${tunables[@]}"; do
-    printf '%s: %s\n' "$key" "$(read_param "$key")"
-  done
-  for key in "${stats[@]}"; do
-    printf '%s: %s\n' "$key" "$(read_param "$key")"
+  # A failing read inside printf does not trip set -e, and would print
+  # a blank value with status 0. Read on its own line first.
+  value=$(read_param enabled) || die "cannot read enabled"
+  printf 'enabled: %s\n' "$value"
+  value=$(read_param kdamond_pid) || die "cannot read kdamond_pid"
+  printf 'kdamond_pid: %s\n' "$value"
+  for key in "${tunables[@]}" "${stats[@]}"; do
+    value=$(read_param "$key") || die "cannot read $key"
+    printf '%s: %s\n' "$key" "$value"
   done
   admin=$sys_root/kernel/mm/damon/admin
   if [[ ! -d $admin ]]; then

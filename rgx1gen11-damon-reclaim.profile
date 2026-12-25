@@ -6,7 +6,7 @@
 # Free-memory watermarks are per thousand of MemTotal.
 # At 30 GiB visible:
 #   high 200 = 20% = 6.0 GiB  (inactive while more than this is free)
-#   mid  120 = 12% = 3.6 GiB  (activate at or below this)
+#   mid  120 = 12% = 3.6 GiB  (activate below this)
 #   low   50 =  5% = 1.5 GiB  (back off and leave the rest to LRU reclaim)
 # Once active, reclaim keeps running until free memory is above 6.0 GiB
 # or below 1.5 GiB.

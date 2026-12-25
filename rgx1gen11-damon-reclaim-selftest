@@ -55,6 +55,10 @@ grep -qx 'wmarks_mid=900' "$pressure" || fail "guest watermark"
 grep -q '6.0 GiB' "$profile" || fail "profile does not name 6.0 GiB"
 grep -q '3.6 GiB' "$profile" || fail "profile does not name 3.6 GiB"
 grep -q '1.5 GiB' "$profile" || fail "profile does not name 1.5 GiB"
+grep -q 'activate below this' "$profile" || fail "profile does not say activate below"
+if grep -q 'at or below' "$profile" "$repo/docs/rgx1gen11.org"; then
+  fail "docs say reclaim activates at the middle watermark"
+fi
 
 if grep -q damon "$repo/80-linux-rg.preset"; then
   fail "preset names damon"
@@ -67,8 +71,28 @@ grep -qx 'ExecStart=/usr/bin/rgx1gen11-damon-reclaim enable' \
 grep -qx 'ExecStop=/usr/bin/rgx1gen11-damon-reclaim disable' \
   "$repo/rgx1gen11-damon-reclaim.service" || fail "unit does not disable on stop"
 grep -qx 'Type=oneshot' "$repo/rgx1gen11-damon-reclaim.service" || fail "unit type"
-if git -C "$repo" grep -n -I -e 'damon_reclaim.enabled=Y' -- . \
-  ':!rgx1gen11-damon-reclaim-selftest' >/dev/null; then
+for directive in \
+  'NoNewPrivileges=yes' \
+  'ProtectSystem=strict' \
+  'ProtectKernelTunables=no' \
+  'ReadWritePaths=/run/rgx1gen11-damon-reclaim' \
+  'RuntimeDirectory=rgx1gen11-damon-reclaim' \
+  'PrivateTmp=yes' \
+  'PrivateDevices=yes' \
+  'PrivateNetwork=yes' \
+  'RestrictAddressFamilies=none' \
+  'CapabilityBoundingSet=' \
+  'UMask=0077'; do
+  grep -qxF "$directive" "$repo/rgx1gen11-damon-reclaim.service" ||
+    fail "unit lacks $directive"
+done
+if ! git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  fail "selftest needs a git checkout"
+fi
+boot_on=$(git -C "$repo" grep -n -I -E -e 'damon_reclaim\.enabled=(Y|y|1|true|on)([^[:alnum:]_]|$)' -- . \
+  ':!rgx1gen11-damon-reclaim-selftest' || true)
+if [[ -n $boot_on ]]; then
+  printf '%s\n' "$boot_on" >&2
   fail "a file turns damon_reclaim on at boot"
 fi
 
@@ -217,6 +241,33 @@ sed -i 's/^wmarks_low=900$/wmarks_low=50/; s/^min_age=120000000$/min_age=1/' \
 if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
   fail "min_age below one aggregation was accepted"
 fi
+sed -i 's/^min_age=1$/min_age=120000000/; s/^monitor_region_start=0$/monitor_region_start=4096/; s/^monitor_region_end=0$/monitor_region_end=4096/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "an empty monitor region was accepted"
+fi
+[[ $(param quota_sz) == 111 ]] || fail "empty region wrote a parameter"
+sed -i 's/^monitor_region_start=4096$/monitor_region_start=0/; s/^monitor_region_end=4096$/monitor_region_end=0/; s/^wmarks_low=50$/wmarks_low=080/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "a leading zero was accepted"
+fi
+[[ $(param quota_sz) == 111 ]] || fail "leading zero wrote a parameter"
+sed -i 's/^wmarks_low=080$/wmarks_low=50/; s/^min_nr_regions=10$/min_nr_regions=010/; s/^max_nr_regions=1000$/max_nr_regions=9/' \
+  "$tmpdir/bad.profile"
+if h enable --profile "$tmpdir/bad.profile" >/dev/null 2>&1; then
+  fail "octal min_nr_regions was accepted"
+fi
+
+setup unreadable
+chmod a-r "$dir/enabled"
+if h status >"$tmpdir/status.out" 2>"$tmpdir/status.err"; then
+  fail "status succeeded on an unreadable parameter"
+fi
+grep -q 'not readable' "$tmpdir/status.err" || fail "status did not name the unreadable file"
+if grep -qx 'enabled: ' "$tmpdir/status.out"; then
+  fail "status printed a blank enabled value"
+fi
 
 pdir=$tmpdir/pressure-params
 mkdir -p "$pdir"
@@ -242,6 +293,25 @@ sed 's/^enabled=N$/enabled=Y/' "$pressure" >"$tmpdir/pressure-on.profile"
 if "$apply" "$tmpdir/pressure-on.profile" "$pdir" on >/dev/null 2>&1; then
   fail "apply accepted enabled=Y in the profile"
 fi
+sed -e 's/^enabled=Y$/enabled=N/' -e 's/^monitor_region_start=0$/monitor_region_start=4096/' \
+  -e 's/^monitor_region_end=0$/monitor_region_end=4096/' \
+  "$pressure" >"$tmpdir/pressure-empty.profile"
+if "$apply" "$tmpdir/pressure-empty.profile" "$pdir" on >/dev/null 2>&1; then
+  fail "apply accepted an empty monitor region"
+fi
+[[ $(<"$pdir/enabled") == N ]] || fail "rejected apply wrote enabled"
+sed 's/^wmarks_low=100$/wmarks_low=080/' "$pressure" >"$tmpdir/pressure-octal.profile"
+if "$apply" "$tmpdir/pressure-octal.profile" "$pdir" on >/dev/null 2>&1; then
+  fail "apply accepted a leading zero"
+fi
+set +e
+"$repo/ci/damon-reclaim/run.sh" >"$tmpdir/run.out" 2>"$tmpdir/run.err"
+rc=$?
+set -e
+[[ $rc -eq 2 ]] || fail "run.sh missing argument exited $rc"
+if grep -q 'unbound variable' "$tmpdir/run.err"; then
+  fail "run.sh tripped set -u"
+fi
 
 if command -v gcc >/dev/null 2>&1; then
   gcc -O2 -Wall -Wextra -Werror -std=c11 -o "$tmpdir/pressure" \
@@ -252,19 +322,30 @@ if command -v gcc >/dev/null 2>&1; then
   printf '8\n' >"$sdir/bytes_reclaim_tried_regions"
   printf '9\n' >"$sdir/nr_reclaimed_regions"
   printf '10\n' >"$sdir/bytes_reclaimed_regions"
-  "$tmpdir/pressure" smoke 4 2 1 "$sdir" >"$tmpdir/pressure.out"
-  [[ $(grep -cve '^$' "$tmpdir/pressure.out") == 8 ]] || fail "pressure line count"
-  grep -qx 'smoke.nr_reclaim_tried_regions=7' "$tmpdir/pressure.out" ||
-    fail "pressure tried regions"
-  grep -qx 'smoke.bytes_reclaim_tried_regions=8' "$tmpdir/pressure.out" ||
-    fail "pressure tried bytes"
-  grep -qx 'smoke.nr_reclaimed_regions=9' "$tmpdir/pressure.out" ||
-    fail "pressure reclaimed regions"
-  grep -qx 'smoke.bytes_reclaimed_regions=10' "$tmpdir/pressure.out" ||
-    fail "pressure reclaimed bytes"
+  printf '11\n' >"$sdir/nr_quota_exceeds"
+  # Counters do not move during the smoke hold, so each delta is 0.
+  # WINDOW_US is inside the 1 second hold, so p95 comes from that window.
+  "$tmpdir/pressure" smoke 4 2 1 "$sdir" 500000 >"$tmpdir/pressure.out"
+  [[ $(grep -cve '^$' "$tmpdir/pressure.out") == 11 ]] || fail "pressure line count"
+  grep -qx 'smoke.nr_reclaim_tried_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure tried regions were not a delta"
+  grep -qx 'smoke.bytes_reclaim_tried_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure tried bytes were not a delta"
+  grep -qx 'smoke.nr_reclaimed_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure reclaimed regions were not a delta"
+  grep -qx 'smoke.bytes_reclaimed_regions=0' "$tmpdir/pressure.out" ||
+    fail "pressure reclaimed bytes were not a delta"
+  grep -qx 'smoke.nr_quota_exceeds=0' "$tmpdir/pressure.out" ||
+    fail "pressure quota exceeds were not a delta"
+  grep -qx 'smoke.active_major_faults=0' "$tmpdir/pressure.out" ||
+    fail "smoke active set took a major fault"
   p95=$(sed -n 's/^smoke.active_p95_ns=//p' "$tmpdir/pressure.out")
   p99=$(sed -n 's/^smoke.active_p99_ns=//p' "$tmpdir/pressure.out")
   [[ $p95 -gt 0 && $p95 -le $p99 ]] || fail "pressure percentiles"
+  rm -f -- "$sdir/nr_quota_exceeds"
+  if "$tmpdir/pressure" smoke 4 2 1 "$sdir" >/dev/null 2>&1; then
+    fail "pressure ran without nr_quota_exceeds"
+  fi
 fi
 
 printf 'ok\n'

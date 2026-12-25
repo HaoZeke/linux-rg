@@ -7,9 +7,20 @@
 #
 # The guest records measured counters and latency in WORKDIR/results.
 # stdout of ab is that file. KVM is required.
+# The cold buffer is anonymous. There is no file-backed page cache.
+# Latency samples cover the hold from min_age onward on both arms.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 fault='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
+stage_dir=
+
+cleanup() {
+	if [[ -n ${stage_dir} && -d ${stage_dir} ]]; then
+		rm -rf -- "$stage_dir"
+	fi
+	stage_dir=
+}
+trap cleanup EXIT
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -47,18 +58,22 @@ metric() {
 }
 
 check_results() {
-	local file=$1 arm key value
+	local file=$1 arm key value lines
 	local -a keys=(
 		nr_reclaim_tried_regions
 		bytes_reclaim_tried_regions
 		nr_reclaimed_regions
 		bytes_reclaimed_regions
+		nr_quota_exceeds
 		major_faults
+		active_major_faults
+		cold_refaults
 		active_p95_ns
 		active_p99_ns
 		rss_reclaimed_bytes
 	)
-	[[ $(grep -cve '^$' "$file") == 16 ]] || die "results are not 16 lines"
+	lines=$(grep -cve '^$' "$file")
+	[[ $lines == $((${#keys[@]} * 2)) ]] || die "results are not $((${#keys[@]} * 2)) lines"
 	for arm in off on; do
 		for key in "${keys[@]}"; do
 			require_metric "$arm" "$key" "$file"
@@ -68,19 +83,27 @@ check_results() {
 			die "$arm p95 is above p99"
 	done
 	for key in nr_reclaim_tried_regions bytes_reclaim_tried_regions \
-		nr_reclaimed_regions bytes_reclaimed_regions; do
+		nr_reclaimed_regions bytes_reclaimed_regions nr_quota_exceeds \
+		major_faults active_major_faults cold_refaults rss_reclaimed_bytes; do
 		[[ $(metric off "$key" "$file") == 0 ]] || die "off arm changed $key"
+	done
+	for key in nr_reclaim_tried_regions bytes_reclaim_tried_regions \
+		nr_reclaimed_regions bytes_reclaimed_regions; do
 		value=$(metric on "$key" "$file")
 		[[ $value =~ ^[0-9]+$ && $value -gt 0 ]] || die "on arm $key is $value"
 	done
 	value=$(metric on major_faults "$file")
 	[[ $value =~ ^[0-9]+$ && $value -gt 0 ]] || die "on arm major_faults is $value"
+	value=$(metric on cold_refaults "$file")
+	[[ $value =~ ^[0-9]+$ && $value -gt 0 ]] || die "on arm cold_refaults is $value"
+	value=$(metric on active_major_faults "$file")
+	[[ $value == 0 ]] || die "on arm active_major_faults is $value"
 	value=$(metric on rss_reclaimed_bytes "$file")
 	[[ $value =~ ^[0-9]+$ && $value -gt 0 ]] || die "on arm rss_reclaimed_bytes is $value"
 }
 
 guest() {
-	local out work swap stage status=0 cold hot hold
+	local out work swap status=0 cold hot hold
 	out=$(cd -- "$1" && pwd)
 	mkdir -p "$2"
 	work=$(cd -- "$2" && pwd)
@@ -91,20 +114,26 @@ guest() {
 	swap=$work/swap.img
 	truncate -s 1536M "$swap"
 	mkswap "$swap" >/dev/null
-	stage=$(mktemp -d)
-	mkdir -p "$stage"/{bin,dev,proc,sys,tmp}
-	install "$(command -v busybox)" "$stage/bin/busybox"
+	local bb ldd_out
+	bb=$(command -v busybox)
+	[[ -n $bb && -x $bb ]] || die "busybox is missing"
+	ldd_out=$(ldd "$bb" 2>&1 || true)
+	[[ $ldd_out == *'not a dynamic executable'* ]] ||
+		die "busybox is not statically linked"
+	stage_dir=$(mktemp -d)
+	mkdir -p "$stage_dir"/{bin,dev,proc,sys,tmp}
+	install "$bb" "$stage_dir/bin/busybox"
 	local name
-	for name in $(busybox --list); do
-		ln -sf busybox "$stage/bin/$name"
+	for name in $("$bb" --list); do
+		ln -sf busybox "$stage_dir/bin/$name"
 	done
-	install "$here/init.sh" "$stage/init"
-	install "$here/apply.sh" "$stage/apply.sh"
-	install "$here/pressure.profile" "$stage/pressure.profile"
-	install "$out/pressure" "$stage/pressure"
-	chmod 755 "$stage/init" "$stage/apply.sh" "$stage/pressure"
-	(cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$work/initramfs"
-	rm -rf -- "$stage"
+	install "$here/init.sh" "$stage_dir/init"
+	install "$here/apply.sh" "$stage_dir/apply.sh"
+	install "$here/pressure.profile" "$stage_dir/pressure.profile"
+	install "$out/pressure" "$stage_dir/pressure"
+	chmod 755 "$stage_dir/init" "$stage_dir/apply.sh" "$stage_dir/pressure"
+	(cd "$stage_dir" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$work/initramfs"
+	cleanup
 	timeout --kill-after=10 "${TIMEOUT:-240}" qemu-system-x86_64 \
 		-accel kvm -cpu host -smp 2 -m 2048 -display none -monitor none \
 		-no-reboot -serial "file:$work/console.raw" -serial "file:$work/results.raw" \
@@ -145,12 +174,30 @@ ab() {
 	cat "$work/results"
 }
 
-case ${1:-} in
-build) build "$2" "$3" ;;
-guest) guest "$2" "$3" ;;
-ab) ab "$2" "$3" ;;
-*)
+usage() {
 	printf 'usage: run.sh build TREE OUT | run.sh guest OUT WORKDIR | run.sh ab TREE WORKDIR\n' >&2
+}
+
+if [[ $# -lt 1 ]]; then
+	usage
+	exit 2
+fi
+cmd=$1
+shift
+case $cmd in
+build | guest | ab)
+	if [[ $# -ne 2 ]]; then
+		usage
+		exit 2
+	fi
+	;;
+*)
+	usage
 	exit 2
 	;;
+esac
+case $cmd in
+build) build "$1" "$2" ;;
+guest) guest "$1" "$2" ;;
+ab) ab "$1" "$2" ;;
 esac

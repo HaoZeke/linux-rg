@@ -7,6 +7,7 @@
 # when reclaim is already on). off sets enabled=N and leaves the rest.
 # A monitor region of 0,0 may read back as the System RAM range the kernel
 # chose. That range is accepted when its end is above its start.
+# Numbers with a leading zero are refused. The kernel would read them as octal.
 set -eu
 
 profile=${1:?profile}
@@ -104,6 +105,10 @@ while IFS= read -r line || [ -n "$line" ]; do
 			echo "bad number $key" >&2
 			exit 1
 			;;
+		0[0-9]*)
+			echo "leading zero $key" >&2
+			exit 1
+			;;
 		esac
 		;;
 	esac
@@ -124,9 +129,75 @@ while IFS= read -r line || [ -n "$line" ]; do
 		seen_end=1
 		;;
 	esac
-	write_param "$key" "$val"
 	printf '%s\n' "$line" >>"$tmp"
 done <"$profile"
+
+profile_val() {
+	val=
+	while IFS= read -r line; do
+		case $line in
+		"$1"=*) val=${line#*=} ;;
+		esac
+	done <"$tmp"
+	if [ -z "$val" ]; then
+		echo "profile lacks $1" >&2
+		exit 1
+	fi
+	printf '%s' "$val"
+}
+
+low=$(profile_val wmarks_low)
+mid=$(profile_val wmarks_mid)
+high=$(profile_val wmarks_high)
+min_regions=$(profile_val min_nr_regions)
+max_regions=$(profile_val max_nr_regions)
+sample=$(profile_val sample_interval)
+aggr=$(profile_val aggr_interval)
+min_age=$(profile_val min_age)
+wmarks_interval=$(profile_val wmarks_interval)
+quota_reset=$(profile_val quota_reset_interval_ms)
+addr_unit=$(profile_val addr_unit)
+
+[ "$low" -lt "$mid" ] && [ "$mid" -lt "$high" ] && [ "$high" -le 1000 ] || {
+	echo "watermarks must rise and stay within 1000" >&2
+	exit 1
+}
+[ "$min_regions" -ge 3 ] && [ "$min_regions" -le "$max_regions" ] || {
+	echo "min_nr_regions must be at least 3 and not above max_nr_regions" >&2
+	exit 1
+}
+[ "$sample" -ge 1 ] && [ "$aggr" -ge "$sample" ] || {
+	echo "aggr_interval must cover sample_interval" >&2
+	exit 1
+}
+[ "$min_age" -ge "$aggr" ] || {
+	echo "min_age is shorter than one aggregation interval" >&2
+	exit 1
+}
+[ "$wmarks_interval" -ge 1 ] && [ "$quota_reset" -ge 1 ] || {
+	echo "watermark and quota intervals must be at least 1" >&2
+	exit 1
+}
+[ "$addr_unit" -ge 1 ] || {
+	echo "addr_unit must be at least 1" >&2
+	exit 1
+}
+if [ "$seen_start" = 1 ] && [ "$seen_end" = 1 ]; then
+	if [ "$want_start" = 0 ] && [ "$want_end" = 0 ]; then
+		:
+	elif [ "$want_end" -gt "$want_start" ]; then
+		:
+	else
+		echo "monitor region $want_start,$want_end is empty" >&2
+		exit 1
+	fi
+fi
+
+while IFS= read -r line; do
+	key=${line%%=*}
+	val=${line#*=}
+	write_param "$key" "$val"
+done <"$tmp"
 
 current=$(read_param enabled)
 if [ "$current" = Y ]; then

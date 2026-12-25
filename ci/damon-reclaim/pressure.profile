@@ -1,6 +1,9 @@
 # Pressure scenario for a 2 GiB KVM guest. This is not the laptop profile.
+# The cold buffer is anonymous. The guest has no file-backed page cache.
 # Watermarks activate while a large cold buffer still leaves hundreds of
-# MiB free. min_age is 3 seconds so one boot can age that buffer.
+# MiB free. The kernel activates below wmarks_mid, not at it.
+# min_age is 3 seconds so one boot can age that buffer.
+# Latency samples are paced across the hold and scored from min_age on.
 # quota_ms is 100 so pageout can move it during the hold.
 # monitor_region 0,0 is every System RAM range, the same convention as
 # the laptop profile. enabled=N here; the harness writes Y for one arm.
