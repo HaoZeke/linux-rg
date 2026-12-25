@@ -5,6 +5,14 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0070` adds `fs.inotify.restrict_unreadable`. With 1, an inotify watch on a
+  directory reports the use of a regular file in it only if whoever added the
+  watch can read that file. The kernel default is 0. Profiles with
+  `config.seat` set it to 1 in `50-linux-rg-grokos.conf`. dnotify and fanotify
+  are not changed.
+
 ## 7.4-7 - 2026-12-25
 
 ### Kernel

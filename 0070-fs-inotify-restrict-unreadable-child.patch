@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] inotify: optionally hide events on files the watcher cannot read
+
+inotify_add_watch() wants read permission on what it watches. A watch on a
+directory also reports events on the files in it, and nobody checks those.
+So any user can see when another user or a service opens, reads or writes a
+private file in a directory that is readable, such as a log of mode 0600 in
+/var/log. "File Notification Attacks" (ACM CCS 2026,
+doi:10.1145/3830454.3846521) times keystrokes and recognizes web sites with
+such events. The kernel holds back access and modify events for special files
+only.
+
+Add fs.inotify.restrict_unreadable, 0 by default. With 1, an event on a
+regular file reaches a watch on its directory only if whoever added the watch
+can read the file. Creation, deletion and renames are reported as before,
+because reading the directory shows them too. So are events on subdirectories
+and special files, and those of a watch on the file itself.
+
+- generic_permission() decides, as in open(), so that ACLs, idmapped mounts
+  and capabilities count. The mode alone would hide the journal from a user
+  who can read it by an ACL, and would show a file that an ACL denies.
+- It may sleep to read an ACL. inotify_handle_inode_event() allocates with
+  GFP_KERNEL under fsnotify_mark_srcu, so all of its callers can sleep.
+- A mark holds the credentials of the task that added it and the idmapping of
+  the mount. Both are set before the mark is published and never change, also
+  when a later inotify_add_watch() changes the mask. inotify_free_mark() drops
+  them. It runs after a grace period of fsnotify_mark_srcu, or for a mark that
+  was never attached, so an event cannot see them freed.
+- The check comes before the allocation, so a lack of memory does not turn a
+  hidden event into an overflow event. IN_ONESHOT is not used up either.
+
+Rules of security modules and ->permission() of a file system are not asked.
+dnotify and fanotify without privilege report the same events and are not
+changed, and stat() still shows the time stamps.
+---
+ Documentation/admin-guide/sysctl/fs.rst | 27 +++++++++++++++++++++++++
+ fs/notify/inotify/inotify.h             |  8 ++++++++
+ fs/notify/inotify/inotify_fsnotify.c    | 36 +++++++++++++++++++++++++++++++++
+ fs/notify/inotify/inotify_user.c        | 27 ++++++++++++++++++-------
+ 4 files changed, 91 insertions(+), 7 deletions(-)
+
+diff --git a/Documentation/admin-guide/sysctl/fs.rst b/Documentation/admin-guide/sysctl/fs.rst
+index 8775ab208..24957d75c 100644
+--- a/Documentation/admin-guide/sysctl/fs.rst
++++ b/Documentation/admin-guide/sysctl/fs.rst
+@@ -394,3 +394,30 @@ gets ``EMFILE``. The value is between 1 and 65535, and the default is 4096.
+ A user can have many connections, because any user can mount fuse in a user
+ namespace. ``/proc/sys/user/max_fuse_backing_files`` limits the files of a user
+ over all of them, see Documentation/admin-guide/sysctl/user.rst.
++
++6. /proc/sys/fs/inotify - Configuration options for inotify
++===========================================================
++
++restrict_unreadable
++-------------------
++
++A program needs read permission on a directory to watch it with inotify(7),
++and the watch then also reports events on the files in it, whether or not the
++program may read those. Such events tell when another user opens, reads or
++writes a private file.
++
++With 0, the default, all of these events are reported. With 1, ``IN_ACCESS``,
++``IN_ATTRIB``, ``IN_CLOSE_WRITE``, ``IN_CLOSE_NOWRITE``, ``IN_MODIFY`` and
++``IN_OPEN`` for a regular file reach a watch on its directory only if whoever
++added the watch can read the file at the time of the event. That follows from
++the owner, the mode and the ACL of the file and from ``CAP_DAC_READ_SEARCH``
++and ``CAP_DAC_OVERRIDE``. The credentials are those of the task at the first
++``inotify_add_watch()`` for the directory, also when the task changes them
++later. Rules of a security module or of the file system itself are not asked.
++
++Not affected are ``IN_CREATE``, ``IN_DELETE``, ``IN_MOVED_FROM`` and
++``IN_MOVED_TO``, events on subdirectories and special files, and a watch on the
++file itself, which needs read permission when it is added. dnotify, fanotify
++and polling with ``stat(2)`` are not affected either.
++
++The value applies to all watches at once, also to those that exist already.
+diff --git a/fs/notify/inotify/inotify.h b/fs/notify/inotify/inotify.h
+index 7d5df7a21..978f48baa 100644
+--- a/fs/notify/inotify/inotify.h
++++ b/fs/notify/inotify/inotify.h
+@@ -15,6 +15,13 @@ struct inotify_event_info {
+ struct inotify_inode_mark {
+ 	struct fsnotify_mark fsn_mark;
+ 	int wd;
++	/*
++	 * Who added the watch, and the idmapping of the mount it was added
++	 * through. Set before the mark is published and constant until
++	 * inotify_free_mark(), so readers under fsnotify_mark_srcu need no lock.
++	 */
++	const struct cred *cred;
++	const struct mnt_idmap *idmap;
+ };
+ 
+ static inline struct inotify_event_info *INOTIFY_E(struct fsnotify_event *fse)
+@@ -50,6 +57,7 @@ extern int inotify_handle_inode_event(struct fsnotify_mark *inode_mark,
+ 
+ extern const struct fsnotify_ops inotify_fsnotify_ops;
+ extern struct kmem_cache *inotify_inode_mark_cachep;
++extern int inotify_restrict_unreadable;
+ 
+ #ifdef CONFIG_INOTIFY_USER
+ static inline void dec_inotify_instances(struct ucounts *ucounts)
+diff --git a/fs/notify/inotify/inotify_fsnotify.c b/fs/notify/inotify/inotify_fsnotify.c
+index 6e3af6452..6bda51cc4 100644
+--- a/fs/notify/inotify/inotify_fsnotify.c
++++ b/fs/notify/inotify/inotify_fsnotify.c
+@@ -13,10 +13,12 @@
+  * inotify was largely rewritten to make use of the fsnotify infrastructure
+  */
+ 
++#include <linux/cred.h>
+ #include <linux/dcache.h> /* d_unlinked */
+ #include <linux/fs.h> /* struct inode */
+ #include <linux/fsnotify_backend.h>
+ #include <linux/inotify.h>
++#include <linux/mnt_idmapping.h>
+ #include <linux/path.h> /* struct path */
+ #include <linux/slab.h> /* kmem_* */
+ #include <linux/types.h>
+@@ -56,6 +58,33 @@ static int inotify_merge(struct fsnotify_group *group,
+ 	return event_compare(last_event, event);
+ }
+ 
++/*
++ * inotify_add_watch() wants read permission on what it watches, but a watch on
++ * a directory also reports events on its children. With
++ * fs.inotify.restrict_unreadable set, a regular file is reported to a watch on
++ * its parent only if whoever added the watch can read the file.
++ *
++ * This may sleep to read an ACL. So may the caller, which allocates the event
++ * with GFP_KERNEL.
++ */
++static bool inotify_may_report(const struct inotify_inode_mark *i_mark,
++			       u32 mask, struct inode *inode)
++{
++	int err = -EACCES;
++
++	if (!READ_ONCE(inotify_restrict_unreadable))
++		return true;
++
++	/* Creation, deletion and renames come without FS_EVENT_ON_CHILD. */
++	if (!(mask & FS_EVENT_ON_CHILD) || !inode || !S_ISREG(inode->i_mode))
++		return true;
++
++	scoped_with_creds(i_mark->cred)
++		err = generic_permission(i_mark->idmap, inode, MAY_READ);
++
++	return !err;
++}
++
+ int inotify_handle_inode_event(struct fsnotify_mark *inode_mark, u32 mask,
+ 			       struct inode *inode, struct inode *dir,
+ 			       const struct qstr *name, u32 cookie)
+@@ -87,6 +116,11 @@ int inotify_handle_inode_event(struct fsnotify_mark *inode_mark, u32 mask,
+ 	wd = READ_ONCE(i_mark->wd);
+ 	if (wd == -1)
+ 		return 0;
++
++	/* Before the allocation, whose failure queues an overflow event. */
++	if (!inotify_may_report(i_mark, mask, inode))
++		return 0;
++
+ 	/*
+ 	 * Whoever is interested in the event, pays for the allocation. Do not
+ 	 * trigger OOM killer in the target monitoring memcg as it may have
+@@ -197,6 +231,8 @@ static void inotify_free_mark(struct fsnotify_mark *fsn_mark)
+ 
+ 	i_mark = container_of(fsn_mark, struct inotify_inode_mark, fsn_mark);
+ 
++	put_cred(i_mark->cred);
++	mnt_idmap_put(i_mark->idmap);
+ 	kmem_cache_free(inotify_inode_mark_cachep, i_mark);
+ }
+ 
+diff --git a/fs/notify/inotify/inotify_user.c b/fs/notify/inotify/inotify_user.c
+index 0e8f1f68d..9b438967b 100644
+--- a/fs/notify/inotify/inotify_user.c
++++ b/fs/notify/inotify/inotify_user.c
+@@ -48,6 +48,7 @@
+ 
+ /* configurable via /proc/sys/fs/inotify/ */
+ static int inotify_max_queued_events __read_mostly;
++int inotify_restrict_unreadable __read_mostly;
+ 
+ struct kmem_cache *inotify_inode_mark_cachep __ro_after_init;
+ 
+@@ -85,6 +86,15 @@ static const struct ctl_table inotify_table[] = {
+ 		.proc_handler	= proc_dointvec_minmax,
+ 		.extra1		= SYSCTL_ZERO
+ 	},
++	{
++		.procname	= "restrict_unreadable",
++		.data		= &inotify_restrict_unreadable,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
+ };
+ 
+ static void __init inotify_sysctls_init(void)
+@@ -575,10 +585,11 @@ static int inotify_update_existing_watch(struct fsnotify_group *group,
+ }
+ 
+ static int inotify_new_watch(struct fsnotify_group *group,
+-			     struct inode *inode,
++			     const struct path *path,
+ 			     u32 arg)
+ {
+ 	struct inotify_inode_mark *tmp_i_mark;
++	struct inode *inode = d_inode(path->dentry);
+ 	int ret;
+ 	struct idr *idr = &group->inotify_data.idr;
+ 	spinlock_t *idr_lock = &group->inotify_data.idr_lock;
+@@ -591,6 +602,9 @@ static int inotify_new_watch(struct fsnotify_group *group,
+ 	tmp_i_mark->fsn_mark.mask = inotify_arg_to_mask(inode, arg);
+ 	tmp_i_mark->fsn_mark.flags = inotify_arg_to_flags(arg);
+ 	tmp_i_mark->wd = -1;
++	/* inotify_free_mark() drops both, also when adding the mark fails. */
++	tmp_i_mark->cred = get_current_cred();
++	tmp_i_mark->idmap = mnt_idmap_get(mnt_idmap(path->mnt));
+ 
+ 	ret = inotify_add_to_idr(idr, idr_lock, tmp_i_mark);
+ 	if (ret)
+@@ -623,16 +637,17 @@ static int inotify_new_watch(struct fsnotify_group *group,
+ 	return ret;
+ }
+ 
+-static int inotify_update_watch(struct fsnotify_group *group, struct inode *inode, u32 arg)
++static int inotify_update_watch(struct fsnotify_group *group,
++				const struct path *path, u32 arg)
+ {
+ 	int ret = 0;
+ 
+ 	fsnotify_group_lock(group);
+ 	/* try to update and existing watch with the new arg */
+-	ret = inotify_update_existing_watch(group, inode, arg);
++	ret = inotify_update_existing_watch(group, d_inode(path->dentry), arg);
+ 	/* no mark present, try to add a new one */
+ 	if (ret == -ENOENT)
+-		ret = inotify_new_watch(group, inode, arg);
++		ret = inotify_new_watch(group, path, arg);
+ 	fsnotify_group_unlock(group);
+ 
+ 	return ret;
+@@ -719,7 +734,6 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
+ {
+ 	struct fsnotify_group *group;
+ 	struct file *file;
+-	struct inode *inode;
+ 	struct path path;
+ 	int ret;
+ 	unsigned flags = 0;
+@@ -764,11 +778,10 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
+ 		return ret;
+ 
+ 	/* inode held in place by reference to path; group by fget on fd */
+-	inode = path.dentry->d_inode;
+ 	group = file->private_data;
+ 
+ 	/* create/update an inode mark */
+-	ret = inotify_update_watch(group, inode, mask);
++	ret = inotify_update_watch(group, &path, mask);
+ 	path_put(&path);
+ 	return ret;
+ }

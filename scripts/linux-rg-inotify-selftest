@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Compile the inotify guest probe, and check that the package carries patch 0070,
+# sets its sysctl, and runs the probe in the boot test.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+patch=0070-fs-inotify-restrict-unreadable-child.patch
+
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/inotify-restrict-test" \
+  "$repo/ci/inotify-restrict-test.c"
+rc=0
+"$tmp/inotify-restrict-test" --unknown 2>"$tmp/usage" || rc=$?
+[[ $rc == 2 ]] || fail "the probe took an unknown option (rc=$rc)"
+grep -q '^usage: inotify-restrict-test' "$tmp/usage" || fail "the probe has no usage line"
+
+grep -qx "  $patch" "$repo/PKGBUILD" || fail "PKGBUILD does not apply $patch"
+grep -q '^+.*"restrict_unreadable"' "$repo/$patch" || fail "$patch has no sysctl"
+grep -qx 'fs.inotify.restrict_unreadable = 1' "$repo/50-linux-rg-grokos.conf" ||
+  fail "the seat profiles do not set fs.inotify.restrict_unreadable"
+grep -q '^check_inotify()' "$repo/scripts/linux-rg-boot-guest" ||
+  fail "the boot guest has no inotify part"
+grep -Eq '^parts=.*\binotify\b' "$repo/scripts/linux-rg-boot-guest" ||
+  fail "the boot guest does not run the inotify part"
+grep -q 'ci/inotify-restrict-test.c' "$repo/scripts/linux-rg-boot-test" ||
+  fail "the boot image does not pack the inotify probe"
+grep -qx 'CONFIG_TMPFS_POSIX_ACL=y' "$repo/ci/boot.config" ||
+  fail "the boot config has no ACLs on tmpfs"
+
+printf 'ok inotify-selftest\n'
