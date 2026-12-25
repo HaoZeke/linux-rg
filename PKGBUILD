@@ -52,6 +52,7 @@ _patches=(
   0018-cachy-mm-ratios.patch
   0035-tcp-bbrrg.patch
   0036-fuse-passthrough-unpriv-ro.patch
+  0040-cfg80211-netns-regdom.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

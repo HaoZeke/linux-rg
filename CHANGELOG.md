@@ -16,6 +16,14 @@ reason for each patch.
   files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
   It is off by default. `user.max_fuse_backing_files` limits the files of one
   user.
+- `0040` isolates `cfg80211` regulatory domain queries, per-namespace synthetic
+  overrides (`net.cfg80211.regdom` and `NL80211_CMD_REQ_SET_REG`), and
+  regulatory multicast notifications by network namespace so non-initial
+  namespaces see `"00"` or their own configured alpha2 instead of the host
+  country code. Global regulatory events go to `init_net` and wiphy events go
+  to `wiphy_net()`, keeping host Wi-Fi operation in `init_net` intact while
+  physical `wiphy` radios continue to enforce the global hardware regulatory
+  domain (or their own private domain) for RF safety.
 - `0013` is not applied. 400 us of migration cost showed no difference, so
   the default stays 500 us.
 
