@@ -53,6 +53,7 @@ _patches=(
   0035-tcp-bbrrg.patch
   0036-fuse-passthrough-unpriv-ro.patch
   0041-timens-realtime-tcp-ts-warp.patch
+  0045-timens-rtc-tai-sock-ts-shield.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

@@ -64,6 +64,7 @@ block does not match.
 | 0035 | tcp_bbrrg: BBRv3 for lines with random loss | linux-rg <linux-rg@local>: A module made from tcp_bbr3.c of 0003 that does not take every lost packet for a full queue. |
 | 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
 | 0041 | timens, tcp: add per-namespace CLOCK_REALTIME offsets and wire-level TCP TS warp | linux-rg <linux-rg@local>: Extend time namespaces to support per-namespace CLOCK_REALTIME and CLOCK_REALTIME_COARSE offsets through /proc/<pid>/timens_offsets while preserving host wall-clock integrity, and add an opt-in admin-only per-netns sysctl net.ipv4.tcp_ts_warp_ppm for wire-level synthetic TCP timestamp rate warping. |
+| 0045 | timens, net, rtc: shield adjtimex, socket timestamps, and RTC inside warped time namespaces | linux-rg <linux-rg@local>: Extend 0041-timens-realtime-tcp-ts-warp.patch to close remaining wall-clock and NTP side channels exposed to tasks inside a non-init time namespace while staying completely default-inert in init_time_ns. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
