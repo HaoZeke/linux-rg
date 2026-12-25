@@ -12,6 +12,13 @@ reason for each patch.
   drivers, 9p, e1000, device-mapper snapshots and thin pools, vhost-scsi,
   vhost-vdpa, and legacy iptables NAT. `warp-guest.config` still turns
   off passthrough, 9p, and virtio-vsock.
+- `0053` adds `kernel.dmi_restrict`, default 1. A task without
+  `CAP_SYS_ADMIN` in the initial user namespace gets `EACCES` from
+  `product_uuid`, `product_serial`, `board_serial`, `chassis_serial`,
+  `chassis_asset_tag` and `/proc/net/wireless`. `dmi_match()` is unchanged.
+- `0054` adds `session_seal` on the Warp seal node. One process tree can
+  enter a Warp plane without `warp_global_sealed`. Tasks outside that
+  plane stay unrestricted. The plane is released when its tasks exit.
 
 ### Tools
 
@@ -21,6 +28,8 @@ reason for each patch.
   thin provisioning load. It also registers a `binfmt_misc` handler.
   The hosted image leaves debug info, Rust, and module compression off
   so it can be linked and loaded.
+- `warpctl session -- CMD` launches CMD in that plane.
+- The boot guest checks the read boundary and the session plane.
 
 ### Docs
 

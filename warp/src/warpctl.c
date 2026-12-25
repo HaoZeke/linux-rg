@@ -1240,6 +1240,43 @@ static int cmd_portal(int argc, char **argv)
 	return 0;
 }
 
+static int cmd_session(int argc, char **argv)
+{
+	int i, fd, status;
+	pid_t pid;
+	ssize_t n;
+
+	for (i = 0; i < argc; i++) {
+		if (strcmp(argv[i], "--") != 0)
+			continue;
+		if (i + 1 >= argc)
+			die("usage: warpctl session -- CMD [ARGS]");
+		pid = fork();
+		if (pid < 0)
+			die("fork: %s", strerror(errno));
+		if (pid == 0) {
+			for (fd = 3; fd < 1024; fd++)
+				close(fd);
+			fd = open("/sys/kernel/security/warp/seal", O_WRONLY);
+			if (fd < 0)
+				die("open seal: %s", strerror(errno));
+			n = write(fd, "session_seal\n", 13);
+			if (n != 13)
+				die("session_seal: %s", strerror(errno));
+			close(fd);
+			execvp(argv[i + 1], &argv[i + 1]);
+			die("exec %s: %s", argv[i + 1], strerror(errno));
+		}
+		if (waitpid(pid, &status, 0) < 0)
+			die("wait: %s", strerror(errno));
+		if (WIFEXITED(status))
+			return WEXITSTATUS(status);
+		return 1;
+	}
+	die("usage: warpctl session -- CMD [ARGS]");
+	return 2;
+}
+
 static void usage(void)
 {
 	fprintf(stderr,
@@ -1249,6 +1286,7 @@ static void usage(void)
 		"              --endpoint IP:PORT --allowed CIDR\n"
 		"       warpctl wg-public --ifname IFACE\n"
 		"       warpctl boot --conf FILE --exec PATH [--root PATH] [-- ARGS]\n"
+		"       warpctl session -- CMD [ARGS]\n"
 		"       warpctl portal get|submit --name NAME (--stdin|--value-fd N)|status\n");
 	exit(2);
 }
@@ -1270,6 +1308,8 @@ int main(int argc, char **argv)
 		return cmd_wg_public(argc - 2, argv + 2);
 	if (!strcmp(argv[1], "portal"))
 		return cmd_portal(argc - 2, argv + 2);
+	if (!strcmp(argv[1], "session"))
+		return cmd_session(argc - 2, argv + 2);
 	if (strcmp(argv[1], "boot") != 0)
 		usage();
 

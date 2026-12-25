@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] security: warp: add a reversible session plane
+
+session_seal on /sys/kernel/security/warp/seal puts the caller and the
+children it forks or execs into a Warp plane without setting
+warp_global_sealed. Tasks outside that plane are not confined. The
+plane is released when its last task exits.
+
+There is no upstream commit.
+
+---
+diff --git a/security/warp/warp_internal.h b/security/warp/warp_internal.h
+--- a/security/warp/warp_internal.h
++++ b/security/warp/warp_internal.h
+@@ -25,6 +25,7 @@
+ 	u64 id;
+ 	struct net *net;
+ 	struct work_struct free_work;
++	bool session;
+ };
+ 
+ struct warp_cred_blob {
+diff --git a/security/warp/warp_lsm.c b/security/warp/warp_lsm.c
+--- a/security/warp/warp_lsm.c
++++ b/security/warp/warp_lsm.c
+@@ -78,6 +78,8 @@
+ 
+ static atomic64_t warp_next_plane_id = ATOMIC64_INIT(0);
+ atomic_t warp_global_sealed = ATOMIC_INIT(0);
++/* Planes created by session_seal. Drops to zero when those tasks are gone. */
++static atomic_t warp_session_planes = ATOMIC_INIT(0);
+ 
+ static inline bool warp_underlay_confined(const struct cred *cred)
+ {
+@@ -90,11 +92,18 @@
+ 	struct warp_plane *plane = container_of(work, struct warp_plane,
+ 						free_work);
+ 
++	if (plane->session)
++		atomic_dec(&warp_session_planes);
+ 	put_net(plane->net);
+ 	static_branch_dec(&warp_plane_active_key);
+ 	kfree(plane);
+ }
+ 
++static bool warp_plane_drops_caps(const struct warp_plane *plane)
++{
++	return plane && !plane->session;
++}
++
+ static inline void warp_plane_get(struct warp_plane *plane)
+ {
+ 	if (plane)
+@@ -223,10 +232,10 @@
+ 	if (!static_branch_unlikely(&warp_plane_active_key))
+ 		return 0;
+ 
+-	if (warp_cred(bprm->cred)->plane) {
++	if (warp_plane_drops_caps(warp_cred(bprm->cred)->plane))
+ 		warp_lock_cred_caps(bprm->cred);
++	if (warp_cred(bprm->cred)->plane)
+ 		bprm->unsafe |= LSM_UNSAFE_NO_NEW_PRIVS;
+-	}
+ 	return 0;
+ }
+ 
+@@ -236,7 +245,7 @@
+ 	if (!static_branch_unlikely(&warp_plane_active_key))
+ 		return 0;
+ 
+-	if (warp_cred(bprm->cred)->plane)
++	if (warp_plane_drops_caps(warp_cred(bprm->cred)->plane))
+ 		warp_lock_cred_caps(bprm->cred);
+ 	return 0;
+ }
+@@ -247,7 +256,7 @@
+ 	if (!static_branch_unlikely(&warp_plane_active_key))
+ 		return 0;
+ 
+-	if (warp_cred(new)->plane)
++	if (warp_plane_drops_caps(warp_cred(new)->plane))
+ 		warp_lock_cred_caps(new);
+ 	return 0;
+ }
+@@ -260,7 +269,7 @@
+ 	if (!static_branch_unlikely(&warp_plane_active_key))
+ 		return 0;
+ 
+-	if (!warp_cred(old)->plane)
++	if (!warp_plane_drops_caps(warp_cred(old)->plane))
+ 		return 0;
+ 
+ 	if (!cap_isclear(*effective) || !cap_isclear(*inheritable) ||
+@@ -1457,24 +1466,83 @@
+ {
+ 	const struct warp_cred_blob *blob = warp_cred(current_cred());
+ 	int gsealed = warp_is_global_sealed() ? 1 : 0;
+-	char msg[96];
++	int sessions = atomic_read(&warp_session_planes);
++	char msg[128];
+ 	int len;
+ 
+ 	if (blob->role == WARP_ROLE_PLANE && blob->plane)
+ 		len = scnprintf(msg, sizeof(msg),
+-				"sealed id=%llu netns=%u global=%d\n",
++				"sealed id=%llu netns=%u global=%d session=%d sessions=%d\n",
+ 				blob->plane->id, blob->plane->net->ns.inum,
+-				gsealed);
++				gsealed, blob->plane->session ? 1 : 0,
++				sessions);
+ 	else if (blob->role == WARP_ROLE_UNDERLAY)
+-		len = scnprintf(msg, sizeof(msg), "underlay global=%d\n",
+-				gsealed);
++		len = scnprintf(msg, sizeof(msg),
++				"underlay global=%d sessions=%d\n",
++				gsealed, sessions);
+ 	else
+-		len = scnprintf(msg, sizeof(msg), "unsealed global=%d\n",
+-				gsealed);
++		len = scnprintf(msg, sizeof(msg),
++				"unsealed global=%d sessions=%d\n",
++				gsealed, sessions);
+ 
+ 	return simple_read_from_buffer(buf, count, ppos, msg, len);
+ }
+ 
++/*
++ * Attach a plane to this task and the children it forks or execs.
++ * Does not set warp_global_sealed, and does not empty capability bits.
++ * The plane is released from warp_plane_free_work when the last cred
++ * that holds it is freed.
++ */
++static ssize_t warp_session_seal(struct file *filp,
++				  const struct warp_cred_blob *cur_blob,
++				  size_t count)
++{
++	struct warp_plane *plane;
++	struct cred *new;
++	int ret;
++
++	if (warp_is_global_sealed())
++		return -EPERM;
++	if (cur_blob->role != WARP_ROLE_UNSET)
++		return -EPERM;
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (!current_is_single_threaded())
++		return -EBUSY;
++	if (!current->nsproxy || !current->nsproxy->net_ns)
++		return -EINVAL;
++
++	ret = warp_check_preseal_files_and_mm(filp);
++	if (ret)
++		return ret;
++
++	plane = kzalloc(sizeof(*plane), GFP_KERNEL);
++	if (!plane)
++		return -ENOMEM;
++
++	refcount_set(&plane->usage, 1);
++	plane->id = (u64)atomic64_inc_return(&warp_next_plane_id);
++	plane->net = get_net(current->nsproxy->net_ns);
++	plane->session = true;
++	INIT_WORK(&plane->free_work, warp_plane_free_work);
++
++	new = prepare_creds();
++	if (!new) {
++		put_net(plane->net);
++		kfree(plane);
++		return -ENOMEM;
++	}
++
++	warp_cred(new)->role = WARP_ROLE_PLANE;
++	warp_cred(new)->plane = plane;
++	task_set_no_new_privs(current);
++	atomic_inc(&warp_session_planes);
++	static_branch_inc(&warp_plane_active_key);
++	commit_creds(new);
++	return count;
++}
++
+ static ssize_t warp_seal_write(struct file *filp, const char __user *ubuf,
+ 			       size_t count, loff_t *ppos)
+ {
+@@ -1529,6 +1597,9 @@
+ 		return count;
+ 	}
+ 
++	if (strcmp(cmd, "session_seal") == 0)
++		return warp_session_seal(filp, cur_blob, count);
++
+ 	if (strcmp(cmd, "seal") != 0)
+ 		return -EINVAL;
+ 

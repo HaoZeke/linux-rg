@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Build the checked-out series and boot the privacy probe under QEMU.
+#
+#   scripts/linux-rg-privacy-proof WORKDIR [FRAGMENT]...
+#
+# The guest must show the identifying-read boundary and a session plane.
+# MEMORY and TIMEOUT are the guest limits. SRCDEST holds the kernel tarball.
+set -euo pipefail
+
+usage='usage: linux-rg-privacy-proof WORKDIR [FRAGMENT]...'
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+mkdir -p -- "${1:?$usage}"
+work=$(cd -- "$1" && pwd)
+shift
+srcdest=${SRCDEST:-$work/srcdest}
+log=$work/serial.log
+fault='\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|Call Trace:'
+
+die() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+if [[ ! -c /dev/kvm ]]; then
+  die "/dev/kvm is not present, so this is not a KVM boot"
+fi
+
+# shellcheck disable=SC1091
+source "$repo/PKGBUILD"
+kver=${pkgver%.arch*}
+mkdir -p "$srcdest"
+tarball=$srcdest/linux-${kver}.tar.xz
+if [[ ! -s $tarball ]]; then
+  curl -fsSL --retry 3 -o "$tarball.part" \
+    "https://cdn.kernel.org/pub/linux/kernel/v${pkgver%%.*}.x/linux-${kver}.tar.xz"
+  mv "$tarball.part" "$tarball"
+fi
+echo "${sha256sums[0]}  $tarball" | sha256sum -c --quiet - ||
+  die "the kernel tarball checksum does not match PKGBUILD"
+
+rm -rf -- "$work/src" "$work/build"
+mkdir -p "$work/src"
+tar -xf "$tarball" -C "$work/src" --strip-components=1
+(
+  cd "$work/src"
+  for src in "${_patches[@]}"; do
+    echo "Applying patch $src..."
+    patch -Np1 -F0 --batch --forward < "$repo/$src"
+  done
+)
+
+kmake() {
+  make -C "$work/src" O="$work/build" ARCH=x86 -s -j"$(nproc)" "$@"
+}
+
+kmake defconfig kvm_guest.config
+cat -- "$repo/ci/boot.config" "$@" >>"$work/build/.config"
+kmake olddefconfig
+dropped=$(grep -h '^CONFIG_' "$repo/ci/boot.config" "$@" | grep -vxFf "$work/build/.config" || true)
+[[ -z $dropped ]] || die "these options did not survive olddefconfig: $dropped"
+
+kmake bzImage
+
+stage=$work/stage
+rm -rf -- "$stage"
+mkdir -p "$stage"/{bin,dev,proc,sys,tmp}
+for name in $(busybox --list); do
+  ln -s busybox "$stage/bin/$name"
+done
+install "$(command -v busybox)" "$stage/bin/busybox"
+gcc -O2 -Wall -Wextra -Werror -static -o "$stage/bin/privacy-boundary-test" \
+  "$repo/ci/privacy-boundary-test.c"
+make -C "$repo/warp" OUT="$work/warp-static" CC=gcc LDFLAGS=-static
+install "$work/warp-static/warpctl" "$stage/bin/warpctl"
+cat >"$stage/init" <<EOF
+#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /sys/kernel/security
+mount -t securityfs securityfs /sys/kernel/security || exit 1
+privacy-boundary-test
+status=\$?
+# A printk can land in the middle of one line. A second copy follows.
+sleep 1
+echo "privacy-proof exit \$status"
+echo "privacy-proof exit \$status"
+poweroff -f
+EOF
+chmod 755 "$stage/init"
+(cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$work/initramfs.gz"
+
+: >"$work/serial.raw"
+status=0
+timeout --kill-after=10 "${TIMEOUT:-180}" qemu-system-x86_64 \
+  -accel kvm -cpu max -smp 4 -m "${MEMORY:-2G}" \
+  -smbios type=1,serial=rg-product-serial,uuid=00112233-4455-6677-8899-aabbccddeeff \
+  -smbios type=2,serial=rg-board-serial \
+  -smbios type=3,serial=rg-chassis-serial,asset=rg-asset \
+  -display none -monitor none -no-reboot -serial "file:$work/serial.raw" \
+  -kernel "$work/build/arch/x86/boot/bzImage" -initrd "$work/initramfs.gz" \
+  -append "console=ttyS0 panic=1 oops=panic" || status=$?
+tr -d '\r' <"$work/serial.raw" >"$log"
+# A kernel printk shares the serial line with the guest and can split a
+# marker. Drop those lines, including the newline, so the marker is whole.
+python3 - "$log" "$work/guest.log" <<'PY'
+import re
+import sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(errors="replace")
+text = re.sub(r"\[[ \t]*[0-9]+\.[0-9]+\][^\n]*\n", "", text)
+Path(sys.argv[2]).write_text(text)
+PY
+grep -E '^(ok|reason:|privacy-proof) ' "$work/guest.log" || true
+if grep -qE "$fault" "$log"; then
+  grep -nE -m 1 -A 40 "$fault" "$log" || true
+  die "the kernel reported a fault, see $log"
+fi
+need() {
+  grep -F -q "$1" "$work/guest.log" || die "missing [$1], see $log"
+}
+need 'privacy-proof exit 0'
+need 'ok privacy result=pass'
+need 'ok privacy dmi_restrict=1'
+need 'ok privacy product_uuid unpriv open=ok read=EACCES'
+need 'ok privacy product_uuid root open=ok read=ok'
+need 'ok privacy product_uuid nocap open=ok read=EACCES'
+need 'ok privacy chassis_asset_tag unpriv open=ok read=EACCES'
+need 'ok privacy wireless unpriv open=ok read=EACCES'
+need 'ok privacy wireless root open=ok read=ok'
+need 'ok privacy sys_vendor unpriv open=ok read=ok'
+need 'ok privacy session inside_packet=EPERM'
+need 'ok privacy session outside_packet=ok seal=unsealed global=0 sessions=1'
+need 'ok privacy session released seal=unsealed global=0 sessions=0 outside_packet=ok'
+need 'ok privacy warpctl session=enforced'
+printf 'ok privacy-proof\n'

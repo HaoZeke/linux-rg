@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Compile the privacy guest probe and warpctl, and check the boot wiring.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/privacy-boundary-test" \
+  "$repo/ci/privacy-boundary-test.c"
+"$tmp/privacy-boundary-test" --selftest | grep -qx 'ok privacy selftest' ||
+  fail "the probe selftest did not print its line"
+
+make -C "$repo/warp" OUT="$tmp/warp" CC=gcc LDFLAGS=-static >/dev/null
+"$tmp/warp/warpctl" 2>"$tmp/usage" || true
+grep -q 'warpctl session -- CMD' "$tmp/usage" ||
+  fail "warpctl usage does not name session"
+
+grep -q '0053-privacy-dmi-and-wireless-read-boundary.patch' "$repo/PKGBUILD" ||
+  fail "PKGBUILD is missing 0053"
+grep -q '0054-warp-reversible-session-plane.patch' "$repo/PKGBUILD" ||
+  fail "PKGBUILD is missing 0054"
+grep -q 'check_privacy()' "$repo/scripts/linux-rg-boot-guest" ||
+  fail "the boot guest does not run the privacy probe"
+grep -q 'privacy-boundary-test' "$repo/scripts/linux-rg-boot-test" ||
+  fail "the boot image does not pack the privacy probe"
+grep -q 'CONFIG_CFG80211_WEXT=y' "$repo/ci/boot.config" ||
+  fail "the boot config does not build /proc/net/wireless"
+
+printf 'ok privacy-selftest\n'
