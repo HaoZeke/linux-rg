@@ -57,6 +57,8 @@ printf 'k10temp\n' >"$sys/class/hwmon/hwmon0/name"
 printf 'Tctl\n' >"$sys/class/hwmon/hwmon0/temp1_label"
 printf '45000\n' >"$sys/class/hwmon/hwmon0/temp1_input"
 printf 'balance_performance\n' >"$sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference"
+printf 'amd-pstate-epp\n' >"$sys/devices/system/cpu/cpufreq/policy0/scaling_driver"
+printf 'powersave\n' >"$sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
 for name in cpu memory io; do
   printf 'some avg10=0.00\n' >"$proc/pressure/$name"
 done
@@ -74,6 +76,13 @@ live() {
 
 expect_rc 0 'ok cpu-temp found=45 expected=<=95' live
 rg -q -F 'ok epp-policy0 found=balance_performance expected=balance_performance' "$tmpdir/last.out"
+rg -q -F 'ok cpufreq-policy0 found=amd-pstate-epp/powersave expected=powersave-or-performance' "$tmpdir/last.out" \
+  || fail "amd_pstate_epp powersave was not accepted"
+if rg -q schedutil "$tmpdir/last.out"; then
+  fail "schedutil warning on amd_pstate_epp"
+fi
+rg -q -F 'ok sensor-prom21 found=absent expected=optional' "$tmpdir/last.out"
+rg -q -F 'ok sensor-spd5118 found=absent expected=optional' "$tmpdir/last.out"
 rg -q -F 'ok gpu-temp-1 found=40 expected=<=85' "$tmpdir/last.out"
 rg -q -F 'ok psi-memory found=present expected=present' "$tmpdir/last.out"
 
@@ -122,5 +131,29 @@ printf 'CONFIG_HWMON=n\n' | gzip -c >"$tmpdir/kproc/config.gz"
     expect_rc 0 "ok config-source found=$repo/rgam5terra.config expected=given-file" \
     "$checker" --config "$repo/rgam5terra.config" --live --proc-root "$tmpdir/kproc" --sys-root "$sys"
 )
+
+mkdir -p "$sys/class/hwmon/hwmon1" "$sys/class/hwmon/hwmon2"
+printf 'prom21_xhci\n' >"$sys/class/hwmon/hwmon1/name"
+printf 'Chipset\n' >"$sys/class/hwmon/hwmon1/temp1_label"
+printf '42000\n' >"$sys/class/hwmon/hwmon1/temp1_input"
+printf 'spd5118\n' >"$sys/class/hwmon/hwmon2/name"
+printf 'Temp\n' >"$sys/class/hwmon/hwmon2/temp1_label"
+printf '48000\n' >"$sys/class/hwmon/hwmon2/temp1_input"
+printf 'Tccd1\n' >"$sys/class/hwmon/hwmon0/temp2_label"
+printf '61000\n' >"$sys/class/hwmon/hwmon0/temp2_input"
+expect_rc 0 'ok sensor-prom21 found=42 expected=<=90' live
+rg -q -F 'ok sensor-spd5118 found=48 expected=<=50' "$tmpdir/last.out"
+rg -q -F 'ok cpu-Tccd1 found=61 expected=<=95' "$tmpdir/last.out"
+if rg -q schedutil "$tmpdir/last.out"; then
+  fail "schedutil warning beside the new sensors"
+fi
+
+printf '55000\n' >"$sys/class/hwmon/hwmon2/temp1_input"
+expect_rc 1 'FAIL sensor-spd5118 found=55 expected=<=50' live
+printf '48000\n' >"$sys/class/hwmon/hwmon2/temp1_input"
+
+printf 'acpi-cpufreq\n' >"$sys/devices/system/cpu/cpufreq/policy0/scaling_driver"
+printf 'ondemand\n' >"$sys/devices/system/cpu/cpufreq/policy0/scaling_governor"
+expect_rc 1 'FAIL cpufreq-policy0 found=acpi-cpufreq/ondemand expected=schedutil' live
 
 printf 'ok\n'

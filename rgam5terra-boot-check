@@ -248,6 +248,11 @@ want_nvidia_conf() {
   else
     result FAIL nvidia-modeset "missing" "modeset=1"
   fi
+  if grep -qxF 'options nvidia_drm fbdev=1' "$nvidia_conf"; then
+    result ok nvidia-fbdev "fbdev=1" "fbdev=1"
+  else
+    result FAIL nvidia-fbdev "missing" "fbdev=1"
+  fi
   if grep -qxF 'blacklist nouveau' "$nvidia_conf"; then
     result ok nvidia-nouveau "blacklist nouveau" "blacklist nouveau"
   else
@@ -283,7 +288,15 @@ check_symbols() {
   want_config_file "$path" CONFIG_BLK_DEV_NVME 'CONFIG_BLK_DEV_NVME=m'
   want_config_file "$path" CONFIG_X86_AMD_PSTATE 'CONFIG_X86_AMD_PSTATE=y'
   want_config_file "$path" CONFIG_X86_AMD_PSTATE_DEFAULT_MODE 'CONFIG_X86_AMD_PSTATE_DEFAULT_MODE=3'
-  want_config_file "$path" CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL 'CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y'
+  want_config_file "$path" CONFIG_IOMMU_DEFAULT_PASSTHROUGH 'CONFIG_IOMMU_DEFAULT_PASSTHROUGH=y'
+  want_config_file "$path" CONFIG_IOMMU_DEFAULT_DMA_LAZY '# CONFIG_IOMMU_DEFAULT_DMA_LAZY is not set'
+  want_config_file "$path" CONFIG_PCI_REALLOC_ENABLE_AUTO 'CONFIG_PCI_REALLOC_ENABLE_AUTO=y'
+  want_config_file "$path" CONFIG_SND_HDA_POWER_SAVE_DEFAULT 'CONFIG_SND_HDA_POWER_SAVE_DEFAULT=0'
+  want_config_file "$path" CONFIG_SENSORS_SPD5118 'CONFIG_SENSORS_SPD5118=m'
+  want_config_file "$path" CONFIG_SENSORS_PROM21_XHCI 'CONFIG_SENSORS_PROM21_XHCI=m'
+  want_config_file "$path" CONFIG_USB_XHCI_PCI_PROM21 'CONFIG_USB_XHCI_PCI_PROM21=y'
+  want_config_file "$path" CONFIG_VHOST_NET 'CONFIG_VHOST_NET=m'
+  want_config_file "$path" CONFIG_VHOST_VSOCK 'CONFIG_VHOST_VSOCK=m'
   want_config_file "$path" CONFIG_EFI_VARS_PSTORE 'CONFIG_EFI_VARS_PSTORE=y'
   want_config_file "$path" CONFIG_EFI_VARS_PSTORE_DEFAULT_DISABLE '# CONFIG_EFI_VARS_PSTORE_DEFAULT_DISABLE is not set'
   want_config_file "$path" CONFIG_R8169 'CONFIG_R8169=m'
@@ -449,11 +462,67 @@ check_installed() {
   fi
 }
 
+cpuinfo_field() {
+  local key=$1 file=$2
+  awk -F: -v key="$key" '
+    $1 ~ "^[ \t]*" key "[ \t]*$" {
+      gsub(/^[ \t]+|[ \t]+$/, "", $2)
+      print $2
+      exit
+    }
+  ' "$file"
+}
+
+# Zen 5 Granite Ridge (family 0x1A, model 0x44). Linux 7.4 clears RDSEED
+# when the microcode is older than the stepping floor. A short revision
+# is a warning, not a failed install.
+want_rdseed() {
+  local cpuinfo=$proc_root/cpuinfo
+  local vendor family model stepping ucode flags floor hex got_dec floor_dec
+  [[ -r $cpuinfo ]] || return 0
+  vendor=$(cpuinfo_field vendor_id "$cpuinfo")
+  family=$(cpuinfo_field "cpu family" "$cpuinfo")
+  model=$(cpuinfo_field model "$cpuinfo")
+  stepping=$(cpuinfo_field stepping "$cpuinfo")
+  ucode=$(cpuinfo_field microcode "$cpuinfo")
+  flags=$(cpuinfo_field flags "$cpuinfo")
+  if [[ $vendor != AuthenticAMD || $family != 26 || $model != 68 ]]; then
+    result ok rdseed-microcode "not-zen5" "not-required"
+    return
+  fi
+  case $stepping in
+    0) floor=0x0b404035 ;;
+    1) floor=0x0b404108 ;;
+    *)
+      result ok rdseed-microcode "stepping-${stepping:-unknown}" "unspecified"
+      return
+      ;;
+  esac
+  hex=${ucode#0x}
+  hex=${hex#0X}
+  if [[ ! $hex =~ ^[0-9A-Fa-f]+$ ]]; then
+    printf 'warn rdseed-microcode found=%s expected=>=%s\n' "${ucode:-empty}" "$floor"
+    return
+  fi
+  got_dec=$((16#$hex))
+  floor_dec=$((16#${floor#0x}))
+  if ((got_dec >= floor_dec)); then
+    result ok rdseed-microcode "$ucode" ">=${floor}"
+    if ! has_word "$flags" rdseed; then
+      printf 'warn rdseed-flag found=absent expected=present\n'
+    fi
+  else
+    printf 'warn rdseed-microcode found=%s expected=>=%s\n' "$ucode" "$floor"
+  fi
+}
+
 check_live() {
   local -a config_args=()
   want_uname_rg
   want_live_cmdline
   want_local_ping
+  want_setpolicy_governor
+  want_rdseed
   if [[ $config_explicit -eq 1 ]]; then
     config_args=(--config "$config_path")
   fi

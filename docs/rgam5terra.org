@@ -33,19 +33,36 @@ on the assembled machine, with the driver that is bound.
 | Sound of the board | PCI 1022:15e3 | =snd_hda_intel= |
 
 The cooler is a low-profile L9a mounted on AM5. =rg-terra-power= prints
-the profile by default. =--apply= writes the CPU EPP node, the GPU power
-limit when =nvidia-smi= exists, and the package long-term powercap limit.
-The package limit is checked before those other writes. A missing or
-read-only limit is a warning and the other writes still happen;
-=--require-ppt= stops before any write. A max of 0 is not a ceiling. A
-disabled zone is enabled when the limit is written. Accepted PPT values
-are 65 W to 120 W. A DRAM or core zone is left alone.
+the profile by default. =--apply= writes the CPU governor, the CPU EPP
+node, the GPU power limit when =nvidia-smi= exists, and the package
+long-term powercap limit when that node exists. The package limit is
+checked before those other writes. A missing or read-only limit is a
+warning and the other writes still happen; =--require-ppt= stops before
+any write. A max of 0 is not a ceiling. A disabled zone is enabled when
+the limit is written. Accepted PPT values are 65 W to 120 W. A DRAM or
+core zone is left alone.
+=amd-pstate-epp= is a setpolicy driver. It accepts =powersave= and
+=performance= only, and it returns EBUSY if the governor is
+=performance= and the EPP value is anything else. =rg-terra-power=
+writes =powersave= before a non-performance EPP, and writes
+=performance= only when the EPP value is =performance=.
+Zen 5 RAPL exposes energy counters and no package power limit, so
+=constraint_0_power_limit_uw= is not created. On that CPU the tool says
+so and names the BIOS PPT cap for the 65 W NH-L9a. Quiet, daily, and
+gaming then set a =boost= value and a =scaling_max_freq= between
+=cpuinfo_min_freq= and =cpuinfo_max_freq= (50, 65, and 75 percent of
+that span). Quiet also sets =boost=0=. Build and stress keep =boost=1=
+and =cpuinfo_max_freq=. =--sys-root= points every sysfs read and write
+at another tree.
 No temperature from inside this case is stored in the tree.
 
 * Drivers and overlay
 
 CPU: =CONFIG_X86_AMD_PSTATE=y=, =CONFIG_X86_AMD_PSTATE_DEFAULT_MODE=3=,
-=CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y=. =CONFIG_INTEL_IDLE= is off.
+=CONFIG_CPU_FREQ_DEFAULT_GOV_SCHEDUTIL=y=. Active mode does not bind
+=schedutil=. The live governor is =powersave= or =performance=, and EPP
+selects the bias. =schedutil= stays the Kconfig default for any other
+cpufreq driver. =CONFIG_INTEL_IDLE= is off.
 =CONFIG_CPU_IDLE_GOV_TEO=y= and =0016= still apply; TEO is not skipped for
 this profile. =CONFIG_PINCTRL_AMD=y= and =CONFIG_AMD_IOMMU=y=.
 =amd-ucode= is the microcode package. The kernel document for the driver is
@@ -54,18 +71,44 @@ https://docs.kernel.org/admin-guide/pm/amd-pstate.html.
 GPU: =CONFIG_DRM_AMDGPU=, =CONFIG_DRM_I915=, =CONFIG_DRM_XE=, and
 =CONFIG_DRM_NOUVEAU= are off. The processor has a small Radeon GPU for the
 video outputs of the board. Without =CONFIG_DRM_AMDGPU=m= they have only the
-frame buffer that the firmware set up. The RTX 5070 uses the out-of-tree open
+frame buffer that the firmware set up. The Radeon 610M (PCI 1002:13c0)
+stays in D0 when no driver is bound, and the firmware still reserves
+about 512 MiB of DDR5 for it. With every display on the RTX 5070, turn
+the iGPU off in the ASRock UEFI: NBIO, GFX Configuration, iGPU
+Configuration = Disabled. That drops the idle power and returns the
+reserved RAM. Leave =CONFIG_DRM_AMDGPU= off. If the iGPU is left enabled,
+the amdgpu driver is what lets the SMU enter GFXOFF; this profile does
+not build that driver.
+The RTX 5070 uses the out-of-tree open
 NVIDIA modules. =nvidia-open-dkms= builds them for this kernel when the
 headers package is installed; =nvidia-open= has them for Arch's =linux= only.
 =rgam5terra-nvidia.conf=
-sets =nvidia_drm.modeset=1=, =NVreg_PreserveVideoMemoryAllocations=1=, and
+sets =nvidia_drm.modeset=1=, =nvidia_drm.fbdev=1=,
+=NVreg_PreserveVideoMemoryAllocations=1=, and
 =NVreg_DynamicPowerManagement=0x02=, and blacklists =nouveau=, =nova_core=,
-and =nova_drm=. =NVreg_UsePageAttributeTable= is not set: the file records
+and =nova_drm=. =fbdev=1= is the handoff from simpledrm to nvidia-drm. =NVreg_UsePageAttributeTable= is not set: the file records
 that the open modules reject that parameter. Arch's module choice for
 Blackwell is documented at https://wiki.archlinux.org/title/NVIDIA.
 =CONFIG_DDCCI= is off; an external monitor's DDC path is userspace =ddcutil=
 if it is installed. GSP firmware stays in the NVIDIA userspace package.
 =CONFIG_EXTRA_FIRMWARE= is empty.
+
+IOMMU: =CONFIG_IOMMU_DEFAULT_PASSTHROUGH=y= replaces
+=CONFIG_IOMMU_DEFAULT_DMA_LAZY=y=. The SN850X, the RTL8125, and the RTX
+5070 then skip the DMA API. VFIO guests and an untrusted PCIe device
+stay translated. =CONFIG_PCI_REALLOC_ENABLE_AUTO=y= lets Linux move a
+BAR the firmware left unallocated, which is the 12 GB GPU BAR when
+ReBAR did not stick. =CONFIG_SND_HDA_POWER_SAVE_DEFAULT=0= disables the
+10 second codec sleep that clicks on the ALC897 and on HDMI audio.
+
+The overlay also pins the modules a later =lsmod= snapshot must not
+drop: =k10temp=, =prom21-xhci= (=CONFIG_SENSORS_PROM21_XHCI= and
+=CONFIG_USB_XHCI_PCI_PROM21=), =spd5118= and its detect option,
+=i2c_piix4=, =nct6775=, =nct6683=, =intel_rapl= (energy counters only on
+this CPU), =amd_hsmp_acpi=, =sp5100_tco=, =dm-crypt=, =aesni-intel=,
+=ahci=, =edac_amd64=, the Realtek and HDMI HDA codecs, =realtek= PHY,
+=vhost_net=, and =vhost_vsock=. =CONFIG_VHOST_VSOCK=m= stays next to
+=CONFIG_VHOST_NET=m=.
 
 Storage and net: =CONFIG_BLK_DEV_NVME=m=, =CONFIG_NVME_HWMON=y=, =CONFIG_R8169=m=
 for the board's 2.5 GbE, and =CONFIG_MT7921E=m= for Wi-Fi. =CONFIG_IWLWIFI=
@@ -85,6 +128,12 @@ Wi-Fi stays on mac80211's queue.
 copy the laptop =powersave= ASPM cmdline onto this box without a resume
 test; the overlay already refuses the supersave Kconfig.
 
+=rgam5terra-nvme.rules= sets =rq_affinity=2= on PCI 15b7:5030 so a
+completion stays on the CPU that submitted the I/O. =nvme.poll_queues=4=
+on the kernel command line adds polling queues for io_uring IOPOLL.
+A LUKS2 mapping of this disk can pass =no_read_workqueue= and
+=no_write_workqueue= to dm-crypt.
+
 Memory and scheduling match the other profiles where the knobs are shared:
 PSI, MGLRU, zswap zstd on, zstd built in, DAMON with stat default off, KSM,
 BORE, sched_ext, ASA, and =CONFIG_SCHED_CACHE=y=. The NVMe queue uses
@@ -101,12 +150,20 @@ sched_ext scheduler ignores the cgroup weights of the build. Checks:
 =rgam5terra-memory-check=, =rgam5terra-nvme-check=,
 =rgam5terra-thermal-check=, =rgam5terra-boot-check=, =rg-terra-power=.
 
-=rg-terra-power= defaults to a dry run. =--apply= writes the EPP sysfs node,
-the GPU power limit when =nvidia-smi= exists, and the package long-term
-PPT. The package node is resolved first. =intel_rapl_msr= on this board
-exposes energy counters and may not have a writable package limit; that
-case warns and continues unless =--require-ppt= is set. =--dry-run= prints
-the writes and does not perform them.
+=rg-terra-power= defaults to a dry run. =--apply= writes the governor,
+the EPP sysfs node, the GPU power limit when =nvidia-smi= exists, and
+the package long-term PPT when the node exists. The package node is
+resolved first. =intel_rapl_msr= on this board exposes energy counters
+and does not create =constraint_0_power_limit_uw=. The tool says that,
+names the BIOS PPT cap for the 65 W NH-L9a, and applies the amd_pstate
+frequency ceiling unless =--require-ppt= is set. =--dry-run= prints
+the writes and does not perform them. =rgam5terra-boot-check --live=
+accepts =amd-pstate-epp= with =powersave= or =performance= and does not
+ask for =schedutil= on that driver. It warns when the Zen 5 microcode
+is older than 0x0b404035 (stepping 0) or 0x0b404108 (stepping 1), the
+RDSEED32 floor. =rgam5terra-thermal-check --live= reads =prom21_xhci=
+and =spd5118= when those hwmon devices are present. A DIMM hotter than
+50 C fails. A missing sensor is optional.
 
 | Profile | EPP | GPU power limit | PPT |
 | daily | =balance_performance= | 200 W | 95 W |

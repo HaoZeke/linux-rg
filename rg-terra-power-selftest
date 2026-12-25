@@ -162,4 +162,128 @@ expect_rc 1 'no package long_term powercap node' run --apply --require-ppt
 [[ $(tr -d '[:space:]' <"$epp") == sentinel ]] \
   || fail "--require-ppt wrote EPP for a short_term-only zone"
 
+# amd-pstate-epp: governor before EPP, and a real ceiling when RAPL has
+# no package power limit. cpuinfo span is 1000000..5000000 kHz.
+amd=$tmpdir/amd
+pol=$amd/devices/system/cpu/cpufreq/policy0
+boost=$amd/devices/system/cpu/cpufreq/boost
+zone_amd=$amd/class/powercap/intel-rapl/intel-rapl:0
+mkdir -p "$pol" "$(dirname "$boost")" "$zone_amd"
+printf 'amd-pstate-epp\n' >"$pol/scaling_driver"
+printf 'performance\n' >"$pol/scaling_governor"
+printf 'performance\n' >"$pol/energy_performance_preference"
+printf '5000000\n' >"$pol/scaling_max_freq"
+printf '5000000\n' >"$pol/cpuinfo_max_freq"
+printf '1000000\n' >"$pol/cpuinfo_min_freq"
+printf '1\n' >"$boost"
+printf 'package-0\n' >"$zone_amd/name"
+printf '10\n' >"$zone_amd/energy_uj"
+
+amd_run() {
+  "$tool" --sys-root "$amd" "$@"
+}
+
+order_ok() {
+  awk '
+    /scaling_governor/ && !g { g = NR }
+    /energy_performance_preference/ && !e { e = NR }
+    END { exit !(g && e && g < e) }
+  ' "$tmpdir/last.out" || fail "governor was not set before EPP: $(cat "$tmpdir/last.out")"
+}
+
+expect_rc 0 'notice: AMD RAPL has no writable package power limit' amd_run --dry-run daily
+rg -q -F '65 W NH-L9a' "$tmpdir/last.out" || fail "AMD notice omitted the cooler"
+order_ok
+rg -q -F 'scaling_governor' "$tmpdir/last.out" || fail "dry-run omitted the governor"
+[[ $(tr -d '[:space:]' <"$pol/scaling_governor") == performance ]] \
+  || fail "dry-run wrote the governor"
+[[ $(tr -d '[:space:]' <"$pol/energy_performance_preference") == performance ]] \
+  || fail "dry-run wrote EPP"
+
+# The EPP fifo is opened only after the governor file is written.
+# The reader records the governor it sees at that moment.
+printf 'performance\n' >"$pol/scaling_governor"
+rm -f "$pol/energy_performance_preference"
+mkfifo "$pol/energy_performance_preference"
+gov_at=$tmpdir/gov-at-epp
+rm -f "$gov_at" "$tmpdir/epp-value"
+(
+  # The write has no newline. read -n returns the bytes on EOF.
+  IFS= read -r -t 10 -n 64 val || true
+  if [[ -z ${val:-} ]]; then
+    printf 'timeout\n' >"$gov_at"
+    exit 1
+  fi
+  tr -d '[:space:]' <"$pol/scaling_governor" >"$gov_at"
+  printf '%s' "$val" >"$tmpdir/epp-value"
+) <"$pol/energy_performance_preference" &
+reader=$!
+expect_rc 0 'set /devices/system/cpu/cpufreq/policy0/scaling_governor powersave' \
+  amd_run --apply daily
+wait "$reader" || fail "EPP reader failed: $(cat "$gov_at" 2>/dev/null || true)"
+[[ $(<"$gov_at") == powersave ]] || fail "EPP write saw governor $(<"$gov_at")"
+[[ $(<"$tmpdir/epp-value") == balance_performance ]] \
+  || fail "daily EPP value was $(<"$tmpdir/epp-value")"
+rm -f "$pol/energy_performance_preference"
+printf 'balance_performance\n' >"$pol/energy_performance_preference"
+
+expect_rc 0 'notice: amd_pstate fallback boost=0 freq_share=50' amd_run --apply quiet
+[[ $(tr -d '[:space:]' <"$pol/scaling_governor") == powersave ]] \
+  || fail "quiet left the governor on performance"
+[[ $(tr -d '[:space:]' <"$pol/energy_performance_preference") == power ]] \
+  || fail "quiet did not write EPP power"
+[[ $(tr -d '[:space:]' <"$boost") == 0 ]] || fail "quiet left boost on"
+[[ $(tr -d '[:space:]' <"$pol/scaling_max_freq") == 3000000 ]] \
+  || fail "quiet freq cap was $(tr -d '[:space:]' <"$pol/scaling_max_freq")"
+
+expect_rc 0 'notice: amd_pstate fallback boost=1 freq_share=65' amd_run --apply daily
+[[ $(tr -d '[:space:]' <"$boost") == 1 ]] || fail "daily forced boost off"
+[[ $(tr -d '[:space:]' <"$pol/scaling_max_freq") == 3600000 ]] \
+  || fail "daily freq cap was $(tr -d '[:space:]' <"$pol/scaling_max_freq")"
+[[ $(tr -d '[:space:]' <"$pol/energy_performance_preference") == balance_performance ]] \
+  || fail "daily EPP was not restored"
+
+expect_rc 0 'freq_share=75' amd_run --apply gaming
+[[ $(tr -d '[:space:]' <"$pol/scaling_max_freq") == 4000000 ]] \
+  || fail "gaming freq cap was $(tr -d '[:space:]' <"$pol/scaling_max_freq")"
+
+expect_rc 0 'notice: amd_pstate fallback boost=1 freq_share=100' amd_run --apply build
+[[ $(tr -d '[:space:]' <"$pol/scaling_governor") == performance ]] \
+  || fail "build did not restore the performance governor"
+[[ $(tr -d '[:space:]' <"$pol/energy_performance_preference") == performance ]] \
+  || fail "build did not write the performance EPP"
+[[ $(tr -d '[:space:]' <"$boost") == 1 ]] || fail "build left boost off"
+[[ $(tr -d '[:space:]' <"$pol/scaling_max_freq") == 5000000 ]] \
+  || fail "build did not restore cpuinfo_max_freq"
+rg -q powersave "$tmpdir/last.out" && fail "build wrote powersave" || true
+
+expect_rc 0 'freq_share=100' amd_run --dry-run stress
+order_ok
+if rg -q powersave "$tmpdir/last.out"; then
+  fail "stress dry-run mentioned powersave"
+fi
+
+printf 'sentinel\n' >"$pol/energy_performance_preference"
+printf 'performance\n' >"$pol/scaling_governor"
+expect_rc 1 'no package long_term powercap node' amd_run --apply --require-ppt quiet
+[[ $(tr -d '[:space:]' <"$pol/energy_performance_preference") == sentinel ]] \
+  || fail "--require-ppt wrote EPP on AMD with no limit"
+[[ $(tr -d '[:space:]' <"$pol/scaling_governor") == performance ]] \
+  || fail "--require-ppt wrote the governor on AMD with no limit"
+
+# A missing limit on a non-AMD tree stays the generic warning.
+plain=$tmpdir/plain
+mkdir -p "$plain/devices/system/cpu/cpufreq/policy0"
+printf 'acpi-cpufreq\n' >"$plain/devices/system/cpu/cpufreq/policy0/scaling_driver"
+printf 'schedutil\n' >"$plain/devices/system/cpu/cpufreq/policy0/scaling_governor"
+printf 'performance\n' >"$plain/devices/system/cpu/cpufreq/policy0/energy_performance_preference"
+expect_rc 0 'no package long_term powercap node' \
+  "$tool" --sys-root "$plain" --dry-run daily
+if rg -q 'AMD RAPL' "$tmpdir/last.out"; then
+  fail "a non-AMD tree was told to use the AMD fallback"
+fi
+if rg -q scaling_governor "$tmpdir/last.out"; then
+  fail "acpi-cpufreq rewrote the governor"
+fi
+
 printf 'ok\n'
