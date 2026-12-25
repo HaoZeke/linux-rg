@@ -52,6 +52,9 @@ reason for each patch.
 - The radio fence names `NL80211_CMD_PEER_MEASUREMENT_START`. A scan
   privilege still cannot start 802.11az ranging or read an LCI civic
   location. The supplicant allowlist is unchanged.
+- `ci/guest-memfd` boots this kernel and creates a guest_memfd on its KVM.
+  A normal VM maps the file, punches a hole, and binds it. A
+  software-protected VM moves one page between shared and private memory.
 
 ### Package
 

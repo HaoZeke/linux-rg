@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Check that the guest_memfd transcript checker accepts a complete run and
+# rejects a transcript that stopped early or that shows a kernel fault.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+good() {
+	cat >"$tmp/good" <<'EOF'
+Linux version 7.4.0-guest-memfd
+guest_memfd: begin
+guest_memfd: release 7.4.0-guest-memfd
+guest_memfd: page_size 4096
+guest_memfd: cap guest_memfd 0x1
+guest_memfd: cap system_flags 0x3
+guest_memfd: cap system_attributes 0x8
+guest_memfd: cap memory_attributes 0x0
+guest_memfd: cap vm_types 0x3
+guest_memfd: cap default_flags 0x3
+guest_memfd: cap default_attributes 0x0
+guest_memfd: phase lifecycle
+guest_memfd: default attributes refused
+guest_memfd: lifecycle ok
+guest_memfd: cap sw_protected_flags 0x3
+guest_memfd: cap sw_protected_attributes 0x8
+guest_memfd: phase conversion
+guest_memfd: conversion ok
+guest_memfd: end
+EOF
+}
+
+good
+"$here/run.sh" check "$tmp/good" >"$tmp/good.out"
+grep -q 'ok    guest_memfd: lifecycle ok' "$tmp/good.out"
+grep -q 'ok    guest_memfd: conversion ok' "$tmp/good.out"
+
+sed '/conversion ok/d' "$tmp/good" >"$tmp/short"
+if "$here/run.sh" check "$tmp/short" >"$tmp/short.out" 2>"$tmp/short.err"; then
+	echo "a transcript without conversion was accepted" >&2
+	exit 1
+fi
+grep -q 'FAIL  missing: guest_memfd: conversion ok' "$tmp/short.out"
+
+printf '%s\n' 'guest_memfd: begin' '] WARNING: something broke' 'guest_memfd: end' \
+	>"$tmp/fault"
+if "$here/run.sh" check "$tmp/fault" >"$tmp/fault.out"; then
+	echo "a kernel fault was accepted" >&2
+	exit 1
+fi
+grep -q 'FAIL  the kernel reported a fault' "$tmp/fault.out"
+
+echo "guest_memfd check-selftest: ok"
