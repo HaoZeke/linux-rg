@@ -317,45 +317,127 @@ compile_bpf() {
   rm -rf -- "$gen"
 }
 
+# bpftool btf dump format raw:
+#   [id] FUNC 'name' type_id=<proto> linkage=...
+#   [id] FUNC_PROTO '(anon)' ret_type_id=<ret> vlen=N
+#   	'arg' type_id=<id>
+# The prototype is not the next record. The return name is an INT
+# ('long' or 'long int'), reached through TYPEDEF, CONST, VOLATILE,
+# RESTRICT, and TYPE_TAG.
 parse_btf() {
-  sed "s/'//g" "$1" | awk '
-    function flush() {
-      if (cur != "")
-        printf "FUNC %s %s%s\n", cur, ret, params
-      cur = ""
-      ret = "-"
-      params = ""
-      need = 0
+  awk '
+    BEGIN { q = sprintf("%c", 39) }
+    function quoted(s,    i, inner) {
+      i = index(s, q)
+      if (i == 0)
+        return ""
+      inner = substr(s, i + 1)
+      i = index(inner, q)
+      if (i == 0)
+        return ""
+      return substr(inner, 1, i - 1)
     }
-    $1 ~ /^\[[0-9]+\]$/ && $2 == "FUNC" {
-      flush()
-      cur = $3
+    function after_quote(s,    i, inner) {
+      i = index(s, q)
+      if (i == 0)
+        return ""
+      inner = substr(s, i + 1)
+      i = index(inner, q)
+      if (i == 0)
+        return ""
+      return substr(inner, i + 1)
+    }
+    function field(tail, key,    n, i, pair, k, v) {
+      n = split(tail, pair, /[ \t]+/)
+      for (i = 1; i <= n; i++) {
+        if (pair[i] == "")
+          continue
+        k = pair[i]
+        v = k
+        sub(/=.*/, "", k)
+        sub(/^[^=]*=/, "", v)
+        if (k == key)
+          return v
+      }
+      return ""
+    }
+    function resolve(id,    guard, k, n) {
+      guard = 0
+      while (id > 0 && guard < 32) {
+        k = kind[id]
+        if (k == "TYPEDEF" || k == "CONST" || k == "VOLATILE" ||
+            k == "RESTRICT" || k == "TYPE_TAG") {
+          id = ref[id]
+          guard++
+          continue
+        }
+        break
+      }
+      n = name[id]
+      if (n == "long" || n == "long int")
+        return "long"
+      if (n == "" || n == "(anon)")
+        return "-"
+      return n
+    }
+    /^[ \t]+/ {
+      if (cur != "" && kind[cur] == "FUNC_PROTO" && nparam[cur] < vlen[cur] &&
+          index($0, q) > 0) {
+        pname = quoted($0)
+        if (params[cur] == "")
+          params[cur] = pname
+        else
+          params[cur] = params[cur] " " pname
+        nparam[cur]++
+      }
       next
     }
-    cur != "" && $1 ~ /^\[[0-9]+\]$/ && $2 == "FUNC_PROTO" {
-      ret = $3
-      need = $NF
-      sub(/^vlen=/, "", need)
-      next
-    }
-    $1 ~ /^\[[0-9]+\]$/ && $2 == "STRUCT" && $3 == "bpf_memcontrol_ops" {
-      structops = 1
-    }
-    $1 ~ /^\[[0-9]+\]$/ {
-      flush()
-      next
-    }
-    cur != "" && need > 0 {
-      params = params " " $1
-      need--
+    /^\[[0-9]+\] / {
+      id = $0
+      sub(/^\[/, "", id)
+      sub(/\].*/, "", id)
+      rest = $0
+      sub(/^\[[0-9]+\] /, "", rest)
+      knd = rest
+      sub(/ .*/, "", knd)
+      kind[id] = knd
+      name[id] = quoted(rest)
+      tail = after_quote(rest)
+      if (knd == "FUNC" || knd == "TYPEDEF" || knd == "CONST" ||
+          knd == "VOLATILE" || knd == "RESTRICT" || knd == "TYPE_TAG" ||
+          knd == "PTR")
+        ref[id] = field(tail, "type_id") + 0
+      else if (knd == "FUNC_PROTO") {
+        ref[id] = field(tail, "ret_type_id") + 0
+        vlen[id] = field(tail, "vlen") + 0
+      }
+      if (knd == "STRUCT" && name[id] == "bpf_memcontrol_ops")
+        structops = 1
+      if (id + 0 > maxid)
+        maxid = id + 0
+      cur = id
       next
     }
     END {
-      flush()
+      for (i = 1; i <= maxid; i++) {
+        if (kind[i] != "FUNC")
+          continue
+        proto = ref[i]
+        ret = "-"
+        p = ""
+        if (kind[proto] == "FUNC_PROTO") {
+          ret = resolve(ref[proto])
+          p = params[proto]
+        }
+        if (p == "")
+          printf "FUNC %s %s\n", name[i], ret
+        else
+          printf "FUNC %s %s %s\n", name[i], ret, p
+      }
       if (structops)
         print "STRUCT bpf_memcontrol_ops"
     }
-  '
+  ' "$1"
 }
 
 check_btf_text() {

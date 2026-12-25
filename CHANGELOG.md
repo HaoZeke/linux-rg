@@ -64,7 +64,9 @@ reason for each patch.
   There is no `bpf_memcontrol_ops` struct_ops. `--build` compiles the
   object. `--compile-bpf` compiles `scripts/bpf/proactive-reclaim.bpf.c`
   with `clang -target bpf` against that tree's libbpf headers. `--live`
-  looks for the kfuncs in vmlinux BTF.
+  and `--btf-dump` read `bpftool btf dump format raw`: a `FUNC`
+  `type_id` points at its `FUNC_PROTO`, and the return type is the
+  `INT` named `long` or `long int`, through a typedef or a const.
 
 ## 7.4-4 - 2026-12-25
 
