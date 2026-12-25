@@ -31,6 +31,10 @@ put() {
 }
 
 # A Linux guest under the QEMU of the outer machine. Its clock chip says 2020.
+# Without kvmclock Linux measures the TSC against an emulated timer, and the
+# exits of a nested guest take too long for that. It then gives up the TSC, and
+# each time it reads the clock is one more exit: the boot can take minutes. So
+# the command line names the frequency.
 linux_guest() {
 	echo "\$ qemu-system-x86_64 -accel kvm -cpu host -machine hpet=off -rtc base=2020-01-15,clock=vm ..."
 	timeout 120 chroot /host qemu-system-x86_64 -accel kvm -cpu host -m 512 \
@@ -38,7 +42,7 @@ linux_guest() {
 		-nodefaults -display none -no-reboot -serial stdio \
 		-rtc base=2020-01-15,clock=vm \
 		-kernel "$work/bzImage" -initrd "$work/linux.gz" \
-		-append "console=ttyS0 quiet panic=-1" </dev/null 2>&1 |
+		-append "console=ttyS0 quiet panic=-1 tsc_early_khz=$khz tsc=reliable" </dev/null 2>&1 |
 		tr -d '\r' | grep -aE 'linux:|qemu|KVM internal error|WARNING|unchecked|Oops|panic'
 	echo "host: CLOCK_REALTIME $(date +%s)"
 }
@@ -63,10 +67,14 @@ until [ "$(cat $source)" = tsc ]; do
 	sleep 1
 done
 
+khz=$(probe khz)
+case $khz in '' | *[!0-9]*) echo "FAIL no frequency of the TSC: $khz"; exit 1 ;; esac
+
 echo "== machine"
 show uname -r
 show grep -m1 "model name" /proc/cpuinfo
 show cat $source
+echo "TSC of a guest: $khz kHz"
 show ls "$param"
 
 echo "== clock, as the kernel starts"

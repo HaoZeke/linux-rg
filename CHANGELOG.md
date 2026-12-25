@@ -42,6 +42,14 @@ reason for each patch.
 - `linux-rg-net-fq-vsock-test` boots a KVM guest built with
   `rgam5terra.config`. udev applies the Ethernet rule, and
   `vhost_vsock` creates `/dev/vhost-vsock`.
+- `ci/kvm` no longer depends on the speed of the runner. `0052` is unchanged.
+  - A vCPU polls for longer than every limit before a limit of `0052` is
+    measured. It started from 0 before, and KVM leaves 0 only after a halt
+    that is shorter than the limit. A nested guest seldom sleeps and wakes up
+    within 10 us, so `halt_poll_ns` was sometimes 0 and not 10000.
+  - The Linux guest without kvmclock gets the frequency of the TSC on its
+    command line. It gave up the TSC before, and on slow runners its boot did
+    not finish in the 120 seconds that it has.
 
 ## 7.4-6 - 2026-12-25
 
