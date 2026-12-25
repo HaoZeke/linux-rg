@@ -22,10 +22,17 @@ When activated (e.g., dmi_profile=generic, dmi_profile=pc, or dmi_warp=1):
   /sys/class/dmi/id/*, /sys/firmware/dmi/tables/smbios_entry_point,
   /sys/firmware/dmi/tables/DMI, /sys/firmware/dmi/entries/*,
   dmi_get_system_info(), dmi_walk(), and dump_stack_set_arch_desc() all
-  expose consistent profile data with zero host hardware identity leaks.
+  report the selected synthetic profile rather than host DMI strings.
 - Because the synthetic table is installed during dmi_setup() before DMI
-  quirk consumers run, kernel DMI match tables match against the chosen
-  profile rather than host firmware DMI; this tradeoff is documented in
+  consumers run, kernel DMI match tables, dmi_get_bios_year() thresholds
+  (date 01/01/2025: PCI E820 _CRS clipping >= 2023, S3 NVS >= 2012, PCI
+  bridge D3 >= 2015, RTC alarm >= 2015/2021, MMCONFIG/ECAM, i8237A DMA
+  >= 2017), desktop chassis_type 3 (atkbd portable detection), empty
+  dmi_memdev (EDAC slot names), and skipped firmware add_device_randomness
+  all follow the synthetic profile while active. EFI systab and kexec
+  retain the firmware SMBIOS physical addresses (older dmidecode skipping
+  _SM3_ and falling back to /dev/mem requires lockdown to block access).
+  These tradeoffs are documented in
   Documentation/admin-guide/kernel-parameters.txt.
 
 There is no upstream commit.
@@ -33,8 +40,8 @@ There is no upstream commit.
 ---
 diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
 --- a/Documentation/admin-guide/kernel-parameters.txt	2026-12-23 09:45:48.000000000 +0000
-+++ b/Documentation/admin-guide/kernel-parameters.txt	2026-12-25 01:39:19.968732513 +0000
-@@ -1323,6 +1323,34 @@
++++ b/Documentation/admin-guide/kernel-parameters.txt	2026-12-25 02:10:11.966425028 +0000
+@@ -1323,6 +1323,54 @@
  			The filter can be disabled or changed to another
  			driver later using sysfs.
  
@@ -43,19 +50,39 @@ diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/adm
 +			Default: off (firmware DMI/SMBIOS is used unchanged)
 +			Opt-in boot-time DMI/SMBIOS profile overwrite. When
 +			enabled, dmi_setup() builds a valid, checksummed
-+			synthetic SMBIOS 3.0 table (Types 0, 1, 2, 3, and 127)
-+			and populates dmi_ident[], /sys/class/dmi/id/*,
++			synthetic SMBIOS 3.0 ("_SM3_") table (Types 0, 1, 2, 3,
++			and 127) and populates dmi_ident[], /sys/class/dmi/id/*,
 +			/sys/firmware/dmi/tables/smbios_entry_point,
 +			/sys/firmware/dmi/tables/DMI, /sys/firmware/dmi/entries/*,
 +			dmi_get_system_info(), and dmi_walk() from the selected
 +			built-in profile instead of host firmware tables.
-+			Interaction with early DMI quirks: because replacement
-+			occurs inside dmi_setup() before DMI quirk consumers run,
-+			early and late kernel DMI match tables (ACPI OSI and
++			Interaction with early DMI quirks and thresholds: because
++			replacement occurs inside dmi_setup() before DMI consumers
++			run, early and late kernel DMI match tables (ACPI OSI and
 +			blacklists, i8042, PCI, thermal, platform, GPU, and audio
 +			quirks) match against the synthetic profile rather than
-+			host firmware DMI. Keep this parameter unset on bare-metal
-+			hardware that depends on vendor DMI quirks.
++			host firmware DMI. In addition, the built-in profiles use
++			BIOS date 01/01/2025 (dmi_get_bios_year() == 2025) and
++			desktop chassis type 3, which affect year-threshold checks
++			such as PCI host-bridge E820 _CRS clipping (year >= 2023),
++			ACPI S3 NVS nosave (year >= 2012), PCI bridge runtime D3
++			(year >= 2015), ACPI RTC alarm quirks (year >= 2015/2021),
++			MMCONFIG E820 reservation (year < 2016) and >4GB ECAM
++			acceptance (year >= 2010), legacy i8237A DMA init
++			(year >= 2017), and portable AT keyboard detection
++			(atkbd_is_portable_device() treats type 3 as desktop).
++			Because no Type 16/17 memory structures are emitted,
++			dmi_memdev_*() reports zero DIMM slots (omitting EDAC
++			slot names) and firmware SMBIOS bytes are not fed into
++			add_device_randomness(). Keep this parameter unset on
++			bare-metal hardware that relies on vendor DMI quirks or
++			firmware BIOS-year thresholds.
++			Scope note: EFI systab (/sys/firmware/efi/systab) and
++			kexec still retain the firmware efi.smbios / efi.smbios3
++			physical addresses; legacy userspace tools that ignore
++			the sysfs _SM3_ entry point and fall back to /dev/mem
++			would read the firmware table unless /dev/mem is blocked
++			(for example via lockdown=confidentiality).
 +
 +	dmi_warp=	[KNL,EARLY]
 +			Format: { 0 | 1 | off | on | none | generic | pc }

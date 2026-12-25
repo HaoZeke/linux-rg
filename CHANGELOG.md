@@ -36,8 +36,11 @@ reason for each patch.
   early boot, `dmi_setup()` builds a valid, checksummed synthetic SMBIOS 3.0
   table (Types 0, 1, 2, 3, and 127) and populates `dmi_ident[]`,
   `/sys/class/dmi/id/*`, `/sys/firmware/dmi/tables/*`, `/sys/firmware/dmi/entries/*`,
-  `dmi_get_system_info()`, and `dmi_walk()` without exposing host hardware
-  identity.
+  `dmi_get_system_info()`, and `dmi_walk()` from the selected profile instead
+  of host DMI strings. Built-in profiles use BIOS date `01/01/2025` and desktop
+  chassis type `3` (affecting kernel DMI match tables, `dmi_get_bios_year()`
+  thresholds, portable AT keyboard probing, and EDAC DIMM slot names while
+  enabled); EFI systab and kexec retain firmware SMBIOS addresses.
 
 ### Tools
 
@@ -53,10 +56,10 @@ reason for each patch.
   packages do not hold it yet.
 - The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
   without privilege and fails when a frame reaches the other end of the link.
-- The boot test runs `dmi_warp` across both a default boot (verifying host/QEMU
-  DMI stays intact) and warped boots (`dmi_profile=generic`, `dmi_profile=pc`,
-  `dmi_warp=1`, and `dmi_warp=0` override) checking sysfs attributes, raw SMBIOS
-  checksum and structure, `dmi-sysfs` entries, and zero leaked host strings.
+- The boot test runs `dmi_warp` across default, `dmi_profile=generic`,
+  `dmi_profile=pc`, `dmi_warp=1`, `dmi_warp=0` override, and unknown-profile
+  (`dmi_profile=nonexistent`) boots, checking sysfs attributes, raw SMBIOS 3.0
+  checksum and structure, `dmi-sysfs` entries, and absence of host DMI strings.
 
 ## 7.3.11.arch1-3
 
