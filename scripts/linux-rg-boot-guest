@@ -395,6 +395,33 @@ check_fuse() {
 	fuse-passthrough-test /tmp/fuse
 }
 
+# Sockets that are bound to a device or a VRF name other devices in IP_PKTINFO.
+check_pktinfo() {
+	ip link set lo up
+	ip netns add away
+	ip link add red type vrf table 77
+	ip link set red up
+	number=0
+	for device in red0 red1 out0 out1; do
+		ip link add $device type veth peer name $device netns away
+		case $device in
+		red*) ip link set $device master red ;;
+		esac
+		ip addr add 10.77.$number.1/24 dev $device
+		ip addr add fd77:$number::1/64 dev $device nodad
+		ip link set $device up
+		ip -n away addr add 10.77.$number.2/24 dev $device
+		ip -n away addr add fd77:$number::2/64 dev $device nodad
+		ip -n away link set $device up
+		number=$((number + 1))
+	done
+	# connect() wants a route for every destination of the test.
+	ip route add default via 10.77.2.2
+	ip route add default via 10.77.0.2 vrf red
+	echo "0 65534" >/proc/sys/net/ipv4/ping_group_range
+	pktinfo-scope-test "$@"
+}
+
 # The guest gets the idle states of a laptop, and the governors take turns while
 # a CPU wakes another one, mostly soon and at times late.
 check_idle() {
@@ -420,7 +447,7 @@ mount -t cgroup2 cgroup2 /sys/fs/cgroup
 echo 30 >/proc/sys/kernel/hung_task_timeout_secs
 
 failed=0
-for part in bpf asa bore adios tcp rules memory loopback fuse idle; do
+for part in bpf asa bore adios tcp rules memory loopback fuse pktinfo idle; do
 	(
 		set -eu
 		"check_$part"

@@ -3,6 +3,13 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## Unreleased
+
+- `0039` holds an IPv4 socket to the device or VRF that it is bound to.
+  `IP_PKTINFO` could name any other device, also for a program without
+  privilege, and gets `EINVAL` now as in IPv6. The patch is written for mainline.
+  `docs/patches.org` says which programs it can break.
+
 ## 7.3.11.arch1-3
 
 ### Kernel
