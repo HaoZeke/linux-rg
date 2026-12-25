@@ -17,8 +17,10 @@ exec >/dev/console 2>&1
 
 arg() {
 	key=$1
-	# shellcheck disable=SC2086
+	set -f
+	# shellcheck disable=SC2086,SC2046
 	set -- $(cat /proc/cmdline)
+	set +f
 	for item; do
 		case $item in
 		"$key"=*)
@@ -54,24 +56,49 @@ gw=$(arg warp.gw || true)
 peer=$(arg warp.peer || true)
 port=$(arg warp.port || true)
 marker=$(arg warp.marker || true)
+outer=$(arg warp.outer || true)
+clear=$(arg warp.clear || true)
+wghost=$(arg warp.wghost || true)
+wgport=$(arg warp.wgport || true)
+spoof=$(arg warp.spoof || true)
+outerm=$(arg warp.outerm || true)
+clearm=$(arg warp.clearm || true)
+wgportm=$(arg warp.wgportm || true)
+spoofm=$(arg warp.spoofm || true)
 [ -n "$mtu" ] || fail "no warp.mtu"
 [ -n "$addr" ] || fail "no warp.addr"
+[ -n "$gw" ] || fail "no warp.gw"
 [ -n "$peer" ] || fail "no warp.peer"
+[ -n "$port" ] || fail "no warp.port"
+[ -n "$marker" ] || fail "no warp.marker"
+[ -n "$outer" ] || fail "no warp.outer"
+[ -n "$clear" ] || fail "no warp.clear"
+[ -n "$wghost" ] || fail "no warp.wghost"
+[ -n "$wgport" ] || fail "no warp.wgport"
+[ -n "$spoof" ] || fail "no warp.spoof"
+[ -n "$outerm" ] || fail "no warp.outerm"
+[ -n "$clearm" ] || fail "no warp.clearm"
+[ -n "$wgportm" ] || fail "no warp.wgportm"
+[ -n "$spoofm" ] || fail "no warp.spoofm"
 
 net=0
 gpu=0
+other=0
 for dev in /sys/bus/virtio/devices/*; do
 	[ -e "$dev/device" ] || continue
 	id=$(trim "$(cat "$dev/device")")
 	case $id in
 	0x0001|1) net=1 ;;
 	0x0010|16) gpu=1 ;;
+	*) other=1 ;;
 	esac
 done
 printf 'warp-virtio-net=%s\n' "$net"
 printf 'warp-virtio-gpu=%s\n' "$gpu"
+printf 'warp-virtio-other=%s\n' "$other"
 [ "$net" = 1 ] || fail "no virtio-net"
 [ "$gpu" = 1 ] || fail "no virtio-gpu"
+[ "$other" = 0 ] || fail "an unexpected virtio device is present"
 
 ifname=
 for n in /sys/class/net/*; do
@@ -96,6 +123,7 @@ ip route add default via "$gw" dev "$ifname" || fail "no default route"
 foreign=0
 wifi=0
 bt=0
+usb=0
 for d in /sys/bus/pci/devices/*; do
 	[ -e "$d/class" ] || continue
 	class=$(trim "$(cat "$d/class")")
@@ -103,6 +131,7 @@ for d in /sys/bus/pci/devices/*; do
 	hex=${class#0x}
 	hex=${hex#0X}
 	base=$(printf '%s' "$hex" | cut -c1-2)
+	mid=$(printf '%s' "$hex" | cut -c3-4)
 	case $base in
 	02)
 		case $vendor in
@@ -114,6 +143,11 @@ for d in /sys/bus/pci/devices/*; do
 		wifi=1
 		case $hex in
 		0d11*|0D11*) bt=1 ;;
+		esac
+		;;
+	0c|0C)
+		case $mid in
+		03) usb=1 ;;
 		esac
 		;;
 	esac
@@ -131,10 +165,12 @@ fi
 printf 'warp-foreign-net=%s\n' "$foreign"
 printf 'warp-wifi=%s\n' "$wifi"
 printf 'warp-bluetooth=%s\n' "$bt"
+printf 'warp-usb=%s\n' "$usb"
 printf 'warp-vfio=%s\n' "$vfio"
 [ "$foreign" = 0 ] || fail "a non-virtio network device is present"
 [ "$wifi" = 0 ] || fail "a wireless device is present"
 [ "$bt" = 0 ] || fail "a bluetooth device is present"
+[ "$usb" = 0 ] || fail "a usb controller is present"
 [ "$vfio" = 0 ] || fail "vfio is present"
 
 if [ -e /dev/mem ]; then
@@ -180,7 +216,11 @@ done
 if [ -r /proc/config.gz ]; then
 	gzip -dc /proc/config.gz >/tmp/config
 	for key in CONFIG_WLAN CONFIG_CFG80211 CONFIG_BT CONFIG_VFIO \
-		CONFIG_DEVMEM CONFIG_PROC_KCORE CONFIG_KEXEC CONFIG_VIRTIO_NET \
+		CONFIG_DEVMEM CONFIG_PROC_KCORE CONFIG_KEXEC CONFIG_KEXEC_FILE \
+		CONFIG_KEXEC_HANDOVER CONFIG_WWAN CONFIG_NFC CONFIG_IEEE802154 \
+		CONFIG_RFKILL CONFIG_VIRTIO_FS CONFIG_9P_FS CONFIG_NET_9P \
+		CONFIG_VIRTIO_VSOCKETS CONFIG_USB_SUPPORT CONFIG_PTP_1588_CLOCK_KVM \
+		CONFIG_PTP_1588_CLOCK_VMCLOCK CONFIG_VIRTIO_RTC CONFIG_VIRTIO_NET \
 		CONFIG_DRM_VIRTIO_GPU CONFIG_DRM_VIRTIO_GPU_KMS CONFIG_KVM_GUEST \
 		CONFIG_LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY; do
 		line=$(grep "^${key}=" /tmp/config | head -n 1 || true)
@@ -197,6 +237,15 @@ fi
 printf 'warp-clock=%s\n' "$(date +%s)"
 
 ping -c 1 -W 2 "$gw" >/dev/null 2>&1 || true
+/bin/warp-probe udp "$outer" 9 "$outerm" || fail "outer probe was not sent"
+printf 'warp-probe-outer=sent\n'
+/bin/warp-probe udp "$clear" 9 "$clearm" || fail "clear probe was not sent"
+printf 'warp-probe-clear=sent\n'
+/bin/warp-probe udp "$wghost" "$wgport" "$wgportm" || fail "wireguard probe was not sent"
+printf 'warp-probe-wgport=sent\n'
+/bin/warp-probe spoof "$spoof" "$outer" "$spoofm" || fail "spoofed outer probe was not sent"
+/bin/warp-probe spoof "$spoof" "$clear" "$spoofm" || fail "spoofed clear probe was not sent"
+printf 'warp-probe-spoof=sent\n'
 /bin/warp-send "$peer" "$port" "$marker" || fail "marker was not sent"
 printf 'warp-marker-sent=1\n'
 printf 'warp-result=ok\n'
