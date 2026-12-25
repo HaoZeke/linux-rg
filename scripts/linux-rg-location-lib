@@ -244,12 +244,16 @@ location_tz_builtin() {
   return 1
 }
 
-location_tz_file_ok() {
-  location_tz_builtin "$1" && return 0
+location_tz_is_file() {
   f=/usr/share/zoneinfo/$1
   [ -f "$f" ] || return 1
   magic=$(od -An -N4 -tx1 "$f" 2>/dev/null | tr -d ' \n' || true)
   [ "$magic" = 545a6966 ]
+}
+
+location_tz_file_ok() {
+  location_tz_builtin "$1" && return 0
+  location_tz_is_file "$1"
 }
 
 location_offset() {
@@ -257,11 +261,9 @@ location_offset() {
   epoch=$2
   off=$(LOCATION_MODE=offset LOCATION_ZONE=$zone LOCATION_EPOCH=$epoch \
     awk -f "$location_awk" || true)
-  zone_ok=0
-  if location_tz_file_ok "$zone"; then
-    zone_ok=1
-  fi
-  if [ "$zone_ok" -eq 1 ]; then
+  # date reports +0000 for a name it cannot open. Compare only when a zone
+  # file is present, so a guest without zoneinfo keeps the offset table.
+  if location_tz_is_file "$zone"; then
     host=$(TZ=$zone date -d "@$epoch" +%z 2>/dev/null || true)
     if [ -n "$off" ] && [ -n "$host" ] && [ "$off" != "$host" ]; then
       printf 'FAIL: offset %s disagrees with the zone database (%s)\n' "$off" "$host" >&2
