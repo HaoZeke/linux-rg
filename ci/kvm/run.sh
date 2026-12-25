@@ -85,6 +85,10 @@ guest() {
 		grep -nE -m 1 -A 60 "$fault" "$work/console" >&2
 		die "the kernel reported a fault, see $work/console"
 	fi
+	if grep -q 'FAIL nested Linux guest timed out' "$work/console"; then
+		tail -n 50 "$work/console" >&2
+		die "the nested Linux guest timed out, see $work/console"
+	fi
 	grep -qx 'kvm test: end' "$work/console" || {
 		tail -n 50 "$work/console" >&2
 		die "the guest did not finish (QEMU exit status $status), see $work/console"

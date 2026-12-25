@@ -232,6 +232,23 @@ reason for each patch.
   with `--json`. No profile changes it.
 - `ci/kvm/run.sh` tests `0062`. The workflow also boots a kernel without
   that patch and checks that the tests tell the two apart.
+- `linux-rg-ai-slices-selftest` decides the changelog check in `awk`.
+  A match can no longer fail the test with `SIGPIPE` under `pipefail`.
+  Notes from `7.4-7` downward stay byte-identical.
+- `linux-rg-grokos-sessiond-check-selftest` removes its temporary directory
+  with `rm`, so the check passes on a machine that has no `rtrash`.
+  `linux-rg-profile-selftest` calls that check.
+- The `selftests` job of `ci.yml` installs `dwarves` (`pahole`), so
+  `linux-rg-heap-cfi-selftest` keeps `CONFIG_DEBUG_INFO_BTF` through
+  `olddefconfig`. Each job of `ci.yml` stops after 45 minutes.
+- The nested guest in `ci/kvm` keeps the exit status of `timeout`. The
+  boot without kvmclock has 300 seconds. A timeout is printed with the
+  end of its serial log, and the outer run fails on that line.
+- A workflow for one patch or harness runs when that patch or harness
+  changes, on `main`, `develop`, and every other branch. An unrelated
+  patch does not start it. `llvm-lto` and `net-fq-vsock` keep a `ccache`
+  of the kernel objects. The `vm-guest` cache key includes the patch
+  series. `mglru-ttl` and the large-file audit run on `ubuntu-24.04`.
 
 - `ci/hwid-boundary` boots the kernel under KVM with an NVMe, a SCSI, a SATA
   and a USB disk, a USB keyboard and a board that have serial numbers. It

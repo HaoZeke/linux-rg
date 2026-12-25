@@ -35,15 +35,30 @@ put() {
 # exits of a nested guest take too long for that. It then gives up the TSC, and
 # each time it reads the clock is one more exit: the boot can take minutes. So
 # the command line names the frequency.
+# linux_guest SECONDS. SECONDS bounds the nested boot, not just init.
+# Do not pipe timeout into grep. The pipeline status is grep's, so a killed
+# QEMU looks like a guest that printed nothing. GNU timeout exits 124.
+# BusyBox exits 143 on TERM and 137 on KILL.
 linux_guest() {
-	echo "\$ qemu-system-x86_64 -accel kvm -cpu host -machine hpet=off -rtc base=2020-01-15,clock=vm ..."
-	timeout 120 chroot /host qemu-system-x86_64 -accel kvm -cpu host -m 512 \
+	secs=$1
+	echo "\$ qemu-system-x86_64 -accel kvm -cpu host -machine hpet=off -rtc base=2020-01-15,clock=vm ... (limit ${secs}s)"
+	mkdir -p /tmp
+	log=/tmp/linux-guest.log
+	timeout "$secs" chroot /host qemu-system-x86_64 -accel kvm -cpu host -m 512 \
 		-machine hpet=off \
 		-nodefaults -display none -no-reboot -serial stdio \
 		-rtc base=2020-01-15,clock=vm \
 		-kernel "$work/bzImage" -initrd "$work/linux.gz" \
-		-append "console=ttyS0 quiet panic=-1 tsc_early_khz=$khz tsc=reliable" </dev/null 2>&1 |
-		tr -d '\r' | grep -aE 'linux:|qemu|KVM internal error|WARNING|unchecked|Oops|panic'
+		-append "console=ttyS0 quiet panic=-1 tsc_early_khz=$khz tsc=reliable" </dev/null >"$log" 2>&1
+	status=$?
+	tr -d '\r' <"$log" | grep -aE 'linux:|qemu|KVM internal error|WARNING|unchecked|Oops|panic' || true
+	if [ "$status" -eq 124 ] || [ "$status" -eq 137 ] || [ "$status" -eq 143 ]; then
+		echo "FAIL nested Linux guest timed out after ${secs}s (exit $status)"
+		echo "---- nested serial tail ----"
+		tr -d '\r' <"$log" | tail -n 40
+	elif [ "$status" -ne 0 ]; then
+		echo "nested Linux guest exit $status"
+	fi
 	echo "host: CLOCK_REALTIME $(date +%s)"
 }
 
@@ -79,14 +94,15 @@ show ls "$param"
 
 echo "== clock, as the kernel starts"
 show probe clock
-linux_guest
+linux_guest 120
 
 echo "== clock, hide_host_wallclock=1"
 put 1 hide_host_wallclock
 if [ -e $param/hide_host_wallclock ]; then
 	show cat $param/hide_host_wallclock
 	show probe clock
-	linux_guest
+	# kvmclock is not offered here. A nested TSC can take minutes to calibrate.
+	linux_guest 300
 	echo "== clock, ignore_msrs=1 as well"
 	put 1 ignore_msrs
 	show probe clock
@@ -98,14 +114,14 @@ fi
 
 echo "== steal time, as the kernel starts"
 show probe steal
-linux_guest
+linux_guest 120
 
 echo "== steal time, hide_host_steal_time=1"
 put 1 hide_host_steal_time
 if [ -e $param/hide_host_steal_time ]; then
 	show cat $param/hide_host_steal_time
 	show probe steal
-	linux_guest
+	linux_guest 120
 	echo "== steal time, ignore_msrs=1 as well"
 	put 1 ignore_msrs
 	show probe steal
