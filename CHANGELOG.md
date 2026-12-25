@@ -3,6 +3,14 @@
 One section for each tagged version, newest first. `docs/patches.org` gives the
 reason for each patch.
 
+## Unreleased
+
+### Tools
+
+- `linux-rg-location-profile` names one position, a regulatory country, a time
+  zone, and a virtual access point. `linux-rg-gnss-sim` prints that position
+  as NMEA 0183.
+
 ## 7.3.11.arch1-4
 
 ### Kernel

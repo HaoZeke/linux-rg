@@ -162,6 +162,16 @@ delays, and needs a kernel with one more patch. The section "Lukose and Wysocki,
 2026" of `docs/literature.org` has the commands for a laptop, and
 `ci/cpuidle/run.sh` runs the same program in a virtual machine.
 
+## A position for a test
+
+`linux-rg-location-profile` describes one position: coordinates, the regulatory
+country, the time zone, and a virtual access point on a channel that country
+allows. The names are `iceland`, `frankfurt`, `tokyo`, and `utc-lab`.
+`linux-rg-gnss-sim` prints that position as NMEA 0183, on the standard output
+or on a pseudo-terminal. `--setup-hwsim` moves a mac80211_hwsim radio into a
+network namespace. The country is set only when every radio is simulated,
+because a country hint applies to the whole machine.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
