@@ -141,6 +141,28 @@ $line
 EOF
 }
 
+# The image package may leave modules.dep unwritten. The text indexes ship
+# in the modules package and list both built-in and external modules.
+index_has() {
+  local needle=$1 f
+  for f in modules.dep modules.builtin modules.order; do
+    [[ -f /lib/modules/$KVER/$f ]] || continue
+    grep -F -q -- "$needle" "/lib/modules/$KVER/$f" && return 0
+  done
+  return 1
+}
+
+ensure_indexes() {
+  local dep="/lib/modules/$KVER/modules.dep" map="/boot/System.map-$KVER"
+  [[ -s $dep ]] && return 0
+  [[ -e $map ]] || return 0
+  if [[ $(id -u) -eq 0 ]]; then
+    depmod -a -F "$map" "$KVER" || true
+  elif command -v sudo >/dev/null; then
+    sudo -n depmod -a -F "$map" "$KVER" || true
+  fi
+}
+
 feature_ok() {
   local name line
   for name in "$@"; do
@@ -150,23 +172,41 @@ feature_ok() {
     case $line in
     *insmod* | *builtin*) return 0 ;;
     esac
-    line=$(modprobe -S "$KVER" -n -v "$name" 2>/dev/null || true)
-    case ${line,,} in
-    *builtin*) return 0 ;;
-    esac
+    index_has "/${name//-/_}.ko" && return 0
+    index_has "/${name//_/-}.ko" && return 0
   done
   return 1
 }
 
 find_vmlinuz() {
   local ver=$1 cand
+  # The packaged image is mode 600, so the runner cannot read it. Existence
+  # is enough here; kvm copies it to a readable file before qemu opens it.
   for cand in "/boot/vmlinuz-$ver" "/usr/lib/modules/$ver/vmlinuz" "/lib/modules/$ver/vmlinuz"; do
-    if [[ -r $cand ]]; then
+    if [[ -f $cand ]]; then
       printf '%s\n' "$cand"
       return 0
     fi
   done
   return 1
+}
+
+readable_kernel() {
+  local src=$1 dest=$2
+  if [[ -r $src ]]; then
+    cp -a -- "$src" "$dest"
+    chmod a+r -- "$dest"
+    return 0
+  fi
+  [[ -e $src ]] || die "missing $src"
+  if [[ $(id -u) -eq 0 ]]; then
+    cp -a -- "$src" "$dest"
+    chmod a+r -- "$dest"
+    return 0
+  fi
+  command -v sudo >/dev/null || die "cannot read $src"
+  sudo -n cp -a -- "$src" "$dest"
+  sudo -n chmod a+r -- "$dest"
 }
 
 kernel_ok() {
@@ -194,6 +234,8 @@ choose_kernel() {
   fi
   for ver in "${versions[@]}"; do
     img=$(find_vmlinuz "$ver") || continue
+    KVER=$ver
+    ensure_indexes
     kernel_ok "$ver" || continue
     kver=$ver
     vmlinuz=$img
@@ -214,6 +256,8 @@ kvm() {
     command -v "$name" >/dev/null || die "missing $name"
   done
   choose_kernel
+  readable_kernel "$vmlinuz" "$OUT/vmlinuz"
+  vmlinuz=$OUT/vmlinuz
   for name in virtio_ring virtio virtio_pci virtio-pci virtio_blk virtio-blk \
     dm-mod dm_mod dm-crypt dm_crypt aes-x86_64 aes_x86_64 aes_generic \
     xts aesni-intel aesni_intel crc32c crc32c-intel btrfs; do
