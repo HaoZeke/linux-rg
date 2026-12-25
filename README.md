@@ -66,6 +66,8 @@ block does not match.
 | 0036 | fuse: read-only passthrough for servers without privilege | linux-rg <linux-rg@local>: With passthrough the kernel reads a file of a FUSE file system from a backing file that the server has registered, without asking the server and without a second copy in the page cache. |
 | 0038 | ipv4: restrict on-link fallback to lookup misses | Liam Smith <liamsmith827@proton.me>: Backport of the upstream commits ebcfb8e24044 ("ipv4: add FIB_LOOKUP_REPORT_MISS") and 67de0b38f68a ("ipv4: restrict on-link fallback to lookup misses"). commit 67de0b38f68a |
 | 0039 | ipv4: honor the socket binding in IP_PKTINFO on send | linux-rg <linux-rg@local>: A program without privilege cannot leave the device or the VRF that its socket is bound to by naming another device in IP_PKTINFO. |
+| 0040 | mm/mglru: skip lru_gen_age_node() during boosted reclaim | Xiang Liu <liuxiang.277@bytedance.com>: Before commit 30d77b7eef01 ("mm/mglru: fix ineffective protection calculation"), lru_gen_age_node() returned early when sc->priority == DEF_PRIORITY. commit 7a623259501a |
+| 0041 | mm/mglru: cap priority in lruvec_is_reclaimable() | Xiang Liu <liuxiang.277@bytedance.com>: lruvec_is_reclaimable() currently evaluates lruvec_is_sizable() using total >> sc->priority. commit 38bc3863359f |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

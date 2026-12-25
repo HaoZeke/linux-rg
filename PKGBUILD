@@ -56,6 +56,8 @@ _patches=(
   0036-fuse-passthrough-unpriv-ro.patch
   0038-ipv4-onlink-fallback.patch
   0039-ipv4-pktinfo-l3scope.patch
+  0040-mglru-skip-boosted-aging.patch
+  0041-mglru-cap-ttl-priority.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
