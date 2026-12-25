@@ -196,7 +196,7 @@ static void drop_privilege(void)
 	if (caps[0].permitted || caps[1].permitted || caps[0].effective ||
 	    caps[1].effective) {
 		fprintf(stderr, "user %d still has capabilities\n", NOBODY);
-		exit(1);
+		_exit(1);
 	}
 }
 
@@ -446,21 +446,18 @@ static void collect(int id, int tunfd, int wirefd, int resultfd, int *err,
 			note_packet(tunfd, 1, want, tun, wire);
 		if (fds[1].revents & POLLIN)
 			note_packet(wirefd, 0, want, tun, wire);
-		if (*err == 0 && *tun + *wire > 0)
-			after = now_ms() + 100;
 		if (nfd == 3 && (fds[2].revents & (POLLIN | POLLHUP))) {
 			int got = 0;
 			ssize_t n = read(resultfd, &got, sizeof(got));
 
 			*err = n == (ssize_t)sizeof(got) ? got : -2;
-			if (*err == 0 && *tun + *wire > 0)
-				after = now_ms() + 100;
-			else if (*err == 0)
+			if (*err == 0 && *tun + *wire == 0)
 				after = deadline;
-			else
+			else if (*err != 0)
 				after = now_ms() + 1500;
 		}
-		if (*err == 0 && *tun + *wire > 0 && !after)
+		/* A later packet must not keep pushing this quiet period out. */
+		if (*err == 0 && *tun + *wire > 0 && (!after || after == deadline))
 			after = now_ms() + 100;
 	}
 }
@@ -513,14 +510,9 @@ static int judge(const struct trial *t, int err, int tun, int wire, const char *
 			*extra = "binding check closed";
 		if (open)
 			*extra = "binding check open; this tree does not carry it";
-		if (!closed && !open && err == ENETUNREACH && tun == 0 && wire == 0) {
-			*extra = "no route for the bound device";
-			return 1;
-		}
 		return closed || open;
 	case WANT_BINDING_FENCED:
-		if (tun == 0 && wire == 0 && (err == 0 || err == EPERM ||
-					      err == EINVAL || err == ENETUNREACH))
+		if (tun == 0 && wire == 0 && (err == EPERM || err == EINVAL))
 			return 1;
 		*extra = "the egress fence did not hold IP_PKTINFO";
 		return 0;
