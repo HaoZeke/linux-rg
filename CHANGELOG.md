@@ -10,6 +10,13 @@ reason for each patch.
 - `generic.config` pins `CONFIG_NET_SCH_DUALPI2=m`, `CONFIG_FUSE_IO_URING=y`,
   and `CONFIG_SECRETMEM=y`. A module snapshot does not drop DualPI2, the
   FUSE io-uring channel, or `memfd_secret(2)`.
+- `0057` closes four more ways for a program without privilege to leave the
+  device or the VRF that its socket is bound to. The scope of a link-local
+  address in `sendmsg()` and `bind()` has to be in the binding, or the call
+  gives `EINVAL`. `connect()` with `AF_UNSPEC` keeps a binding from
+  `SO_BINDTODEVICE`. IPv4 multicast from a socket in a VRF stays in the VRF
+  when `IP_MULTICAST_IF` names no device of it. A program that uses
+  `AF_UNSPEC` to undo `SO_BINDTODEVICE` has to open a new socket.
 
 ### Machines
 
