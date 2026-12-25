@@ -489,6 +489,96 @@ run linux-rg-fence unload radio || failed=$((failed + 1))
 try OPEN nobody "nl80211, stations" "station $bssid" iw dev wlan1 station dump
 try OPEN nobody "wireless extensions, iwconfig" $bssid iwconfig wlan1
 
+title "bluetooth: live BPF LSM proof (bt-live)"
+run bt-live /lib/bluetooth.bpf.o
+expect 0 $? "bt-live before, non-allowlisted EPERM, and allowlisted ok"
+
+cp -f /bin/probe /tmp/bt-spoof
+chmod 755 /tmp/bt-spoof
+ln -sf /tmp/bt-spoof /tmp/bluetoothd
+ln -sf /bin/probe /tmp/via-bt-probe
+
+bt_check() {
+	wanted=$1 who=$2 text=$3
+	shift 3
+	if [ "$who" = root ]; then
+		"$@" >/tmp/out 2>&1
+	else
+		probe nobody "$@" >/tmp/out 2>&1
+	fi
+	if grep -q 'socket opened' /tmp/out; then
+		got=OPEN
+	else
+		got=SHUT
+	fi
+	expect "$wanted" "$got" "$who: $text"
+	if [ "$got" = SHUT ]; then
+		grep -q 'errno=1 ' /tmp/out || expect 1 other "$who: $text errno"
+	fi
+	sed 's/^/        /' /tmp/out
+}
+
+title "bluetooth: before, no fence"
+for proto in hci l2cap rfcomm; do
+	bt_check OPEN nobody "non-allowlisted $proto before fence" /tmp/bt-spoof socket "$proto"
+	bt_check OPEN root "non-allowlisted $proto before fence" /tmp/bt-spoof socket "$proto"
+done
+try OPEN nobody "Bluetooth inquiry before fence" 11:22:33:44:55:66 /tmp/bt-spoof inquiry
+
+title "bluetooth: load"
+run linux-rg-fence bluetooth --allow-bt-bin /bin/probe || failed=$((failed + 1))
+
+title "bluetooth: after, fence enforces inode allowlist"
+n=$(hits bluetooth-socket)
+for proto in hci l2cap rfcomm; do
+	bt_check SHUT nobody "non-allowlisted $proto" /tmp/bt-spoof socket "$proto"
+	bt_check SHUT root "non-allowlisted $proto" /tmp/bt-spoof socket "$proto"
+	bt_check SHUT root "spoofed comm bluetoothd $proto" /tmp/bt-spoof bt-named bluetoothd "$proto"
+	bt_check SHUT root "symlink to non-allowlisted $proto" /tmp/bluetoothd socket "$proto"
+done
+try SHUT nobody "non-allowlisted Bluetooth inquiry" 11:22:33:44:55:66 /tmp/bt-spoof inquiry
+try SHUT root "non-allowlisted root Bluetooth inquiry" 11:22:33:44:55:66 /tmp/bt-spoof inquiry
+after_deny=$(hits bluetooth-socket)
+expect increased "$([ "$after_deny" -gt "$n" ] && echo increased || echo same)" \
+	"bluetooth-socket count $n then $after_deny"
+
+n=$(hits bluetooth-socket)
+for proto in hci l2cap rfcomm; do
+	bt_check OPEN root "allowlisted /bin/probe $proto" /bin/probe socket "$proto"
+	bt_check OPEN root "symlink to allowlisted $proto" /tmp/via-bt-probe socket "$proto"
+	bt_check OPEN nobody "allowlisted /bin/probe $proto" /bin/probe socket "$proto"
+done
+try OPEN root "allowlisted Bluetooth inquiry" 11:22:33:44:55:66 /bin/probe inquiry
+after_allow=$(hits bluetooth-socket)
+expect same "$([ "$after_allow" = "$n" ] && echo same || echo increased)" \
+	"bluetooth-socket count unchanged on allowed calls ($n then $after_allow)"
+
+for proto in hci l2cap rfcomm; do
+	bt_check SHUT root "user namespace allowlisted $proto" unshare -Ur /bin/probe socket "$proto"
+done
+
+title "bluetooth: status and coexistence with radio"
+load_radio || failed=$((failed + 1))
+run linux-rg-fence status || failed=$((failed + 1))
+run linux-rg-fence unload radio || failed=$((failed + 1))
+
+title "bluetooth: audit only counts"
+run linux-rg-fence bluetooth --audit --allow-bt-bin /bin/probe || failed=$((failed + 1))
+n=$(hits bluetooth-socket)
+for proto in hci l2cap rfcomm; do
+	bt_check OPEN nobody "audit non-allowlisted $proto" /tmp/bt-spoof socket "$proto"
+done
+after_audit=$(hits bluetooth-socket)
+expect increased "$([ "$after_audit" -gt "$n" ] && echo increased || echo same)" \
+	"bluetooth-socket audit count $n then $after_audit"
+run linux-rg-fence status || failed=$((failed + 1))
+
+title "bluetooth: unload opens it again"
+run linux-rg-fence unload bluetooth || failed=$((failed + 1))
+for proto in hci l2cap rfcomm; do
+	bt_check OPEN nobody "non-allowlisted $proto after unload" /tmp/bt-spoof socket "$proto"
+done
+
 # phys0 is the wire in the clear, tun0 stands for the tunnel. The other ends
 # are in the namespaces wire and far, where tcpdump looks.
 tunnel() {

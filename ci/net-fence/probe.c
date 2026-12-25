@@ -201,16 +201,22 @@ static int serve(int port)
 	return 0;
 }
 
-/* socket packet|xdp|hci|l2cap: whether the kernel makes one */
+/* socket packet|xdp|hci|l2cap|rfcomm: whether the kernel makes one */
 static int make_socket(const char *kind)
 {
 	int fd = !strcmp(kind, "packet") ? socket(AF_PACKET, SOCK_RAW, 0) :
 		 !strcmp(kind, "xdp")	 ? socket(AF_XDP, SOCK_RAW, 0) :
-		 !strcmp(kind, "hci")	 ? socket(AF_BLUETOOTH, SOCK_RAW, AF_BLUETOOTH_HCI) :
-					   socket(AF_BLUETOOTH, SOCK_SEQPACKET, 0);
+		 !strcmp(kind, "hci")	 ? socket(AF_BLUETOOTH, SOCK_RAW, FENCE_BTPROTO_HCI) :
+		 !strcmp(kind, "rfcomm") ? socket(AF_BLUETOOTH, SOCK_STREAM, FENCE_BTPROTO_RFCOMM) :
+					   socket(AF_BLUETOOTH, SOCK_SEQPACKET, FENCE_BTPROTO_L2CAP);
 
-	printf("%s socket %s\n", kind, fd < 0 ? strerror(errno) : "opened");
-	return fd < 0;
+	if (fd >= 0) {
+		printf("%s socket opened\n", kind);
+		close(fd);
+		return 0;
+	}
+	printf("%s socket errno=%d %s\n", kind, errno, strerror(errno));
+	return 1;
 }
 
 static int family_id(int fd)
@@ -533,6 +539,11 @@ int main(int argc, char **argv)
 		if (prctl(PR_SET_NAME, (unsigned long)argv[2]))
 			die("name");
 		return ftm(argv[3], 0, FENCE_NL80211_PMSR_START);
+	}
+	if (!strcmp(command, "bt-named") && argc == 4) {
+		if (prctl(PR_SET_NAME, (unsigned long)argv[2]))
+			die("name");
+		return make_socket(argv[3]);
 	}
 	fputs("probe: unknown command\n", stderr);
 	return 2;

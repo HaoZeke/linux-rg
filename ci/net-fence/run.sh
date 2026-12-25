@@ -69,6 +69,11 @@ pack() {
   done
   gcc -O2 -Wall -Wextra -Werror -static -I"$repo/net-fence" \
     -o "$stage/bin/probe" "$here/probe.c"
+  gcc -O2 -Wall -Wextra -Werror -I"$repo/net-fence" -isystem "$work/fence/libbpf/include" \
+    -o "$work/fence/bt-live" "$repo/net-fence/bt-live.c" \
+    "$work/fence/libbpf/libbpf.a" -lelf -lz
+  add "$work/fence/bt-live"
+  install -Dm644 "$work/fence/skel/bluetooth.bpf.o" "$stage/lib/bluetooth.bpf.o"
   printf '%s\n' interface=wlan0 driver=nl80211 ssid=fence-net hw_mode=g channel=6 \
     >"$stage/etc/ap.conf"
   install "$here/guest" "$stage/init"

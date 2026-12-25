@@ -109,6 +109,8 @@ refuse "exempt root" "$ctl" --dry-run fence radio on --exempt-uid 0
 refuse "exempt max" "$ctl" --dry-run fence radio on --exempt-uid 4294967295
 refuse "egress without cgroup" "$ctl" --dry-run fence egress add --name app
 refuse "radio name" "$ctl" --dry-run fence egress add --name radio --cgroup /cg
+refuse "bluetooth name" "$ctl" --dry-run fence egress add --name bluetooth --cgroup /cg
+refuse "bluetooth exempt" "$ctl" --dry-run fence bluetooth on --exempt-uid 1000
 refuse "sensor ftm" "$ctl" --dry-run sandbox sensor on --allow-ftm-bin /bin/true
 refuse "run without command" "$ctl" sandbox run
 refuse "status option" "$ctl" status --pretty
@@ -200,7 +202,7 @@ grep -q 'FENCE_OPTIONS=--audit' "$tmp/out" || fail "dry-run persist hid the fenc
 grep -q 'systemctl enable linux-rg-fence.service' "$tmp/out" || fail "dry-run persist hid systemctl"
 grep -q 'reload-or-restart' "$tmp/out" || fail "dry-run persist hid the reload"
 
-printf 'radio: enforce\napp: audit\n  allow 1\nother: enforce\n' >"$tmp/state/fence-status"
+printf 'radio: enforce\nbluetooth: enforce\napp: audit\n  allow 1\nother: enforce\n' >"$tmp/state/fence-status"
 printf 'sensor: audit\niio 1\n' >"$tmp/state/sensor-status"
 "$ctl" status --json >"$tmp/status.json"
 python3 - "$tmp/status.json" <<'PY'
@@ -208,6 +210,7 @@ import json, sys
 data = json.load(open(sys.argv[1]))
 assert data["lsm"] == ["landlock", "bpf"]
 assert data["radio"] == {"active": True, "mode": "enforce"}
+assert data["bluetooth"] == {"active": True, "mode": "enforce"}
 assert data["egress"] == [{"name": "app", "active": True, "mode": "audit"},
                           {"name": "other", "active": True, "mode": "enforce"}]
 assert data["sensor"] == {"active": True, "mode": "audit"}
@@ -223,6 +226,7 @@ PY
 
 "$ctl" status >"$tmp/human"
 grep -qx 'radio: enforce' "$tmp/human" || fail "human status hid the radio"
+grep -qx 'bluetooth: enforce' "$tmp/human" || fail "human status hid bluetooth"
 grep -qx 'sensor: audit' "$tmp/human" || fail "human status hid the sensor"
 grep -qx 'dmi_profile: generic' "$tmp/human" || fail "human status hid dmi_profile"
 grep -qx 'hide_host_wallclock: absent' "$tmp/human" || fail "human status hid the clock shield"
@@ -255,15 +259,27 @@ python3 - "$tmp/off.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 assert data["radio"] == {"active": False, "mode": "inactive"}
+assert data["bluetooth"] == {"active": False, "mode": "inactive"}
 assert data["egress"] == []
 assert data["sensor"] == {"active": False, "mode": "inactive"}
 PY
 refuse "radio status while unloaded" "$ctl" fence radio status
+refuse "bluetooth status while unloaded" "$ctl" fence bluetooth status
 
 : >"$LINUX_RG_LOG"
 "$ctl" fence radio on --exempt-uid 1000 --allow-ftm-bin /bin/true
 grep -qx 'radio --exempt-uid 1000 --allow-ftm-bin /bin/true' "$LINUX_RG_LOG" ||
   fail "radio on dropped an option"
+: >"$LINUX_RG_LOG"
+"$ctl" fence bluetooth on --allow-bt-bin /bin/true
+grep -qx 'bluetooth --allow-bt-bin /bin/true' "$LINUX_RG_LOG" ||
+  fail "bluetooth on dropped an option"
+"$ctl" --dry-run fence bluetooth audit --allow-bt-bin /bin/true >"$tmp/out"
+grep -q 'bluetooth --audit --allow-bt-bin /bin/true' "$tmp/out" ||
+  fail "bluetooth audit dropped an option"
+"$ctl" --dry-run fence bluetooth off >"$tmp/out"
+grep -q 'unload bluetooth' "$tmp/out" ||
+  fail "bluetooth off did not unload"
 "$ctl" --dry-run fence egress add --name app --cgroup /sys/fs/cgroup/app \
   --allow wg0 --bind wg0 --audit >"$tmp/out"
 grep -q -- '--name app' "$tmp/out" || fail "egress add dropped the name"

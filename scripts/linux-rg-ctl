@@ -4,6 +4,7 @@
 #   linux-rg-ctl [--dry-run] status [--json]
 #   linux-rg-ctl fence radio on|off|audit|status [--exempt-uid UID]...
 #                 [--allow-ftm-bin PATH]...
+#   linux-rg-ctl fence bluetooth on|off|audit|status [--allow-bt-bin PATH]...
 #   linux-rg-ctl fence egress add|remove|status --name NAME [--cgroup DIR]
 #                 [--allow IFACE]... [--bind IFACE] [--audit]
 #   linux-rg-ctl sandbox sensor on|off|audit|status [--exempt-uid UID]...
@@ -60,6 +61,7 @@ usage: linux-rg-ctl [--dry-run] COMMAND...
       in JSON. --json prints one JSON object.
 
   fence radio on|off|audit|status [--exempt-uid UID]... [--allow-ftm-bin PATH]...
+  fence bluetooth on|off|audit|status [--allow-bt-bin PATH]...
   fence egress add|remove|status --name NAME --cgroup DIR
       [--allow IFACE]... [--bind IFACE] [--audit]
   sandbox sensor on|off|audit|status [--exempt-uid UID]...
@@ -299,15 +301,17 @@ check_name() {
   local text=$1
   [[ $text =~ ^[a-z0-9_-]+$ && ${#text} -le 64 ]] ||
     die "a name has up to 64 of a-z, 0-9, - and _"
-  [[ $text != radio ]] || die "the name radio is taken"
+  [[ $text != radio && $text != bluetooth ]] || die "the name $text is taken"
 }
 
 # parse_sections FILE KIND. KIND is fence or sensor. Prints nothing.
-# Sets radio_* or sensor_* and the egress arrays.
+# Sets radio_*, bluetooth_* or sensor_* and the egress arrays.
 parse_fence_file() {
   local file=$1 line name mode
   radio_active=0
   radio_mode=inactive
+  bluetooth_active=0
+  bluetooth_mode=inactive
   egress_names=()
   egress_modes=()
   egress_flags=()
@@ -322,6 +326,16 @@ parse_fence_file() {
       else
         radio_active=1
         radio_mode=$mode
+      fi
+      continue
+    fi
+    if [[ $name == bluetooth ]]; then
+      if [[ $mode == 'NOT FENCED' ]]; then
+        bluetooth_active=0
+        bluetooth_mode=inactive
+      else
+        bluetooth_active=1
+        bluetooth_mode=$mode
       fi
       continue
     fi
@@ -479,15 +493,26 @@ cmd_status() {
   sensor_state=$(capture_status linux-rg-sandbox "$work/sensor.out" "$work/sensor.err")
   radio_active=0
   radio_mode=inactive
+  bluetooth_active=0
+  bluetooth_mode=inactive
   sensor_active=0
   sensor_mode=inactive
   egress_names=()
   egress_modes=()
   egress_flags=()
   case $fence_state in
-    missing) radio_mode=missing ;;
-    error) radio_mode=error ;;
-    inactive) radio_mode=inactive ;;
+    missing)
+      radio_mode=missing
+      bluetooth_mode=missing
+      ;;
+    error)
+      radio_mode=error
+      bluetooth_mode=error
+      ;;
+    inactive)
+      radio_mode=inactive
+      bluetooth_mode=inactive
+      ;;
     report) parse_fence_file "$work/fence.out" ;;
   esac
   case $sensor_state in
@@ -519,6 +544,9 @@ cmd_status() {
     printf '"radio":{"active":%s,"mode":%s},' \
       "$([[ $radio_active == 1 ]] && printf true || printf false)" \
       "$(json_string "$radio_mode")"
+    printf '"bluetooth":{"active":%s,"mode":%s},' \
+      "$([[ $bluetooth_active == 1 ]] && printf true || printf false)" \
+      "$(json_string "$bluetooth_mode")"
     printf '"egress":['
     first=1
     local i
@@ -558,6 +586,7 @@ cmd_status() {
       printf 'lsm: unreadable\n'
     fi
     printf 'radio: %s\n' "$radio_mode"
+    printf 'bluetooth: %s\n' "$bluetooth_mode"
     if (( ${#egress_names[@]} )); then
       printf 'egress:'
       for i in "${!egress_names[@]}"; do
@@ -646,6 +675,64 @@ cmd_fence_radio() {
       printf 'radio: %s\n' "$radio_mode"
       rm -rf -- "$work"
       [[ $radio_mode == enforce || $radio_mode == audit || $radio_mode == unknown ]]
+      ;;
+  esac
+}
+
+collect_bt_opts() {
+  extra_opts=()
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --allow-bt-bin)
+        require_value "$@"
+        [[ $2 != -* ]] || die "--allow-bt-bin needs a path"
+        extra_opts+=(--allow-bt-bin "$2")
+        shift 2
+        ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+}
+
+cmd_fence_bluetooth() {
+  local action=${1:-}
+  local bin
+  [[ -n $action ]] || die "fence bluetooth needs on, off, audit, or status"
+  shift
+  case $action in
+    on | audit | off | status) ;;
+    *) die "fence bluetooth needs on, off, audit, or status" ;;
+  esac
+  if [[ $action == off || $action == status ]]; then
+    [[ $# -eq 0 ]] || die "fence bluetooth $action takes no options"
+  else
+    collect_bt_opts "$@"
+  fi
+  bin=$(need_tool linux-rg-fence)
+  case $action in
+    on) run_keep "$bin" bluetooth "${extra_opts[@]}" ;;
+    audit) run_keep "$bin" bluetooth --audit "${extra_opts[@]}" ;;
+    off) tool_unload "$bin" unload bluetooth ;;
+    status)
+      local work state
+      work=$(mktemp -d)
+      state=$(capture_status linux-rg-fence "$work/fence.out" "$work/fence.err")
+      radio_active=0
+      radio_mode=inactive
+      bluetooth_active=0
+      bluetooth_mode=inactive
+      egress_names=()
+      egress_modes=()
+      egress_flags=()
+      case $state in
+        report) parse_fence_file "$work/fence.out" ;;
+        missing) die "linux-rg-fence is not installed" ;;
+        error) rm -rf -- "$work"; return 1 ;;
+        inactive) bluetooth_mode=inactive ;;
+      esac
+      printf 'bluetooth: %s\n' "$bluetooth_mode"
+      rm -rf -- "$work"
+      [[ $bluetooth_mode == enforce || $bluetooth_mode == audit || $bluetooth_mode == unknown ]]
       ;;
   esac
 }
@@ -759,12 +846,13 @@ cmd_fence_egress() {
 
 cmd_fence() {
   local sub=${1:-}
-  [[ -n $sub ]] || die "fence needs radio or egress"
+  [[ -n $sub ]] || die "fence needs radio, bluetooth, or egress"
   shift
   case $sub in
     radio) cmd_fence_radio "$@" ;;
+    bluetooth) cmd_fence_bluetooth "$@" ;;
     egress) cmd_fence_egress "$@" ;;
-    *) die "fence needs radio or egress" ;;
+    *) die "fence needs radio, bluetooth, or egress" ;;
   esac
 }
 

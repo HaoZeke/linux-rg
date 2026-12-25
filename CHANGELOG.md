@@ -5,6 +5,20 @@ reason for each patch.
 
 ## Unreleased
 
+### Tools
+
+- `net-fence/bluetooth.bpf.c` adds an opt-in BPF LSM Bluetooth privacy fence
+  (`linux-rg-fence bluetooth [--audit] [--allow-bt-bin PATH]...` and
+  `linux-rg-ctl fence bluetooth`). It refuses `AF_BLUETOOTH` socket creation
+  (`BTPROTO_HCI`, `BTPROTO_L2CAP`, `BTPROTO_SCO`, `BTPROTO_RFCOMM`, and
+  other protocols) with `EPERM` unless the caller runs in the initial user
+  namespace from an allowlisted executable inode (`/usr/lib/bluetooth/bluetoothd`,
+  `/usr/libexec/bluetooth/bluetoothd`, or `--allow-bt-bin`). The allowlist
+  map is frozen after population. `linux-rg-fence-bluetooth.service` is
+  installed and left disabled; `80-linux-rg-privacy.preset` enables it, and
+  `90-linux-rg-fence-reload.hook` reloads it when active after `bluetoothd`
+  changes.
+
 ## 7.4-5 - 2026-12-25
 
 ### Kernel
