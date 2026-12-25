@@ -8,6 +8,15 @@ repo=software.eessi.io
 root=${LINUX_RG_EESSI_ROOT:-/cvmfs/$repo}
 unit=cvmfs-$repo.automount
 packages=https://github.com/HaoZeke/linux-rg/tree/main/eessi
+proc_root=${LINUX_RG_PROC_ROOT:-/proc}
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -n ${LINUX_RG_EESSI_SYSCTL:-} ]]; then
+  sysctl_file=$LINUX_RG_EESSI_SYSCTL
+elif [[ -f $here/50-linux-rg-eessi-fuse.conf ]]; then
+  sysctl_file=$here/50-linux-rg-eessi-fuse.conf
+else
+  sysctl_file=/usr/lib/sysctl.d/50-linux-rg-eessi-fuse.conf
+fi
 
 ok() { printf 'ok    %s\n' "$*"; }
 
@@ -18,6 +27,31 @@ stop() {
   exit 1
 }
 
+# The client file sets fs.fuse.passthrough_unpriv_ro=1. A kernel without the
+# knob has nothing to write. A kernel with the knob must already be 1, which
+# is what systemd-sysctl does with that file at boot.
+passthrough() {
+  local line value got node
+  [[ -r $sysctl_file ]] || stop 'the passthrough sysctl file is missing' \
+    "install linux-rg-eessi from $packages"
+  line=$(grep -E '^[[:space:]]*fs\.fuse\.passthrough_unpriv_ro[[:space:]]*=' "$sysctl_file" | tail -n 1 || true)
+  value=${line##*=}
+  value=${value%%#*}
+  value=${value//[[:space:]]/}
+  [[ $value == 1 ]] || stop 'the passthrough sysctl file does not set 1' \
+    "set fs.fuse.passthrough_unpriv_ro=1 in $sysctl_file"
+  node=$proc_root/sys/fs/fuse/passthrough_unpriv_ro
+  if [[ ! -e $node ]]; then
+    ok 'passthrough knob absent, client sets fs.fuse.passthrough_unpriv_ro=1'
+    return 0
+  fi
+  [[ -r $node ]] || stop 'the passthrough sysctl is unreadable' "read $node"
+  got=$(tr -d '[:space:]' <"$node")
+  [[ $got == 1 ]] || stop "fs.fuse.passthrough_unpriv_ro is ${got:-empty}" \
+    'sudo sysctl --system'
+  ok 'fs.fuse.passthrough_unpriv_ro=1'
+}
+
 # Before 2.14 the client carried a curl handle across a fork. With curl 8.20
 # and newer the first open of a file never returns (cvmfs issue 4249).
 version=$(cvmfs2 --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1)
@@ -25,6 +59,7 @@ version=$(cvmfs2 --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 
 [[ $(printf '%s\n' 2.14 "$version" | sort -V | head -n 1) == 2.14 ]] ||
   stop "the client is $version and hangs with curl 8.20 and newer" "install cvmfs from $packages"
 ok "client $version"
+passthrough
 
 # One file, with a limit: a mount can block instead of failing.
 if ! timeout -k 5 60 head -c 1 "$root/README.eessi" >/dev/null 2>&1; then
