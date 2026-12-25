@@ -50,7 +50,9 @@ reason for each patch.
 - `linux-rg-location-profile` names one position, a regulatory country, a time
   zone, and a virtual access point. `linux-rg-gnss-sim` prints that position
   as NMEA 0183. The boot guest moves a mac80211_hwsim radio into its own
-  network namespace and checks the feed.
+  network namespace and checks the feed. The feed and the radio are a local
+  test boundary: they do not hide the machine from the network, and the radio
+  is not an access point.
 
 ## 7.3.11.arch1-2
 

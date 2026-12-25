@@ -157,6 +157,11 @@ network namespace. The country is set only when every radio is simulated,
 because a country hint applies to the whole machine. The boot test checks the
 feed and that namespace.
 
+The feed and the radio are a local test boundary. They do not hide the machine
+from network geolocation, and they do not answer a scan of the air.
+`--setup-hwsim` does not start an access point and does not send beacons.
+After the radio moves, its interface is down.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings

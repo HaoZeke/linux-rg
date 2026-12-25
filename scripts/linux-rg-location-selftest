@@ -15,7 +15,17 @@ fail() {
 }
 
 field() {
-  printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1
+  key=$2
+  while IFS= read -r line; do
+    case $line in
+      "$key"=*)
+        printf '%s\n' "${line#"$key"=}"
+        return 0
+        ;;
+    esac
+  done <<EOF
+$1
+EOF
 }
 
 run_profile() {
@@ -122,6 +132,20 @@ reject --bssid 01:00:00:00:00:01 iceland
 reject --ssid 'has space' iceland
 reject --ssid '' iceland
 reject --lat 0 --lon 0 --country IS --tz Atlantic/Reykjavik
+reject --lat '64\056146600' --lon -21.942600 --country IS --tz Atlantic/Reykjavik
+if "$profile" --time 1700000000 --channel 08 iceland >"$tmp/out" 2>"$tmp/err"; then
+  fail "accepted channel 08"
+fi
+grep -q 'Illegal number' "$tmp/err" && fail "a leading zero was read as octal"
+if "$profile" --time 1700000000 --channel 010 iceland >"$tmp/out" 2>"$tmp/err"; then
+  fail "accepted channel 010"
+fi
+grep -q 'Illegal number' "$tmp/err" && fail "a leading zero was read as octal"
+grep -q '2447' "$tmp/out" && fail "channel 010 became a frequency"
+reject --lat 35.676200 --lon 139.650300 --country US --tz Asia/Tokyo
+reject --lat 48.856600 --lon 2.352200 --country FR --tz leapseconds
+"$profile" --time 1700000000 -- iceland >"$tmp/out"
+expect_field regdom IS
 "$profile" --time 1700000000 --channel 14 \
   --lat 35.676200 --lon 139.650300 --country JP --tz Asia/Tokyo >/dev/null
 
@@ -174,6 +198,55 @@ awk -v got="$(field "$(cat "$tmp/jcheck")" latitude)" '
   BEGIN { d = got - 35.676200; if (d < 0) d = -d; exit !(d < 0.001) }
 ' || fail "jitter moved the latitude by more than a small step"
 
+# A fix stays inside the coordinate limits, including at a pole.
+for seed in 2 6 7 9 10; do
+  "$gnss" --seed "$seed" --jitter 100 --time 1700000000 --count 1 \
+    --lat 90 --lon 180 --alt 0 --country 00 --tz UTC >"$tmp/pole"
+  "$gnss" --check-nmea <"$tmp/pole" >"$tmp/pole-check"
+  awk -v lat="$(field "$(cat "$tmp/pole-check")" latitude)" \
+    -v lon="$(field "$(cat "$tmp/pole-check")" longitude)" '
+    BEGIN { exit !((lat + 0) >= -90 && (lat + 0) <= 90 && (lon + 0) >= -180 && (lon + 0) <= 180) }
+  ' || fail "seed $seed left the coordinate limits"
+done
+"$gnss" --seed 1 --jitter 0 --time 1700000000 --count 1 \
+  --lat -33.868800 --lon 151.209300 --alt 20 --country AU --tz Australia/Sydney \
+  >"$tmp/south"
+grep -q ',S,' "$tmp/south" || fail "southern hemisphere"
+"$gnss" --check-nmea <"$tmp/south" >"$tmp/south-check"
+grep -q '^latitude=-33.868800$' "$tmp/south-check" || fail "southern latitude"
+
+# Two jittered fixes do not share one shifted draw.
+"$gnss" --seed 4 --jitter 5 --time 1700000000 --count 2 iceland >"$tmp/two"
+[ "$(grep -c '^\$GPGGA,' "$tmp/two")" -eq 2 ] || fail "two fixes"
+mapfile -t ggas < <(grep '^\$GPGGA,' "$tmp/two")
+[ "${ggas[0]}" != "${ggas[1]}" ] || fail "the two fixes were the same"
+"$gnss" --seed 9007199254740993 --jitter 0 --time 1700000000 --count 1 utc-lab \
+  >"$tmp/big"
+"$gnss" --check-nmea <"$tmp/big" >/dev/null
+
+bad_sentence() {
+  body=$1
+  cs=$(awk -f "$awkf" -v mode=crc -v body="$body")
+  if printf '%s\r\n' "\$$body*$cs" | "$gnss" --check-nmea >"$tmp/bad" 2>"$tmp/bad.err"; then
+    fail "accepted sentence: $body"
+  fi
+}
+bad_sentence 'GPGGA,123519,4807.038,X,01131.000,E,1,08,0.9,545.4,M,46.9,M,,'
+bad_sentence 'GPGGA,123519,9507.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,'
+bad_sentence 'GPGGA,123519,4875.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,'
+bad_sentence 'GPGGA,123519,9000.1000,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,'
+bad_sentence 'GPGGA,999999.00,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,'
+if printf '%s\r\n' $'$GPGGA,123519,\0014807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*00' |
+  "$gnss" --check-nmea >"$tmp/bad" 2>"$tmp/bad.err"; then
+  fail "a non-printable sentence was accepted"
+fi
+if "$gnss" --check-nmea --alt 1 </dev/null >"$tmp/bad" 2>"$tmp/bad.err"; then
+  fail "check-nmea accepted --alt"
+fi
+if "$gnss" --check-nmea --count 2 </dev/null >"$tmp/bad" 2>"$tmp/bad.err"; then
+  fail "check-nmea accepted --count"
+fi
+
 # The pseudo-terminal keeps the sentences until a reader takes them.
 link=$tmp/gps
 "$gnss" --pty-link "$link" --seed 1 --jitter 0 --time 1700000000 --count 1 iceland \
@@ -207,6 +280,10 @@ printf '%s\n' 'DRIVER=iwlwifi' >"$radio/class/ieee80211/phy0/device/uevent"
 "$profile" --setup-hwsim --netns synth --dry-run --sys-root "$radio" --time 1700000000 iceland \
   >"$tmp/dry"
 grep -q '^ok hwsim regdom-action skip$' "$tmp/dry" || fail "a physical radio must not be retuned"
+mkdir -p "$tmp/empty/class/ieee80211"
+"$profile" --setup-hwsim --netns synth --dry-run --sys-root "$tmp/empty" \
+  --time 1700000000 iceland >"$tmp/dry"
+grep -q '^ok hwsim regdom-action skip$' "$tmp/dry" || fail "no radio must not retune the machine"
 if [ "$(id -u)" -ne 0 ]; then
   if "$profile" --setup-hwsim --netns synth iceland >"$tmp/out" 2>"$tmp/err"; then
     fail "hwsim setup ran without root"
@@ -215,12 +292,39 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # The same scripts under a small awk, which is what the boot guest has.
-bb=$tmp/bin
-mkdir -p "$bb"
-ln -s "$(command -v busybox)" "$bb/awk"
-PATH="$bb:$PATH" "$profile" --time 1700000000 --check iceland >"$tmp/bb.out"
-grep -q '^regdom=IS$' "$tmp/bb.out" || fail "busybox awk profile"
-PATH="$bb:$PATH" "$gnss" --seed 1 --jitter 0 --time 1700000000 --count 1 iceland >"$tmp/bb.nmea"
-cmp -s "$tmp/nmea" "$tmp/bb.nmea" || fail "busybox awk NMEA differed"
+if command -v busybox >/dev/null 2>&1; then
+  bb=$tmp/bin
+  mkdir -p "$bb"
+  ln -s "$(command -v busybox)" "$bb/awk"
+  PATH="$bb:$PATH" "$profile" --time 1700000000 --check iceland >"$tmp/bb.out"
+  grep -q '^regdom=IS$' "$tmp/bb.out" || fail "busybox awk profile"
+  PATH="$bb:$PATH" "$gnss" --seed 1 --jitter 0 --time 1700000000 --count 1 iceland >"$tmp/bb.nmea"
+  cmp -s "$tmp/nmea" "$tmp/bb.nmea" || fail "busybox awk NMEA differed"
+  PATH="$bb:$PATH" "$gnss" --seed 9007199254740993 --jitter 0 --time 1700000000 \
+    --count 1 utc-lab >"$tmp/bb.big"
+  cmp -s "$tmp/big" "$tmp/bb.big" || fail "busybox awk reduced the seed differently"
+else
+  printf '%s\n' 'busybox awk comparison skipped'
+fi
+
+# An open-ended feed flushes each fix, and the link goes away on SIGTERM.
+stream=$tmp/stream
+"$gnss" --pty-link "$stream" --seed 1 --jitter 0 --time 1700000000 \
+  --count 0 --interval 1 iceland >"$tmp/stream-path" &
+stream_pid=$!
+ready=0
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if [ -L "$stream" ]; then
+    ready=1
+    break
+  fi
+  sleep 0.05
+done
+[ "$ready" -eq 1 ] || fail "streaming pty link was not created"
+timeout 3 head -n 1 "$stream" >"$tmp/stream-line" || fail "the first fix was not flushed"
+grep -q '^\$GPGGA,' "$tmp/stream-line" || fail "the first flushed line was not a fix"
+kill -TERM "$stream_pid"
+wait "$stream_pid" || true
+[ ! -L "$stream" ] || fail "SIGTERM left the pty link behind"
 
 printf '%s\n' 'ok location selftest'

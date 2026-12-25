@@ -170,7 +170,8 @@ _package() {
     "$pkgbase-headers: headers and scripts for building modules"
     'ddcutil: userspace DDC/CI monitor controls'
     'dkms: build external modules for linux-rg'
-    'python: linux-rg-bench'
+    'iw: configure a simulated radio with linux-rg-location-profile'
+    'python: linux-rg-bench and a pseudo-terminal for linux-rg-gnss-sim'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
     'sof-firmware: sound on laptops whose audio DSP runs SOF'
@@ -229,9 +230,10 @@ _package() {
     "$startdir/scripts/linux-rg-bench" "$startdir/scripts/linux-rg-eessi-load" \
     "$startdir/scripts/linux-rg-sysrq-check" \
     "$startdir/scripts/linux-rg-location-profile" \
-    "$startdir/scripts/linux-rg-gnss-sim" \
-    "$startdir/scripts/linux-rg-location-lib"
-  install -Dt "$pkgdir/usr/bin" -m644 "$startdir/scripts/linux-rg-location.awk"
+    "$startdir/scripts/linux-rg-gnss-sim"
+  install -Dt "$pkgdir/usr/lib/linux-rg" -m644 \
+    "$startdir/scripts/linux-rg-location-lib" \
+    "$startdir/scripts/linux-rg-location.awk"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 "$startdir/asa-router.service"
   install -Dt "$pkgdir/usr/lib/sysctl.d" -m644 "$startdir/50-linux-rg-sysrq.conf"
