@@ -55,6 +55,7 @@ static const char *const ways[WAY_COUNT] = {
 	[WAY_EGRESS] = "egress",
 	[WAY_GROUP_JOIN] = "group-join",
 	[WAY_SOCKET_FAMILY] = "socket-family",
+	[WAY_FTM_START] = "ftm-start",
 };
 
 static void __attribute__((format(printf, 1, 2), noreturn)) die(const char *format, ...)

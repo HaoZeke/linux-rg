@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The allowlist, the command number, and the bytes a peer-measurement request
+# puts after the netlink header. No kernel and no privileges.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/allow" "$here/ftm-selftest.c"
+"$tmp/allow"
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/probe" "$repo/ci/net-fence/probe.c"
+got=$("$tmp/probe" layout)
+[[ $got == 'cmd=131 offset=16' ]] || fail "layout: $got"
+
+grep -q 'WAY_FTM_START' "$here/radio.bpf.c" || fail "the radio program does not count ftm"
+grep -q 'fence_is_supplicant' "$here/radio.bpf.c" || fail "the radio program has no allowlist"
+grep -q 'ftm-start' "$here/linux-rg-fence.c" || fail "status has no ftm-start name"
+
+echo 'net-fence ftm selftest: pass'

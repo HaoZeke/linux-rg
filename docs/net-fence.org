@@ -29,6 +29,7 @@ It holds for the whole machine. These get =EPERM=, or do not see the message:
 | What | Hook |
 |------+------|
 | nl80211 requests, in any message of a buffer | =netlink_send= |
+| =NL80211_CMD_PEER_MEASUREMENT_START=, in any message of a buffer | =netlink_send= |
 | nl80211 answers and multicast events | =socket_sock_rcv_skb= |
 | =IFLA_WIRELESS= in =RTM_NEWLINK=, the events of the wireless extensions | =socket_sock_rcv_skb= |
 | ioctls =0x8b00= to =0x8bff= on sockets, 64-bit and 32-bit | =file_ioctl=, =file_ioctl_compat= |
@@ -38,6 +39,13 @@ It holds for the whole machine. These get =EPERM=, or do not see the message:
 Privileged is who has =CAP_NET_ADMIN= in the initial user namespace, or whose
 effective user is one of =--exempt-uid=. For the last two rows =CAP_NET_RAW= is enough. Root in a
 user namespace of its own is not privileged.
+
+Fine timing measurement is narrower. =NL80211_CMD_PEER_MEASUREMENT_START= is
+refused unless the process name is =wpa_supplicant= or =iwd= and that process
+has =CAP_NET_ADMIN= in the initial user namespace. An exempt uid is not enough,
+and root under another name is not enough. =--audit= counts the command and
+still allows it. A privileged process that names itself =wpa_supplicant= or
+=iwd= is treated as the supplicant.
 
 nl80211 gets another family number each time cfg80211 loads. A program on
 =genl_register_family= follows that, so the fence holds after a reload.
@@ -151,7 +159,9 @@ all the same, next to the old one.
 each attack before and after the load. The radios are mac80211_hwsim and a
 virtual Bluetooth controller, the wire and the tunnel are veth pairs with
 tcpdump at the other end. =.github/workflows/net-fence.yml= runs it on a plain
-kernel and on one with KASAN.
+kernel and on one with KASAN. The guest also starts a fine timing measurement
+as a process that is not the supplicant, and as =wpa_supplicant= and =iwd=,
+and records whether =nl80211_pmsr_start= runs.
 =ci/tailscale/run.sh TREE WORKDIR= builds the same egress fence beside the
 policy rules a Tailscale client installs, and checks that traffic for the
 tunnel still leaves by the tun. =docs/tailscale.org= has the rules and what

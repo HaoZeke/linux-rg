@@ -9,6 +9,11 @@
 #define FENCE_SEEN 256 /* entries of the list of who ran into a fence */
 #define FENCE_GENL_IDS 1024 /* GENL_MAX_ID + 1 */
 
+/* NL80211_CMD_PEER_MEASUREMENT_START in include/uapi/linux/nl80211.h.
+ * The number is part of the netlink ABI and is not renumbered.
+ */
+#define FENCE_NL80211_PMSR_START 131
+
 /* The ways that a fence closes. Each one has a counter. */
 enum fence_way {
 	WAY_NL80211_SEND,
@@ -20,6 +25,7 @@ enum fence_way {
 	WAY_EGRESS,
 	WAY_GROUP_JOIN,
 	WAY_SOCKET_FAMILY,
+	WAY_FTM_START,
 	WAY_COUNT,
 };
 
