@@ -44,7 +44,7 @@ else
     exit 2
   }
   # shellcheck disable=SC1090
-  kver=$(bash -c 'source "$1"; printf %s "${pkgver%.*}"' _ "$version_pkgbuild")
+  kver=$(bash -c 'source "$1"; printf %s "${pkgver%.arch*}"' _ "$version_pkgbuild")
   root=$HOME/tmp/linux-rg-$kver
 fi
 repo=${LINUX_RG_REPO:-$root/src}

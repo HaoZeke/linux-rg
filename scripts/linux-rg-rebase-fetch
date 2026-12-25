@@ -3,6 +3,8 @@
 # apply the Arch patch with no fuzz, then apply the carry series.
 # VERSION and ARCHTAG default to pkgver in PKGBUILD. When they are that
 # version, the downloaded files are checked against its sha256sums.
+# Without an ARCHTAG, as for a release that Arch has not tagged, there is no
+# Arch patch.
 # A patch that does not apply stops the script.
 #
 #   linux-rg-rebase-fetch DEST [VERSION [ARCHTAG]]
@@ -19,10 +21,13 @@ fi
 
 # shellcheck disable=SC1091
 source "$repo/PKGBUILD"
-pkg_ver=${pkgver%.*}
-pkg_tag=${pkgver##*.}
+pkg_ver=${pkgver%.arch*}
+pkg_tag=
+[[ $pkgver != *.arch* ]] || pkg_tag=${pkgver##*.}
 ver=${req_ver:-$pkg_ver}
-archtag=${req_tag:-$pkg_tag}
+archtag=$req_tag
+# The tag of the package belongs to its own version only.
+[[ $ver != "$pkg_ver" ]] || archtag=${req_tag:-$pkg_tag}
 
 sha256_of() {
   local want=$1
@@ -56,7 +61,7 @@ mkdir -p "$dest"
 cd "$dest"
 
 tarball=linux-${ver}.tar.xz
-archpatch=linux-v${ver}-${archtag}.patch.zst
+archpatch=${archtag:+linux-v${ver}-${archtag}.patch.zst}
 base=https://cdn.kernel.org/pub/linux/kernel/v${ver%%.*}.x
 archurl=https://github.com/archlinux/linux/releases/download/v${ver}-${archtag}
 
@@ -64,19 +69,19 @@ if [[ ! -f $tarball ]]; then
   curl -fL --retry 3 -o "$tarball.part" "$base/$tarball"
   mv "$tarball.part" "$tarball"
 fi
-if [[ ! -f $archpatch ]]; then
+if [[ -n $archpatch && ! -f $archpatch ]]; then
   curl -fL --retry 3 -o "$archpatch.part" "$archurl/$archpatch"
   mv "$archpatch.part" "$archpatch"
 fi
 
 if [[ $ver == "$pkg_ver" && $archtag == "$pkg_tag" ]]; then
   check_packaged_sum "$tarball"
-  check_packaged_sum "$archpatch"
+  [[ -z $archpatch ]] || check_packaged_sum "$archpatch"
 fi
 
 rm -rf "linux-${ver}"
 tar -xf "$tarball"
-if ! zstd -dc "$archpatch" | patch -d "linux-${ver}" -Np1 -F0 --batch --forward; then
+if [[ -n $archpatch ]] && ! zstd -dc "$archpatch" | patch -d "linux-${ver}" -Np1 -F0 --batch --forward; then
   printf 'failed to apply %s\n' "$archpatch" >&2
   exit 1
 fi
