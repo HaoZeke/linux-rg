@@ -25,7 +25,12 @@ reason for each patch.
   high-water mark to 12G, and sets the inference high-water mark to
   20G. A second drop-in pins inference to CPUs 0-7 and 16-23 and
   agents to CPUs 8-15 and 24-31, so the two CCDs do not share an L3.
-  `generic` and `warp-guest` do not install a drop-in.
+  `generic` and `warp-guest` do not install a per-machine drop-in.
+- `linux-rg.slice` and a drop-in on `linux.slice` set `MemoryMin=256M`
+  and `MemoryLow` to the sum of the seat and inference floors: 1536M
+  on the base units and the 16 GiB packages, 2G on 32 GiB, and 3G on
+  48 GiB. The agent slice sets both to 0. A child floor is clamped
+  to 0 when an ancestor stays at 0.
 
 ### Tools
 
@@ -37,7 +42,10 @@ reason for each patch.
   `memory.oom.group` and `cpu.max.burst` (200000 us). `--status`
   prints `cpu.weight`, `cpu.max`, `memory.high`, and the PSI files.
   `LINUX_RG_CGROUP_ROOT` selects the cgroup tree. `--dry-run` prints
-  the actions and does not run them.
+  the actions and does not run them. The cgroup directory is
+  `systemctl show -p ControlGroup`, or
+  `linux.slice/linux-rg.slice/<name>` when that property is empty.
+  The flat slice name is not a path.
 
 ## 7.4-5 - 2026-12-25
 
