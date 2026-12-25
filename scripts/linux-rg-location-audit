@@ -1,7 +1,7 @@
 #!/bin/sh
 # Location-leak and coherence audit.
 #
-# Reads five surfaces and prints one PASS, WARN, or FAIL line per check:
+# Reads five surfaces and prints one PASS, WARN, FAIL, or SKIP line per check:
 #   network   IPv6 EUI-64, SLAAC/RA, mDNS/LLMNR, policy routing, DNS
 #   radio     Wi-Fi scan/BSSID, cfg80211 country, Bluetooth, WWAN, GNSS
 #   clock     zone, realtime/TAI/boottime, NTP, RTC node, tcp_timestamps
@@ -12,14 +12,19 @@
 #       [--expect-country CC] [--expect-tz TZ] [--fixture-root DIR]
 #
 # --fixture-root reads that directory instead of the live host, so a
-# selftest can inject leaks without hardware. --strict turns WARN into
-# a failing exit. The status printed for a check does not change.
+# selftest can inject leaks without hardware. An empty argument is a
+# usage error. --strict turns WARN and SKIP into a failing exit. The
+# status printed for a check does not change.
 # Exit 0 when nothing failed, 1 when a check failed, 2 on usage.
+#
+# SKIP means the check could not be read with this user's privileges.
+# It is not a pass.
 #
 # DNS is compared with a local stub: only loopback nameservers pass.
 # A Wi-Fi scan is never triggered; a dump of a cached scan is read.
 # NTP stratum and refid are not fields of adjtimex. The offset and
 # status come from adjtimex. A configured remote server is the refid.
+# adjtimex offset is microseconds. STA_NANO is converted by the helper.
 set -eu
 
 json=0
@@ -30,6 +35,7 @@ root=
 pass=0
 warn=0
 fail=0
+skip=0
 
 usage() {
 	echo "usage: linux-rg-location-audit [--json] [--strict] [--expect-country CC] [--expect-tz TZ] [--fixture-root DIR]" >&2
@@ -47,17 +53,17 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	--expect-country)
-		[ $# -ge 2 ] || usage
+		[ $# -ge 2 ] && [ -n "$2" ] || usage
 		expect_country=$2
 		shift 2
 		;;
 	--expect-tz)
-		[ $# -ge 2 ] || usage
+		[ $# -ge 2 ] && [ -n "$2" ] || usage
 		expect_tz=$2
 		shift 2
 		;;
 	--fixture-root)
-		[ $# -ge 2 ] || usage
+		[ $# -ge 2 ] && [ -n "$2" ] || usage
 		root=$2
 		shift 2
 		;;
@@ -94,7 +100,15 @@ if [ -n "$root" ]; then
 fi
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+	if [ -n "${work:-}" ]; then
+		rm -rf "$work"
+		work=
+	fi
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 checks=$work/checks
 : >"$checks"
 
@@ -116,7 +130,35 @@ add() {
 	PASS) pass=$((pass + 1)) ;;
 	WARN) warn=$((warn + 1)) ;;
 	FAIL) fail=$((fail + 1)) ;;
+	SKIP) skip=$((skip + 1)) ;;
 	esac
+}
+
+readable() {
+	[ -f "$1" ] && [ -r "$1" ]
+}
+
+# iproute2, never the standalone shell's built-in ip applet.
+ip_bin() {
+	target=
+	for cand in /bin/ip /usr/bin/ip /usr/sbin/ip; do
+		[ -x "$cand" ] || continue
+		target=$(readlink "$cand" 2>/dev/null || true)
+		case $target in
+		*busybox*) continue ;;
+		esac
+		printf '%s\n' "$cand"
+		return 0
+	done
+	return 1
+}
+
+run_ip() {
+	bin=$(ip_bin || true)
+	if [ -z "$bin" ]; then
+		return 127
+	fi
+	"$bin" "$@"
 }
 
 last_digit() {
@@ -124,8 +166,8 @@ last_digit() {
 }
 
 mode_of() {
-	if [ -e "$1" ]; then
-		stat -c %a "$1" 2>/dev/null || printf '000'
+	if [ -e "$1" ] || [ -L "$1" ]; then
+		stat -L -c %a "$1" 2>/dev/null || stat -c %a "$1" 2>/dev/null || printf '000'
 	else
 		printf ''
 	fi
@@ -147,20 +189,42 @@ other_write() {
 
 is_tunnel() {
 	case $1 in
-	lo|lo[0-9]*|wg[0-9]*|tun[0-9]*|tailscale[0-9]*|wireguard[0-9]*) return 0 ;;
+	lo|lo[0-9]*|wg*|tun*|tailscale*|wireguard*|warp*) return 0 ;;
 	*) return 1 ;;
 	esac
 }
 
+is_num() {
+	rest=$1
+	case $rest in
+	""|-) return 1 ;;
+	-*) rest=${rest#-} ;;
+	esac
+	case $rest in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	return 0
+}
+
 canon_tz() {
-	case $1 in
-	""|UTC|Utc|utc|Etc/UTC|Etc/GMT|Etc/GMT0|UTC0|Z) printf 'UTC' ;;
-	*) printf '%s' "$1" ;;
+	v=$1
+	v=${v#:}
+	while :; do
+		case $v in
+		zoneinfo/*) v=${v#zoneinfo/} ;;
+		posix/*) v=${v#posix/} ;;
+		right/*) v=${v#right/} ;;
+		*) break ;;
+		esac
+	done
+	case $v in
+	""|UTC|Utc|utc|Etc/UTC|Etc/GMT|Etc/GMT0|UTC0|Z|GMT|GMT0|Universal) printf 'UTC' ;;
+	*) printf '%s' "$v" ;;
 	esac
 }
 
 blank_token() {
-	v=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[ \t]*//;s/[ \t]*$//')
+	v=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
 	case $v in
 	""|none|not\ specified|not\ available|default\ string|to\ be\ filled\ by\ o.e.m.|to\ be\ filled\ by\ o.e.m|system\ serial\ number|chassis\ serial\ number|0|00000000-0000-0000-0000-000000000000|invalid|unassigned|empty)
 		return 0
@@ -185,6 +249,10 @@ is_hyper() {
 
 check_eui64() {
 	inet=$(p proc/net/if_inet6)
+	if [ -e "$inet" ] && [ ! -r "$inet" ]; then
+		add SKIP net.ipv6-eui64 network "IPv6 address list is not readable"
+		return
+	fi
 	if [ ! -f "$inet" ]; then
 		add PASS net.ipv6-eui64 network "no IPv6 address list"
 		return
@@ -208,43 +276,65 @@ check_eui64() {
 	fi
 }
 
+slaac_one() {
+	ifname=$1
+	dir=$2
+	if is_tunnel "$ifname"; then
+		return 0
+	fi
+	dis=$dir/disable_ipv6
+	if readable "$dis"; then
+		disv=$(tr -d ' \t\r\n' <"$dis")
+		if [ "$disv" = 1 ]; then
+			return 0
+		fi
+	fi
+	ra=$dir/accept_ra
+	readable "$ra" || return 0
+	rav=$(tr -d ' \t\r\n' <"$ra")
+	modev=0
+	if readable "$dir/addr_gen_mode"; then
+		modev=$(tr -d ' \t\r\n' <"$dir/addr_gen_mode")
+	fi
+	case $rav in
+	""|0) return 0 ;;
+	esac
+	if [ "$modev" = 0 ]; then
+		slaac_bad="$slaac_bad $ifname"
+	else
+		slaac_soft="$slaac_soft $ifname"
+	fi
+}
+
 check_slaac() {
-	netdir=$(p sys/class/net)
 	conf=$(p proc/sys/net/ipv6/conf)
 	if [ ! -d "$conf" ]; then
 		add PASS net.slaac-ra network "no IPv6 sysctls"
 		return
 	fi
-	bad=
-	soft=
-	if [ -d "$netdir" ]; then
-		for ifpath in "$netdir"/*; do
-			[ -e "$ifpath" ] || continue
-			ifname=$(basename "$ifpath")
-			case $ifname in
-			lo|lo[0-9]*) continue ;;
-			esac
-			ra=$conf/$ifname/accept_ra
-			[ -f "$ra" ] || continue
-			rav=$(tr -d ' \t\r\n' <"$ra")
-			modev=0
-			if [ -f "$conf/$ifname/addr_gen_mode" ]; then
-				modev=$(tr -d ' \t\r\n' <"$conf/$ifname/addr_gen_mode")
-			fi
-			case $rav in
-			""|0) continue ;;
-			esac
-			if [ "$modev" = 0 ]; then
-				bad="$bad $ifname"
-			else
-				soft="$soft $ifname"
-			fi
+	slaac_bad=
+	slaac_soft=
+	for ifpath in "$conf"/*; do
+		[ -d "$ifpath" ] || continue
+		ifname=$(basename "$ifpath")
+		case $ifname in
+		all|default) continue ;;
+		esac
+		if readable "$ifpath/accept_ra"; then
+			slaac_one "$ifname" "$ifpath"
+			continue
+		fi
+		# A VLAN eth0.100 is registered as conf/eth0/100.
+		for sub in "$ifpath"/*; do
+			[ -d "$sub" ] || continue
+			readable "$sub/accept_ra" || continue
+			slaac_one "$ifname.$(basename "$sub")" "$sub"
 		done
-	fi
-	if [ -n "$bad" ]; then
-		add FAIL net.slaac-ra network "accept_ra with EUI-64 generation:$bad"
-	elif [ -n "$soft" ]; then
-		add WARN net.slaac-ra network "accept_ra is on:$soft"
+	done
+	if [ -n "$slaac_bad" ]; then
+		add FAIL net.slaac-ra network "accept_ra with EUI-64 generation:$slaac_bad"
+	elif [ -n "$slaac_soft" ]; then
+		add WARN net.slaac-ra network "accept_ra is on:$slaac_soft"
 	else
 		add PASS net.slaac-ra network "no interface accepts router advertisements with EUI-64"
 	fi
@@ -252,9 +342,14 @@ check_slaac() {
 
 check_mdns() {
 	hit=
+	locked=0
 	for rel in proc/net/udp proc/net/udp6; do
 		file=$(p "$rel")
-		[ -f "$file" ] || continue
+		if [ -e "$file" ] && [ ! -r "$file" ]; then
+			locked=1
+			continue
+		fi
+		readable "$file" || continue
 		one=$(awk '
 			NR > 1 {
 				n = split($2, a, ":")
@@ -271,9 +366,25 @@ check_mdns() {
 	done
 	if [ -n "$hit" ]; then
 		add FAIL net.mdns-llmnr network "listener on UDP 5353 or 5355:$hit"
+	elif [ "$locked" -eq 1 ]; then
+		add SKIP net.mdns-llmnr network "UDP socket list is not readable"
 	else
 		add PASS net.mdns-llmnr network "no mDNS or LLMNR listener"
 	fi
+}
+
+copy_or_empty() {
+	src=$1
+	dst=$2
+	if [ -e "$src" ] && [ ! -r "$src" ]; then
+		return 2
+	fi
+	if readable "$src"; then
+		cp "$src" "$dst"
+	else
+		: >"$dst"
+	fi
+	return 0
 }
 
 capture_family() {
@@ -282,38 +393,71 @@ capture_family() {
 	rules=$work/$fam.rules
 	routes=$work/$fam.routes
 	if [ -n "$root" ]; then
-		src=$(p "net/$fam.rules")
-		if [ -f "$src" ]; then
-			cp "$src" "$rules"
-		else
-			: >"$rules"
-		fi
-		src=$(p "net/$fam.routes")
-		if [ -f "$src" ]; then
-			cp "$src" "$routes"
-		else
-			: >"$routes"
-		fi
+		copy_or_empty "$(p "net/$fam.rules")" "$rules" || return 2
+		copy_or_empty "$(p "net/$fam.routes")" "$routes" || return 2
 		return 0
 	fi
-	if ! command -v ip >/dev/null 2>&1; then
+	if ! ip_bin >/dev/null; then
 		return 1
 	fi
-	ip "$flag" rule show >"$rules" 2>/dev/null || : >"$rules"
-	ip "$flag" route show table all >"$routes" 2>/dev/null || : >"$routes"
+	run_ip "$flag" rule show >"$rules" 2>/dev/null || : >"$rules"
+	run_ip "$flag" route show table all >"$routes" 2>/dev/null || : >"$routes"
 	return 0
 }
 
+# One family. Catch-all means from all, no to/iif/oif/port/mark selector.
+# suppress_prefixlength 0 does not select a default route. A fwmark rule
+# applies only to marked packets. A tunnel default ends the walk.
 family_policy() {
 	fam=$1
 	rules=$work/$fam.rules
 	routes=$work/$fam.routes
 	awk '
 		function tunnel(dev) {
-			return dev ~ /^(lo[0-9]*|wg[0-9]+|tun[0-9]+|tailscale[0-9]+|wireguard[0-9]+)$/
+			return dev ~ /^(lo[0-9]*|wg.*|tun.*|tailscale.*|wireguard.*|warp.*)$/
 		}
-		BEGIN { block = -1 }
+		function not_general(rest,    fw, before, n, i, f) {
+			fw = index(rest, "fwmark")
+			if (fw > 0) {
+				before = substr(rest, 1, fw - 1)
+				if (before !~ /(^|[ \t])not[ \t]/)
+					return 1
+			}
+			n = split(rest, f, /[ \t]+/)
+			for (i = 1; i <= n; i++) {
+				if (f[i] == "from" && i < n && f[i + 1] != "all")
+					return 1
+				if (f[i] == "to" && i < n && f[i + 1] != "all")
+					return 1
+				if (f[i] == "iif" || f[i] == "oif" || f[i] == "sport" || f[i] == "dport" || f[i] == "uidrange" || f[i] == "ipproto" || f[i] == "tos")
+					return 1
+			}
+			return 0
+		}
+		function emit_dev(table, dev) {
+			if (dev == "")
+				return
+			if (tunnel(dev))
+				print "ROUTE", table, "tunnel", dev
+			else
+				print "ROUTE", table, "phys", dev
+		}
+		function route_fields(line,    n, i, f, dev, table) {
+			dev = ""
+			table = "main"
+			n = split(line, f, /[ \t]+/)
+			for (i = 1; i <= n; i++) {
+				if (f[i] == "dev" && i < n)
+					dev = f[i + 1]
+				if (f[i] == "table" && i < n)
+					table = f[i + 1]
+			}
+			emit_dev(table, dev)
+			return dev
+		}
+		BEGIN { pending = 0; pending_table = "main" }
 		FILENAME ~ /rules$/ {
+			pending = 0
 			line = $0
 			sub(/^[ \t]+/, "", line)
 			colon = index(line, ":")
@@ -321,105 +465,189 @@ family_policy() {
 				next
 			prio = substr(line, 1, colon - 1) + 0
 			rest = substr(line, colon + 1)
-			if (rest ~ /lookup/) {
-				n = split(rest, f, /[ \t]+/)
-				for (i = 1; i <= n; i++) {
-					if (f[i] == "lookup" && i < n) {
-						print "LOOKUP", prio, f[i + 1]
-						break
-					}
-				}
-			} else if (rest ~ /unreachable/ || rest ~ /prohibit/ || rest ~ /blackhole/) {
-				if (block < 0 || prio < block)
-					block = prio
+			if (not_general(rest))
+				next
+			n = split(rest, f, /[ \t]+/)
+			table = ""
+			block = 0
+			for (i = 1; i <= n; i++) {
+				if (f[i] == "lookup" && i < n)
+					table = f[i + 1]
+				if (f[i] == "unreachable" || f[i] == "prohibit" || f[i] == "blackhole")
+					block = 1
 			}
+			if (block) {
+				print "EVENT", prio, "BLOCK", "-"
+				next
+			}
+			if (table == "")
+				next
+			if (rest ~ /suppress_prefixlength[ \t]+0([ \t]|$)/)
+				next
+			print "EVENT", prio, "LOOKUP", table
 			next
 		}
 		FILENAME ~ /routes$/ {
-			if ($0 !~ /^default([ \t]|$)/)
+			if ($0 ~ /^default([ \t]|$)/) {
+				if ($0 ~ /[ \t]unreachable([ \t]|$)/ || $0 ~ /[ \t]prohibit([ \t]|$)/ || $0 ~ /[ \t]blackhole([ \t]|$)/) {
+					pending = 0
+					next
+				}
+				dev = route_fields($0)
+				n = split($0, f, /[ \t]+/)
+				pending_table = "main"
+				for (i = 1; i <= n; i++) {
+					if (f[i] == "table" && i < n)
+						pending_table = f[i + 1]
+				}
+				pending = (dev == "")
 				next
-			if ($0 ~ /[ \t]unreachable([ \t]|$)/ || $0 ~ /[ \t]prohibit([ \t]|$)/ || $0 ~ /[ \t]blackhole([ \t]|$)/)
-				next
-			dev = ""
-			table = "main"
-			n = split($0, f, /[ \t]+/)
-			for (i = 1; i <= n; i++) {
-				if (f[i] == "dev" && i < n)
-					dev = f[i + 1]
-				if (f[i] == "table" && i < n)
-					table = f[i + 1]
 			}
-			if (dev != "" && !tunnel(dev))
-				print "DEFAULT", table, dev
-			next
-		}
-		END {
-			if (block >= 0)
-				print "BLOCK", block
+			if (pending && $0 ~ /^[ \t]/) {
+				line = $0
+				sub(/^[ \t]+/, "", line)
+				n = split(line, f, /[ \t]+/)
+				dev = ""
+				for (i = 1; i <= n; i++) {
+					if (f[i] == "dev" && i < n)
+						dev = f[i + 1]
+				}
+				emit_dev(pending_table, dev)
+				next
+			}
+			pending = 0
 		}
 	' "$rules" "$routes"
 }
 
+judge_family() {
+	fam=$1
+	parsed=$work/$fam.parse
+	classes=$work/$fam.class
+	family_policy "$fam" >"$parsed"
+	: >"$classes"
+	: >"$work/$fam.events"
+	while read -r tag a b c; do
+		[ -n "${tag:-}" ] || continue
+		case $tag in
+		ROUTE)
+			prev=$(awk -v t="$a" '$1 == t { print $2; exit }' "$classes")
+			if [ "$prev" = phys ]; then
+				continue
+			fi
+			if [ "$b" = phys ] || [ -z "$prev" ]; then
+				awk -v t="$a" '$1 != t { print }' "$classes" >"$classes.tmp"
+				mv "$classes.tmp" "$classes"
+				printf '%s %s %s\n' "$a" "$b" "$c" >>"$classes"
+			fi
+			;;
+		EVENT) printf '%s %s %s %s\n' "$tag" "$a" "$b" "$c" >>"$work/$fam.events" ;;
+		esac
+	done <"$parsed"
+	blocked=0
+	if grep -q ' BLOCK ' "$work/$fam.events" 2>/dev/null; then
+		blocked=1
+	fi
+	result=none
+	shown=
+	sort -k2,2n "$work/$fam.events" >"$work/$fam.sorted"
+	while read -r tag prio kind table; do
+		[ -n "${tag:-}" ] || continue
+		if [ "$kind" = BLOCK ]; then
+			result=blocked
+			break
+		fi
+		cls=$(awk -v t="$table" '$1 == t { print $2; exit }' "$classes")
+		dev=$(awk -v t="$table" '$1 == t { print $3; exit }' "$classes")
+		if [ "$cls" = phys ]; then
+			result=phys
+			shown="$table:$dev"
+			break
+		fi
+		if [ "$cls" = tunnel ]; then
+			result=tunnel
+			break
+		fi
+	done <"$work/$fam.sorted"
+	case $result in
+	blocked|tunnel)
+		printf 'PASS\n'
+		;;
+	phys)
+		if [ "$blocked" -eq 1 ]; then
+			printf 'FAIL\n'
+		else
+			printf 'WARN\n'
+		fi
+		printf '%s\n' "$shown"
+		;;
+	*)
+		if grep -q ' phys ' "$classes" 2>/dev/null; then
+			dev=$(awk '$2 == "phys" { print $1 ":" $3; exit }' "$classes")
+			printf 'WARN\n%s\n' "$dev"
+		else
+			printf 'PASS\n'
+		fi
+		;;
+	esac
+}
+
 check_policy() {
-	if ! capture_family ipv4 -4; then
+	cap_rc=0
+	capture_family ipv4 -4 || cap_rc=$?
+	if [ "$cap_rc" -eq 1 ]; then
 		add WARN net.policy-routing network "ip is not installed"
 		return
 	fi
-	capture_family ipv6 -6 || true
-	parsed=$work/policy.parse
-	defaults=$work/defaults
-	lookups=$work/lookups
-	{
-		family_policy ipv4
-		family_policy ipv6
-	} >"$parsed"
-	block=-1
-	bad=
-	: >"$defaults"
-	: >"$lookups"
-	while read -r kind a b; do
-		case $kind in
-		BLOCK)
-			if [ "$block" -lt 0 ] || [ "$a" -lt "$block" ]; then
-				block=$a
-			fi
-			;;
-		LOOKUP) printf '%s %s\n' "$a" "$b" >>"$lookups" ;;
-		DEFAULT) printf '%s %s\n' "$a" "$b" >>"$defaults" ;;
-		esac
-	done <"$parsed"
-	if [ "$block" -lt 0 ]; then
-		if [ -s "$defaults" ]; then
-			add WARN net.policy-routing network "no unreachable rule and a default route is installed"
-		else
-			add PASS net.policy-routing network "no underlay default route"
-		fi
+	if [ "$cap_rc" -eq 2 ]; then
+		add SKIP net.policy-routing network "routing rules are not readable"
 		return
 	fi
-	while read -r prio table; do
-		[ -n "${prio:-}" ] || continue
-		if [ "$prio" -lt "$block" ]; then
-			dev=$(awk -v t="$table" '$1 == t { print $2 }' "$defaults")
-			if [ -n "$dev" ]; then
-				bad="$bad $table:$dev"
-			fi
-		fi
-	done <"$lookups"
+	capture_family ipv6 -6 || cap_rc=$?
+	if [ "$cap_rc" -eq 2 ]; then
+		add SKIP net.policy-routing network "routing rules are not readable"
+		return
+	fi
+	v4=$(judge_family ipv4)
+	v6=$(judge_family ipv6)
+	v4s=$(printf '%s\n' "$v4" | head -n 1)
+	v6s=$(printf '%s\n' "$v6" | head -n 1)
+	v4d=$(printf '%s\n' "$v4" | sed -n '2p')
+	v6d=$(printf '%s\n' "$v6" | sed -n '2p')
+	bad=
+	soft=
+	if [ "$v4s" = FAIL ]; then
+		bad="$bad ipv4:$v4d"
+	elif [ "$v4s" = WARN ]; then
+		soft="$soft ipv4:$v4d"
+	fi
+	if [ "$v6s" = FAIL ]; then
+		bad="$bad ipv6:$v6d"
+	elif [ "$v6s" = WARN ]; then
+		soft="$soft ipv6:$v6d"
+	fi
 	if [ -n "$bad" ]; then
 		add FAIL net.policy-routing network "default route is reached before unreachable:$bad"
+	elif [ -n "$soft" ]; then
+		add WARN net.policy-routing network "no catch-all unreachable rule and a default route is installed:$soft"
 	else
-		add PASS net.policy-routing network "unreachable rule precedes every physical default"
+		add PASS net.policy-routing network "unreachable rule or tunnel precedes every physical default"
 	fi
 }
 
 check_dns() {
 	resolv=$(p etc/resolv.conf)
+	if [ -e "$resolv" ] && [ ! -r "$resolv" ]; then
+		add SKIP net.dns-resolver network "resolver file is not readable"
+		return
+	fi
 	if [ ! -f "$resolv" ]; then
 		add PASS net.dns-resolver network "no resolver file; expected resolver is the local stub"
 		return
 	fi
 	bad=
-	while read -r key value _; do
+	key=
+	while read -r key value _ || [ -n "$key" ]; do
 		case $key in
 		nameserver)
 			case $value in
@@ -428,12 +656,25 @@ check_dns() {
 			esac
 			;;
 		esac
+		key=
 	done <"$resolv"
 	if [ -n "$bad" ]; then
 		add FAIL net.dns-resolver network "nameserver is not the local stub:$bad"
 	else
 		add PASS net.dns-resolver network "nameservers are loopback"
 	fi
+}
+
+bssids_in_dump() {
+	awk '
+		/^BSS / {
+			if (match($0, /([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)[0-9A-Fa-f][0-9A-Fa-f]/)) {
+				mac = substr($0, RSTART, RLENGTH)
+				if (tolower(mac) != "00:00:00:00:00:00")
+					print mac
+			}
+		}
+	'
 }
 
 check_wifi() {
@@ -444,19 +685,15 @@ check_wifi() {
 		for phy in "$phys"/*; do
 			[ -e "$phy" ] || continue
 			radio=1
-			if [ -f "$phy/bssids" ]; then
-				one=$(awk '
-					match($0, /([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)[0-9A-Fa-f][0-9A-Fa-f]/) {
-						mac = substr($0, RSTART, RLENGTH)
-						if (tolower(mac) != "00:00:00:00:00:00")
-							print mac
-					}
-				' "$phy/bssids")
-				if [ -n "$one" ]; then
-					found="$found $one"
-				fi
-			fi
 		done
+	fi
+	dump_file=$(p var/lib/location-audit/scan)
+	if readable "$dump_file"; then
+		radio=1
+		one=$(bssids_in_dump <"$dump_file")
+		if [ -n "$one" ]; then
+			found="$found $one"
+		fi
 	fi
 	if [ -z "$root" ] && command -v iw >/dev/null 2>&1; then
 		# Dump a cached scan. Do not start a new one.
@@ -466,13 +703,7 @@ check_wifi() {
 			dump=$(iw dev "$dev" scan dump 2>/dev/null || true)
 			[ -n "$dump" ] || continue
 			radio=1
-			one=$(printf '%s\n' "$dump" | awk '
-				match($0, /([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)[0-9A-Fa-f][0-9A-Fa-f]/) {
-					mac = substr($0, RSTART, RLENGTH)
-					if (tolower(mac) != "00:00:00:00:00:00")
-						print mac
-				}
-			')
+			one=$(printf '%s\n' "$dump" | bssids_in_dump)
 			if [ -n "$one" ]; then
 				found="$found $one"
 			fi
@@ -480,7 +711,7 @@ check_wifi() {
 	fi
 	wireless=$(p proc/net/wireless)
 	assoc=0
-	if [ -f "$wireless" ]; then
+	if readable "$wireless"; then
 		lines=$(wc -l <"$wireless" | tr -d ' ')
 		if [ "$lines" -gt 2 ]; then
 			assoc=1
@@ -496,44 +727,121 @@ check_wifi() {
 	fi
 }
 
-read_alpha2() {
-	file=$(p sys/module/cfg80211/parameters/alpha2)
-	if [ -f "$file" ]; then
-		tr -d ' \t\r\n"' <"$file"
-		return 0
+reg_text() {
+	regout=$work/reg.txt
+	: >"$regout"
+	param=$(p sys/module/cfg80211/parameters/ieee80211_regdom)
+	if readable "$param"; then
+		alpha=$(tr -d ' \t\r\n"' <"$param")
+		if [ -n "$alpha" ]; then
+			printf 'global\ncountry %s:\n' "$alpha" >>"$regout"
+		fi
 	fi
-	if [ -z "$root" ] && command -v iw >/dev/null 2>&1; then
-		iw reg get 2>/dev/null | awk '/^country / { print substr($2, 1, 2); exit }'
+	saved=$(p var/lib/location-audit/iw-reg)
+	if readable "$saved"; then
+		cat "$saved" >>"$regout"
+	elif [ -z "$root" ] && command -v iw >/dev/null 2>&1; then
+		iw reg get >>"$regout" 2>/dev/null || true
 	fi
+	cat "$regout"
 }
 
 check_regdom() {
-	alpha=$(read_alpha2 | tr '[:lower:]' '[:upper:]' || true)
+	text=$(reg_text || true)
 	stack=0
-	if [ -n "$alpha" ] || [ -d "$(p sys/module/cfg80211)" ] || [ -d "$(p sys/class/ieee80211)" ]; then
+	if [ -n "$text" ] || [ -d "$(p sys/module/cfg80211)" ] || [ -d "$(p sys/class/ieee80211)" ]; then
 		stack=1
 	fi
 	if [ "$stack" -eq 0 ]; then
 		add PASS radio.regdom radio "no cfg80211 regulatory domain"
 		return
 	fi
-	case $alpha in
-	00|99|"") world=1 ;;
-	*) world=0 ;;
-	esac
-	if [ -n "$expect_country" ]; then
-		if [ "$alpha" = "$expect_country" ]; then
-			add PASS radio.regdom radio "regulatory domain $alpha matches the expected country"
-		elif [ "$world" -eq 1 ]; then
+	parsed=$(printf '%s\n' "$text" | awk '
+		/^global$/ { sec = "global"; next }
+		/^phy/ { sec = "phy"; next }
+		/^country / {
+			cc = toupper(substr($2, 1, 2))
+			if (sec == "")
+				sec = "global"
+			print sec, cc
+		}
+	')
+	phy=
+	glob=
+	while read -r sec cc; do
+		[ -n "${sec:-}" ] || continue
+		case $sec in
+		phy) phy="$phy $cc" ;;
+		*) glob="$glob $cc" ;;
+		esac
+	done <<EOF
+$parsed
+EOF
+	active=$phy
+	if [ -z "$active" ]; then
+		active=$glob
+	fi
+	# Drop duplicates and classify.
+	seen=
+	world=1
+	mismatch=
+	unknown=1
+	for cc in $active; do
+		case $seen in
+		*" $cc "*) continue ;;
+		esac
+		seen="$seen $cc "
+		unknown=0
+		case $cc in
+		00|99) ;;
+		*)
+			world=0
+			if [ -n "$expect_country" ] && [ "$cc" != "$expect_country" ]; then
+				mismatch="$mismatch $cc"
+			fi
+			;;
+		esac
+	done
+	if [ "$unknown" -eq 1 ]; then
+		if [ -n "$expect_country" ]; then
+			add FAIL radio.regdom radio "regulatory domain is unreadable, expected $expect_country"
+		else
+			add WARN radio.regdom radio "regulatory domain is unreadable"
+		fi
+		return
+	fi
+	if [ -n "$mismatch" ]; then
+		add FAIL radio.regdom radio "regulatory domain$mismatch does not match expected $expect_country"
+		return
+	fi
+	if [ "$world" -eq 1 ]; then
+		if [ -n "$expect_country" ]; then
 			add WARN radio.regdom radio "regulatory domain is world, expected $expect_country"
 		else
-			add FAIL radio.regdom radio "regulatory domain $alpha does not match expected $expect_country"
+			add PASS radio.regdom radio "regulatory domain is world"
 		fi
-	elif [ "$world" -eq 1 ]; then
-		add PASS radio.regdom radio "regulatory domain is world"
-	else
-		add WARN radio.regdom radio "regulatory domain $alpha is visible"
+		return
 	fi
+	if [ -n "$expect_country" ]; then
+		add PASS radio.regdom radio "regulatory domain $expect_country matches the expected country"
+	else
+		add WARN radio.regdom radio "regulatory domain$seen is visible"
+	fi
+}
+
+bt_macs() {
+	awk '
+		{
+			line = tolower($0)
+			if (line !~ /bd address:/ && line !~ /(^|[ \t])addr[ \t]/)
+				next
+			if (match($0, /([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)([0-9A-Fa-f][0-9A-Fa-f]:)[0-9A-Fa-f][0-9A-Fa-f]/)) {
+				mac = tolower(substr($0, RSTART, RLENGTH))
+				if (mac != "00:00:00:00:00:00")
+					print mac
+			}
+		}
+	'
 }
 
 check_bluetooth() {
@@ -544,7 +852,7 @@ check_bluetooth() {
 		for hci in "$base"/hci*; do
 			[ -e "$hci" ] || continue
 			present=1
-			if [ -f "$hci/address" ]; then
+			if readable "$hci/address"; then
 				addr=$(tr -d ' \t\r\n' <"$hci/address" | tr '[:upper:]' '[:lower:]')
 				case $addr in
 				""|00:00:00:00:00:00) ;;
@@ -553,10 +861,35 @@ check_bluetooth() {
 			fi
 		done
 	fi
+	btfile=$(p var/lib/location-audit/bluetooth)
+	if readable "$btfile"; then
+		present=1
+		one=$(bt_macs <"$btfile")
+		if [ -n "$one" ]; then
+			found="$found $one"
+		fi
+	fi
+	if [ -z "$root" ]; then
+		text=
+		if command -v hciconfig >/dev/null 2>&1; then
+			text=$(hciconfig 2>/dev/null || true)
+		fi
+		if command -v btmgmt >/dev/null 2>&1; then
+			text="$text
+$(btmgmt info 2>/dev/null || true)"
+		fi
+		if [ -n "$text" ]; then
+			one=$(printf '%s\n' "$text" | bt_macs)
+			if [ -n "$one" ]; then
+				present=1
+				found="$found $one"
+			fi
+		fi
+	fi
 	if [ -n "$found" ]; then
 		add FAIL radio.bluetooth radio "Bluetooth address is visible:$found"
 	elif [ "$present" -eq 1 ]; then
-		add WARN radio.bluetooth radio "an hci adapter is present"
+		add WARN radio.bluetooth radio "an hci adapter is present and its address was not readable"
 	else
 		add PASS radio.bluetooth radio "no hci adapter"
 	fi
@@ -605,14 +938,14 @@ check_gnss() {
 zone_file() {
 	line=
 	file=$(p etc/TZ)
-	if [ -f "$file" ]; then
+	if readable "$file"; then
 		line=$(head -n 1 "$file" | tr -d '\r')
 		line=${line#TZ=}
 		printf '%s' "$line"
 		return 0
 	fi
 	file=$(p etc/timezone)
-	if [ -f "$file" ]; then
+	if readable "$file"; then
 		head -n 1 "$file" | tr -d '\r'
 		return 0
 	fi
@@ -624,8 +957,15 @@ zone_localtime() {
 		readlink "$file" | sed 's/.*zoneinfo\///'
 		return 0
 	fi
-	if [ -f "$file" ]; then
-		sed -n 's/^Zone:[ \t]*//p' "$file" | head -n 1
+	if readable "$file"; then
+		sig=$(dd if="$file" bs=4 count=1 2>/dev/null || true)
+		case $sig in
+		TZif*)
+			printf 'BINARY'
+			return 0
+			;;
+		esac
+		sed -n 's/^Zone:[[:space:]]*//p' "$file" | head -n 1
 	fi
 }
 
@@ -640,14 +980,22 @@ check_tz() {
 	z_text=
 	if [ -z "$root" ]; then
 		file=$(p etc/timezone)
-		if [ -f "$file" ]; then
+		if readable "$file"; then
 			z_text=$(head -n 1 "$file" | tr -d '\r')
 		fi
 		file=$(p etc/TZ)
-		if [ -z "$z_text" ] && [ -f "$file" ]; then
+		if [ -z "$z_text" ] && readable "$file"; then
 			z_text=$(head -n 1 "$file" | tr -d '\r')
 			z_text=${z_text#TZ=}
 		fi
+	fi
+	if [ "$z_link" = BINARY ]; then
+		if [ -n "$expect_tz" ]; then
+			add FAIL clock.tz clock "localtime is a binary zone file"
+		else
+			add WARN clock.tz clock "localtime is a binary zone file"
+		fi
+		return
 	fi
 	a=$(canon_tz "$z_env")
 	b=$(canon_tz "$z_link")
@@ -698,21 +1046,20 @@ load_clocks() {
 	if [ -n "$root" ]; then
 		for name in realtime tai boottime ntp_status ntp_offset_usec ntp_stratum ntp_refid; do
 			file=$(p "clock/$name")
-			if [ -f "$file" ]; then
+			if readable "$file"; then
 				value=$(head -n 1 "$file" | tr -d ' \t\r')
 				printf '%s %s\n' "$name" "$value" >>"$sample"
 			fi
 		done
-		return 0
-	fi
-	if command -v linux-rg-location-clock >/dev/null 2>&1; then
+	elif command -v linux-rg-location-clock >/dev/null 2>&1; then
 		linux-rg-location-clock >"$sample" 2>/dev/null || true
 	fi
 	ref=
 	for rel in etc/ntp.conf etc/chrony.conf etc/chrony/chrony.conf etc/systemd/timesyncd.conf; do
 		file=$(p "$rel")
-		[ -f "$file" ] || continue
-		while read -r key value _; do
+		readable "$file" || continue
+		key=
+		while read -r key value _ || [ -n "$key" ]; do
 			token=
 			case $key in
 			server|pool|peer) token=$value ;;
@@ -726,6 +1073,7 @@ load_clocks() {
 				break
 				;;
 			esac
+			key=
 		done <"$file"
 		[ -n "$ref" ] && break
 	done
@@ -733,13 +1081,6 @@ load_clocks() {
 		printf 'ntp_refid %s\n' "$ref" >>"$sample"
 		printf 'ntp_stratum configured\n' >>"$sample"
 	fi
-}
-
-is_num() {
-	case $1 in
-	""|*[!0-9-]*|-) return 1 ;;
-	*) return 0 ;;
-	esac
 }
 
 check_delta() {
@@ -773,7 +1114,11 @@ check_ntp() {
 		add FAIL clock.ntp clock "NTP refid or server is exposed: $ref"
 		return
 	fi
-	if is_num "$status" && is_num "$offset"; then
+	if ! is_num "$status"; then
+		add WARN clock.ntp clock "adjtimex sample is missing"
+		return
+	fi
+	if is_num "$offset"; then
 		abs=$offset
 		case $abs in
 		-*) abs=${abs#-} ;;
@@ -782,10 +1127,6 @@ check_ntp() {
 			add FAIL clock.ntp clock "synchronized clock offset is $offset usec"
 			return
 		fi
-	fi
-	if [ -z "$status" ] && [ -z "$root" ]; then
-		add WARN clock.ntp clock "adjtimex sample is missing and no remote server was configured"
-		return
 	fi
 	add PASS clock.ntp clock "no remote NTP server in adjtimex or the time configuration"
 }
@@ -815,6 +1156,10 @@ check_rtc() {
 
 check_timestamps() {
 	file=$(p proc/sys/net/ipv4/tcp_timestamps)
+	if [ -e "$file" ] && [ ! -r "$file" ]; then
+		add SKIP clock.tcp-timestamps clock "tcp_timestamps sysctl is not readable"
+		return
+	fi
 	if [ ! -f "$file" ]; then
 		add WARN clock.tcp-timestamps clock "tcp_timestamps sysctl is missing"
 		return
@@ -830,12 +1175,18 @@ check_timestamps() {
 
 read_id() {
 	file=$(p "sys/class/dmi/id/$1")
-	if [ -f "$file" ]; then
-		head -n 1 "$file" | tr -d '\r'
+	if [ ! -e "$file" ]; then
+		return 1
 	fi
+	if [ ! -r "$file" ]; then
+		: >"$work/dmi-locked"
+		return 1
+	fi
+	head -n 1 "$file" 2>/dev/null | tr -d '\r'
 }
 
 check_dmi() {
+	rm -f "$work/dmi-locked"
 	vendor=$(read_id sys_vendor || true)
 	product=$(read_id product_name || true)
 	bios=$(read_id bios_vendor || true)
@@ -870,6 +1221,8 @@ check_dmi() {
 		add FAIL hw.dmi hardware "DMI table is world-readable"
 	elif [ "$real" -eq 1 ] || [ "$world" -eq 1 ]; then
 		add WARN hw.dmi hardware "hypervisor DMI identity is visible"
+	elif [ -f "$work/dmi-locked" ]; then
+		add SKIP hw.dmi hardware "DMI identity is not readable to this user"
 	else
 		add PASS hw.dmi hardware "no physical DMI serial or world-readable table"
 	fi
@@ -883,22 +1236,22 @@ check_iio() {
 		for dev in "$base"/*; do
 			[ -d "$dev" ] || continue
 			name=unknown
-			if [ -f "$dev/name" ]; then
-				name=$(head -n 1 "$dev/name" | tr -d '\r')
+			if readable "$dev/name"; then
+				name=$(head -n 1 "$dev/name" 2>/dev/null | tr -d '\r')
 			fi
-			low=$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')
-			case $low in
-			*magn*|*accel*|*gyro*|*pressure*|*baro*|*als*|*light*|*incli*|*humid*) ;;
-			*) continue ;;
-			esac
 			open=0
-			for raw in "$dev"/in_*; do
+			saw=0
+			for raw in "$dev"/in_magn_* "$dev"/in_pressure_* "$dev"/in_illuminance_* "$dev"/in_accel_* "$dev"/in_anglvel_*; do
 				[ -f "$raw" ] || continue
+				saw=1
 				mode=$(mode_of "$raw")
 				if other_read "$mode"; then
 					open=1
 				fi
 			done
+			if [ "$saw" -eq 0 ]; then
+				continue
+			fi
 			if [ "$open" -eq 1 ]; then
 				bad="$bad $name"
 			else
@@ -920,7 +1273,7 @@ check_bus_radio() {
 	base=$(p sys/bus/pci/devices)
 	if [ -d "$base" ]; then
 		for dev in "$base"/*; do
-			[ -f "$dev/class" ] || continue
+			readable "$dev/class" || continue
 			class=$(tr -d ' \t\r\n' <"$dev/class" | tr '[:lower:]' '[:upper:]')
 			case $class in
 			0X0280*|0X0D*)
@@ -932,11 +1285,11 @@ check_bus_radio() {
 	base=$(p sys/bus/usb/devices)
 	if [ -d "$base" ]; then
 		for cls in "$base"/*/bInterfaceClass; do
-			[ -f "$cls" ] || continue
+			readable "$cls" || continue
 			c=$(tr -d ' \t\r\n' <"$cls" | tr '[:upper:]' '[:lower:]')
 			[ "$c" = e0 ] || continue
 			sub=${cls%/*}/bInterfaceSubClass
-			[ -f "$sub" ] || continue
+			readable "$sub" || continue
 			s=$(tr -d ' \t\r\n' <"$sub" | tr '[:upper:]' '[:lower:]')
 			case $s in
 			01|02) found="$found usb:$(basename "${cls%/*}")" ;;
@@ -964,9 +1317,17 @@ broker_hit() {
 	shift
 	hit=
 	for path in "$@"; do
-		if [ -e "$(p "$path")" ]; then
-			hit="$hit $path"
+		node=$(p "$path")
+		if [ ! -e "$node" ] && [ ! -L "$node" ]; then
+			continue
 		fi
+		if [ -L "$node" ]; then
+			dest=$(readlink "$node" 2>/dev/null || true)
+			case $dest in
+			/dev/null|dev/null|*/dev/null) continue ;;
+			esac
+		fi
+		hit="$hit $path"
 	done
 	if [ -n "$hit" ]; then
 		add FAIL "$rel" broker "service or socket is present:$hit"
@@ -980,8 +1341,7 @@ check_brokers() {
 		usr/lib/systemd/system/geoclue.service \
 		lib/systemd/system/geoclue.service \
 		etc/systemd/system/geoclue.service \
-		usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service \
-		run/geoclue/geoclue.sock
+		usr/share/dbus-1/system-services/org.freedesktop.GeoClue2.service
 	broker_hit broker.gpsd \
 		usr/lib/systemd/system/gpsd.service \
 		usr/lib/systemd/system/gpsd.socket \
@@ -1019,16 +1379,41 @@ check_iio
 check_bus_radio
 check_brokers
 
+json_escape() {
+	printf '%s' "$1" | awk '
+		BEGIN {
+			for (i = 0; i < 32; i++)
+				ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+			ctrl["\\"] = "\\\\"
+			ctrl["\""] = "\\\""
+		}
+		{
+			out = ""
+			for (i = 1; i <= length($0); i++) {
+				c = substr($0, i, 1)
+				if (c in ctrl)
+					out = out ctrl[c]
+				else
+					out = out c
+			}
+			printf "%s", out
+		}
+	'
+}
+
 result=PASS
 if [ "$fail" -gt 0 ]; then
 	result=FAIL
 elif [ "$strict" -eq 1 ] && [ "$warn" -gt 0 ]; then
 	result=FAIL
+elif [ "$strict" -eq 1 ] && [ "$skip" -gt 0 ]; then
+	result=FAIL
 fi
 
 if [ "$json" -eq 1 ]; then
 	printf '{'
-	printf '"result":"%s","pass":%s,"warn":%s,"fail":%s,"checks":[' "$result" "$pass" "$warn" "$fail"
+	printf '"result":"%s","pass":%s,"warn":%s,"fail":%s,"skip":%s,"checks":[' \
+		"$result" "$pass" "$warn" "$fail" "$skip"
 	first=1
 	while read -r status id category detail; do
 		[ -n "$id" ] || continue
@@ -1037,7 +1422,7 @@ if [ "$json" -eq 1 ]; then
 		fi
 		first=0
 		printf '{"id":"%s","category":"%s","status":"%s","detail":"%s"}' \
-			"$id" "$category" "$status" "$(printf '%s' "$detail" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+			"$id" "$category" "$status" "$(json_escape "$detail")"
 	done <"$checks"
 	printf ']}\n'
 else
@@ -1045,7 +1430,7 @@ else
 		[ -n "$id" ] || continue
 		printf '%s %s category=%s detail=%s\n' "$status" "$id" "$category" "$detail"
 	done <"$checks"
-	printf 'location-audit pass=%s warn=%s fail=%s\n' "$pass" "$warn" "$fail"
+	printf 'location-audit pass=%s warn=%s fail=%s skip=%s\n' "$pass" "$warn" "$fail" "$skip"
 fi
 
 if [ "$result" = FAIL ]; then
