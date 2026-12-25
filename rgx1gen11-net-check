@@ -22,26 +22,34 @@ fi
 proc_root=${RGX1GEN11_PROC_ROOT:-/proc}
 live=0
 
+need_value() {
+  if [[ $# -lt 2 || -z ${2:-} ]]; then
+    printf 'missing value for %s\n' "$1" >&2
+    exit 2
+  fi
+}
+
 usage() {
   cat <<'USAGE'
 usage: rgx1gen11-net-check [options]
 
 Validate the rgx1gen11 network sysctl. The file sets tcp_notsent_lowat,
-fq as the default queue, and bbr3. Without --live only the file is read.
+fq as the default queue, and bbr3. Without --live the file beside this
+program is read. --live reads the installed drop-in and the proc values.
 
 Options:
-  --net-file PATH    Sysctl drop-in (default: beside this program, else
-                     /usr/lib/sysctl.d/51-linux-rg-net-rgx1gen11.conf)
+  --net-file PATH    Sysctl drop-in. --live defaults to
+                     /usr/lib/sysctl.d/51-linux-rg-net-rgx1gen11.conf
   --proc-root PATH   procfs root (default: /proc)
-  --live             Also read the proc sysctl values
+  --live             Read the installed drop-in and the proc sysctl values
   -h, --help         Show this help
 USAGE
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --net-file) net_file=$2; net_explicit=1; shift 2 ;;
-    --proc-root) proc_root=$2; shift 2 ;;
+    --net-file) need_value "$@"; net_file=$2; net_explicit=1; shift 2 ;;
+    --proc-root) need_value "$@"; proc_root=$2; shift 2 ;;
     --live) live=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -52,21 +60,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ $live -eq 1 && $net_explicit -eq 0 && ! -f $here/51-linux-rg-net-rgx1gen11.conf ]]; then
+# --live checks the file systemd loaded, not a copy that happens to sit
+# beside this program in a checkout.
+if [[ $live -eq 1 && $net_explicit -eq 0 ]]; then
   net_file=/usr/lib/sysctl.d/51-linux-rg-net-rgx1gen11.conf
 fi
 
 want_line() {
-  local key=$1 want=$2 got
+  local key=$1 want=$2 line value escaped
   if [[ ! -r $net_file ]]; then
     result FAIL "file-${key}" "missing" "$want"
     return
   fi
-  if grep -qxF -- "${key} = ${want}" "$net_file"; then
-    result ok "file-${key}" "$want" "$want"
+  escaped=${key//./\\.}
+  line=$(grep -E "^[[:space:]]*${escaped}[[:space:]]*=" "$net_file" | tail -n 1 || true)
+  value=${line#*=}
+  value=${value%%#*}
+  value=$(trim "$value")
+  if [[ $value == "$want" ]]; then
+    result ok "file-${key}" "$value" "$want"
   else
-    got=$(grep -F "${key} =" "$net_file" | tail -n 1 || true)
-    result FAIL "file-${key}" "${got:-missing}" "$want"
+    result FAIL "file-${key}" "${value:-missing}" "$want"
   fi
 }
 

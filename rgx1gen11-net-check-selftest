@@ -43,21 +43,37 @@ printf '2000\n' >"$proc/net/core/netdev_budget_usecs"
 printf 'fq\n' >"$proc/net/core/default_qdisc"
 printf 'bbr3\n' >"$proc/net/ipv4/tcp_congestion_control"
 expect_rc 0 'ok proc-net.core.default_qdisc found=fq expected=fq' \
-  "$checker" --live --proc-root "$tmpdir/proc"
+  "$checker" --live --proc-root "$tmpdir/proc" \
+  --net-file "$repo/51-linux-rg-net-rgx1gen11.conf"
 rg -q -F 'ok proc-net.ipv4.tcp_notsent_lowat found=131072 expected=131072' "$tmpdir/last.out"
 rg -q -F 'ok proc-net.ipv4.tcp_congestion_control found=bbr3 expected=bbr3' "$tmpdir/last.out"
 
 printf 'cubic\n' >"$proc/net/ipv4/tcp_congestion_control"
 expect_rc 1 'FAIL proc-net.ipv4.tcp_congestion_control found=cubic expected=bbr3' \
-  "$checker" --live --proc-root "$tmpdir/proc"
+  "$checker" --live --proc-root "$tmpdir/proc" \
+  --net-file "$repo/51-linux-rg-net-rgx1gen11.conf"
 printf 'bbr3\n' >"$proc/net/ipv4/tcp_congestion_control"
 
 printf 'fq_codel\n' >"$proc/net/core/default_qdisc"
 expect_rc 1 'FAIL proc-net.core.default_qdisc found=fq_codel expected=fq' \
-  "$checker" --live --proc-root "$tmpdir/proc"
+  "$checker" --live --proc-root "$tmpdir/proc" \
+  --net-file "$repo/51-linux-rg-net-rgx1gen11.conf"
 
 sed '/^net.core.default_qdisc/d' "$repo/51-linux-rg-net-rgx1gen11.conf" >"$tmpdir/no-qdisc.conf"
 expect_rc 1 'FAIL file-net.core.default_qdisc found=missing expected=fq' \
   "$checker" --net-file "$tmpdir/no-qdisc.conf"
+
+sed 's/^net\.core\.default_qdisc = fq$/net.core.default_qdisc=fq/' \
+  "$repo/51-linux-rg-net-rgx1gen11.conf" >"$tmpdir/tight.conf"
+expect_rc 0 'ok file-net.core.default_qdisc found=fq expected=fq' \
+  "$checker" --net-file "$tmpdir/tight.conf"
+printf '# net.core.default_qdisc = fq\nnet.core.default_qdisc = fq_codel\n' >>"$tmpdir/tight.conf"
+expect_rc 1 'FAIL file-net.core.default_qdisc found=fq_codel expected=fq' \
+  "$checker" --net-file "$tmpdir/tight.conf"
+
+if [[ ! -e /usr/lib/sysctl.d/51-linux-rg-net-rgx1gen11.conf ]]; then
+  expect_rc 1 'FAIL file-net.ipv4.tcp_notsent_lowat found=missing expected=131072' \
+    "$checker" --live --proc-root "$tmpdir/proc"
+fi
 
 printf 'ok\n'
