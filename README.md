@@ -127,6 +127,17 @@ choice, so `nvidia-open-dkms` builds with `LLVM=1`. `LINUX_RG_LTO=thin` selects
 enables `CONFIG_AUTOFDO_CLANG` and passes `CLANG_AUTOFDO_PROFILE`. A missing
 file stops the build. `clang`, `lld`, and `llvm` are build dependencies.
 
+`LINUX_RG_LLVM=1` also enables `CONFIG_CFI` when Clang accepts
+`-fsanitize=kcfi`. Linux 7.4 does not store the transitional
+`CONFIG_CFI_CLANG` symbol. When Clang accepts `-fsanitize-kcfi-arity` as
+well, the build turns in-kernel Rust off and enables `CONFIG_FINEIBT` and
+`CONFIG_FINEIBT_BHI`. An out-of-tree module is built with the same kCFI
+flags. `LINUX_RG_CFI=0` leaves CFI and FineIBT-BHI off so a module that
+cannot take kCFI, including `nvidia-open-dkms` until it builds that way,
+still loads. Typed kmalloc partitions replace the random mode when Clang
+accepts `-falloc-token-max` (Clang 22 or newer). Every profile already
+turns slab merging off and zeroes caller-saved registers on return.
+
 On rgam5terra, build once with Clang ThinLTO, boot it, and record a real
 workload with the hardware last-branch record. `vmlinux` is the unstripped
 image from that build. Convert the record and rebuild:

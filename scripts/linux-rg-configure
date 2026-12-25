@@ -23,6 +23,16 @@
 # selects Clang ThinLTO and requires LINUX_RG_LLVM=1. LINUX_RG_AUTOFDO_PROFILE
 # names a readable AutoFDO profile, enables CONFIG_AUTOFDO_CLANG, and passes
 # CLANG_AUTOFDO_PROFILE. Unset, the GCC configuration is left as it is.
+# LINUX_RG_LLVM=1 also requests CONFIG_CFI when Clang accepts
+# -fsanitize=kcfi. Linux 7.4 stores that as CONFIG_CFI; CONFIG_CFI_CLANG is
+# a transitional alias and is not written to .config. When Clang also
+# accepts -fsanitize-kcfi-arity, the fragment turns Rust off and requests
+# CONFIG_FINEIBT and CONFIG_FINEIBT_BHI. CC_HAS_KCFI_ARITY depends on !RUST,
+# so FineIBT-BHI and in-kernel Rust cannot both be on. LINUX_RG_CFI=0 skips
+# those lines so an out-of-tree module that cannot be built with kCFI still
+# loads. The headers package still follows Clang. Typed kmalloc partitions
+# replace the random mode when Clang accepts -falloc-token-max (Clang 22 or
+# newer). Otherwise CONFIG_KMALLOC_PARTITION_RANDOM from config.x86_64 stays.
 # --make-args prints one make argument per line. --config-fragment prints
 # the Kconfig lines. --stamp-headers records the toolchain in a headers tree
 # so an out-of-tree module, including a dkms build, uses Clang too.
@@ -44,9 +54,17 @@ merge() {
 
 # Refuse a toolchain request this script cannot carry out.
 linux_rg_check_toolchain() {
-  local llvm=${LINUX_RG_LLVM:-} lto=${LINUX_RG_LTO:-} prof
+  local llvm=${LINUX_RG_LLVM:-} lto=${LINUX_RG_LTO:-} prof cfi=${LINUX_RG_CFI:-}
   if [[ -n $llvm && $llvm != 1 ]]; then
     echo "LINUX_RG_LLVM must be 1 or unset, not ${llvm}" >&2
+    exit 1
+  fi
+  if [[ -n $cfi && $cfi != 0 && $cfi != 1 ]]; then
+    echo "LINUX_RG_CFI must be 0, 1, or unset, not ${cfi}" >&2
+    exit 1
+  fi
+  if [[ $cfi == 1 && $llvm != 1 ]]; then
+    echo "LINUX_RG_CFI=1 requires LINUX_RG_LLVM=1" >&2
     exit 1
   fi
   if [[ -n $lto && $lto != thin ]]; then
@@ -95,8 +113,58 @@ linux_rg_make_args() {
   fi
 }
 
+# 0 when clang accepts every flag. The probe matches scripts/Kconfig.include
+# cc-option: -Werror, compiling an empty translation unit. A missing clang
+# is a refusal, so a GCC-only machine does not grow a Clang fragment.
+linux_rg_clang_accepts() {
+  local bin out
+  bin=$(command -v clang || true)
+  [[ -n $bin ]] || return 1
+  out=$(mktemp)
+  if "$bin" -Werror "$@" -c -x c /dev/null -o "$out" >/dev/null 2>&1; then
+    rm -f -- "$out"
+    return 0
+  fi
+  rm -f -- "$out"
+  return 1
+}
+
+linux_rg_clang_has_kcfi() {
+  if [[ -z ${_linux_rg_has_kcfi:-} ]]; then
+    if linux_rg_clang_accepts -fsanitize=kcfi; then
+      _linux_rg_has_kcfi=1
+    else
+      _linux_rg_has_kcfi=0
+    fi
+  fi
+  [[ $_linux_rg_has_kcfi == 1 ]]
+}
+
+linux_rg_clang_has_arity() {
+  if [[ -z ${_linux_rg_has_arity:-} ]]; then
+    if linux_rg_clang_accepts -fsanitize=kcfi -fsanitize-kcfi-arity; then
+      _linux_rg_has_arity=1
+    else
+      _linux_rg_has_arity=0
+    fi
+  fi
+  [[ $_linux_rg_has_arity == 1 ]]
+}
+
+linux_rg_clang_has_token() {
+  if [[ -z ${_linux_rg_has_token:-} ]]; then
+    if linux_rg_clang_accepts -falloc-token-max=123; then
+      _linux_rg_has_token=1
+    else
+      _linux_rg_has_token=0
+    fi
+  fi
+  [[ $_linux_rg_has_token == 1 ]]
+}
+
 # Kconfig lines for the requested Clang features. Empty for a GCC build,
-# and empty for Clang without ThinLTO or a profile.
+# and empty for Clang without ThinLTO, a profile, or a supported hardening
+# flag. LINUX_RG_CFI=0 keeps control-flow integrity off.
 linux_rg_config_fragment() {
   if [[ ${LINUX_RG_LLVM:-} == 1 && ${LINUX_RG_LTO:-} == thin ]]; then
     printf '%s\n' \
@@ -107,6 +175,28 @@ linux_rg_config_fragment() {
   fi
   if [[ -v LINUX_RG_AUTOFDO_PROFILE ]]; then
     printf '%s\n' 'CONFIG_AUTOFDO_CLANG=y'
+  fi
+  if [[ ${LINUX_RG_LLVM:-} != 1 ]]; then
+    return 0
+  fi
+  if linux_rg_clang_has_token; then
+    printf '%s\n' \
+      'CONFIG_KMALLOC_PARTITION_CACHES=y' \
+      '# CONFIG_KMALLOC_PARTITION_RANDOM is not set' \
+      'CONFIG_KMALLOC_PARTITION_TYPED=y'
+  fi
+  if [[ ${LINUX_RG_CFI:-} == 0 ]]; then
+    return 0
+  fi
+  if linux_rg_clang_has_kcfi; then
+    printf '%s\n' 'CONFIG_CFI=y'
+    if linux_rg_clang_has_arity; then
+      # arch/x86/Kconfig: CC_HAS_KCFI_ARITY depends on CC_IS_CLANG && !RUST.
+      printf '%s\n' \
+        '# CONFIG_RUST is not set' \
+        'CONFIG_FINEIBT=y' \
+        'CONFIG_FINEIBT_BHI=y'
+    fi
   fi
 }
 

@@ -5,6 +5,24 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `config.x86_64` turns slab merging off, enables
+  `CONFIG_KMALLOC_PARTITION_CACHES` in random mode
+  (`CONFIG_KMALLOC_PARTITION_RANDOM`), and zeroes caller-saved registers
+  on function return (`CONFIG_ZERO_CALL_USED_REGS`). GCC 11 and every
+  supported Clang accept that register flag. `LINUX_RG_LLVM=1` turns on
+  `CONFIG_CFI` when Clang accepts `-fsanitize=kcfi`. Linux 7.4 keeps
+  `CONFIG_CFI_CLANG` only as a transitional alias, so it is not stored
+  in `.config`. When Clang also accepts `-fsanitize-kcfi-arity`, that
+  build turns in-kernel Rust off and enables `CONFIG_FINEIBT` and
+  `CONFIG_FINEIBT_BHI`, because the arity option depends on Rust being
+  off. Typed kmalloc partitions replace the random mode when Clang
+  accepts `-falloc-token-max` (Clang 22 or newer). `LINUX_RG_CFI=0`
+  leaves CFI and FineIBT-BHI off so an out-of-tree module that cannot
+  be built with kCFI still loads. The headers package still follows
+  Clang.
+
 ## 7.4-4 - 2026-12-25
 
 ### Kernel
