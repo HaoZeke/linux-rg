@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Compile the device side-channel probe, run the part of it that needs no
+# guest, and check that the series and the boot test have it.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+patch=0077-fs-device-sidechannel-restrict.patch
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/probe" \
+  "$repo/ci/device-sidechannel-test.c"
+"$tmp/probe" --selftest | grep -qx 'ok sidechannel selftest' ||
+  fail "the probe selftest did not print its line"
+
+# shellcheck disable=SC1091,SC2154
+(source "$repo/PKGBUILD" && printf '%s\n' "${_patches[@]}") | grep -qx "$patch" ||
+  fail "PKGBUILD does not apply $patch"
+grep -q '^+int device_sidechannel_restrict __read_mostly = 1;$' "$repo/$patch" ||
+  fail "the switch is not on by default"
+grep -q 'ci/device-sidechannel-test.c' "$repo/scripts/linux-rg-boot-test" ||
+  fail "the boot image does not pack the probe"
+grep -q '^check_device_sidechannel() {$' "$repo/scripts/linux-rg-boot-guest" ||
+  fail "the boot guest has no part for the probe"
+grep -qE '^parts=".* device_sidechannel .*"$' "$repo/scripts/linux-rg-boot-guest" ||
+  fail "the boot guest does not run the probe"
+
+printf 'ok device-sidechannel-selftest\n'

@@ -27,6 +27,13 @@ reason for each patch.
 - udev reads the modalias of the profile and so does not load a module that
   has only a DMI alias on such a boot. `dell-laptop` and `dell-pc` need an
   entry in `modules-load.d`.
+- `0077` adds `fs.device_sidechannel_restrict`, default 1. `stat` on a
+  character or block device returns the ctime in place of the atime and the
+  mtime, unless the caller has `CAP_MKNOD` or `CAP_SYS_TTY_CONFIG`. A
+  device that everyone may read or write sends no inotify or fanotify event
+  for a read or a write. Before, every user could see, in steps of 8
+  seconds, when another user typed into a tty. `w` without privilege shows
+  no usable idle time while the switch is 1.
 
 ### Machines
 
