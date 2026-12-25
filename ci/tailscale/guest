@@ -1,0 +1,132 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts.
+#
+# It installs the policy rules a Tailscale client installs on Linux, a tun
+# named tailscale0, and the egress fence. probe sends from outside the pinned
+# cgroup and from inside it. The lines of probe say what passed.
+set -eu
+export PATH=/bin HOME=/tmp
+group=/sys/fs/cgroup/ts-app
+failed=0
+
+# busybox prefers its own ip, which knows less of policy routing.
+ip() { /bin/ip "$@"; }
+title() { printf '\n=== %s\n' "$*"; }
+run() {
+	echo "\$ $*"
+	"$@"
+}
+run_probe() {
+	echo "\$ probe $*"
+	if probe "$@"; then
+		return 0
+	fi
+	failed=$((failed + 1))
+}
+
+title "the guest"
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mkdir -p /var/run /sys/fs/bpf /sys/fs/cgroup
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mkdir -p "$group"
+mount -t bpf -o mode=0755 bpf /sys/fs/bpf
+mount -t securityfs securityfs /sys/kernel/security
+chmod 1777 /tmp
+echo 30 >/proc/sys/kernel/hung_task_timeout_secs
+ip link set lo up
+run uname -r
+run cat /sys/kernel/security/lsm
+echo
+dmesg | grep -m 1 -i 'hypervisor detected' || echo "no hypervisor detected"
+
+sysctl() {
+	echo "$2" >"/proc/sys/$1"
+}
+sysctl net/ipv4/conf/all/rp_filter 0
+sysctl net/ipv4/conf/default/rp_filter 0
+sysctl net/ipv6/conf/all/accept_dad 0
+sysctl net/ipv6/conf/default/accept_dad 0
+
+title "links"
+ip link add underlay0 type veth peer name underlay1
+ip netns add peer
+ip link set underlay1 netns peer
+ip addr add 198.18.0.1/24 dev underlay0
+ip -6 addr add 2001:db8:1::1/64 dev underlay0 nodad
+ip link set underlay0 up
+sysctl net/ipv4/conf/underlay0/rp_filter 0
+ip netns exec peer ip link set lo up
+ip netns exec peer ip addr add 198.18.0.2/24 dev underlay1
+ip netns exec peer ip addr add 198.51.100.7/32 dev underlay1
+ip netns exec peer ip -6 addr add 2001:db8:1::2/64 dev underlay1 nodad
+ip netns exec peer ip -6 addr add 2001:db8:9::7/128 dev underlay1 nodad
+ip netns exec peer ip link set underlay1 up
+ip tuntap add dev tailscale0 mode tun
+ip link set tailscale0 mtu 1280 arp off
+ip addr add 100.64.0.1/32 dev tailscale0
+ip -6 addr add fd7a:115c:a1e0::1/128 dev tailscale0 nodad
+ip link set tailscale0 up
+# Warm the underlay before the rules exist. Afterwards an unmarked ping
+# follows table 52 into the tun and does not refresh this neighbor.
+ping -c 1 -W 2 198.18.0.2 || true
+ping -6 -c 1 -W 2 2001:db8:1::2 || ping6 -c 1 -W 2 2001:db8:1::2 || true
+
+title "rules"
+# 5210, 5230 and 5250 match only the bypass mark. 5270 is table 52.
+# 5250 is unreachable, so a marked packet with no main or default route
+# fails closed instead of entering the tunnel.
+for family in -4 -6; do
+	ip "$family" rule add pref 5210 fwmark 0x80000/0xff0000 lookup main
+	ip "$family" rule add pref 5230 fwmark 0x80000/0xff0000 lookup default
+	ip "$family" rule add pref 5250 fwmark 0x80000/0xff0000 type unreachable
+	ip "$family" rule add pref 5270 lookup 52
+done
+ip route add 100.64.0.0/10 dev tailscale0 table 52
+ip route add 100.100.100.100/32 dev tailscale0 table 52
+ip route add default dev tailscale0 table 52
+ip -6 route add fd7a:115c:a1e0::/48 dev tailscale0 table 52
+ip -6 route add default dev tailscale0 table 52
+ip route add default via 198.18.0.2 dev underlay0
+ip -6 route add default via 2001:db8:1::2 dev underlay0
+ip -4 rule show
+ip -6 rule show
+ip route show table 52
+ip -6 route show table 52
+ip route get 100.100.100.100 || true
+
+title "coexist: exit route up, no fence"
+run_probe coexist "$group"
+
+title "fence: allow tailscale0 and lo"
+run linux-rg-fence egress --name tailscale --cgroup "$group" \
+	--allow tailscale0 --allow lo || failed=$((failed + 1))
+run_probe fenced "$group"
+
+title "exit route: table 52 keeps the personal prefixes"
+ip route del default table 52
+ip -6 route del default table 52
+ip route show table 52
+ip -6 route show table 52
+run_probe exit-route "$group"
+
+title "exit route: the fence drops the fall-through to main"
+run_probe exit-fence "$group"
+
+title "rule 5250: main and default have no route"
+ip route del default
+ip -6 route del default
+ip route show
+ip -6 route show
+run_probe rule5250 "$group"
+
+title "binding: IP_PKTINFO against the bound device"
+ip route add default via 198.18.0.2 dev underlay0
+ip -6 route add default via 2001:db8:1::2 dev underlay0
+run_probe binding "$group"
+
+echo "tailscale test: $failed checks failed"
+poweroff -f
