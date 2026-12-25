@@ -288,6 +288,18 @@ cleanup() {
 	done
 }
 
+relax_ns() {
+	local ns=$1 iface
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.ip_forward=1
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.all.rp_filter=0
+	asroot ip netns exec "$ns" sysctl -qw net.ipv4.conf.default.rp_filter=0
+	while read -r iface; do
+		[[ -n $iface ]] || continue
+		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.rp_filter=0" || true
+		asroot ip netns exec "$ns" sysctl -qw "net.ipv4.conf.${iface}.forwarding=1" || true
+	done < <(asroot ip -n "$ns" -o link show | awk -F': ' '{print $2}' | cut -d@ -f1)
+}
+
 have_kernel_wg() {
 	asroot modprobe wireguard 2>/dev/null || true
 	if asroot ip link add warp-wg-probe type wireguard 2>/dev/null; then
@@ -368,10 +380,15 @@ setup_net() {
 	fi
 	asroot ip -n "$ns_under" addr add 198.51.100.1/24 dev warp-clear
 	asroot ip -n "$ns_under" link set warp-clear up
-	asroot ip netns exec "$ns_under" sysctl -qw net.ipv4.ip_forward=1
-	asroot ip netns exec "$ns_under" sysctl -qw net.ipv4.conf.all.rp_filter=0
-	asroot ip netns exec "$ns_under" sysctl -qw net.ipv4.conf.default.rp_filter=0
-	asroot ip netns exec "$ns_peer" sysctl -qw net.ipv4.conf.all.rp_filter=0
+	# The peer must route the guest address out the tunnel. Strict reverse-path
+	# filtering otherwise drops a forwarded packet whose source is the guest.
+	asroot ip -n "$ns_peer" route replace "${guest_addr}/32" dev warp-wgp
+	relax_ns "$ns_under"
+	relax_ns "$ns_peer"
+	if command -v iptables >/dev/null; then
+		asroot ip netns exec "$ns_under" iptables -P FORWARD ACCEPT || true
+		asroot ip netns exec "$ns_peer" iptables -P FORWARD ACCEPT || true
+	fi
 	asroot ip netns exec "$ns_under" wg show >"$work/wg-show.txt" 2>&1 || true
 	# A packet before the guest opens the tunnel, so the first marker is not the handshake.
 	asroot ip netns exec "$ns_under" ping -c 2 -W 3 "$wg_peer" >"$work/wg-ping.txt" 2>&1 || true
@@ -505,7 +522,12 @@ assert_host_dmi() {
 	[[ -d /sys/class/dmi/id ]] || return 0
 	for path in /sys/class/dmi/id/*; do
 		[[ -f $path ]] || continue
-		value=$(tr -d '\r' <"$path" 2>/dev/null || true)
+		if [[ -r $path ]]; then
+			value=$(tr -d '\r\n' <"$path" || true)
+		else
+			value=$(asroot cat -- "$path" 2>/dev/null || true)
+			value=$(printf '%s' "$value" | tr -d '\r\n')
+		fi
 		case $value in
 		"" | None | "Default string" | "To Be Filled By O.E.M." | "Not Specified" | \
 			"Not Available" | "System Product Name" | "System manufacturer" | \
@@ -541,7 +563,10 @@ pcap_count() {
 
 assert_capture() {
 	local clear_guest outer_guest outer_tunnel got
-	[[ -s $work/inner.bin ]] || die "the tunnel path delivered no payload"
+	if [[ ! -s $work/inner.bin ]]; then
+		say "tunnel transfer: $(asroot ip netns exec "$ns_under" wg show warp-wg transfer 2>/dev/null || true)"
+		die "the tunnel path delivered no payload"
+	fi
 	got=$(tr -d '\r\n' <"$work/inner.bin")
 	[[ $got == "$marker" ]] || die "inner payload is not the marker"
 	say "inner marker: received"
