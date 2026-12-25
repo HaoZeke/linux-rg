@@ -202,7 +202,8 @@ _package() {
     'ddcutil: userspace DDC/CI monitor controls'
     'dkms: build external modules for linux-rg'
     'ethtool: enable UDP GRO forwarding on uplinks'
-    'python: linux-rg-bench'
+    'iw: configure a simulated radio with linux-rg-location-profile'
+    'python: linux-rg-bench and a pseudo-terminal for linux-rg-gnss-sim'
     'scx-scheds: to use sched-ext schedulers'
     'scx-tools: ASA router expert scheduler switching with scx_loader'
     'sof-firmware: sound on laptops whose audio DSP runs SOF'
@@ -264,9 +265,10 @@ _package() {
     "$startdir/scripts/linux-rg-location-audit" \
     "$srcdir/linux-rg-location-clock" \
     "$startdir/scripts/linux-rg-location-profile" \
-    "$startdir/scripts/linux-rg-gnss-sim" \
-    "$startdir/scripts/linux-rg-location-lib"
-  install -Dt "$pkgdir/usr/bin" -m644 "$startdir/scripts/linux-rg-location.awk"
+    "$startdir/scripts/linux-rg-gnss-sim"
+  install -Dt "$pkgdir/usr/lib/linux-rg" -m644 \
+    "$startdir/scripts/linux-rg-location-lib" \
+    "$startdir/scripts/linux-rg-location.awk"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/linux-rg-tailscale-gro.service"
   install -Dm644 "$startdir/99-linux-rg-tailscale-gro.rules" \
