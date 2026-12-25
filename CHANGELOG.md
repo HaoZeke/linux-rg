@@ -47,6 +47,10 @@ reason for each patch.
   packages do not hold it yet.
 - The boot test sends past `unreachable`, `prohibit` and `blackhole` rules
   without privilege and fails when a frame reaches the other end of the link.
+- `scripts/linux-rg-tailscale-check` reads the options a Tailscale tunnel needs
+  from each machine config, and with `--live` the `tailscale0` device, policy
+  rules 5210, 5230, 5250 and 5270, the bypass mark, MagicDNS and the tun MTU
+  and UDP offload. `--selftest` checks those paths without a tunnel.
 
 ## 7.3.11.arch1-2
 

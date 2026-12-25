@@ -1,0 +1,517 @@
+#!/usr/bin/env bash
+# Kernel options and live policy routing for a Tailscale tunnel.
+#
+#   linux-rg-tailscale-check
+#   linux-rg-tailscale-check --config FILE...
+#   linux-rg-tailscale-check --live
+#   linux-rg-tailscale-check --selftest
+#
+# With no mode, every machine config in this checkout is checked. A profile
+# is read the way the package merges it. config.x86_64 is the full base and
+# is read on its own. --config FILE reads that file alone, unless FILE is one
+# of those profiles in this checkout.
+#
+# The options are CONFIG_TUN, CONFIG_WIREGUARD, CONFIG_IP_ADVANCED_ROUTER,
+# CONFIG_IP_MULTIPLE_TABLES, CONFIG_IPV6_MULTIPLE_TABLES, CONFIG_NET_CLS_BPF,
+# CONFIG_BPF_LSM and CONFIG_NET_UDP_TUNNEL (UDP segmentation and UDP GRO).
+# The mark match is CONFIG_NETFILTER_XT_MATCH_MARK or CONFIG_NFT_META.
+#
+# --live reads the running system: tailscale0, rules 5210, 5230, 5250 and
+# 5270 for IPv4 and IPv6, fwmark 0x80000/0xff0000, the route to
+# 100.100.100.100, the MTU, and UDP segmentation and UDP GRO forwarding.
+# --sys-root and --command-path point those reads at a fixture.
+#
+# Rule 5270 is the lookup of table 52. Rules 5210, 5230 and 5250 match only
+# the bypass mark. 5250 is unreachable, so a marked packet with no main or
+# default route fails closed instead of entering the tunnel.
+#
+# Each line is: ok|FAIL|SKIP <name> found=<value> expected=<value>
+# Exit 0 when every line is ok, 1 when a line is FAIL, 2 when a line is SKIP.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+if [[ -r $here/linux-rg-check-lib ]]; then
+  lib=$here/linux-rg-check-lib
+elif [[ -r $here/../linux-rg-check-lib ]]; then
+  lib=$here/../linux-rg-check-lib
+else
+  printf 'SKIP check-lib found=missing expected=linux-rg-check-lib\n'
+  exit 2
+fi
+# shellcheck source=../linux-rg-check-lib
+source "$lib"
+
+repo=$(cd -- "$here/.." && pwd)
+live=0
+selftest=0
+sys_root=/sys
+command_path=
+configs=()
+explicit=0
+
+usage() {
+  cat <<'USAGE'
+usage: linux-rg-tailscale-check [--config FILE]... [--live]
+       linux-rg-tailscale-check --selftest
+
+  --config FILE   Read FILE. A profile in this checkout is merged first.
+  --live          Read tailscale0, the policy rules, MagicDNS, MTU and GRO
+  --sys-root DIR  sysfs root for --live (default: /sys)
+  --command-path DIR
+                  Directory of ip and ethtool for --live
+  --selftest      Run the fixture checks
+  -h, --help      Show this help
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --config)
+      configs+=("${2:?--config requires a file}")
+      explicit=1
+      shift 2
+      ;;
+    --live) live=1; shift ;;
+    --sys-root)
+      sys_root=${2:?--sys-root requires a directory}
+      shift 2
+      ;;
+    --command-path)
+      command_path=${2:?--command-path requires a directory}
+      shift 2
+      ;;
+    --selftest) selftest=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -n $command_path ]]; then
+  PATH=$command_path:$PATH
+fi
+
+# y or m. The last assignment wins, and a later "is not set" hides it.
+enabled_line() {
+  local file=$1
+  local key=$2
+  local line
+  line=$(grep -E "^(# )?${key}(=| is not set)" "$file" | tail -n 1 || true)
+  case $line in
+    "$key"=y|"$key"=m) printf '%s\n' "$line" ;;
+    *) printf '\n' ;;
+  esac
+}
+
+require_enabled() {
+  local file=$1
+  local label=$2
+  local key=$3
+  local got
+  got=$(enabled_line "$file" "$key")
+  if [[ -n $got ]]; then
+    result ok "config-${label}-${key}" "$got" "y|m"
+  else
+    result FAIL "config-${label}-${key}" "missing" "y|m"
+  fi
+}
+
+# iptables mark match or the nftables meta match. One of them is enough.
+require_mark() {
+  local file=$1
+  local label=$2
+  local xt nft
+  xt=$(enabled_line "$file" CONFIG_NETFILTER_XT_MATCH_MARK)
+  nft=$(enabled_line "$file" CONFIG_NFT_META)
+  if [[ -n $xt ]]; then
+    result ok "config-${label}-mark" "$xt" "CONFIG_NETFILTER_XT_MATCH_MARK|CONFIG_NFT_META"
+  elif [[ -n $nft ]]; then
+    result ok "config-${label}-mark" "$nft" "CONFIG_NETFILTER_XT_MATCH_MARK|CONFIG_NFT_META"
+  else
+    result FAIL "config-${label}-mark" "missing" "CONFIG_NETFILTER_XT_MATCH_MARK|CONFIG_NFT_META"
+  fi
+}
+
+check_text() {
+  local file=$1
+  local label=$2
+  local key
+  if [[ ! -r $file ]]; then
+    result FAIL "config-${label}" "missing" "readable"
+    return
+  fi
+  for key in CONFIG_TUN CONFIG_WIREGUARD CONFIG_IP_ADVANCED_ROUTER \
+    CONFIG_IP_MULTIPLE_TABLES CONFIG_IPV6_MULTIPLE_TABLES \
+    CONFIG_NET_CLS_BPF CONFIG_BPF_LSM CONFIG_NET_UDP_TUNNEL; do
+    require_enabled "$file" "$label" "$key"
+  done
+  require_mark "$file" "$label"
+}
+
+# A profile in this checkout is merged. Any other file is already complete.
+check_file() {
+  local file=$1
+  local base slug printed repo_file this
+  base=$(basename -- "$file")
+  slug=${base%.config}
+  if [[ $base == config.x86_64 && -f $repo/config.x86_64 ]]; then
+    this=$(realpath -- "$file")
+    repo_file=$(realpath -- "$repo/config.x86_64")
+    if [[ $this == "$repo_file" ]]; then
+      check_text "$file" x86_64
+      return
+    fi
+  fi
+  if [[ -x $repo/scripts/linux-rg-configure && -f $repo/$slug.config ]]; then
+    this=$(realpath -- "$file")
+    repo_file=$(realpath -- "$repo/$slug.config")
+    if [[ $this == "$repo_file" ]]; then
+      printed=$tmp/print-$slug
+      "$repo/scripts/linux-rg-configure" --print "$slug" >"$printed"
+      check_text "$printed" "$slug"
+      return
+    fi
+  fi
+  check_text "$file" "$slug"
+}
+
+machine_configs() {
+  local slug
+  if [[ -r $repo/generic.config ]]; then
+    for slug in generic rgx1gen11 rglat5340 rgSURFLat rgam5terra; do
+      printf '%s\n' "$repo/$slug.config"
+    done
+    printf '%s\n' "$repo/config.x86_64"
+    return
+  fi
+  if compgen -G '/usr/share/linux-rg/profiles/*.config' >/dev/null; then
+    local file
+    for file in /usr/share/linux-rg/profiles/*.config; do
+      printf '%s\n' "$file"
+    done
+  fi
+}
+
+rule_line() {
+  local text=$1
+  local pref=$2
+  local line
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*${pref}:[[:space:]] ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+  done <<<"$text"
+  return 1
+}
+
+check_family() {
+  local family=$1
+  local text=$2
+  local pref pattern name line
+  text=$(printf '%s' "$text" | tr 'A-Z' 'a-z')
+  local -a prefs=(5210 5230 5250 5270)
+  local -a patterns=(
+    'fwmark[[:space:]]+0x0*80000/0x0*ff0000.*lookup[[:space:]]+main([^[:alnum:]_]|$)'
+    'fwmark[[:space:]]+0x0*80000/0x0*ff0000.*lookup[[:space:]]+default([^[:alnum:]_]|$)'
+    'fwmark[[:space:]]+0x0*80000/0x0*ff0000.*unreachable'
+    'lookup[[:space:]]+52([^[:digit:]]|$)'
+  )
+  local i
+  for i in 0 1 2 3; do
+    pref=${prefs[$i]}
+    pattern=${patterns[$i]}
+    name="rule${family}-${pref}"
+    line=$(rule_line "$text" "$pref" || true)
+    if [[ -z $line ]]; then
+      result FAIL "$name" "missing" "$pattern"
+      continue
+    fi
+    if [[ $pref == 5270 && $line == *fwmark* ]]; then
+      result FAIL "$name" "fwmark" "lookup 52"
+      continue
+    fi
+    if [[ $line =~ $pattern ]]; then
+      result ok "$name" "present" "$pattern"
+    else
+      result FAIL "$name" "missing" "$pattern"
+    fi
+  done
+}
+
+check_live() {
+  local out rc text
+  if [[ ! -d $sys_root/class/net/tailscale0 ]]; then
+    result FAIL tailscale0 "missing" "tailscale0"
+  else
+    result ok tailscale0 "present" "tailscale0"
+    if [[ -r $sys_root/class/net/tailscale0/mtu ]]; then
+      local mtu
+      mtu=$(tr -d '[:space:]' <"$sys_root/class/net/tailscale0/mtu")
+      if [[ $mtu =~ ^[0-9]+$ ]] && ((mtu >= 1280 && mtu <= 65535)); then
+        result ok mtu "$mtu" "1280-65535"
+      else
+        result FAIL mtu "${mtu:-empty}" "1280-65535"
+      fi
+    else
+      result FAIL mtu "missing" "1280-65535"
+    fi
+    if [[ -r $sys_root/class/net/tailscale0/operstate ]]; then
+      local state
+      state=$(tr -d '[:space:]' <"$sys_root/class/net/tailscale0/operstate")
+      result ok tailscale0-operstate "${state:-empty}" "present"
+    fi
+  fi
+
+  if ! command -v ip >/dev/null 2>&1; then
+    result FAIL ip "missing" "ip"
+  else
+    set +e
+    text=$(ip -4 rule show 2>&1)
+    rc=$?
+    set -e
+    if ((rc == 0)); then
+      check_family 4 "$text"
+      if printf '%s\n' "$text" | tr 'A-Z' 'a-z' |
+        grep -Eq 'fwmark[[:space:]]+0x0*80000/0x0*ff0000'; then
+        result ok fwmark "0x80000/0xff0000" "0x80000/0xff0000"
+      else
+        result FAIL fwmark "missing" "0x80000/0xff0000"
+      fi
+    else
+      result FAIL rule4 "exit-${rc}" "ip -4 rule show"
+    fi
+    set +e
+    text=$(ip -6 rule show 2>&1)
+    rc=$?
+    set -e
+    if ((rc == 0)); then
+      check_family 6 "$text"
+    else
+      result FAIL rule6 "exit-${rc}" "ip -6 rule show"
+    fi
+    set +e
+    out=$(ip route get 100.100.100.100 2>&1)
+    rc=$?
+    set -e
+    if ((rc == 0)) && [[ $out == *'dev tailscale0'* ]]; then
+      result ok magicdns "dev tailscale0" "dev tailscale0"
+    elif ((rc == 0)); then
+      result FAIL magicdns "${out//$'\n'/ }" "dev tailscale0"
+    else
+      result FAIL magicdns "exit-${rc}" "dev tailscale0"
+    fi
+  fi
+
+  if ! command -v ethtool >/dev/null 2>&1; then
+    result FAIL gro "no-ethtool" "ethtool -k tailscale0"
+    return
+  fi
+  set +e
+  out=$(ethtool -k tailscale0 2>&1)
+  rc=$?
+  set -e
+  if ((rc != 0)); then
+    result FAIL gro "exit-${rc}" "ethtool -k tailscale0"
+    return
+  fi
+  local feature state
+  for feature in tx-udp-segmentation rx-udp-gro-forwarding; do
+    state=$(printf '%s\n' "$out" | sed -n "s/^[[:space:]]*${feature}:[[:space:]]*//p" | head -n 1)
+    state=${state%% *}
+    if [[ $state == on ]]; then
+      result ok "gro-${feature}" "on" "on"
+    elif [[ -n $state ]]; then
+      result FAIL "gro-${feature}" "$state" "on"
+    else
+      result FAIL "gro-${feature}" "missing" "on"
+    fi
+  done
+}
+
+run_selftest() {
+  local work=$tmp/self
+  local out rc
+  mkdir -p "$work"
+  run_expect() {
+    local want=$1
+    shift
+    set +e
+    out=$("$@" 2>&1)
+    rc=$?
+    set -e
+    printf '%s\n' "$out" >"$work/last"
+    if ((rc != want)); then
+      printf 'selftest: exit %s, wanted %s, for %s\n%s\n' "$rc" "$want" "$*" "$out" >&2
+      exit 1
+    fi
+  }
+  need() {
+    local pattern=$1
+    if ! grep -qE -- "$pattern" "$work/last"; then
+      printf 'selftest: missing %s\n%s\n' "$pattern" "$(cat "$work/last")" >&2
+      exit 1
+    fi
+  }
+  none() {
+    local pattern=$1
+    if grep -qE -- "$pattern" "$work/last"; then
+      printf 'selftest: unexpected %s\n%s\n' "$pattern" "$(cat "$work/last")" >&2
+      exit 1
+    fi
+  }
+
+  run_expect 0 "$0"
+  need 'ok config-generic-CONFIG_TUN '
+  need 'ok config-generic-CONFIG_NET_UDP_TUNNEL '
+  need 'ok config-generic-mark '
+  need 'ok config-rgx1gen11-CONFIG_WIREGUARD '
+  need 'ok config-rglat5340-CONFIG_BPF_LSM '
+  need 'ok config-rgSURFLat-CONFIG_IP_MULTIPLE_TABLES '
+  need 'ok config-rgam5terra-CONFIG_IPV6_MULTIPLE_TABLES '
+  need 'ok config-x86_64-mark found=CONFIG_NETFILTER_XT_MATCH_MARK=m '
+  none '^FAIL '
+
+  cat >"$work/good.config" <<'EOF'
+CONFIG_TUN=y
+CONFIG_WIREGUARD=m
+CONFIG_IP_ADVANCED_ROUTER=y
+CONFIG_IP_MULTIPLE_TABLES=y
+CONFIG_IPV6_MULTIPLE_TABLES=y
+CONFIG_NET_CLS_BPF=m
+CONFIG_BPF_LSM=y
+CONFIG_NET_UDP_TUNNEL=m
+CONFIG_NETFILTER_XT_MATCH_MARK=m
+EOF
+  run_expect 0 "$0" --config "$work/good.config"
+  need 'ok config-good-mark '
+  none '^FAIL '
+
+  cat >"$work/nft.config" <<'EOF'
+CONFIG_TUN=y
+CONFIG_WIREGUARD=y
+CONFIG_IP_ADVANCED_ROUTER=y
+CONFIG_IP_MULTIPLE_TABLES=y
+CONFIG_IPV6_MULTIPLE_TABLES=y
+CONFIG_NET_CLS_BPF=y
+CONFIG_BPF_LSM=y
+CONFIG_NET_UDP_TUNNEL=y
+CONFIG_NFT_META=m
+EOF
+  run_expect 0 "$0" --config "$work/nft.config"
+  need 'ok config-nft-mark found=CONFIG_NFT_META=m '
+
+  cat >"$work/bad.config" <<'EOF'
+CONFIG_TUN=y
+# CONFIG_WIREGUARD is not set
+CONFIG_IP_ADVANCED_ROUTER=y
+CONFIG_IP_MULTIPLE_TABLES=y
+CONFIG_IPV6_MULTIPLE_TABLES=y
+CONFIG_NET_CLS_BPF=y
+CONFIG_BPF_LSM=y
+CONFIG_NET_UDP_TUNNEL=y
+EOF
+  run_expect 1 "$0" --config "$work/bad.config"
+  need 'FAIL config-bad-CONFIG_WIREGUARD '
+  need 'FAIL config-bad-mark '
+
+  write_live() {
+    local dir=$1
+    local rules=$2
+    local gro=$3
+    local with_dev=$4
+    mkdir -p "$dir/bin" "$dir/sys/class/net"
+    if [[ $with_dev -eq 1 ]]; then
+      mkdir -p "$dir/sys/class/net/tailscale0"
+      printf '1280\n' >"$dir/sys/class/net/tailscale0/mtu"
+      printf 'unknown\n' >"$dir/sys/class/net/tailscale0/operstate"
+    fi
+    printf '%s\n' "$rules" >"$dir/bin/rules"
+    cat >"$dir/bin/ip" <<'EOF'
+#!/bin/sh
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "$*" in
+  "-4 rule show"|"-6 rule show") cat "$here/rules" ;;
+  "route get 100.100.100.100")
+    printf '%s\n' '100.100.100.100 dev tailscale0 table 52 src 100.64.0.1'
+    ;;
+  *) printf 'bad ip: %s\n' "$*" >&2; exit 1 ;;
+esac
+EOF
+    cat >"$dir/bin/ethtool" <<EOF
+#!/bin/sh
+printf '%s\n' 'Features for tailscale0:'
+printf '%s\n' 'tx-udp-segmentation: ${gro}'
+printf '%s\n' 'rx-udp-gro-forwarding: ${gro}'
+EOF
+    chmod 755 "$dir/bin/ip" "$dir/bin/ethtool"
+  }
+  rules=$(cat <<'EOF'
+0:	from all lookup local
+5210:	from all fwmark 0x80000/0xff0000 lookup main
+5230:	from all fwmark 0x80000/0xff0000 lookup default
+5250:	from all fwmark 0x80000/0xff0000 unreachable
+5270:	from all lookup 52
+32766:	from all lookup main
+32767:	from all lookup default
+EOF
+)
+  write_live "$work/live" "$rules" on 1
+  run_expect 0 "$0" --live --sys-root "$work/live/sys" --command-path "$work/live/bin"
+  need 'ok tailscale0 '
+  need 'ok rule4-5250 '
+  need 'ok rule6-5270 '
+  need 'ok fwmark '
+  need 'ok magicdns '
+  need 'ok mtu found=1280 '
+  need 'ok gro-tx-udp-segmentation '
+  need 'ok gro-rx-udp-gro-forwarding '
+  none '^FAIL '
+
+  printf '%s\n' '0:	from all lookup local' '5210:	from all fwmark 0x80000/0xff0000 lookup main' \
+    '5230:	from all fwmark 0x80000/0xff0000 lookup default' '5270:	from all lookup 52' \
+    >"$work/live/bin/rules"
+  run_expect 1 "$0" --live --sys-root "$work/live/sys" --command-path "$work/live/bin"
+  need 'FAIL rule4-5250 '
+
+  write_live "$work/groff" "$rules" off 1
+  run_expect 1 "$0" --live --sys-root "$work/groff/sys" --command-path "$work/groff/bin"
+  need 'FAIL gro-tx-udp-segmentation found=off '
+  need 'FAIL gro-rx-udp-gro-forwarding found=off '
+
+  write_live "$work/nodev" "$rules" on 0
+  run_expect 1 "$0" --live --sys-root "$work/nodev/sys" --command-path "$work/nodev/bin"
+  need 'FAIL tailscale0 found=missing '
+
+  run_expect 0 "$0" --help
+  run_expect 2 "$0" --no-such
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+if ((selftest)); then
+  run_selftest
+  printf 'ok\n'
+  exit 0
+fi
+
+if ((explicit)); then
+  for config in "${configs[@]}"; do
+    check_file "$config"
+  done
+elif ((live == 0)); then
+  while IFS= read -r config; do
+    [[ -n $config ]] || continue
+    check_file "$config"
+  done < <(machine_configs)
+fi
+
+if ((live)); then
+  check_live
+fi
+
+finish
