@@ -105,6 +105,7 @@ _patches=(
   0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
   0093-misc-rust-rg-shmring-ipc.patch
   0094-mm-process-madvise-same-uid-willneed.patch
+  0095-sched-intel-pstate-hybrid-eas-idle-pref.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

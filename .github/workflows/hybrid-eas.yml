@@ -1,0 +1,69 @@
+name: hybrid-eas
+
+# Boot the checked-out commit with a mocked hybrid processor and check patch 0095:
+# when EAS runs, and where it puts interactive and background wakeups.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0095-sched-intel-pstate-hybrid-eas-idle-pref.patch
+      - ci/hybrid-eas/**
+      - .github/workflows/hybrid-eas.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    name: kvm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: hybrid-eas-${{ hashFiles('*.patch', 'ci/hybrid-eas/guest.config') }}
+          restore-keys: hybrid-eas-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            cpio busybox-static qemu-system-x86 ccache
+          if [ ! -e /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo udevadm settle
+          sudo chmod 666 /dev/kvm
+      - name: Boot
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/hybrid-eas/run.sh \
+            "$GITHUB_WORKSPACE" "$HOME/hybrid-eas-work" "$HOME/linux-rg-srcdest"
+      - name: Keep the compiled objects
+        if: always() && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Keep the logs of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hybrid-eas-serial
+          path: ~/hybrid-eas-work/serial-*.log
+          if-no-files-found: warn

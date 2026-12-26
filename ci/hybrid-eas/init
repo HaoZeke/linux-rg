@@ -1,0 +1,109 @@
+#!/bin/sh
+# Report whether EAS runs in the guest, then measure wakeups. The command line
+# says what: he_seconds=N for each measurement, he_rounds=N to repeat it,
+# he_bore=0 to turn kernel.sched_bore off, and he_modes=1 to go through the modes
+# of intel_pstate at the end.
+#
+# BORE lets an interactive task preempt a busy CPU at once. That leaves little to
+# wait for, so the idle CPU shows more in the latency without it.
+set -eu
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t tracefs tracefs /sys/kernel/tracing
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+for group in background chain; do
+	mkdir /sys/fs/cgroup/$group
+	echo threaded >/sys/fs/cgroup/$group/cgroup.type
+done
+echo +cpu >/sys/fs/cgroup/cgroup.subtree_control
+
+pstate=/sys/devices/system/cpu/intel_pstate/status
+features=/sys/kernel/debug/sched/features
+param=/sys/module/intel_pstate/parameters/hybrid_eas_smt
+ecpus=f0
+seconds=10
+rounds=1
+bore=1
+modes=0
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	he_seconds=*) seconds=${arg#*=} ;;
+	he_rounds=*) rounds=${arg#*=} ;;
+	he_bore=*) bore=${arg#*=} ;;
+	he_modes=*) modes=${arg#*=} ;;
+	esac
+done
+
+say() {
+	printf 'he: %s\n' "$*"
+}
+
+# The last word of the kernel: "starting EAS" or "stopping EAS".
+eas() {
+	last=$(dmesg | sed -n 's/.*sched_energy_set: \(starting\|stopping\) EAS.*/\1/p' | tail -n 1)
+	if [ "$last" = starting ]; then echo on; else echo off; fi
+}
+
+state() {
+	policy0=/sys/devices/system/cpu/cpufreq/policy0
+	say "state $1 mode $(cat $pstate) driver $(cat $policy0/scaling_driver 2>/dev/null || echo none)" \
+		"governor $(cat $policy0/scaling_governor 2>/dev/null || echo none) eas $(eas)"
+}
+
+say "version $(cat /proc/version)"
+say "cmdline $(cat /proc/cmdline)"
+say "hybrid_eas_smt $(cat $param 2>/dev/null || echo absent)"
+say "smt $(cat /sys/devices/system/cpu/smt/active)" \
+	"siblings $(cat /sys/devices/system/cpu/cpu[0-7]/topology/thread_siblings_list | tr '\n' ' ')"
+say "capacity $(cat /sys/devices/system/cpu/cpu[0-7]/cpu_capacity 2>/dev/null | tr '\n' ' ')"
+say "energy_model $(ls /sys/kernel/debug/energy_model 2>/dev/null | tr '\n' ' ')"
+echo "$bore" >/proc/sys/kernel/sched_bore
+say "sched_bore $(cat /proc/sys/kernel/sched_bore)"
+state boot
+dmesg | sed -n 's/^.*\(Checking EAS.*\|root_domain [0-9].*\|sched_energy_set.*\)$/he: kernel: \1/p' | tail -n 4
+
+with_pref() {
+	wakeup-bench wakeup "$seconds" "$ecpus"
+}
+
+without_pref() {
+	echo NO_EAS_IDLE_PREF >$features
+	wakeup-bench wakeup-without-idle-pref "$seconds" "$ecpus"
+	echo EAS_IDLE_PREF >$features
+}
+
+# The order changes with each round, so that neither side always goes first.
+round=0
+while [ "$round" -lt "$rounds" ]; do
+	if [ "$(cat $param 2>/dev/null)" != Y ]; then
+		with_pref
+	elif [ $((round % 2)) = 0 ]; then
+		with_pref
+		without_pref
+	else
+		without_pref
+		with_pref
+	fi
+	round=$((round + 1))
+done
+
+if [ "$modes" = 1 ]; then
+	for mode in passive active; do
+		echo "$mode" >$pstate
+		sleep 1
+		state "$mode"
+	done
+	# In passive mode EAS follows the governor.
+	echo passive >$pstate
+	for governor in performance schedutil; do
+		for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+			echo "$governor" >"$policy/scaling_governor"
+		done
+		sleep 1
+		state "$governor"
+	done
+fi
+say "done"
+poweroff -f

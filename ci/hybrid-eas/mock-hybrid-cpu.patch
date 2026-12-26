@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] x86: a mocked hybrid processor with HWP, for a test guest
+
+For tests only: PKGBUILD does not list this patch. ci/hybrid-eas/run.sh puts it
+on top of the series, so that intel_pstate finds P-cores and E-cores with HWP in
+a guest and does the rest itself.
+
+---
+ arch/x86/include/asm/mock_hybrid.h | 37 +++++++++++++++
+ arch/x86/kernel/cpu/Makefile       |  1 +
+ arch/x86/kernel/cpu/common.c       |  2 +
+ arch/x86/kernel/cpu/mock_hybrid.c  | 96 ++++++++++++++++++++++++++++++++++++++
+ drivers/cpufreq/intel_pstate.c     |  2 +
+ 5 files changed, 138 insertions(+)
+
+diff --git a/arch/x86/include/asm/mock_hybrid.h b/arch/x86/include/asm/mock_hybrid.h
+new file mode 100644
+index 0000000..6e6b937
+--- /dev/null
++++ b/arch/x86/include/asm/mock_hybrid.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_X86_MOCK_HYBRID_H
++#define _ASM_X86_MOCK_HYBRID_H
++
++#include <linux/types.h>
++
++struct cpuinfo_x86;
++
++void mock_hybrid_identify(struct cpuinfo_x86 *c);
++u64 mock_hybrid_rdmsr(int cpu, u32 msr);
++void mock_hybrid_wrmsr(int cpu, u32 msr, u64 val);
++
++/* For intel_pstate.c, after its headers. */
++#ifdef MOCK_HYBRID_MSRS
++static inline int mock_hybrid_read(int cpu, u32 msr, u64 *val)
++{
++	*val = mock_hybrid_rdmsr(cpu, msr);
++	return 0;
++}
++
++static inline int mock_hybrid_write(int cpu, u32 msr, u64 val)
++{
++	mock_hybrid_wrmsr(cpu, msr, val);
++	return 0;
++}
++
++#undef rdmsrq
++#define rdmsrq(msr, val)		((val) = mock_hybrid_rdmsr(raw_smp_processor_id(), msr))
++#define wrmsrq(msr, val)		mock_hybrid_wrmsr(raw_smp_processor_id(), msr, val)
++#define rdmsrq_safe(msr, val)		mock_hybrid_read(raw_smp_processor_id(), msr, val)
++#define wrmsrq_safe(msr, val)		mock_hybrid_write(raw_smp_processor_id(), msr, val)
++#define rdmsrq_on_cpu(cpu, msr, val)	mock_hybrid_read(cpu, msr, val)
++#define wrmsrq_on_cpu(cpu, msr, val)	mock_hybrid_write(cpu, msr, val)
++#define rdmsrq_safe_on_cpu(cpu, msr, val)	mock_hybrid_read(cpu, msr, val)
++#endif
++
++#endif
+diff --git a/arch/x86/kernel/cpu/Makefile b/arch/x86/kernel/cpu/Makefile
+index 5b1070e..e2f7614 100644
+--- a/arch/x86/kernel/cpu/Makefile
++++ b/arch/x86/kernel/cpu/Makefile
+@@ -25,6 +25,7 @@ obj-y			+= rdrand.o
+ obj-y			+= match.o
+ obj-y			+= bugs.o
+ obj-y			+= aperfmperf.o
++obj-y			+= mock_hybrid.o
+ obj-y			+= cpuid-deps.o cpuid_0x2_table.o
+ obj-y			+= umwait.o
+ obj-y 			+= capflags.o powerflags.o
+diff --git a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+index 7e4eb70..30fbd95 100644
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -59,6 +59,7 @@
+ #include <asm/cpu.h>
+ #include <asm/mce.h>
+ #include <asm/msr.h>
++#include <asm/mock_hybrid.h>
+ #include <asm/cacheinfo.h>
+ #include <asm/memtype.h>
+ #include <asm/microcode.h>
+@@ -2118,6 +2119,7 @@ static void identify_cpu(struct cpuinfo_x86 *c)
+ 			c->x86_capability[i] |= boot_cpu_data.x86_capability[i];
+ 	}
+ 
++	mock_hybrid_identify(c);
+ 	ppin_init(c);
+ 
+ 	/* Init Machine Check Exception if available. */
+diff --git a/arch/x86/kernel/cpu/mock_hybrid.c b/arch/x86/kernel/cpu/mock_hybrid.c
+new file mode 100644
+index 0000000..6146a6c
+--- /dev/null
++++ b/arch/x86/kernel/cpu/mock_hybrid.c
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * A hybrid processor with HWP for a test guest. Hosted runners and QEMU have
++ * none.
++ *
++ * mock_hybrid_ecpus=LIST names the E-cores, which then share one L2. The other
++ * CPUs are P-cores. intel_pstate gets the MSRs of HWP from this file, and
++ * nothing selects a frequency: every CPU runs at the speed of the host.
++ */
++#include <linux/cpu.h>
++#include <linux/cpumask.h>
++#include <linux/init.h>
++#include <linux/percpu.h>
++#include <linux/sched/topology.h>
++#include <asm/cpufeature.h>
++#include <asm/intel-family.h>
++#include <asm/mock_hybrid.h>
++#include <asm/msr-index.h>
++#include <asm/processor.h>
++#include <asm/topology.h>
++
++#define E_CLUSTER_L2_ID		0x1000
++
++/* From bit 0: highest, guaranteed, efficient and lowest performance. */
++#define P_CORE_CAPS		0x010f1744ULL
++#define E_CORE_CAPS		0x010b112aULL
++
++static struct cpumask ecpus __ro_after_init;
++static bool mocked __ro_after_init;
++static DEFINE_PER_CPU(u64, hwp_request) = 0x80004401;
++static u64 pm_enable;
++
++static int __init mock_hybrid_setup(char *str)
++{
++	if (!str || cpulist_parse(str, &ecpus))
++		return -EINVAL;
++	mocked = true;
++	setup_force_cpu_cap(X86_FEATURE_HYBRID_CPU);
++	setup_force_cpu_cap(X86_FEATURE_HWP);
++	setup_force_cpu_cap(X86_FEATURE_HWP_EPP);
++	/* Without it schedutil has no fast switch and wakes a thread instead. */
++	setup_force_cpu_cap(X86_FEATURE_CONSTANT_TSC);
++	return 0;
++}
++early_param("mock_hybrid_ecpus", mock_hybrid_setup);
++
++void mock_hybrid_identify(struct cpuinfo_x86 *c)
++{
++	if (!mocked)
++		return;
++	if (cpumask_test_cpu(c->cpu_index, &ecpus)) {
++		c->topo.intel_type = INTEL_CPU_TYPE_ATOM;
++		c->topo.cpu_type = TOPO_CPU_TYPE_EFFICIENCY;
++		c->topo.l2c_id = E_CLUSTER_L2_ID;
++	} else {
++		c->topo.intel_type = INTEL_CPU_TYPE_CORE;
++		c->topo.cpu_type = TOPO_CPU_TYPE_PERFORMANCE;
++	}
++}
++
++u64 mock_hybrid_rdmsr(int cpu, u32 msr)
++{
++	switch (msr) {
++	case MSR_HWP_CAPABILITIES:
++		return cpumask_test_cpu(cpu, &ecpus) ? E_CORE_CAPS : P_CORE_CAPS;
++	case MSR_HWP_REQUEST:
++		return per_cpu(hwp_request, cpu);
++	case MSR_PM_ENABLE:
++		return pm_enable;
++	case MSR_PLATFORM_INFO:
++		return 18 << 8 | 4ULL << 40;
++	case MSR_TURBO_RATIO_LIMIT:
++		return 52;
++	default:
++		return 0;
++	}
++}
++
++void mock_hybrid_wrmsr(int cpu, u32 msr, u64 val)
++{
++	if (msr == MSR_HWP_REQUEST)
++		per_cpu(hwp_request, cpu) = val;
++	else if (msr == MSR_PM_ENABLE)
++		pm_enable = val;
++}
++
++/* There is no APERF. The scale of the frequency stays at its full value. */
++static int __init mock_hybrid_freq_invariance(void)
++{
++	if (mocked && !arch_scale_freq_invariant()) {
++		guard(cpus_read_lock)();
++		freq_invariance_set_perf_ratio(SCHED_CAPACITY_SCALE, false);
++	}
++	return 0;
++}
++early_initcall(mock_hybrid_freq_invariance);
+diff --git a/drivers/cpufreq/intel_pstate.c b/drivers/cpufreq/intel_pstate.c
+index 1748414..495e206 100644
+--- a/drivers/cpufreq/intel_pstate.c
++++ b/drivers/cpufreq/intel_pstate.c
+@@ -37,6 +37,8 @@
+ #include <asm/cpufeature.h>
+ #include <asm/intel-family.h>
+ #include "../drivers/thermal/intel/thermal_interrupt.h"
++#define MOCK_HYBRID_MSRS
++#include <asm/mock_hybrid.h>
+ 
+ #define INTEL_PSTATE_SAMPLING_INTERVAL	(10 * NSEC_PER_MSEC)
+ 
+-- 
+2.53.0

@@ -1,0 +1,506 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP
+
+Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and
+without SMT it needs schedutil, so intel_pstate has to leave its active mode.
+Where it does run, it has no price for waiting: a task that wakes up stays on
+its busy previous CPU while an idle one of the same cost is next to it.
+
+intel_pstate.hybrid_eas_smt=1 changes that. It is off by default, and nothing
+changes without it.
+
+intel_pstate then uses capacity-aware scheduling and registers its Energy Model
+with SMT as well. sched_energy_allow_hybrid() tells the scheduler to accept SMT,
+and to do without schedutil while HWP selects the frequency in active mode. In
+passive mode EAS needs schedutil as before. The work that turns on asym packing
+for ITMT may still be queued at that point, so it is flushed before asym packing
+goes away.
+
+find_energy_efficient_cpu() ends in eas_hybrid_cpu(). When the CPU that energy
+selected is busy, a SCHED_NORMAL task takes an idle one: in the same cluster
+first, then elsewhere, and for both rather one with idle SMT siblings. That may
+cost up to a half more energy, which is one step between the types of CPU of the
+model. A perf domain of intel_pstate is one CPU, so a search inside a domain
+would find nothing. A task that is capped with uclamp_max stays out of that and,
+within the same limit, goes to the smaller type of CPU while one has the room.
+The scheduler feature EAS_IDLE_PREF turns the preference for idle CPUs off at run
+time, to compare.
+
+BORE lets an interactive task preempt a busy CPU at once, which already removes
+most of the wait. The idle CPU matters more with kernel.sched_bore=0, where the
+running task keeps the CPU until its slice ends.
+
+EAS still takes the threads of a core for CPUs of their own, so it overrates a
+core whose two threads are busy. HWP does not hear of the utilization that EAS
+assumes. The preference follows a talk by Ricardo Neri at LPC 2026, where half of
+the energy was the slack that gave most of the gain.
+
+There is no upstream commit.
+
+---
+ Documentation/admin-guide/kernel-parameters.txt |  11 ++
+ Documentation/admin-guide/pm/intel_pstate.rst   |  10 ++
+ Documentation/scheduler/sched-energy.rst        |   5 +-
+ drivers/cpufreq/intel_pstate.c                  |  43 +++++++-
+ include/linux/sched/topology.h                  |   4 +
+ kernel/sched/fair.c                             | 135 +++++++++++++++++++++++-
+ kernel/sched/features.h                         |   6 ++
+ kernel/sched/sched.h                            |   7 ++
+ kernel/sched/topology.c                         |  34 +++++-
+ 9 files changed, 244 insertions(+), 11 deletions(-)
+
+diff --git a/Documentation/admin-guide/kernel-parameters.txt b/Documentation/admin-guide/kernel-parameters.txt
+index 3df5c160aa58..7994ac878e31 100644
+--- a/Documentation/admin-guide/kernel-parameters.txt
++++ b/Documentation/admin-guide/kernel-parameters.txt
+@@ -2632,6 +2632,17 @@ Kernel parameters
+ 			  Do not enable capacity-aware scheduling (CAS) on
+ 			  hybrid systems
+ 
++	intel_pstate.hybrid_eas_smt=
++			[X86] Capacity-aware and energy-aware scheduling on
++			hybrid processors with SMT, and energy-aware scheduling
++			in active mode with HWP, without schedutil. A wakeup
++			that energy alone would queue on a busy CPU then takes
++			an idle one of nearly the same cost. A task that is
++			capped with uclamp_max goes to the smaller type of CPU
++			instead. intel_pstate=no_cas wins over the parameter.
++			Format: <bool>
++			Default: 0
++
+ 	intremap=	[X86-64,Intel-IOMMU,EARLY]
+ 			on	enable Interrupt Remapping (default)
+ 			off	disable Interrupt Remapping
+diff --git a/Documentation/admin-guide/pm/intel_pstate.rst b/Documentation/admin-guide/pm/intel_pstate.rst
+index 25fe5d88fea6..dc1e331a04b5 100644
+--- a/Documentation/admin-guide/pm/intel_pstate.rst
++++ b/Documentation/admin-guide/pm/intel_pstate.rst
+@@ -413,6 +413,16 @@ Energy-Aware Scheduling (EAS) support to be enabled in the CPU scheduler if
+ ``schedutil`` is used as the  ``CPUFreq`` governor which requires ``intel_pstate``
+ to operate in the :ref:`passive mode <passive_mode>`.
+ 
++``intel_pstate.hybrid_eas_smt=1`` in the kernel command line lifts both
++restrictions: CAS and the Energy Model are also used with SMT, where the scheduler
++takes the siblings of a core for CPUs of the same capacity, and EAS also starts in
++the :ref:`active mode <active_mode>` with HWP.  EAS then also prefers an idle CPU
++over a busy one when the estimated energy is at most a half higher, and first in the
++cluster of the busy one.  Tasks with ``SCHED_BATCH`` or ``SCHED_IDLE`` do not get that
++preference.  Nor do tasks with a ``uclamp_max`` below 1024: within the same limit, they
++go to the smaller type of CPU while one has the room.  ``EAS_IDLE_PREF`` in
++``/sys/kernel/debug/sched/features`` turns the preference for idle CPUs off.
++
+ The Energy Model registered by ``intel_pstate`` is artificial (that is, it is
+ based on abstract cost values and it does not include any real power numbers)
+ and it is relatively simple to avoid unnecessary computations in the scheduler.
+diff --git a/Documentation/scheduler/sched-energy.rst b/Documentation/scheduler/sched-energy.rst
+index 83bac0da4869..a357db12d07e 100644
+--- a/Documentation/scheduler/sched-energy.rst
++++ b/Documentation/scheduler/sched-energy.rst
+@@ -379,7 +379,8 @@ Consequently, the only sane governor to use together with EAS is schedutil,
+ because it is the only one providing some degree of consistency between
+ frequency requests and energy predictions.
+ 
+-Using EAS with any other governor than schedutil is not supported.
++Using EAS with any other governor than schedutil is not supported. The exception
++is intel_pstate.hybrid_eas_smt=1, where HWP selects the frequency by the load.
+ 
+ 
+ 6.5 Scale-invariant utilization signals
+@@ -401,4 +402,4 @@ EAS in its current form is SMT unaware and is not able to leverage
+ multithreaded hardware to save energy. EAS considers threads as independent
+ CPUs, which can actually be counter-productive for both performance and energy.
+ 
+-EAS on SMT is not supported.
++EAS on SMT is not supported, except with intel_pstate.hybrid_eas_smt=1.
+diff --git a/drivers/cpufreq/intel_pstate.c b/drivers/cpufreq/intel_pstate.c
+index 05c0ba06e1e3..51dbbbef05f4 100644
+--- a/drivers/cpufreq/intel_pstate.c
++++ b/drivers/cpufreq/intel_pstate.c
+@@ -357,6 +357,11 @@ static void intel_pstste_sched_itmt_work_fn(struct work_struct *work)
+ 
+ static DECLARE_WORK(sched_itmt_work, intel_pstste_sched_itmt_work_fn);
+ 
++static void intel_pstate_flush_itmt_work(void)
++{
++	flush_work(&sched_itmt_work);
++}
++
+ #define CPPC_MAX_PERF	U8_MAX
+ 
+ static void intel_pstate_set_itmt_prio(int cpu)
+@@ -521,6 +526,10 @@ static inline bool intel_pstate_acpi_pm_profile_server(void)
+ #endif /* CONFIG_ACPI */
+ 
+ #ifndef CONFIG_ACPI_CPPC_LIB
++static inline void intel_pstate_flush_itmt_work(void)
++{
++}
++
+ static inline int intel_pstate_get_cppc_guaranteed(int cpu)
+ {
+ 	return -ENOTSUPP;
+@@ -873,6 +882,13 @@ static u8 hybrid_get_cpu_type(unsigned int cpu)
+ 
+ static bool no_cas __ro_after_init;
+ 
++static bool hybrid_eas_smt __ro_after_init;
++module_param(hybrid_eas_smt, bool, 0444);
++MODULE_PARM_DESC(hybrid_eas_smt, "Energy-aware scheduling on hybrid processors, also with SMT and in active mode");
++
++/* CPU capacity scaling is on, and the scheduler was told about hybrid_eas_smt. */
++static bool hybrid_eas_active;
++
+ static struct cpudata *hybrid_max_perf_cpu __read_mostly;
+ /*
+  * Protects hybrid_max_perf_cpu, the capacity_perf fields in struct cpudata,
+@@ -1092,6 +1108,20 @@ static void hybrid_refresh_cpu_capacity_scaling(void)
+ 	hybrid_register_all_perf_domains();
+ }
+ 
++/*
++ * With hybrid_eas_smt, let EAS start with SMT, and without schedutil while HWP
++ * selects the frequency on its own. Called again when the mode of the driver
++ * changes, as EAS needs schedutil in passive mode.
++ */
++static void hybrid_update_eas(void)
++{
++	if (!hybrid_eas_active)
++		return;
++
++	sched_energy_allow_hybrid(hwp_active && intel_pstate_driver == &intel_pstate);
++	em_rebuild_sched_domains();
++}
++
+ static void hybrid_init_cpu_capacity_scaling(bool refresh)
+ {
+ 	/* Bail out if enabling capacity-aware scheduling is prohibited. */
+@@ -1105,16 +1135,24 @@ static void hybrid_init_cpu_capacity_scaling(bool refresh)
+ 	 */
+ 	if (refresh) {
+ 		hybrid_refresh_cpu_capacity_scaling();
++		hybrid_update_eas();
+ 		return;
+ 	}
+ 
+ 	/*
+ 	 * On hybrid systems, use asym capacity instead of ITMT, but because
+ 	 * the capacity of SMT threads is not deterministic even approximately,
+-	 * do not do that when SMT is in use.
++	 * do not do that when SMT is in use, unless hybrid_eas_smt asks for it.
+ 	 */
+-	if (hwp_is_hybrid && !cpu_smt_possible() && arch_enable_hybrid_capacity_scale()) {
++	if (hwp_is_hybrid && (!cpu_smt_possible() || hybrid_eas_smt) &&
++	    arch_enable_hybrid_capacity_scale()) {
+ 		hybrid_refresh_cpu_capacity_scaling();
++		if (hybrid_eas_smt) {
++			/* A late run would turn asym packing back on. */
++			intel_pstate_flush_itmt_work();
++			hybrid_eas_active = true;
++			hybrid_update_eas();
++		}
+ 		/*
+ 		 * Disabling ITMT causes sched domains to be rebuilt to disable asym
+ 		 * packing and enable asym capacity and EAS.
+@@ -3489,6 +3527,7 @@ static void intel_pstate_driver_cleanup(void)
+ 	cpus_read_unlock();
+ 
+ 	intel_pstate_driver = NULL;
++	hybrid_update_eas();
+ }
+ 
+ static int intel_pstate_register_driver(struct cpufreq_driver *driver)
+diff --git a/include/linux/sched/topology.h b/include/linux/sched/topology.h
+index f96812d71c51..3171dbe494b7 100644
+--- a/include/linux/sched/topology.h
++++ b/include/linux/sched/topology.h
+@@ -228,10 +228,14 @@ extern void sched_update_asym_prefer_cpu(int cpu, int old_prio, int new_prio);
+ 
+ #if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL)
+ extern void rebuild_sched_domains_energy(void);
++extern void sched_energy_allow_hybrid(bool hw_freq);
+ #else
+ static inline void rebuild_sched_domains_energy(void)
+ {
+ }
++static inline void sched_energy_allow_hybrid(bool hw_freq)
++{
++}
+ #endif
+ 
+ #ifndef arch_scale_cpu_capacity
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 0772b1174291..0baa60aa03ea 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -9855,6 +9855,137 @@ compute_energy(struct energy_env *eenv, struct perf_domain *pd,
+ 	return energy;
+ }
+ 
++/* What it costs @pd to run @p on @dst_cpu. @eenv->task_busy_time is set. */
++static unsigned long
++eas_energy_delta(struct energy_env *eenv, struct perf_domain *pd,
++		 struct task_struct *p, int dst_cpu)
++{
++	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
++	unsigned long base, energy;
++
++	cpumask_and(cpus, perf_domain_span(pd), cpu_online_mask);
++	eenv->cpu_cap = get_actual_cpu_capacity(dst_cpu);
++	eenv->pd_cap = eenv->cpu_cap * cpumask_weight(cpus);
++	eenv_pd_busy_time(eenv, cpus, p);
++	base = compute_energy(eenv, pd, cpus, p, -1);
++	energy = compute_energy(eenv, pd, cpus, p, dst_cpu);
++
++	return energy > base ? energy - base : 0;
++}
++
++/*
++ * The last word on @target, the CPU that costs @p the least energy. For
++ * intel_pstate.hybrid_eas_smt, where every CPU is a perf domain of its own and
++ * the Energy Model only ranks the types of CPU.
++ *
++ * The model has no price for waiting. When CPUs cost the same, energy keeps the
++ * previous one, also while another task runs there and the next CPU is idle.
++ * The wakeup then waits for up to a slice. So in place of a busy @target take,
++ * in this order, an idle CPU of its cluster, or an idle one elsewhere, and for
++ * each of them rather one whose SMT siblings are idle as well.
++ *
++ * A task that is capped with uclamp_max does not take that way out, as it is
++ * better packed than fast. It goes to a smaller CPU than @target when one has
++ * the room: at the low end of the model a busy small CPU costs as much as a big
++ * one, and a task that once got to a big CPU would stay there.
++ *
++ * Between equals the lower energy wins. It may exceed that of @target by a half:
++ * enough for one step between the types of the model, from an LPE-core to an
++ * E-core or from there to a P-core, and not for two.
++ */
++static int eas_hybrid_cpu(struct task_struct *p, struct sched_domain *sd,
++			  struct perf_domain *pds, int prev_cpu, int target)
++{
++	unsigned long util_min = 0, util_max = SCHED_CAPACITY_SCALE;
++	unsigned long limit, best_delta = ULONG_MAX;
++	int cpu, best_cpu = target, best_rank = INT_MAX;
++	struct perf_domain *pd;
++	struct energy_env eenv;
++	bool capped;
++
++	if (!sched_energy_hybrid_enabled())
++		return target;
++
++	if (uclamp_is_used()) {
++		util_min = uclamp_eff_value(p, UCLAMP_MIN);
++		util_max = uclamp_eff_value(p, UCLAMP_MAX);
++	}
++	capped = util_max < SCHED_CAPACITY_SCALE;
++
++	if (!capped && (p->policy != SCHED_NORMAL || !sched_feat(EAS_IDLE_PREF) ||
++			choose_idle_cpu(target, p)))
++		return target;
++
++	for (pd = pds; pd; pd = pd->next) {
++		if (cpumask_test_cpu(target, perf_domain_span(pd)))
++			break;
++	}
++	if (!pd)
++		return target;
++
++	/* A task without utilization would be free everywhere. */
++	eenv_task_busy_time(&eenv, p, prev_cpu);
++	eenv.task_busy_time = max(eenv.task_busy_time, 1UL);
++	limit = eas_energy_delta(&eenv, pd, p, target);
++	limit = size_add(limit, limit / 2);
++
++	for (pd = pds; pd; pd = pd->next) {
++		const struct cpumask *span = perf_domain_span(pd);
++		int pd_cpu = -1, pd_rank = INT_MAX;
++		unsigned long delta;
++
++		for_each_cpu_and(cpu, span, sched_domain_span(sd)) {
++			bool idle = choose_idle_cpu(cpu, p);
++			unsigned long util;
++			int rank = 0;
++
++			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
++				continue;
++
++			util = cpu_util(cpu, p, cpu, 0);
++			if (capped) {
++				if (arch_scale_cpu_capacity(cpu) >=
++				    arch_scale_cpu_capacity(target) ||
++				    !fits_capacity(util, capacity_of(cpu)))
++					continue;
++				rank = !idle;
++			} else {
++				if (!idle)
++					continue;
++				if (!cpus_share_resources(cpu, target) ||
++				    !cpus_equal_capacity(cpu, target))
++					rank += 2;
++				if (sched_smt_active() && !is_core_idle(cpu))
++					rank += 1;
++			}
++			if (util_fits_cpu(util, util_min, util_max, cpu) <= 0)
++				continue;
++
++			/* The caches of the previous CPU break a tie. */
++			if (rank < pd_rank || (rank == pd_rank && cpu == prev_cpu)) {
++				pd_rank = rank;
++				pd_cpu = cpu;
++			}
++		}
++
++		if (pd_cpu < 0 || pd_rank > best_rank)
++			continue;
++
++		delta = eas_energy_delta(&eenv, pd, p, pd_cpu);
++		if (delta > limit)
++			continue;
++
++		if (pd_rank < best_rank || delta < best_delta ||
++		    (delta == best_delta && pd_cpu == prev_cpu)) {
++			best_rank = pd_rank;
++			best_delta = delta;
++			best_cpu = pd_cpu;
++		}
++	}
++
++	return best_cpu;
++}
++
+ /*
+  * find_energy_efficient_cpu(): Find most energy-efficient target CPU for the
+  * waking task. find_energy_efficient_cpu() looks for the CPU with maximum
+@@ -9927,7 +10058,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
+ 
+ 	sync_entity_load_avg(&p->se);
+ 	if (!task_util_est(p) && p_util_min == 0)
+-		return target;
++		return eas_hybrid_cpu(p, sd, pd, prev_cpu, target);
+ 
+ 	eenv_task_busy_time(&eenv, p, prev_cpu);
+ 
+@@ -10069,7 +10200,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
+ 	    ((best_fits < 0) && (best_actual_cap > prev_actual_cap)))
+ 		target = best_energy_cpu;
+ 
+-	return target;
++	return eas_hybrid_cpu(p, sd, rcu_dereference_all(rd->pd), prev_cpu, target);
+ }
+ 
+ /*
+diff --git a/kernel/sched/features.h b/kernel/sched/features.h
+index 8f0dee8fc475..c8e6d2f721e8 100644
+--- a/kernel/sched/features.h
++++ b/kernel/sched/features.h
+@@ -94,6 +94,12 @@ SCHED_FEAT(TTWU_QUEUE, true)
+  */
+ SCHED_FEAT(SIS_UTIL, true)
+ 
++/*
++ * With intel_pstate.hybrid_eas_smt=1, a wakeup that energy alone would queue
++ * on a busy CPU takes an idle one of nearly the same cost.
++ */
++SCHED_FEAT(EAS_IDLE_PREF, true)
++
+ /*
+  * Issue a WARN when we do multiple update_rq_clock() calls
+  * in a single rq->lock section. Default disabled because the
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index bb5f3c0938e2..962cfe9bae0e 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3980,17 +3980,24 @@ extern void __setparam_fair(struct task_struct *p, const struct sched_attr *attr
+ #define perf_domain_span(pd) (to_cpumask(((pd)->em_pd->cpus)))
+ 
+ DECLARE_STATIC_KEY_FALSE(sched_energy_present);
++DECLARE_STATIC_KEY_FALSE(sched_energy_hybrid);
+ 
+ static inline bool sched_energy_enabled(void)
+ {
+ 	return static_branch_unlikely(&sched_energy_present);
+ }
+ 
++static inline bool sched_energy_hybrid_enabled(void)
++{
++	return static_branch_unlikely(&sched_energy_hybrid);
++}
++
+ #else /* !(CONFIG_ENERGY_MODEL && CONFIG_CPU_FREQ_GOV_SCHEDUTIL): */
+ 
+ #define perf_domain_span(pd) NULL
+ 
+ static inline bool sched_energy_enabled(void) { return false; }
++static inline bool sched_energy_hybrid_enabled(void) { return false; }
+ 
+ #endif /* !(CONFIG_ENERGY_MODEL && CONFIG_CPU_FREQ_GOV_SCHEDUTIL) */
+ 
+diff --git a/kernel/sched/topology.c b/kernel/sched/topology.c
+index 2e355a658dfc..81d277d29f8f 100644
+--- a/kernel/sched/topology.c
++++ b/kernel/sched/topology.c
+@@ -228,6 +228,26 @@ static unsigned int sysctl_sched_energy_aware = 1;
+ static DEFINE_MUTEX(sched_energy_mutex);
+ static bool sched_energy_update;
+ 
++/* The driver of a hybrid processor asked for EAS with SMT. */
++DEFINE_STATIC_KEY_FALSE(sched_energy_hybrid);
++/* That driver leaves the frequency to the hardware. */
++static bool sched_energy_hw_freq;
++
++/**
++ * sched_energy_allow_hybrid() - Relax what EAS asks of a hybrid processor
++ * @hw_freq: The hardware selects the frequency of every CPU by its load
++ *
++ * EAS then starts with SMT, and while @hw_freq is true also without schedutil.
++ * It still needs asymmetric capacities, frequency invariance and an Energy
++ * Model for every CPU. The caller rebuilds the sched domains afterwards. It
++ * must not hold the CPU hotplug lock.
++ */
++void sched_energy_allow_hybrid(bool hw_freq)
++{
++	WRITE_ONCE(sched_energy_hw_freq, hw_freq);
++	static_branch_enable(&sched_energy_hybrid);
++}
++
+ static bool sched_is_eas_possible(const struct cpumask *cpu_mask)
+ {
+ 	bool any_asym_capacity = false;
+@@ -248,8 +268,11 @@ static bool sched_is_eas_possible(const struct cpumask *cpu_mask)
+ 		return false;
+ 	}
+ 
+-	/* EAS definitely does *not* handle SMT */
+-	if (sched_smt_active()) {
++	/*
++	 * EAS definitely does *not* handle SMT: it takes the siblings of a core
++	 * for CPUs of their own. A driver has to ask for it.
++	 */
++	if (sched_smt_active() && !sched_energy_hybrid_enabled()) {
+ 		if (sched_debug()) {
+ 			pr_info("rd %*pbl: Checking EAS, SMT is not supported\n",
+ 				cpumask_pr_args(cpu_mask));
+@@ -265,7 +288,7 @@ static bool sched_is_eas_possible(const struct cpumask *cpu_mask)
+ 		return false;
+ 	}
+ 
+-	if (!cpufreq_ready_for_eas(cpu_mask)) {
++	if (!READ_ONCE(sched_energy_hw_freq) && !cpufreq_ready_for_eas(cpu_mask)) {
+ 		if (sched_debug()) {
+ 			pr_info("rd %*pbl: Checking EAS: cpufreq is not ready\n",
+ 				cpumask_pr_args(cpu_mask));
+@@ -418,8 +441,9 @@ static void sched_energy_set(bool has_eas)
+  * EAS can be used on a root domain if it meets all the following conditions:
+  *    1. an Energy Model (EM) is available;
+  *    2. the SD_ASYM_CPUCAPACITY flag is set in the sched_domain hierarchy.
+- *    3. no SMT is detected.
+- *    4. schedutil is driving the frequency of all CPUs of the rd;
++ *    3. no SMT is detected, or sched_energy_allow_hybrid() was called;
++ *    4. schedutil is driving the frequency of all CPUs of the rd, or
++ *       sched_energy_allow_hybrid() says that the hardware does;
+  *    5. frequency invariance support is present;
+  */
+ static bool build_perf_domains(const struct cpumask *cpu_map)
+-- 
+2.53.0

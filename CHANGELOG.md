@@ -15,6 +15,17 @@ reason for each patch.
   parent cgroups. `swap.max` is not added. `MADV_COLD` and `MADV_PAGEOUT` are
   unchanged. `MADV_COLLAPSE` still needs the capability.
   `vm.process_madvise_same_uid=0` restores Linux 7.4.
+- `0095` adds `intel_pstate.hybrid_eas_smt`, off by default. With
+  `intel_pstate.hybrid_eas_smt=1` on the kernel command line, a hybrid Intel
+  processor gets energy-aware scheduling with SMT as well, and in the active mode
+  of `intel_pstate` without schedutil.
+  - A task that wakes up then takes an idle CPU in place of a busy one when that
+    costs up to a half more energy by the Energy Model, first in the same
+    cluster.
+  - A task with a `uclamp_max` below 1024 goes to E-cores instead while they have
+    the room.
+  - This is tested in a guest with a mocked hybrid processor. The power it saves
+    on a real one is not measured.
 
 ### Tools
 

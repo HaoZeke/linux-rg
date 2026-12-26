@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Offline selftest for patch 0095 and its ci/hybrid-eas guest. No root, no
+# kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0095-sched-intel-pstate-hybrid-eas-idle-pref.patch
+wf=.github/workflows/hybrid-eas.yml
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q "=$patch=" docs/patches.org || fail "$patch missing from docs/patches.org"
+grep -q '| 0095 |' README.md || fail "0095 missing from README.md patch table"
+
+# The option is off by default, read-only at run time, and documented.
+grep -qx '+static bool hybrid_eas_smt __ro_after_init;' "$patch" ||
+	fail "hybrid_eas_smt is not off by default"
+grep -qx '+module_param(hybrid_eas_smt, bool, 0444);' "$patch" ||
+	fail "hybrid_eas_smt is not a read-only parameter"
+grep -q '^+.*intel_pstate.hybrid_eas_smt=' "$patch" ||
+	fail "kernel-parameters.txt lacks intel_pstate.hybrid_eas_smt="
+
+# The mocked processor is for the guest alone.
+if grep -q 'mock-hybrid-cpu' PKGBUILD; then
+	fail "PKGBUILD applies the mocked processor"
+fi
+if grep -q 'mock_hybrid' ./*.patch; then
+	fail "a patch of the series has the mocked processor"
+fi
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on every branch"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf lacks the concurrency group"
+
+if command -v gcc >/dev/null 2>&1; then
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	gcc -O2 -Wall -Wextra -Werror -pthread -o "$tmp/wakeup-bench" ci/hybrid-eas/wakeup-bench.c
+fi
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error ci/hybrid-eas/init ci/hybrid-eas/*.sh scripts/linux-rg-hybrid-eas-selftest
+fi
+
+echo 'ok: patch 0095, its workflow and its guest are consistent'

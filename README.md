@@ -141,6 +141,7 @@ block does not match.
 | 0091 | cpufreq: amd-pstate: clamp resume perf and enforce policy limits | Mario Limonciello <mario.limonciello@amd.com>: Backport of tag amd-pstate-v7.5-2026-12-04, tip 320d3b0a3b950c87c555333965895bb368b0bc06, which Linux 7.4 does not contain. commit 320d3b0a3b95 |
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
+| 0095 | sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP | linux-rg <linux-rg@local>: Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and without SMT it needs schedutil, so intel_pstate has to leave its active mode. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -403,6 +404,7 @@ drop-ins.
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
+- `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` at 0 and at 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `ps` and `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
 - `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with their holder, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
