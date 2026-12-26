@@ -143,6 +143,7 @@ block does not match.
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
 | 0095 | sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP | linux-rg <linux-rg@local>: Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and without SMT it needs schedutil, so intel_pstate has to leave its active mode. |
+| 0100 | erofs: buffered RWF_DONTCACHE reads and larger file-backed requests | Wenjie Qi <qiwenjie@xiaomi.com>: Backport of two commits of the tag erofs-for-7.5-rc1, tip 4df0770d65011cc5d96925561c8db5089f4d5b10, which Linux 7.4 does not contain. commit 9968f13782b0 |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -398,6 +399,7 @@ drop-ins.
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
+- `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and uncompressed EROFS images with a memory limit, with `0100` and without it, in a virtual machine
 - `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload

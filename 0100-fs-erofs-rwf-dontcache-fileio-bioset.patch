@@ -1,0 +1,276 @@
+From 9968f13782b0e57002b4019db6fbc3a089fe4281 Mon Sep 17 00:00:00 2001
+From: Wenjie Qi <qiwenjie@xiaomi.com>
+Date: Thu, 19 Nov 2026 11:52:50 +0800
+Subject: [PATCH] erofs: buffered RWF_DONTCACHE reads and larger file-backed requests
+
+Backport of two commits of the tag erofs-for-7.5-rc1, tip
+4df0770d65011cc5d96925561c8db5089f4d5b10, which Linux 7.4 does not
+contain. Gao Xiang sent the tag to Linus Torvalds on 2026-12-20.
+
+9968f13782b0 ("erofs: enable buffered RWF_DONTCACHE reads"), Wenjie Qi:
+preadv2() with RWF_DONTCACHE returned -EOPNOTSUPP on EROFS. The files now
+have FOP_DONTCACHE, so the page cache that such a read brings in is
+dropped once the data is copied. The neighbours that a compressed read
+decompresses along with the page it wants are marked for that as well,
+and the part of a compressed cluster in front of the readahead window is
+no longer filled in again after it was dropped. Reads without the flag do
+what they did.
+
+0f789e4c40a2 ("erofs: allocate file-backed mount requests from a
+bio_set"), Daejun Park: a mount of an image file without a loop device
+read at most 16 segments in one request. The requests come from a bio_set
+with a mempool now and hold up to BIO_MAX_VECS segments.
+
+Both apply to 7.4 without a change. fs/erofs is the same in 7.4 as in
+7.4-rc7, the base of the tag. The other commits of the tag are left out,
+among them 21fd66498893, which lets O_DIRECT read a compressed file.
+
+---
+diff --git a/fs/erofs/data.c b/fs/erofs/data.c
+index e0b4ab96b..239eeba72 100644
+--- a/fs/erofs/data.c
++++ b/fs/erofs/data.c
+@@ -534,4 +534,5 @@ const struct file_operations erofs_file_fops = {
+ 	.get_unmapped_area = thp_get_unmapped_area,
+ 	.splice_read	= filemap_splice_read,
+ 	.setlease	= generic_setlease,
++	.fop_flags	= FOP_DONTCACHE,
+ };
+diff --git a/fs/erofs/fileio.c b/fs/erofs/fileio.c
+index e13293ec7..1aa6324b3 100644
+--- a/fs/erofs/fileio.c
++++ b/fs/erofs/fileio.c
+@@ -7,13 +7,15 @@
+ #include <trace/events/erofs.h>
+ 
+ struct erofs_fileio_rq {
+-	struct bio_vec bvecs[16];
+-	struct bio bio;
+ 	struct kiocb iocb;
+ 	struct super_block *sb;
+ 	refcount_t ref;
++	/* must be last: inline bvecs follow the bio */
++	struct bio bio;
+ };
+ 
++static struct bio_set erofs_fileio_bioset;
++
+ struct erofs_fileio {
+ 	struct erofs_map_blocks map;
+ 	struct erofs_map_dev dev;
+@@ -38,9 +40,8 @@ static void erofs_fileio_ki_complete(struct kiocb *iocb, long ret)
+ 		rq->bio.bi_status = errno_to_blk_status(ret);
+ 	}
+ 	bio_endio(&rq->bio);
+-	bio_uninit(&rq->bio);
+ 	if (refcount_dec_and_test(&rq->ref))
+-		kfree(rq);
++		bio_put(&rq->bio);
+ }
+ 
+ static void erofs_fileio_rq_submit(struct erofs_fileio_rq *rq)
+@@ -56,22 +57,25 @@ static void erofs_fileio_rq_submit(struct erofs_fileio_rq *rq)
+ 	if (test_opt(&EROFS_SB(rq->sb)->opt, DIRECT_IO) &&
+ 	    rq->iocb.ki_filp->f_mode & FMODE_CAN_ODIRECT)
+ 		rq->iocb.ki_flags = IOCB_DIRECT;
+-	iov_iter_bvec(&iter, ITER_DEST, rq->bvecs, rq->bio.bi_vcnt,
++	iov_iter_bvec(&iter, ITER_DEST, rq->bio.bi_io_vec, rq->bio.bi_vcnt,
+ 		      rq->bio.bi_iter.bi_size);
+ 	scoped_with_creds(rq->iocb.ki_filp->f_cred)
+ 		ret = vfs_iocb_iter_read(rq->iocb.ki_filp, &rq->iocb, &iter);
+ 	if (ret != -EIOCBQUEUED)
+ 		erofs_fileio_ki_complete(&rq->iocb, ret);
+ 	if (refcount_dec_and_test(&rq->ref))
+-		kfree(rq);
++		bio_put(&rq->bio);
+ }
+ 
+ static struct erofs_fileio_rq *erofs_fileio_rq_alloc(struct super_block *sb,
+-						     struct file *file)
++		struct file *file, unsigned short nr_vecs)
+ {
+-	struct erofs_fileio_rq *rq = kzalloc_obj(*rq, GFP_KERNEL | __GFP_NOFAIL);
++	struct bio *bio = bio_alloc_bioset(NULL, nr_vecs, REQ_OP_READ,
++					   GFP_NOIO, &erofs_fileio_bioset);
++	struct erofs_fileio_rq *rq =
++			container_of(bio, struct erofs_fileio_rq, bio);
+ 
+-	bio_init(&rq->bio, NULL, rq->bvecs, ARRAY_SIZE(rq->bvecs), REQ_OP_READ);
++	memset(rq, 0, offsetof(struct erofs_fileio_rq, bio));
+ 	rq->iocb.ki_filp = file;
+ 	rq->sb = sb;
+ 	refcount_set(&rq->ref, 2);
+@@ -80,7 +84,8 @@ static struct erofs_fileio_rq *erofs_fileio_rq_alloc(struct super_block *sb,
+ 
+ struct bio *erofs_fileio_bio_alloc(struct erofs_map_dev *mdev)
+ {
+-	return &erofs_fileio_rq_alloc(mdev->m_sb, mdev->m_dif->file)->bio;
++	return &erofs_fileio_rq_alloc(mdev->m_sb, mdev->m_dif->file,
++				      BIO_MAX_VECS)->bio;
+ }
+ 
+ void erofs_fileio_submit_bio(struct bio *bio)
+@@ -108,11 +113,13 @@ static int erofs_fileio_iomap_read_folio_range(const struct iomap_iter *iter,
+ 			   offset_in_folio(folio, iter->pos))) {
+ 		struct super_block *sb = iter_ctx->realinode->i_sb;
+ 		struct erofs_device_info *dif = iter->iomap.private;
++		unsigned int nr_vecs = DIV_ROUND_UP(iomap_length(iter),
++						    PAGE_SIZE);
+ 
+ 		/* submit the existing range if there was one. */
+ 		if (ctx->read_ctx)
+ 			erofs_fileio_iomap_submit_read(iter, ctx);
+-		rq = erofs_fileio_rq_alloc(sb, dif->file);
++		rq = erofs_fileio_rq_alloc(sb, dif->file, bio_max_segs(nr_vecs));
+ 		rq->bio.bi_iter.bi_sector = sector;
+ 		bio_add_folio_nofail(&rq->bio, folio, plen,
+ 				offset_in_folio(folio, iter->pos));
+@@ -161,10 +168,22 @@ int erofs_read_meta_folio(struct file *file, struct folio *folio)
+ 		}
+ 	}
+ 
+-	io.rq = erofs_fileio_rq_alloc(inode->i_sb, io.dev.m_dif->file);
++	io.rq = erofs_fileio_rq_alloc(inode->i_sb, io.dev.m_dif->file, 1);
+ 	io.rq->bio.bi_end_io = erofs_fileio_meta_endio;
+ 	io.rq->bio.bi_iter.bi_sector = pos >> 9;
+ 	bio_add_folio_nofail(&io.rq->bio, folio, len, 0);
+ 	erofs_fileio_rq_submit(io.rq);
+ 	return 0;
+ }
++
++int __init erofs_init_fileio(void)
++{
++	return bioset_init(&erofs_fileio_bioset, BIO_POOL_SIZE,
++			   offsetof(struct erofs_fileio_rq, bio),
++			   BIOSET_NEED_BVECS);
++}
++
++void erofs_exit_fileio(void)
++{
++	bioset_exit(&erofs_fileio_bioset);
++}
+diff --git a/fs/erofs/internal.h b/fs/erofs/internal.h
+index c16dfa752..d567b88d7 100644
+--- a/fs/erofs/internal.h
++++ b/fs/erofs/internal.h
+@@ -321,10 +321,11 @@ static inline unsigned int erofs_inode_datalayout(unsigned int ifmt)
+ 
+ /* reclaiming is never triggered when allocating new folios. */
+ static inline struct folio *erofs_grab_folio_nowait(struct address_space *as,
+-						    pgoff_t index)
++						    pgoff_t index, bool dropbehind)
+ {
+ 	return __filemap_get_folio(as, index,
+-			FGP_LOCK|FGP_CREAT|FGP_NOFS|FGP_NOWAIT,
++			FGP_LOCK | FGP_CREAT | FGP_NOFS | FGP_NOWAIT |
++			(dropbehind ? FGP_DONTCACHE : 0),
+ 			readahead_gfp_mask(as) & ~__GFP_RECLAIM);
+ }
+ 
+@@ -511,9 +512,13 @@ int z_erofs_parse_cfgs(struct super_block *sb, struct erofs_super_block *dsb);
+ #ifdef CONFIG_EROFS_FS_BACKED_BY_FILE
+ struct bio *erofs_fileio_bio_alloc(struct erofs_map_dev *mdev);
+ void erofs_fileio_submit_bio(struct bio *bio);
++int __init erofs_init_fileio(void);
++void erofs_exit_fileio(void);
+ #else
+ static inline struct bio *erofs_fileio_bio_alloc(struct erofs_map_dev *mdev) { return NULL; }
+ static inline void erofs_fileio_submit_bio(struct bio *bio) {}
++static inline int erofs_init_fileio(void) { return 0; }
++static inline void erofs_exit_fileio(void) {}
+ #endif
+ 
+ #ifdef CONFIG_EROFS_FS_PAGE_CACHE_SHARE
+diff --git a/fs/erofs/ishare.c b/fs/erofs/ishare.c
+index ea146fa8a..585bf4614 100644
+--- a/fs/erofs/ishare.c
++++ b/fs/erofs/ishare.c
+@@ -190,6 +190,7 @@ const struct file_operations erofs_ishare_fops = {
+ 	.get_unmapped_area = thp_get_unmapped_area,
+ 	.splice_read	= erofs_ishare_splice_read,
+ 	.fadvise	= erofs_ishare_fadvise,
++	.fop_flags	= FOP_DONTCACHE,
+ };
+ 
+ struct inode *erofs_real_inode(struct inode *inode, bool *need_iput)
+diff --git a/fs/erofs/super.c b/fs/erofs/super.c
+index e550d00bc..b0250962a 100644
+--- a/fs/erofs/super.c
++++ b/fs/erofs/super.c
+@@ -1117,6 +1117,10 @@ static int __init erofs_module_init(void)
+ 	if (err)
+ 		goto ishare_err;
+ 
++	err = erofs_init_fileio();
++	if (err)
++		goto fileio_err;
++
+ 	err = register_filesystem(&erofs_fs_type);
+ 	if (err)
+ 		goto fs_err;
+@@ -1124,6 +1128,8 @@ static int __init erofs_module_init(void)
+ 	return 0;
+ 
+ fs_err:
++	erofs_exit_fileio();
++fileio_err:
+ 	erofs_exit_ishare();
+ ishare_err:
+ 	erofs_exit_sysfs();
+@@ -1139,6 +1145,7 @@ shrinker_err:
+ static void __exit erofs_module_exit(void)
+ {
+ 	unregister_filesystem(&erofs_fs_type);
++	erofs_exit_fileio();
+ 	erofs_exit_ishare();
+ 
+ 	/* ensure all delayed rcu free inodes & pclusters are flushed */
+diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
+index 02a5342ce..412ff1433 100644
+--- a/fs/erofs/zdata.c
++++ b/fs/erofs/zdata.c
+@@ -512,6 +512,7 @@ struct z_erofs_frontend {
+ 	struct page *candidate_bvpage;
+ 	struct z_erofs_pcluster *pcl, *head;
+ 	enum z_erofs_pclustermode mode;
++	bool dropbehind;
+ 
+ 	erofs_off_t headoffset;
+ 
+@@ -1807,6 +1808,10 @@ static void z_erofs_pcluster_readmore(struct z_erofs_frontend *f,
+ 	erofs_off_t cur, end, headoffset = f->headoffset;
+ 	int err;
+ 
++	/* Avoid repopulating a prefix that dropbehind has already evicted. */
++	if (f->dropbehind && !backmost)
++		return;
++
+ 	if (backmost) {
+ 		if (rac)
+ 			end = headoffset + readahead_length(rac) - 1;
+@@ -1836,7 +1841,8 @@ static void z_erofs_pcluster_readmore(struct z_erofs_frontend *f,
+ 		pgoff_t index = cur >> PAGE_SHIFT;
+ 		struct folio *folio;
+ 
+-		folio = erofs_grab_folio_nowait(f->sharedinode->i_mapping, index);
++		folio = erofs_grab_folio_nowait(f->sharedinode->i_mapping, index,
++						f->dropbehind);
+ 		if (!IS_ERR_OR_NULL(folio)) {
+ 			if (folio_test_uptodate(folio))
+ 				folio_unlock(folio);
+@@ -1860,6 +1866,7 @@ static int z_erofs_read_folio(struct file *file, struct folio *folio)
+ 	int err;
+ 
+ 	trace_erofs_read_folio(realinode, folio, false);
++	f.dropbehind = folio_test_dropbehind(folio);
+ 	z_erofs_pcluster_readmore(&f, NULL, true);
+ 	err = z_erofs_scan_folio(&f, folio, false);
+ 	z_erofs_pcluster_readmore(&f, NULL, false);
+@@ -1890,6 +1897,7 @@ static void z_erofs_readahead(struct readahead_control *rac)
+ 	int err;
+ 
+ 	trace_erofs_readahead(realinode, readahead_index(rac), nrpages, false);
++	f.dropbehind = rac->dropbehind;
+ 	z_erofs_pcluster_readmore(&f, rac, true);
+ 
+ 	/* traverse from last to first for best metadata I/O performance */

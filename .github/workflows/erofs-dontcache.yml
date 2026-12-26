@@ -1,0 +1,126 @@
+name: erofs-dontcache
+
+# RWF_DONTCACHE reads of EROFS images in a KVM guest with a memory limit, on the
+# kernel without 0100 and with it, and the checks once more with KASAN and
+# lockdep.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0100-fs-erofs-rwf-dontcache-fileio-bioset.patch
+      - 'ci/erofs-dontcache/**'
+      - .github/workflows/erofs-dontcache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [plain, debug]
+    env:
+      PATCH: 0100-fs-erofs-rwf-dontcache-fileio-bioset.patch
+      IMAGES: /home/runner/images
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: erofs-dontcache-${{ matrix.name }}-${{ hashFiles('*.patch', 'ci/erofs-dontcache/*.config') }}
+          restore-keys: erofs-dontcache-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            kmod busybox-static qemu-system-x86 ccache clang llvm lld \
+            erofs-utils e2fsprogs
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: fs/erofs has no warning with W=1, from GCC and from Clang
+        if: matrix.name == 'plain'
+        run: |
+          set -o pipefail
+          tree=$(echo ~/replay/linux-*)
+          for llvm in '' LLVM=1; do
+            build=$HOME/w1${llvm:+-llvm}
+            log=$build.log
+            mkdir -p "$build"
+            make -C "$tree" O="$build" ARCH=x86 $llvm -s defconfig
+            # EROFS_FS_PAGE_CACHE_SHARE is off in the package. It compiles
+            # ishare.c, which 0100 changes too.
+            cat ci/erofs-dontcache/guest.config - >> "$build/.config" \
+              <<< CONFIG_EROFS_FS_PAGE_CACHE_SHARE=y
+            make -C "$tree" O="$build" ARCH=x86 $llvm -s olddefconfig
+            grep -qx CONFIG_EROFS_FS_PAGE_CACHE_SHARE=y "$build/.config"
+            make -C "$tree" O="$build" ARCH=x86 $llvm W=1 -j"$(nproc)" \
+              fs/erofs/ 2>&1 | tee "$log"
+            for source in data fileio ishare super zdata; do
+              grep -q "CC .*fs/erofs/$source.o" "$log"
+            done
+            ! grep -i 'warning:' "$log"
+          done
+      - name: The checks with KASAN and lockdep
+        if: matrix.name == 'debug'
+        run: |
+          SIZE=512 PARTS=checks MIXED=30 TIMEOUT=1200 ci/erofs-dontcache/run.sh \
+            ~/replay/linux-* ~/with ci/erofs-dontcache/debug.config
+      - name: Build with 0100 and without it
+        if: matrix.name == 'plain'
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          BUILD_ONLY=1 ci/erofs-dontcache/run.sh "$tree" ~/with
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          BUILD_ONLY=1 ci/erofs-dontcache/run.sh "$tree" ~/without
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels in turn
+        if: matrix.name == 'plain'
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1
+          for kernel in without with; do
+            PARTS=checks LOG=~/$kernel/checks.log \
+              ci/erofs-dontcache/run.sh "$tree" ~/$kernel
+          done
+          first=cached
+          for round in 1 2 3 4 5; do
+            for kernel in without with; do
+              PARTS=speed FIRST=$first LOG=~/$kernel/speed-$round.log \
+                ci/erofs-dontcache/run.sh "$tree" ~/$kernel
+            done
+            if [ $first = cached ]; then first=dontcache; else first=cached; fi
+          done
+          ci/erofs-dontcache/compare ~/without/*.log -- ~/with/*.log | tee ~/compare.log
+          exit "${PIPESTATUS[0]}"
+      - name: Keep the logs of the guests
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: erofs-dontcache-${{ matrix.name }}
+          path: |
+            ~/with/*.log
+            ~/without/*.log
+            ~/compare.log
+            ~/w1.log
+            ~/w1-llvm.log

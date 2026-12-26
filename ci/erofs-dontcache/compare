@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Compare the RESULT lines of guests without 0100 and of guests with it.
+
+  ci/erofs-dontcache/compare WITHOUT.log... -- WITH.log...
+
+Prints the median and the range of each measurement. Fails when RWF_DONTCACHE
+worked without 0100, or when it took half of the memory of the cached reads of
+either kernel or more. The speed is printed and has no limit: RWF_DONTCACHE
+drops the pages one by one, and was slower than cached reads on every machine
+that ran this.
+"""
+
+import re
+import statistics
+import sys
+
+SPEED = re.compile(
+    r"^RESULT (\S+) (cached|dontcache) speed (\S+) mean (\S+) peak (\S+)"
+    r" resident (\S+) scanned (\d+)$"
+)
+REFUSED = re.compile(r"^RESULT (\S+) dontcache refused: .*Operation not supported$")
+REQUESTS = re.compile(r"^RESULT (\S+) requests (\d+)$")
+FIELDS = ("MiB/s", "mean MiB", "peak MiB", "left MiB", "scanned pages")
+
+
+def read(paths):
+    speed, requests, refused = {}, {}, set()
+    for path in paths:
+        with open(path, encoding="utf-8", errors="replace") as log:
+            for line in log:
+                line = line.rstrip("\n")
+                if match := SPEED.match(line):
+                    values = [float(value) for value in match.groups()[2:]]
+                    speed.setdefault(match.group(1, 2), []).append(values)
+                elif match := REFUSED.match(line):
+                    refused.add(match.group(1))
+                elif match := REQUESTS.match(line):
+                    requests.setdefault(match.group(1), []).append(int(match.group(2)))
+    return speed, requests, refused
+
+
+def main():
+    if "--" not in sys.argv:
+        sys.exit(__doc__)
+    split = sys.argv.index("--")
+    arms = {
+        "without 0100": read(sys.argv[1:split]),
+        "with 0100": read(sys.argv[split + 1 :]),
+    }
+    median = {}
+    for arm, (speed, requests, refused) in arms.items():
+        for (image, how), runs in sorted(speed.items()):
+            cells = []
+            for name, values in zip(FIELDS, zip(*runs)):
+                middle = statistics.median(values)
+                median[arm, image, how, name] = middle
+                cells.append(f"{name} {middle:.1f} ({min(values):.1f}-{max(values):.1f})")
+            print(f"{arm:12}  {image:5} {how:9} {len(runs)} runs: " + ", ".join(cells))
+        for image in sorted(refused):
+            print(f"{arm:12}  {image:5} dontcache refused with EOPNOTSUPP")
+        for image, runs in sorted(requests.items()):
+            print(f"{arm:12}  {image}: {statistics.median(runs):.0f} reads of the image file")
+
+    failed = 0
+
+    def check(text, passed):
+        nonlocal failed
+        failed += not passed
+        print(("ok    " if passed else "FAIL  ") + text)
+
+    old, new = arms["without 0100"], arms["with 0100"]
+    for image in ("lz4", "plain"):
+        check(
+            f"{image}: refused without 0100",
+            image in old[2] and (image, "dontcache") not in old[0],
+        )
+        for arm in arms:
+            ours = "with 0100", image, "dontcache"
+            theirs = arm, image, "cached"
+            if (*ours, "MiB/s") not in median or (*theirs, "MiB/s") not in median:
+                check(f"{image}: measured {arm}", False)
+                continue
+            check(
+                f"{image}: less than half of the memory of cached reads {arm}",
+                median[*ours, "mean MiB"] * 2 < median[*theirs, "mean MiB"],
+            )
+            change = median[*ours, "MiB/s"] / median[*theirs, "MiB/s"] - 1
+            print(f"      {image}: {change:+.0%} speed against cached reads {arm}")
+    # The pages of the compressed data are single ones. The uncompressed image is
+    # read into large folios, and 16 segments were enough for those.
+    reads = [statistics.median(arm[1].get("lz4-file", [0])) for arm in (old, new)]
+    check("lz4-file: less than half as many reads of the image file", 0 < reads[1] * 2 < reads[0])
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

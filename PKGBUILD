@@ -107,6 +107,7 @@ _patches=(
   0093-misc-rust-rg-shmring-ipc.patch
   0094-mm-process-madvise-same-uid-willneed.patch
   0095-sched-intel-pstate-hybrid-eas-idle-pref.patch
+  0100-fs-erofs-rwf-dontcache-fileio-bioset.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

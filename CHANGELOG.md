@@ -20,6 +20,17 @@ reason for each patch.
     in the background from 85% of their limit down to 75%.
     `linux-rg-memcg.service` starts it, and is installed but not enabled.
   - `ci/memcg-bpf-ops` checks both in a KVM guest.
+- `0100` lets `preadv2` with `RWF_DONTCACHE` read a file on EROFS, which gave
+  `EOPNOTSUPP` before. The pages that the read brings into the page cache are
+  dropped once they are copied, so an image that is read once does not push
+  other pages out. It saves memory and not time: with a limit of 244 MiB the
+  reads took about 11 MiB and not 208, and were 5 to 39 percent slower than
+  cached reads on LZ4 and 13 to 60 percent slower on an uncompressed image,
+  depending on the machine. Reads without the flag are unchanged. A mount of
+  an image file without a loop device now reads up to 256 segments in one
+  request and not 16. Both are commits of Linux 7.5, by Wenjie Qi and Daejun
+  Park.
+  - `ci/erofs-dontcache` compares it in a KVM guest with the kernel without it.
 
 ### Tools
 
