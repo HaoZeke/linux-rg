@@ -70,6 +70,17 @@ reason for each patch.
   Park.
   - `ci/erofs-dontcache` compares it in a KVM guest with the kernel without it.
 
+### Packaging
+
+- `50-linux-rg-grokos.conf` sets `fs.pipe-user-pages-soft` to 262144
+  pages (1 GiB). The kernel default of 16384 pages is 64 MiB for one
+  user. Past that, `F_SETPIPE_SZ` returns EPERM and a new pipe is 8192
+  bytes. The hard cap and `fs.pipe-max-size` stay at the kernel default.
+- Each `51-linux-rg-net-*.conf` profile sets `net.core.rmem_max` and
+  `net.core.wmem_max` to 4194304. An unprivileged socket buffer request
+  is capped there and then doubled, so a 2 MiB request is stored as 4
+  MiB. `rmem_default` and `wmem_default` stay at the kernel default.
+
 ## 7.4-10 - 2026-12-26
 
 ### Kernel

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Prove the rgx1gen11 network sysctl: Wi-Fi lowat, fq, BBRv3, no ICMP
-# Timestamp replies, and the step of the ephemeral port search.
+# Timestamp replies, the step of the ephemeral port search, and 4 MiB
+# UDP buffer caps.
 # Without --live this reads 51-linux-rg-net-rgx1gen11.conf.
 # --live also reads the proc sysctl tree.
 set -euo pipefail
@@ -35,8 +36,9 @@ usage() {
 usage: rgx1gen11-net-check [options]
 
 Validate the rgx1gen11 network sysctl. The file sets tcp_notsent_lowat,
-fq as the default queue, bbr3, icmp_timestamp_ignore_all, and
-ip_local_port_step_width. Without --live the file beside this program is read. --live reads the installed drop-in and the proc values.
+fq as the default queue, bbr3, icmp_timestamp_ignore_all,
+ip_local_port_step_width, and rmem_max and wmem_max of 4194304.
+rmem_default and wmem_default stay unset. Without --live the file beside this program is read. --live reads the installed drop-in and the proc values.
 
 Options:
   --net-file PATH    Sysctl drop-in. --live defaults to
@@ -66,6 +68,20 @@ done
 if [[ $live -eq 1 && $net_explicit -eq 0 ]]; then
   net_file=/usr/lib/sysctl.d/51-linux-rg-net-rgx1gen11.conf
 fi
+
+want_unset() {
+  local key=$1 escaped
+  if [[ ! -r $net_file ]]; then
+    result FAIL "file-${key}" "missing" "unset"
+    return
+  fi
+  escaped=${key//./\\.}
+  if grep -Eq "^[[:space:]]*${escaped}[[:space:]]*=" "$net_file"; then
+    result FAIL "file-${key}" "set" "unset"
+  else
+    result ok "file-${key}" "unset" "unset"
+  fi
+}
 
 want_line() {
   local key=$1 want=$2 line value escaped
@@ -114,6 +130,10 @@ want_line net.ipv4.tcp_congestion_control bbr3
 want_line net.ipv4.tcp_ecn 3
 want_line net.ipv4.icmp_timestamp_ignore_all 1
 want_line net.ipv4.ip_local_port_step_width 100
+want_line net.core.rmem_max 4194304
+want_line net.core.wmem_max 4194304
+want_unset net.core.rmem_default
+want_unset net.core.wmem_default
 want_proc net.ipv4.tcp_notsent_lowat 131072
 want_proc net.ipv4.tcp_slow_start_after_idle 0
 want_proc net.core.netdev_budget 300
@@ -123,4 +143,6 @@ want_proc net.ipv4.tcp_congestion_control bbr3
 want_proc net.ipv4.tcp_ecn 3
 want_proc net.ipv4.icmp_timestamp_ignore_all 1
 want_proc net.ipv4.ip_local_port_step_width 100
+want_proc net.core.rmem_max 4194304
+want_proc net.core.wmem_max 4194304
 finish
