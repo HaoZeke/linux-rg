@@ -20,6 +20,14 @@ reason for each patch.
     in the background from 85% of their limit down to 75%.
     `linux-rg-memcg.service` starts it, and is installed but not enabled.
   - `ci/memcg-bpf-ops` checks both in a KVM guest.
+- `0089` ports Radu Toader's `softirq: Treat an interrupted idle task as idle
+  in tick_irq_exit()` (CachyOS `2d64c33370f8`, upstream `b251360cb2e6`).
+  `tick_irq_exit()` now checks `is_idle_task(current)` instead of
+  `sched_core_idle_cpu(cpu)` and removes `sched_core_idle_cpu()`, fixing
+  `sched_ext` cgroup `cpu.stat` idle over-accounting on unstable
+  `sched_clock` systems when a BPF scheduler holds a runnable task back while
+  its CPU idles. Touches only `include/linux/sched.h`,
+  `kernel/sched/syscalls.c`, and `kernel/softirq.c` (zero `fair.c` edits).
 
 ### Tools
 
@@ -45,6 +53,13 @@ reason for each patch.
   reports `landlock_abi`. Without perl or python it reads that number
   from `linux-rg-sandbox abi`. The sandbox guest starts that program
   with bash, and links `/dev/fd` so audit can sort.
+- `scx_rg_seat` (`scx/rg_seat/`, installed as `/usr/bin/scx_rg_seat`) adds a
+  safe-Rust loader and CO-RE BPF `sched_ext` workstation scheduler enforcing
+  hierarchical cgroup v2 `cpu.weight` and `cpu.max` bandwidth quotas with
+  per-LLC topology dispatch queues and clean SysRq-S / `SIGTERM` detach
+  fallback to EEVDF+BORE. `ci/scx-idle-rustsched/` and
+  `.github/workflows/scx-idle-rustsched.yml` verify both `0089` and
+  `scx_rg_seat` in a QEMU/KVM guest.
 
 ## 7.4-9 - 2026-12-26
 

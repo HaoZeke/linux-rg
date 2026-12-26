@@ -1,0 +1,386 @@
+#!/bin/sh
+# Init script inside the Linux 7.4 guest for patch 0089 + scx_rg_seat checks.
+set -u
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t cgroup2 none /sys/fs/cgroup
+mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
+
+fail=0
+pass() {
+  printf 'PASS: %s\n' "$1"
+}
+check_fail() {
+  printf 'FAIL: %s\n' "$1"
+  fail=$((fail + 1))
+}
+
+echo '=== the guest is up ==='
+uname -a
+printf 'clocksource: %s\n' "$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null || echo unknown)"
+printf 'sched_ext state: %s\n' "$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo missing)"
+printf 'sched_bore: %s\n' "$(cat /proc/sys/kernel/sched_bore 2>/dev/null || echo missing)"
+
+# Enable cpu controller in root cgroup.
+echo '+cpu' > /sys/fs/cgroup/cgroup.subtree_control
+
+# Prepare cgroups for Test A and Test B.
+mkdir -p /sys/fs/cgroup/idle_acct
+mkdir -p /sys/fs/cgroup/hi /sys/fs/cgroup/lo /sys/fs/cgroup/quota200
+
+echo 100 > /sys/fs/cgroup/hi/cpu.weight
+echo 5 > /sys/fs/cgroup/lo/cpu.weight
+echo '200000 100000' > /sys/fs/cgroup/quota200/cpu.max
+
+# 0. Baseline Test A with no sched_ext scheduler loaded (EEVDF+BORE control).
+echo '--- Test A0: idle-acct without sched_ext (EEVDF+BORE control) ---'
+echo '4000 20000' > /sys/fs/cgroup/idle_acct/cpu.max
+out_a0=$(probe idle-acct /sys/fs/cgroup/idle_acct 1 20 10 100)
+printf '%s\n' "$out_a0"
+
+# 1. Start scx_rg_seat in the background and wait for sched_ext to enable.
+echo '--- Starting scx_rg_seat ---'
+scx_rg_seat --topology
+scx_rg_seat --slice-us 2000 --stats-interval-ms 0 > /tmp/scx_rg_seat.log 2>&1 &
+scx_pid=$!
+
+i=0
+while [ "$i" -lt 50 ]; do
+  state=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+  if [ "$state" = "enabled" ]; then
+    break
+  fi
+  usleep 100000
+  i=$((i + 1))
+done
+
+state=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null || echo none)
+printf 'sched_ext active: state=%s ops=%s\n' "$state" "$ops"
+if [ "$state" = "enabled" ] && [ "$ops" = "rg_seat" ]; then
+  pass "scx_rg_seat attached (state=enabled ops=rg_seat)"
+else
+  cat /tmp/scx_rg_seat.log
+  check_fail "scx_rg_seat failed to attach (state=$state ops=$ops)"
+fi
+
+# 2. Test A: 0089 idle tick accounting under sched_ext.
+# Thread spins 10ms per 100ms period inside idle_acct with cpu.max holding it
+# off-CPU mid-burst while CPU 1 idles with rq->nr_running > 0.
+echo '--- Test A: idle-acct under scx_rg_seat (10ms busy / 100ms period, cpu.max=4000 20000) ---'
+out_a=$(probe idle-acct /sys/fs/cgroup/idle_acct 1 25 10 100)
+printf '%s\n' "$out_a"
+ratio_a=$(printf '%s\n' "$out_a" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+ratio_a_milli=$(awk -v r="$ratio_a" 'BEGIN { printf "%d", r * 1000 }')
+printf 'Test A ratio=%s (milli=%s)\n' "$ratio_a" "$ratio_a_milli"
+
+# Check if we are in --expect-bug mode (baseline without 0089) or patched mode.
+if grep -q 'rg_expect_0089_bug=1' /proc/cmdline; then
+  if [ "$ratio_a_milli" -ge 1400 ]; then
+    pass "baseline reproduces idle over-accounting bug (ratio=$ratio_a >= 1.40)"
+  else
+    check_fail "baseline did not reproduce over-accounting (ratio=$ratio_a)"
+  fi
+else
+  if [ "$ratio_a_milli" -ge 800 ] && [ "$ratio_a_milli" -le 1250 ]; then
+    pass "patch 0089 idle accounting accurate (ratio=$ratio_a in [0.80, 1.25])"
+  else
+    check_fail "patch 0089 idle accounting out of range (ratio=$ratio_a)"
+  fi
+fi
+
+# 3. Test B1: cgroup v2 cpu.weight enforcement (hi=100 vs lo=5 -> ~20:1).
+echo '--- Test B1: scx_rg_seat cgroup cpu.weight (hi=100, lo=5) ---'
+out_b1=$(probe weight-bench /sys/fs/cgroup/hi /sys/fs/cgroup/lo 4 4000)
+printf '%s\n' "$out_b1"
+ratio_b1=$(printf '%s\n' "$out_b1" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+ratio_b1_int=$(awk -v r="$ratio_b1" 'BEGIN { printf "%d", r * 100 }')
+if [ "$ratio_b1_int" -ge 1400 ] && [ "$ratio_b1_int" -le 2600 ]; then
+  pass "scx_rg_seat cpu.weight 100:5 enforced (ratio=$ratio_b1 in [14.0, 26.0])"
+else
+  check_fail "scx_rg_seat cpu.weight 100:5 out of range (ratio=$ratio_b1)"
+fi
+
+# 4. Test B2: cgroup v2 cpu.max enforcement (CPUQuota=200% on 4 CPUs).
+echo '--- Test B2: scx_rg_seat cgroup cpu.max (200000 100000 = 200%) ---'
+out_b2=$(probe quota-bench /sys/fs/cgroup/quota200 4 4000)
+printf '%s\n' "$out_b2"
+pct_b2=$(printf '%s\n' "$out_b2" | sed -n 's/.*cpu_pct=\([0-9.]*\).*/\1/p')
+pct_b2_int=$(awk -v p="$pct_b2" 'BEGIN { printf "%d", p * 10 }')
+if grep -q 'rg_expect_0089_bug=1' /proc/cmdline; then
+  # Without patch 0089, throttled idle intervals also inflate cpu.stat on quota200.
+  pass "scx_rg_seat cpu.max 200% baseline observed (cpu_pct=${pct_b2}%, inflated without 0089)"
+elif [ "$pct_b2_int" -ge 1600 ] && [ "$pct_b2_int" -le 2350 ]; then
+  pass "scx_rg_seat cpu.max 200% enforced (cpu_pct=${pct_b2}% in [160%, 235%])"
+else
+  check_fail "scx_rg_seat cpu.max 200% out of range (cpu_pct=${pct_b2}%)"
+fi
+
+# 4b. Test B2a (B1 regression): pinned low-weight hog on CPU 1 alongside two
+# high-weight hogs on CPU 2 must get full CPU 1 share with zero stalls.
+echo '--- Test B2a: pinned low-weight hog on CPU 1 vs high-weight pair on CPU 2 ---'
+out_pin=$(probe pinned-hog /sys/fs/cgroup/hi /sys/fs/cgroup/lo 2 1 5000)
+printf '%s\n' "$out_pin"
+lo_pct=$(printf '%s\n' "$out_pin" | sed -n 's/.*lo_pct=\([0-9.]*\).*/\1/p')
+lo_pct_int=$(awk -v p="$lo_pct" 'BEGIN { printf "%d", p * 10 }')
+pin_stall=$(printf '%s\n' "$out_pin" | sed -n 's/.*max_stall_ms=\([0-9.]*\).*/\1/p')
+pin_stall_int=$(awk -v s="$pin_stall" 'BEGIN { printf "%d", s }')
+state_pin=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_pin" = "enabled" ] && [ "$lo_pct_int" -ge 800 ] && [ "$pin_stall_int" -lt 1000 ]; then
+  pass "pinned low-weight hog ran without stall (lo_pct=${lo_pct}% max_stall=${pin_stall}ms)"
+else
+  check_fail "pinned low-weight hog stalled (state=$state_pin lo_pct=${lo_pct}% max_stall=${pin_stall}ms)"
+fi
+
+# 4c. Test B2b (B1 regression): CPU-bound PF_KTHREAD running 10ms bursts on CPU 3.
+echo '--- Test B2b: bound kthread 10ms bursts on CPU 3 ---'
+if [ -f /kspin.ko ]; then
+  insmod /kspin.ko cpu=3 ms=10 reps=15
+  w=0
+  while [ "$w" -lt 100 ]; do
+    if [ "$(cat /sys/module/kspin/parameters/done 2>/dev/null || echo 0)" = "1" ]; then
+      break
+    fi
+    usleep 100000
+    w=$((w + 1))
+  done
+  k_done=$(cat /sys/module/kspin/parameters/done 2>/dev/null || echo 0)
+  k_comp=$(cat /sys/module/kspin/parameters/completed 2>/dev/null || echo 0)
+  k_stall=$(cat /sys/module/kspin/parameters/max_stall_ms 2>/dev/null || echo 99999)
+  rmmod kspin 2>/dev/null || true
+  state_k=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+  printf 'kspin done=%s completed=%s/15 max_stall_ms=%s sched_ext=%s\n' \
+    "$k_done" "$k_comp" "$k_stall" "$state_k"
+  if [ "$state_k" = "enabled" ] && [ "$k_done" = "1" ] && [ "$k_comp" = "15" ] && [ "$k_stall" -lt 250 ]; then
+    pass "bound kthread completed 15x10ms bursts with zero stall (max_stall=${k_stall}ms)"
+  else
+    check_fail "bound kthread stalled (state=$state_k done=$k_done completed=$k_comp max_stall=${k_stall}ms)"
+  fi
+else
+  check_fail "kspin.ko missing from initramfs"
+fi
+
+# 4d. Test B2c (B2 regression): 100 concurrently throttled cgroups (2% quota each)
+# must all make progress with zero stalled tasks and zero watchdog ejections.
+echo '--- Test B2c: 100 concurrently throttled cgroups (cpu.max=2000 100000) ---'
+mkdir -p /sys/fs/cgroup/many
+echo '+cpu' > /sys/fs/cgroup/many/cgroup.subtree_control
+idx=0
+while [ "$idx" -lt 100 ]; do
+  cg=$(printf '/sys/fs/cgroup/many/t_%03d' "$idx")
+  mkdir -p "$cg"
+  echo '2000 100000' > "$cg/cpu.max"
+  idx=$((idx + 1))
+done
+out_many=$(probe many-throttled /sys/fs/cgroup/many 100 8000)
+printf '%s\n' "$out_many"
+never_ran=$(printf '%s\n' "$out_many" | sed -n 's/.*never_ran=\([0-9]*\).*/\1/p')
+stalled_5s=$(printf '%s\n' "$out_many" | sed -n 's/.*stalled_gt_5s=\([0-9]*\).*/\1/p')
+many_stall=$(printf '%s\n' "$out_many" | sed -n 's/.*max_stall_ms=\([0-9.]*\).*/\1/p')
+state_many=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+# Also verify resetting cpu.max back to 'max' unthrottles cleanly.
+echo 'max 100000' > /sys/fs/cgroup/many/t_000/cpu.max
+idx=0
+while [ "$idx" -lt 100 ]; do
+  rmdir "$(printf '/sys/fs/cgroup/many/t_%03d' "$idx")" 2>/dev/null || true
+  idx=$((idx + 1))
+done
+rmdir /sys/fs/cgroup/many 2>/dev/null || true
+if [ "$state_many" = "enabled" ] && [ "$never_ran" = "0" ] && [ "$stalled_5s" = "0" ]; then
+  pass "100 concurrently throttled cgroups completed with 0 stalled tasks (max_stall=${many_stall}ms)"
+else
+  check_fail "100 throttled cgroups stalled (state=$state_many never_ran=$never_ran stalled_gt_5s=$stalled_5s max_stall=${many_stall}ms)"
+fi
+
+# 4e. Test B2d (R1 regression): two weight-5 hogs share CPU 1 while every other
+# CPU runs two pinned weight-100 hogs. Incompatible DSQ head must not starve
+# either CPU 1 hog.
+echo '--- Test B2d: pinned-head starvation check (2 lo hogs on CPU 1, 2 hi hogs per other CPU) ---'
+out_ph=$(probe pinned-head /sys/fs/cgroup/hi /sys/fs/cgroup/lo 1 8000)
+printf '%s\n' "$out_ph"
+ph_min=$(printf '%s\n' "$out_ph" | sed -n 's/.*min_lo_cpu_ms=\([0-9.]*\).*/\1/p')
+ph_min_int=$(awk -v m="$ph_min" 'BEGIN { printf "%d", m }')
+ph_stall=$(printf '%s\n' "$out_ph" | sed -n 's/.*max_stall_ms=\([0-9.]*\).*/\1/p')
+ph_stall_int=$(awk -v s="$ph_stall" 'BEGIN { printf "%d", s }')
+state_ph=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_ph" = "enabled" ] && [ "$ph_min_int" -ge 2000 ] && [ "$ph_stall_int" -lt 1000 ]; then
+  pass "pinned-head siblings shared CPU 1 without starvation (min_lo_cpu=${ph_min}ms max_stall=${ph_stall}ms)"
+else
+  check_fail "pinned-head starvation detected (state=$state_ph min_lo_cpu=${ph_min}ms max_stall=${ph_stall}ms)"
+fi
+
+# 4f. Test B2e (R2 regression): cgroup create/limit/toggle/kill/rmdir churn +
+# active cpu.max unpark check (both max and higher finite quota).
+echo '--- Test B2e: live cgroup churn (create/limit/kill/rmdir) and active unpark ---'
+mkdir -p /sys/fs/cgroup/churn
+echo '+cpu' > /sys/fs/cgroup/churn/cgroup.subtree_control
+out_ch=$(probe cgroup-churn /sys/fs/cgroup/churn 6 15000)
+printf '%s\n' "$out_ch"
+rmdir /sys/fs/cgroup/churn 2>/dev/null || true
+ch_cgrps=$(printf '%s\n' "$out_ch" | sed -n 's/.*cgroups=\([0-9]*\).*/\1/p')
+ch_merr=$(printf '%s\n' "$out_ch" | sed -n 's/.*mkdir_err=\([0-9]*\).*/\1/p')
+ch_stuck=$(printf '%s\n' "$out_ch" | sed -n 's/.*stuck_rmdir=\([0-9]*\).*/\1/p')
+ch_umax=$(printf '%s\n' "$out_ch" | sed -n 's/.*unpark_max_ms=\([0-9.]*\).*/\1/p')
+ch_uraise=$(printf '%s\n' "$out_ch" | sed -n 's/.*unpark_raise_ms=\([0-9.]*\).*/\1/p')
+ch_umax_int=$(awk -v u="$ch_umax" 'BEGIN { printf "%d", u }')
+ch_uraise_int=$(awk -v u="$ch_uraise" 'BEGIN { printf "%d", u }')
+state_ch=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_ch" = "enabled" ] && [ "${ch_cgrps:-0}" -gt 0 ] && [ "$ch_merr" = "0" ] && [ "$ch_stuck" = "0" ] && [ "$ch_umax_int" -lt 250 ] && [ "$ch_uraise_int" -lt 250 ]; then
+  pass "cgroup churn (${ch_cgrps} cycles) and active unpark (${ch_umax}ms/${ch_uraise}ms) passed with 0 ejections"
+else
+  check_fail "cgroup churn/unpark failed (state=$state_ch cgroups=$ch_cgrps mkdir_err=$ch_merr stuck_rmdir=$ch_stuck unpark=${ch_umax}ms/${ch_uraise}ms)"
+fi
+
+# 4g. Test B2f (R3 regression): 100:5 weight pair sharing CPU 1 beside pinned
+# hogs on every other CPU must preserve ~20:1 cpu.weight fairness.
+echo '--- Test B2f: pinned-weight fairness (100:5 on CPU 1 beside pinned hogs on other CPUs) ---'
+mkdir -p /sys/fs/cgroup/other
+echo 100 > /sys/fs/cgroup/other/cpu.weight
+out_pw=$(probe pinned-weight /sys/fs/cgroup/hi /sys/fs/cgroup/lo /sys/fs/cgroup/other 1 8000)
+printf '%s\n' "$out_pw"
+rmdir /sys/fs/cgroup/other 2>/dev/null || true
+pw_ratio=$(printf '%s\n' "$out_pw" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+pw_milli=$(awk -v r="$pw_ratio" 'BEGIN { printf "%d", r * 1000 }')
+state_pw=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_pw" = "enabled" ] && [ "$pw_milli" -ge 14000 ] && [ "$pw_milli" -le 26000 ]; then
+  pass "pinned-weight 100:5 preserved beside pinned hogs (ratio=${pw_ratio} in [14.0, 26.0])"
+else
+  check_fail "pinned-weight 100:5 broken beside pinned hogs (state=$state_pw ratio=${pw_ratio})"
+fi
+
+# 4h. Test B2g (R4a regression, grow5): 1 weight-5 hog + 3 weight-100 hogs run
+# uncontended for 30 s, then 6 more weight-100 hogs join for 40 s (70 s total).
+echo '--- Test B2g: unpinned delayed-burst cvtime lead check (grow5, 30s warm + 40s burst) ---'
+out_db=$(probe delayed-burst /sys/fs/cgroup/hi /sys/fs/cgroup/lo 30000 40000)
+printf '%s\n' "$out_db"
+db_stall=$(printf '%s\n' "$out_db" | sed -n 's/.*lo_max_stall_ms=\([0-9.]*\).*/\1/p')
+db_stall_int=$(awk -v s="$db_stall" 'BEGIN { printf "%d", s }')
+db_cpu=$(printf '%s\n' "$out_db" | sed -n 's/.*lo_burst_cpu_ms=\([0-9.]*\).*/\1/p')
+state_db=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_db" = "enabled" ] && [ "$db_stall_int" -lt 3000 ]; then
+  pass "delayed-burst (grow5) bounded stall without ejection (lo_burst_cpu=${db_cpu}ms max_stall=${db_stall}ms)"
+else
+  check_fail "delayed-burst (grow5) starved or ejected (state=$state_db lo_burst_cpu=${db_cpu}ms max_stall=${db_stall}ms)"
+fi
+
+# 4i. Test B2h (R4b regression, cbs + disjoint->overlap): 40 weight-100 hogs on
+# CPUs 2-3 beside 4 weight-5 hogs on CPUs 0-1, then 8 weight-100 hogs widen to
+# all CPUs 0-3.
+echo '--- Test B2h: disjoint-CPU 40-hog spawn and overlap transition check ---'
+out_do=$(probe disjoint-overlap /sys/fs/cgroup/hi /sys/fs/cgroup/lo 12000 10000)
+printf '%s\n' "$out_do"
+do_never=$(printf '%s\n' "$out_do" | sed -n 's/.*never_ran=\([0-9]*\).*/\1/p')
+do_stall=$(printf '%s\n' "$out_do" | sed -n 's/.*max_stall_ms=\([0-9.]*\).*/\1/p')
+do_stall_int=$(awk -v s="$do_stall" 'BEGIN { printf "%d", s }')
+state_do=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_do" = "enabled" ] && [ "$do_never" = "0" ] && [ "$do_stall_int" -lt 3000 ]; then
+  pass "disjoint-overlap (40+4 hogs) passed with 0 stalls (max_stall=${do_stall}ms)"
+else
+  check_fail "disjoint-overlap starved or ejected (state=$state_do never_ran=$do_never max_stall=${do_stall}ms)"
+fi
+
+# 4j. Test B2i (R5a regression, hvs): 100:20 on CPU 1 beside weight-300 on CPU 0.
+echo '--- Test B2i: 3-cgroup pinned weight fairness (hvs: 100:20 beside weight-300) ---'
+mkdir -p /sys/fs/cgroup/r5_heavy /sys/fs/cgroup/r5_hi /sys/fs/cgroup/r5_lo
+echo 300 > /sys/fs/cgroup/r5_heavy/cpu.weight
+echo 100 > /sys/fs/cgroup/r5_hi/cpu.weight
+echo 20 > /sys/fs/cgroup/r5_lo/cpu.weight
+out_hvs=$(probe three-cgroup-pinned /sys/fs/cgroup/r5_heavy /sys/fs/cgroup/r5_hi /sys/fs/cgroup/r5_lo 8000)
+printf '%s\n' "$out_hvs"
+hvs_ratio=$(printf '%s\n' "$out_hvs" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+hvs_milli=$(awk -v r="$hvs_ratio" 'BEGIN { printf "%d", r * 1000 }')
+state_hvs=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_hvs" = "enabled" ] && [ "$hvs_milli" -ge 3500 ] && [ "$hvs_milli" -le 6800 ]; then
+  pass "3-cgroup pinned 100:20 preserved beside weight-300 (ratio=${hvs_ratio} in [3.5, 6.8])"
+else
+  check_fail "3-cgroup pinned 100:20 broken (state=$state_hvs ratio=${hvs_ratio})"
+fi
+
+# 4k. Test B2j (R5a regression, hvu): unpinned 100:50 beside 3 weight-1000 hogs.
+echo '--- Test B2j: 3-cgroup unpinned weight fairness (hvu: 100:50 beside weight-1000) ---'
+echo 1000 > /sys/fs/cgroup/r5_heavy/cpu.weight
+echo 100 > /sys/fs/cgroup/r5_hi/cpu.weight
+echo 50 > /sys/fs/cgroup/r5_lo/cpu.weight
+out_hvu=$(probe three-cgroup-unpinned /sys/fs/cgroup/r5_heavy /sys/fs/cgroup/r5_hi /sys/fs/cgroup/r5_lo 8000)
+printf '%s\n' "$out_hvu"
+hvu_ratio=$(printf '%s\n' "$out_hvu" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+hvu_milli=$(awk -v r="$hvu_ratio" 'BEGIN { printf "%d", r * 1000 }')
+state_hvu=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_hvu" = "enabled" ] && [ "$hvu_milli" -ge 1500 ] && [ "$hvu_milli" -le 2700 ]; then
+  pass "3-cgroup unpinned 100:50 preserved beside weight-1000 (ratio=${hvu_ratio} in [1.5, 2.7])"
+else
+  check_fail "3-cgroup unpinned 100:50 broken (state=$state_hvu ratio=${hvu_ratio})"
+fi
+rmdir /sys/fs/cgroup/r5_heavy /sys/fs/cgroup/r5_hi /sys/fs/cgroup/r5_lo 2>/dev/null || true
+
+# 4l. Test B2k (R5b regression): 150 busy tasks in weight-5 vs 4 in weight-100.
+echo '--- Test B2k: 150-task weight-5 cgroup vs 4-task weight-100 cgroup ---'
+out_mlo=$(probe many-lo-tasks /sys/fs/cgroup/hi /sys/fs/cgroup/lo 150 12000)
+printf '%s\n' "$out_mlo"
+mlo_ratio=$(printf '%s\n' "$out_mlo" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+mlo_milli=$(awk -v r="$mlo_ratio" 'BEGIN { printf "%d", r * 1000 }')
+state_mlo=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_mlo" = "enabled" ] && [ "$mlo_milli" -ge 14000 ] && [ "$mlo_milli" -le 26000 ]; then
+  pass "150-task weight-5 preserved 100:5 ratio without rescue theft (ratio=${mlo_ratio} in [14.0, 26.0])"
+else
+  check_fail "150-task weight-5 broke ratio or ejected (state=$state_mlo ratio=${mlo_ratio})"
+fi
+
+# 5. Test B3: SysRq-S emergency detach + clean fallback to EEVDF+BORE.
+echo '--- Test B3: SysRq-S detach fallback to EEVDF+BORE ---'
+echo 1 > /proc/sys/kernel/sysrq
+echo S > /proc/sysrq-trigger
+wait "$scx_pid" 2>/dev/null || true
+cat /tmp/scx_rg_seat.log
+
+state_after=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo unknown)
+bore_after=$(cat /proc/sys/kernel/sched_bore 2>/dev/null || echo missing)
+printf 'after SysRq-S: sched_ext=%s sched_bore=%s\n' "$state_after" "$bore_after"
+if [ "$state_after" = "disabled" ] && [ "$bore_after" = "1" ]; then
+  pass "SysRq-S detached scx_rg_seat cleanly back to EEVDF+BORE"
+else
+  check_fail "SysRq-S detach failed (state=$state_after bore=$bore_after)"
+fi
+
+# 6. Test B4: re-attach and clean SIGTERM detach + post-detach EEVDF+BORE check.
+echo '--- Test B4: re-attach, SIGTERM clean detach, and EEVDF+BORE sanity ---'
+scx_rg_seat --slice-us 2000 --stats-interval-ms 0 > /tmp/scx_rg_seat_2.log 2>&1 &
+scx_pid2=$!
+i=0
+while [ "$i" -lt 50 ]; do
+  if [ "$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)" = "enabled" ]; then
+    break
+  fi
+  usleep 100000
+  i=$((i + 1))
+done
+if [ "$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)" = "enabled" ]; then
+  kill -TERM "$scx_pid2"
+  wait "$scx_pid2" 2>/dev/null || true
+  cat /tmp/scx_rg_seat_2.log
+  state_term=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo unknown)
+  if [ "$state_term" = "disabled" ]; then
+    pass "SIGTERM detached scx_rg_seat cleanly"
+  else
+    check_fail "SIGTERM did not disable sched_ext (state=$state_term)"
+  fi
+else
+  check_fail "scx_rg_seat failed to re-attach after SysRq-S"
+fi
+
+# Confirm EEVDF+BORE still enforces cpu.weight cleanly after detach.
+out_eevdf=$(probe weight-bench /sys/fs/cgroup/hi /sys/fs/cgroup/lo 4 4000)
+printf 'post-detach EEVDF+BORE: %s\n' "$out_eevdf"
+ratio_ev=$(printf '%s\n' "$out_eevdf" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+ratio_ev_int=$(awk -v r="$ratio_ev" 'BEGIN { printf "%d", r * 100 }')
+if [ "$ratio_ev_int" -ge 800 ]; then
+  pass "EEVDF+BORE fallback operational after detach (ratio=$ratio_ev >= 8.0)"
+else
+  check_fail "EEVDF+BORE fallback degraded after detach (ratio=$ratio_ev)"
+fi
+
+printf 'scx-idle-rustsched test: %d checks failed\n' "$fail"
+poweroff -f

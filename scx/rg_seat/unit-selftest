@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Unit tests for scx_rg_seat (safe-Rust topology discovery, CLI/policy parsing,
+# hierarchical cgroup weight math) and static checks for patch 0089.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/../.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+# 1. Run pure-Rust unit tests offline (no kernel tree needed).
+CARGO_TARGET_DIR="$tmp/cargo-target" \
+  cargo test --manifest-path "$here/Cargo.toml" --offline --lib
+
+# 2. Patch 0089 must not touch kernel/sched/fair.c and must be ASCII-only.
+patch_file=$repo/0089-softirq-sched-ext-idle-tick-accounting.patch
+[[ -f $patch_file ]] || { echo "FAIL: missing $patch_file" >&2; exit 1; }
+if grep -qE '^(diff --git |\+\+\+ b/|--- a/).*kernel/sched/fair\.c' "$patch_file"; then
+  echo "FAIL: patch 0089 must not edit kernel/sched/fair.c" >&2
+  exit 1
+fi
+for f in \
+  "$patch_file" \
+  "$here/rg_seat.h" \
+  "$here/rg_seat.bpf.c" \
+  "$here/ffi_shim.c" \
+  "$here/Cargo.toml" \
+  "$here/build.rs" \
+  "$here/build" \
+  "$here/src/lib.rs" \
+  "$here/src/topology.rs" \
+  "$here/src/policy.rs" \
+  "$here/src/ffi.rs" \
+  "$here/src/main.rs"; do
+  if LC_ALL=C grep -q '[^[:print:][:space:]]' "$f"; then
+    echo "FAIL: non-ASCII byte in $f" >&2
+    exit 1
+  fi
+done
+
+printf 'ok\n'
