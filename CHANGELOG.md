@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-10 - 2026-12-26
+
 ### Kernel
 
 - `0086` takes the zram work that Linux 7.5 merged. Each CPU had one stream
