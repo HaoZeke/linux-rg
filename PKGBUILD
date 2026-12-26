@@ -105,6 +105,7 @@ _patches=(
   0086-zram-75-split-streams-writeback-cursor.patch
   0087-mm-memcg-bpf-ops-dynamic-reclaim.patch
   0088-mm-bpf-oom-ops.patch
+  0089-softirq-sched-ext-idle-tick-accounting.patch
   0090-drm-cgroup-weight-and-dmem-cap.patch
   0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
   0093-misc-rust-rg-shmring-ipc.patch

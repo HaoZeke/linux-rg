@@ -1,0 +1,140 @@
+#!/bin/sh
+# Init inside the QEMU guest for patch 0089 (sched_ext idle tick accounting).
+set -eu
+
+export PATH=/bin:/usr/bin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+mount -t cgroup2 none /sys/fs/cgroup
+mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+
+fails=0
+pass() { printf 'PASS: %s\n' "$1"; }
+check_fail() { printf 'FAIL: %s\n' "$1"; fails=$((fails + 1)); }
+
+expect_bug=0
+debug_kernel=0
+for arg in $(cat /proc/cmdline); do
+  case "$arg" in
+    rg_expect_0089_bug=1) expect_bug=1 ;;
+    rg_debug_kernel=1) debug_kernel=1 ;;
+  esac
+done
+
+echo '=== the guest is up ==='
+uname -a
+printf 'clocksource: %s\n' "$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+printf 'sched_ext state: %s\n' "$(cat /sys/kernel/sched_ext/state)"
+
+echo '+cpu' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/acct /sys/fs/cgroup/quota
+
+# 1. Test A0: idle-acct control without sched_ext (EEVDF).
+echo '--- Test A0: idle-acct without sched_ext (EEVDF control) ---'
+echo '4000 30000' > /sys/fs/cgroup/acct/cpu.max
+out_ctrl=$(probe idle-acct /sys/fs/cgroup/acct 2 20 10 100)
+printf '%s\n' "$out_ctrl"
+ctrl_ratio=$(printf '%s\n' "$out_ctrl" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+ctrl_milli=$(awk -v r="$ctrl_ratio" 'BEGIN { printf "%d", r * 1000 }')
+
+# 2. Attach minimal sched_ext throttle probe.
+echo '--- Starting scx_throttle_probe ---'
+scx_throttle_probe &
+scx_pid=$!
+
+i=0
+while [ "$i" -lt 100 ]; do
+  state=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+  if [ "$state" = "enabled" ]; then
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+
+check_scx_attached() {
+  phase=$1
+  state=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+  ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null || echo none)
+  printf 'sched_ext (%s): state=%s ops=%s\n' "$phase" "$state" "$ops"
+  if [ "$state" = "enabled" ] && [ "$ops" = "scx_idle_probe" ]; then
+    pass "scx_throttle_probe attached ($phase: state=$state ops=$ops)"
+  else
+    check_fail "scx_throttle_probe not attached ($phase: state=$state ops=$ops)"
+  fi
+}
+
+check_scx_attached "startup"
+
+# 3. Test A: idle-throttled cgroup cpu.stat accounting under sched_ext.
+echo '--- Test A: idle-acct under sched_ext (10ms busy / 100ms period, cpu.max=4000 30000) ---'
+out_a=$(probe idle-acct /sys/fs/cgroup/acct 2 25 10 100)
+printf '%s\n' "$out_a"
+ratio_a=$(printf '%s\n' "$out_a" | sed -n 's/.*ratio=\([0-9.]*\).*/\1/p')
+ratio_milli=$(awk -v r="$ratio_a" 'BEGIN { printf "%d", r * 1000 }')
+printf 'Test A ratio=%s (milli=%d, ctrl_milli=%d)\n' "$ratio_a" "$ratio_milli" "$ctrl_milli"
+
+if [ "$expect_bug" -eq 1 ]; then
+  if [ "$ratio_milli" -ge 1400 ]; then
+    pass "baseline reproduces idle over-accounting bug (ratio=$ratio_a >= 1.40)"
+  else
+    check_fail "baseline did not reproduce idle over-accounting bug (ratio=$ratio_a)"
+  fi
+elif [ "$debug_kernel" -eq 1 ]; then
+  # KASAN + lockdep adds debug overhead to both control and sched_ext; compare
+  # against the EEVDF control on the same debug kernel (no >3x inflation).
+  limit_milli=$((ctrl_milli + 350))
+  if [ "$limit_milli" -lt 1800 ]; then
+    limit_milli=1800
+  fi
+  if [ "$ratio_milli" -ge 800 ] && [ "$ratio_milli" -le "$limit_milli" ]; then
+    pass "patch 0089 idle accounting matches KASAN control (ratio=$ratio_a vs ctrl=$ctrl_ratio, limit=${limit_milli}m)"
+  else
+    check_fail "patch 0089 idle accounting out of range under KASAN (ratio=$ratio_a vs ctrl=$ctrl_ratio)"
+  fi
+else
+  if [ "$ratio_milli" -ge 800 ] && [ "$ratio_milli" -le 1250 ]; then
+    pass "patch 0089 idle accounting accurate (ratio=$ratio_a in [0.80, 1.25])"
+  else
+    check_fail "patch 0089 idle accounting out of range (ratio=$ratio_a)"
+  fi
+fi
+check_scx_attached "after Test A"
+
+# 4. Test B: 200% cpu.max quota accounting under sched_ext.
+echo '--- Test B: cgroup cpu.max 200% accounting under sched_ext ---'
+echo '200000 100000' > /sys/fs/cgroup/quota/cpu.max
+out_b=$(probe quota-bench /sys/fs/cgroup/quota 4 4000)
+printf '%s\n' "$out_b"
+cpu_pct=$(printf '%s\n' "$out_b" | sed -n 's/.*cpu_pct=\([0-9.]*\).*/\1/p')
+pct_int=$(awk -v p="$cpu_pct" 'BEGIN { printf "%d", p }')
+
+if [ "$expect_bug" -eq 1 ]; then
+  if [ "$pct_int" -ge 250 ]; then
+    pass "baseline reproduces cpu.max 200% accounting inflation (cpu_pct=${cpu_pct}% >= 250%)"
+  else
+    check_fail "baseline did not reproduce cpu.max inflation (cpu_pct=${cpu_pct}%)"
+  fi
+else
+  if [ "$pct_int" -ge 160 ] && [ "$pct_int" -le 235 ]; then
+    pass "patch 0089 eliminates cpu.max 200% inflation (cpu_pct=${cpu_pct}% in [160%, 235%])"
+  else
+    check_fail "cpu.max 200% accounting out of range (cpu_pct=${cpu_pct}%)"
+  fi
+fi
+check_scx_attached "after Test B"
+
+# 5. Clean SIGTERM detach.
+echo '--- Test C: clean SIGTERM detach ---'
+kill -TERM "$scx_pid" 2>/dev/null || true
+wait "$scx_pid" 2>/dev/null || true
+state_end=$(cat /sys/kernel/sched_ext/state 2>/dev/null || echo disabled)
+if [ "$state_end" = "disabled" ]; then
+  pass "scx_throttle_probe detached cleanly (state=$state_end)"
+else
+  check_fail "scx_throttle_probe did not detach cleanly (state=$state_end)"
+fi
+
+printf 'scx-idle-accounting test: %d checks failed\n' "$fails"
+poweroff -f
