@@ -23,6 +23,16 @@ reason for each patch.
   root no longer counts more than there is. amdgpu, nouveau and xe evict. They
   behave as before, and the root has `max` for them.
 
+- `0097` brings two series from Linux 7.5 for the multi-gen LRU. A cached page
+  that is read again moves to a younger generation before it is evicted
+  (MGLRU-FG, Kairui Song). Reclaim that goes through many cgroups no longer
+  walks a list for each of them (Max Kellermann). `Active` and `Inactive` in
+  `/proc/meminfo` and `memory.stat` now follow how often a page was used.
+  - `ci/mglru-fg` compares both kernels in a KVM guest. With a file four times
+    the size of its cgroup, reads were 25% more per second with 21% fewer
+    refaults, and mapped reads 6% more with 6% fewer major faults. With 1500
+    cgroups, reclaim went through them about 4 times as fast.
+
 - `0098` stops `fq` and `fq_codel` from walking every backlogged flow once
   per quantum when a size table inflates a packet. The quanta still owed
   are added in one pass. `fq_pie`, `drr` and `sfq` get the same bound. A

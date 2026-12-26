@@ -153,6 +153,7 @@ block does not match.
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
 | 0095 | sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP | linux-rg <linux-rg@local>: Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and without SMT it needs schedutil, so intel_pstate has to leave its active mode. |
 | 0096 | mm: handle page faults of a memory range in BPF programs | linux-rg <linux-rg@local>: userfaultfd puts the thread that faults to sleep and wakes up another thread, which answers with a system call. |
+| 0097 | mm/mglru: promote by access frequency, rotate memcgs in constant time | linux-rg <linux-rg@local>: Two series that mainline merged for 7.5, and what they need in 7.4. |
 | 0098 | net/sched: bound the deficit-refill dequeue loops | Victor Nogueira <victor@mojatatu.com>: Backport of the net-next v5 series posted on 2026-12-21, which Linux 7.4 does not contain. |
 | 0099 | io_uring: add support for copy_file_range | Henrik Ma Johansson <dahankzter@gmail.com>: Backport of commit 00ec376dcd6550794a92abf7fa47191cc6390f1d from Jens Axboe's for-7.5/io_uring-20261221 pull request, which Linux 7.4 does not contain. commit 00ec376dcd65 |
 <!-- linux-rg-patch-table:end -->
@@ -466,6 +467,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` and `kernel.yama.mdwe_privileged`, in a virtual machine
 - `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
+- `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup rotation, with `0097` and without it, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then file-cache reads in a 512 MiB guest
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
 - `.github/workflows/net-fence.yml` -- the radio, Bluetooth, and egress fences in a virtual machine
