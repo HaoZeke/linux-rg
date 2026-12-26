@@ -75,7 +75,9 @@ turns the Intel iGPU and iwlwifi options off. That profile also installs
 out-of-tree open NVIDIA module, not a patch in this tree.
 
 Patch decisions: `docs/patches.org`. Measurements and papers:
-`docs/literature.org`. Scheduler userspace: `docs/scheduler-userspace.org`.
+`docs/literature.org`. The before and after for every unreleased change,
+with the guest and the limits of the run: `docs/v74-11-evidence.org`.
+Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
 
@@ -413,10 +415,40 @@ program is a patch, and neither is loaded at boot. `docs/slice-fq.org`
 has the commands. `config.x86_64` sets `CONFIG_NET_SCH_BPF`,
 `CONFIG_IO_URING_BPF`, and `CONFIG_IO_URING_BPF_OPS`.
 
+## What the unreleased series measured
+
+`docs/v74-11-evidence.org` is the full record. A TCG time is software
+emulation and is not a time on the machines above. KVM rows are named in
+that page. Instruction counts use `-icount` (one guest second is one
+billion instructions).
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0085`, 64 KiB folios swapped back in, of 8192 | 0 | 8192 | instruction-count QEMU, zswap zstd, swap partition |
+| `0085`, sequential wall clock, 256 MiB in a 128 MiB cgroup | 157.4 s | 162.6 s | 8 paired QEMU TCG rounds; random order overlaps |
+| `0088`, rounds a 300 MiB omitted seat survived | 0 of 10 | 10 of 10 | 1 GiB KVM guest, no swap |
+| `0089`, idle `sched_ext` `cpu.stat` / wall time | 4.220x | 1.046x | QEMU TCG; KVM with `no-kvmclock` is 3.951x to 1.003x |
+| `0090`, foreground share at `drm.weight` 1000:10 | 1.00 | 75.49 | mock `drm_sched` GPU, QEMU TCG, fair policy |
+| `0092`, foreground 4 KiB read p50 vs `mq-deadline` | 22.5 ms (22.2-26.3) | 1.5 ms (1.1-2.0) | 4 QEMU TCG runs; background write IOPS 46.8 to 19.4 |
+| `0097`, buffered reads per second | 15155 | 18878 | 5 QEMU TCG rounds, 512 MiB file, 128 MiB cgroup |
+| `0098`, longest `fq` dequeue | 1205258 us | 1137 us | 5 alternating QEMU TCG boots |
+| `0099`, 64 MiB btrfs copy | opcode 65 returns `-EINVAL`; splice median 1024.827 ms | reflink median 7.844 ms, 241664 bytes written | QEMU TCG, 5 rounds; KVM reflink median 1.990 ms |
+| `0100`, mean cgroup memory under a 244 MiB limit | 203.0 MiB | 10.8 MiB | `RWF_DONTCACHE`; LZ4 throughput is lower |
+| 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
+| UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
+| herdr server while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, server survives | guest with systemd-oomd |
+
+`0089` is the kernel idle-tick fix. The userspace scheduler `scx_rg_seat`
+is not part of this series. `0092` spends background write IOPS to buy the
+foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
+effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
+does not apply to a child scope.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
+- `docs/v74-11-evidence.org` -- before and after for the unreleased series, with the guest and the limits
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr cgroup slices
