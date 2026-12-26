@@ -91,6 +91,7 @@ _patches=(
   0073-fuse-userns-mounts-disabled-sysctl.patch
   0074-landlock-tsync-drop-exec-update-lock.patch
   0075-mm-memcontrol-memory-high-kthread-zswap-fix.patch
+  0076-usb-deny-new-usb-gadget-tcpm.patch
   0077-fs-device-sidechannel-restrict.patch
   0078-hardening-aslr-brk-stack-ro-after-init.patch
   0079-input-block-evdev-rcu-detach-no-part-scan.patch

@@ -143,6 +143,15 @@ reason for each patch.
   limit no longer sleeps for up to two seconds at a time. These are five
   commits from the mm pull for 7.5.
 
+- `0076` adds `kernel.deny_new_usb`, 0 by default. While it is 1, a USB
+  device that is plugged in gets no address and no driver, a USB gadget of
+  this machine does not connect to a host, and `tcpm` enters no alternate
+  mode of a USB-C dock. What is connected already keeps working. A refused
+  device has to be plugged in again after the switch is back at 0. Writing it
+  takes `CAP_SYS_ADMIN` in the initial user namespace.
+  `tcpm.ignore_alt_modes=1` refuses alternate modes alone. Neither stops the
+  alternate modes that UCSI firmware negotiates.
+
 - `0077` adds `fs.device_sidechannel_restrict`, default 1. `stat` on a
   character or block device returns the ctime in place of the atime and the
   mtime, unless the caller has `CAP_MKNOD` or `CAP_SYS_TTY_CONFIG`. A

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Selftest for ci/usb-deny and 0076. It boots nothing: it reads the patch, and
+# gives run.sh check a record that is right and records that are not.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+run=$repo/ci/usb-deny/run.sh
+patch=$repo/0076-usb-deny-new-usb-gadget-tcpm.patch
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+# The switch is off until somebody turns it on.
+grep -qxF '+static int deny_new_usb __read_mostly;' "$patch" ||
+	fail "0076 gives deny_new_usb a default other than 0"
+grep -qxF '+static bool ignore_alt_modes;' "$patch" ||
+	fail "0076 gives ignore_alt_modes a default other than N"
+grep -qF '!capable(CAP_SYS_ADMIN)' "$patch" ||
+	fail "0076 does not check CAP_SYS_ADMIN for a write"
+if (cd "$repo" && git grep -nE '^[^#]*(kernel[./]deny_new_usb|tcpm\.ignore_alt_modes) *=' \
+	-- '*.conf' '*.config' '*.install' '*.rules'); then
+	fail "a file of the package turns the switch on"
+fi
+
+# Each of the three ways in asks the switch.
+for file in drivers/usb/core/hub.c drivers/usb/gadget/udc/core.c drivers/usb/typec/tcpm/tcpm.c; do
+	awk -v file="+++ b/$file" '/^\+\+\+ /{ on = $0 == file } on && /^\+.*usb_deny_new\(\)/{ n++ } END { exit !n }' \
+		"$patch" || fail "0076 does not ask the switch in $file"
+done
+
+kbd='0627:0001 QEMU USB Keyboard authorized=1 driver=usbhid'
+active='svid=ff01 active=yes hpd=0, port sent identity,svids,modes,enter, mux mode'
+left='svid=ff01 active=no hpd=0, port sent identity,svids,modes,enter,exit, mux usb'
+none='no alternate mode, port sent identity, mux usb'
+cat >"$tmp/good" <<EOF
+default deny_new_usb=0
+off: $kbd
+kernel: usb usb2-port2: denied insert of USB device on port 2
+on: $kbd
+on: disks none
+kernel: usb usb1-port3: denied insert of USB device on port 3
+on-usb2: $kbd
+on-usb2: disks none
+write from a user namespace: refused
+after both and a write of 2: deny_new_usb=1
+off-again: 46f4:0001 QEMU USB HARDDRIVE authorized=1 driver=usb-storage
+off-again: disks sda
+kernel: zero gadget.0: denied connection of USB gadget
+gadget-on: gadget not attached, driver ''
+gadget-off: gadget configured, driver 'zero'
+dock-off: $active
+dock-was-active: ${active/hpd=0/hpd=1}
+dock-on: $none
+default ignore_alt_modes=N
+dock-parameter: $none
+dock-off-again: $active
+dock-left: $left
+enter by hand: refused
+dock-by-hand: $left
+end
+EOF
+"$run" check "$tmp/good" >"$tmp/out" || fail "a good record was refused"
+
+# refuse NAME SED: the good record with one line changed.
+refuse() {
+	sed "$2" "$tmp/good" >"$tmp/bad"
+	! cmp -s "$tmp/good" "$tmp/bad" || fail "$1: the record did not change"
+	if "$run" check "$tmp/bad" >"$tmp/out" 2>&1; then
+		fail "$1 was accepted"
+	fi
+}
+refuse "a kernel without the switch" 's/^default deny_new_usb=0/default deny_new_usb is absent/'
+refuse "a switch that is on after boot" 's/^default deny_new_usb=0/default deny_new_usb=1/'
+refuse "a disk that got in" "s/^on: disks none/on: 46f4:0001 QEMU USB HARDDRIVE authorized=1 driver=usb-storage\n&/"
+refuse "a device that waits for authorization" "s/^on: disks none/on: 46f4:0001 QEMU USB HARDDRIVE authorized=0 driver=\n&/"
+refuse "a mouse that got in" "s/^on-usb2: disks none/on-usb2: 0627:0001 QEMU USB Mouse authorized=1 driver=usbhid\n&/"
+refuse "a disk nobody refused" '/denied insert of USB device on port 2/d'
+refuse "a keyboard that was cut off" '/^on: 0627/d'
+refuse "a write from a user namespace" 's/\(user namespace: \)refused/\1accepted/'
+refuse "a port that stays closed" 's/^off-again: disks sda/off-again: disks none/'
+refuse "a gadget that connected" "s/^gadget-on: .*/gadget-on: gadget configured, driver 'zero'/"
+refuse "a dock that lost its monitor" 's/^\(dock-was-active: .*\)active=yes/\1active=no/'
+refuse "a port that asks for modes" 's/^\(dock-on: .*\)identity,/\1identity,svids,/'
+refuse "a mux left in the safe state" 's/^\(dock-by-hand: .*\)mux usb/\1mux safe/'
+
+echo ok
