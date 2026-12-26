@@ -271,18 +271,12 @@ static void check_file_ops(int fd)
 {
 	char buffer[8];
 
-	errno = 0;
-	if (read(fd, buffer, sizeof(buffer)) != -1 || errno != EINVAL)
-		fail("read returned errno %d, want EINVAL", errno);
-	errno = 0;
-	if (write(fd, buffer, sizeof(buffer)) != -1 || errno != EINVAL)
-		fail("write returned errno %d, want EINVAL", errno);
-	errno = 0;
-	if (pread(fd, buffer, sizeof(buffer), 0) != -1 || errno != EINVAL)
-		fail("pread returned errno %d, want EINVAL", errno);
-	errno = 0;
-	if (pwrite(fd, buffer, sizeof(buffer), 0) != -1 || errno != EINVAL)
-		fail("pwrite returned errno %d, want EINVAL", errno);
+	/* No read or write method: plain I/O is EINVAL. Positioned I/O is
+	 * refused earlier, with ESPIPE, because the file is not seekable. */
+	expect_errno(read(fd, buffer, sizeof(buffer)), EINVAL, "read");
+	expect_errno(write(fd, buffer, sizeof(buffer)), EINVAL, "write");
+	expect_errno(pread(fd, buffer, sizeof(buffer), 0), ESPIPE, "pread");
+	expect_errno(pwrite(fd, buffer, sizeof(buffer), 0), ESPIPE, "pwrite");
 }
 
 static void check_stat(int fd, off_t size)
