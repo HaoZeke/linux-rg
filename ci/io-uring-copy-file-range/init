@@ -1,0 +1,49 @@
+#!/bin/sh
+set -eu
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+
+echo "=== the guest ==="
+cat /proc/version
+
+mode=patched
+bench_mib=64
+rounds=5
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in
+	cfr.mode=*) mode=${arg#cfr.mode=} ;;
+	cfr.bench_mib=*) bench_mib=${arg#cfr.bench_mib=} ;;
+	cfr.rounds=*) rounds=${arg#cfr.rounds=} ;;
+	esac
+done
+
+mkdir -p /mnt/btrfs /mnt/ext4
+mount -t btrfs /dev/vda /mnt/btrfs
+mount -t ext4 /dev/vdb /mnt/ext4
+
+status=0
+case "$mode" in
+base)
+	/bin/probe --expect-unsupported --bench-mib "$bench_mib" --rounds "$rounds" || status=$?
+	;;
+debug)
+	/bin/probe --bench-mib "$bench_mib" --rounds "$rounds" || status=$?
+	;;
+patched)
+	/bin/probe --bench-mib "$bench_mib" --rounds "$rounds" || status=$?
+	;;
+*)
+	echo "FAIL: unknown cfr.mode=$mode"
+	status=1
+	;;
+esac
+
+echo "io-uring-copy-file-range guest_status=$status"
+umount /mnt/ext4 || true
+umount /mnt/btrfs || true
+poweroff -f

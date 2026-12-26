@@ -20,6 +20,14 @@ reason for each patch.
     in the background from 85% of their limit down to 75%.
     `linux-rg-memcg.service` starts it, and is installed but not enabled.
   - `ci/memcg-bpf-ops` checks both in a KVM guest.
+- `0099` backports `IORING_OP_COPY_FILE_RANGE` (opcode 65) from Jens Axboe's
+  Linux 7.5 `io_uring` pull (`00ec376dcd65`), routing `vfs_copy_file_range()`
+  through `io-wq` so `io_uring` users can perform btrfs/XFS reflink copies and
+  same-filesystem copies without a worker thread pool or two-stage pipe splice.
+  - `ci/io-uring-copy-file-range` verifies base 7.4 (`-EINVAL`) against `0099`
+    on btrfs reflink vs two-stage `io_uring` splice, ext4, cross-fs, fixed
+    files, SQE128/SQE_MIXED/IOPOLL rings, invalid flags, and error paths in
+    plain and KASAN+lockdep KVM guests.
 
 ### Tools
 
