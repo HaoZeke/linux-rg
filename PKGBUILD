@@ -260,6 +260,7 @@ build() {
   "$startdir/tools/snapbpf/build" "$srcdir/snapbpf-out" "$PWD" "$PWD/vmlinux"
   "$startdir/memcg-ops/build" "$srcdir/memcg-out" "$PWD" "$PWD/vmlinux"
   "$startdir/oomd/build" "$srcdir/oomd-out" "$PWD" "$PWD/vmlinux"
+  "$startdir/scx/rg_seat/build" "$srcdir/rg-seat-out" "$PWD" "$PWD/vmlinux"
 }
 
 # Workload slices for the seat, local inference, coding-agent swarms, and
@@ -420,6 +421,7 @@ _package() {
   install -Dm755 "$srcdir/snapbpf-out/snapbpf" "$pkgdir/usr/bin/snapbpf"
   install -Dm755 "$srcdir/memcg-out/linux-rg-memcg" "$pkgdir/usr/bin/linux-rg-memcg"
   install -Dm755 "$srcdir/oomd-out/linux-rg-oomd" "$pkgdir/usr/bin/linux-rg-oomd"
+  install -Dm755 "$srcdir/rg-seat-out/scx_rg_seat" "$pkgdir/usr/bin/scx_rg_seat"
   # The units are installed and not enabled. Options come from
   # /etc/linux-rg/*.conf, which the units read only when the files exist.
   install -Dm644 "$startdir/net-fence/linux-rg-fence.service" \

@@ -1,0 +1,303 @@
+#!/bin/sh
+# Init script of the guest: loads scx_rg_seat and checks cpu.weight, cpu.max and
+# the longest stall of any task. Four CPUs.
+set -u
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t cgroup2 none /sys/fs/cgroup
+cg=/sys/fs/cgroup
+echo '+cpu +cpuset' >$cg/cgroup.subtree_control
+
+fail=0
+pass() { printf 'PASS: %s\n' "$1"; }
+flunk() {
+  printf 'FAIL: %s\n' "$1"
+  fail=$((fail + 1))
+}
+
+# Prints "enabled rg_seat" while the scheduler is attached.
+scx_state() {
+  echo "$(cat /sys/kernel/sched_ext/state)" "$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null)"
+}
+
+# phase NAME. The scheduler must have stayed attached for all of the phase
+# before. The watchdog detaches one that leaves a task waiting, and then the fair
+# class would pass most checks.
+phase_name=
+phase() {
+  if [ -n "$phase_name" ]; then
+    if [ "$(scx_state)" = 'enabled rg_seat' ] && kill -0 "$scx_pid" 2>/dev/null; then
+      pass "scx_rg_seat is still attached after: $phase_name"
+    else
+      flunk "sched_ext is $(scx_state) after: $phase_name"
+      cat /tmp/scx.log
+    fi
+  fi
+  phase_name=$1
+  [ -z "$1" ] || echo "--- $1"
+}
+
+# group NAME WEIGHT
+group() {
+  mkdir -p "$cg/$1"
+  echo "$2" >"$cg/$1/cpu.weight"
+}
+
+# hogs SECONDS GROUP... keeps the report in /tmp/hogs.
+hogs() {
+  probe hogs "$@" >/tmp/hogs
+  awk '{ print "  " $0; if (NR == 8 && getline) { print "  ..."; exit } }' /tmp/hogs
+  never=$(awk '{ sub(/.*never_ran=/, ""); n += $0 } END { print n + 0 }' /tmp/hogs)
+  [ "$never" = 0 ] || [ "$slow" != 1 ] || flunk "$never tasks never ran in: $*"
+}
+
+# sum FIELD PREFIX: total of FIELD over the groups whose line starts so.
+sum() {
+  awk -v f="$1=" -v p="$2" 'index($0, p) == 1 {
+    for (i = 2; i <= NF; i++) if (index($i, f) == 1) n += substr($i, length(f) + 1)
+  } END { print n + 0 }' /tmp/hogs
+}
+
+# within WHAT LOW VALUE HIGH
+within() {
+  if awk -v l="$2" -v v="$3" -v h="$4" 'BEGIN { exit !(v >= l && v <= h) }'; then
+    pass "$1 is $3, wanted $2 to $4"
+  else
+    flunk "$1 is $3, wanted $2 to $4"
+  fi
+}
+
+# ratio WHAT LOW GROUP1 GROUP2 HIGH: CPU time of GROUP1 over that of GROUP2.
+ratio() {
+  within "$1" "$2" "$(awk -v a="$(sum cpu_ms "$3")" -v b="$(sum cpu_ms "$4")" \
+    'BEGIN { printf "%.2f", b ? a / b : 999 }')" "$5"
+}
+
+longest() {
+  awk -v f="$1=" '{ sub(".*" f, ""); if ($1 + 0 > m) m = $1 + 0 } END { print m + 0 }' /tmp/hogs
+}
+
+# stall WHAT LIMIT_MS. A process may miss one turn, because the host can stop a
+# virtual CPU for all of it.
+stall() {
+  within "$1: the longest wait for a turn in ms" 0 "$(longest wait_ms)" "$2"
+  [ "$slow" != 1 ] ||
+    within "$1: the longest time without progress in ms" 0 "$(longest gap_ms)" $((2 * $2))
+}
+
+load_scheduler() {
+  scx_rg_seat --slice-us 2000 --stats-interval-ms 0 >/tmp/scx.log 2>&1 &
+  scx_pid=$!
+  i=0
+  while [ "$i" -lt 100 ] && [ "$(scx_state)" != 'enabled rg_seat' ]; do
+    usleep 100000
+    i=$((i + 1))
+  done
+  if [ "$(scx_state)" = 'enabled rg_seat' ]; then
+    pass 'scx_rg_seat is loaded'
+  else
+    cat /tmp/scx.log
+    flunk "scx_rg_seat did not load, sched_ext is $(scx_state)"
+  fi
+}
+
+echo '=== the guest is up ==='
+uname -a
+
+# A debug kernel has long sections without preemption, which add to every wait.
+# Without KVM its own work can also fill a turn of 1 ms. Then a light task is
+# served on time and still gets nothing done.
+slow=1
+if grep -q ' kasan_report$' /proc/kallsyms; then
+  slow=4
+  echo 'KASAN is on: limits for a wait times 4, no check of the progress'
+fi
+
+scx_rg_seat --topology
+load_scheduler
+group hi 100
+group lo 5
+group mid 100
+
+phase 'cpu.weight 100 and 5, four hogs each'
+hogs 12 hi:any:4:0 lo:any:4:0
+ratio 'hi to lo' 17 hi lo 23
+stall 'hi and lo' $((300 * slow))
+
+phase 'cpu.max of two CPUs, four hogs'
+group quota 100
+echo '200000 100000' >$cg/quota/cpu.max
+hogs 8 quota:any:4:0
+within 'busy CPUs' 1.75 "$(awk -v b="$(sum busy_ms quota)" 'BEGIN { printf "%.2f", b / 8000 }')" 2.15
+stall 'quota' $((300 * slow))
+
+phase 'cpu.weight 100 and 5 below a parent of cpu.weight 100, beside a third cgroup'
+group nest 100
+echo '+cpu' >$cg/nest/cgroup.subtree_control
+group nest/hi 100
+group nest/lo 5
+hogs 12 nest/hi:any:4:0 nest/lo:any:4:0 mid:any:4:0
+ratio 'nest/hi to nest/lo' 16 nest/hi nest/lo 24
+ratio 'mid to nest' 0.85 mid nest 1.15
+
+phase 'a lone hog of weight 5 on CPU 1, two of weight 100 on CPU 2'
+hogs 5 lo:1:1:0 hi:2:2:0
+within 'CPU time of lo in ms' 4500 "$(sum cpu_ms lo)" 5100
+stall 'lone hog' $((100 * slow))
+
+phase 'a kernel thread bound to CPU 3 runs for longer than its slice'
+insmod /kspin.ko cpu=3 ms=10 reps=15
+i=0
+while [ "$i" -lt 100 ] && [ "$(cat /sys/module/kspin/parameters/done)" != 1 ]; do
+  usleep 100000
+  i=$((i + 1))
+done
+within 'finished bursts' 15 "$(cat /sys/module/kspin/parameters/completed)" 15
+within 'stall of the kernel thread in ms' 0 \
+  "$(cat /sys/module/kspin/parameters/max_stall_ms)" $((100 * slow))
+rmmod kspin
+
+phase '100 cgroups with cpu.max 2000 100000, one hog each'
+group many 100
+echo '+cpu' >$cg/many/cgroup.subtree_control
+set --
+i=0
+while [ "$i" -lt 100 ]; do
+  group "many/$i" 100
+  echo '2000 100000' >"$cg/many/$i/cpu.max"
+  set -- "$@" "many/$i:any:1:0"
+  i=$((i + 1))
+done
+hogs 10 "$@"
+stall '100 throttled cgroups' $((1000 * slow))
+rmdir $cg/many/*/ $cg/many
+
+phase 'cgroups are created, throttled, killed and removed'
+group churn 100
+echo '+cpu' >$cg/churn/cgroup.subtree_control
+out=$(probe churn churn 6 12)
+echo "  $out"
+case "$out" in
+*' mkdir_errors=0 stuck=0') pass 'churn' ;;
+*) flunk 'churn' ;;
+esac
+group churn/park 100
+for max in 'max 100000' '900000 1000000'; do
+  out=$(probe unpark churn/park "$max")
+  within "ms until a task runs again after cpu.max $max" 0 "${out#*ms=}" $((200 * slow))
+done
+rmdir $cg/churn/park $cg/churn
+
+phase 'two hogs of weight 5 on CPU 1, two of weight 100 on each other CPU'
+hogs 10 lo:1:2:0 hi:0:2:0 hi:2:2:0 hi:3:2:0
+within 'least CPU time on CPU 1 in ms' 4300 "$(sum min_ms lo)" 5500
+stall 'pinned pairs' $((300 * slow))
+
+phase 'cpu.weight 100 and 5 on CPU 1, two hogs on each other CPU'
+hogs 15 hi:1:1:0 lo:1:1:0 mid:0:2:0 mid:2:2:0 mid:3:2:0
+ratio 'hi to lo on CPU 1' 17 hi lo 23
+stall 'pinned weights' $((300 * slow))
+
+phase 'a hog of weight 5 ran without competition before six more of weight 100 start'
+hogs 60 lo:any:1:0 hi:any:3:0 hi:any:6:30
+stall 'late competitors' $((500 * slow))
+
+phase 'a third cgroup starts on CPU 1 after 15 s'
+hogs 30 hi:1:2:0 mid:0:1:0 mid:2:1:0 mid:3:1:0 quota:1:1:15
+stall 'late cgroup' $((300 * slow))
+
+phase '40 hogs on CPUs 2-3 and 4 of weight 5 on CPUs 0-1, then all CPUs for both'
+echo 2-3 >$cg/hi/cpuset.cpus
+echo 0-1 >$cg/lo/cpuset.cpus
+(
+  sleep 12
+  echo 0-3 >$cg/hi/cpuset.cpus
+  echo 0-3 >$cg/lo/cpuset.cpus
+) &
+hogs 25 lo:any:4:0 hi:any:40:2
+stall 'overlap' $((2000 * slow))
+
+phase 'cpu.weight 100 and 20 on CPU 1, one of 300 on CPU 0'
+group z 300
+group c 100
+group b 20
+hogs 12 z:0:1:0 c:1:1:0 b:1:1:0
+ratio 'c to b' 4.4 c b 5.6
+stall 'three cgroups, pinned' $((300 * slow))
+
+phase 'cpu.weight 100 and 50, one hog each, and three of 1000'
+group z 1000
+group b 50
+hogs 20 z:any:3:0 c:any:1:0 b:any:1:0
+ratio 'c to b' 1.8 c b 2.2
+stall 'three cgroups' $((300 * slow))
+
+phase 'the weights of the seat, inference and agent slices'
+group z 200
+group c 150
+hogs 20 z:any:1:0 c:any:2:0 b:any:2:0
+ratio 'inference to agent' 1.8 c b 2.2
+stall 'slices' $((300 * slow))
+
+phase 'a team with one hog per CPU, and other cgroups pinned beside it'
+group b 100
+group c 100
+group a 100
+hogs 15 b:1:1:0 b:0:1:0 b:2:1:0 b:3:1:0 c:0:1:0 c:2:1:0 c:3:1:0 a:1:1:0
+within 'CPU time of the team on CPU 1 in ms' 2400 "$(sum cpu_ms b:1:)" 8000
+stall 'team, pinned neighbours' $((300 * slow))
+
+phase 'a team with one hog per CPU, and other cgroups that may run anywhere'
+hogs 15 b:0:1:0 b:1:1:0 b:2:1:0 b:3:1:0 a:any:1:0 c:any:3:0
+within 'least CPU time of the team in ms' 1500 \
+  "$(awk '/^b:/ { sub(/.*min_ms=/, ""); if (!n++ || $1 < m) m = $1 } END { print m }' /tmp/hogs)" 8000
+stall 'team, free neighbours' $((300 * slow))
+
+phase '150 hogs of weight 5 start beside 4 of weight 100'
+hogs 35 hi:any:4:2 lo:any:150:5
+# On a debug kernel a turn takes longer than the slices that a task pays for.
+[ "$slow" = 1 ] && low=16 || low=10
+ratio 'hi to lo' "$low" hi lo 24
+stall '150 light hogs' $((1000 * slow))
+
+phase '4 hogs of weight 100 start beside 150 of weight 5'
+hogs 20 lo:any:150:2 hi:any:4:5
+stall '150 light hogs, late neighbours' $((1000 * slow))
+
+phase 'cpu.weight 10000 starts beside 150 hogs of weight 5'
+group top 10000
+hogs 50 lo:any:150:0 top:any:4:15
+stall 'light hogs, very heavy neighbours' 12000
+
+phase "$((900 / slow)) hogs of weight 1 beside 4 of weight 100"
+group lo 1
+hogs 60 lo:any:$((900 / slow)):0 hi:any:4:0
+stall 'light hogs of weight 1' 12000
+group lo 5
+
+phase ''
+echo '--- SysRq-S unloads the scheduler'
+echo 1 >/proc/sys/kernel/sysrq
+echo S >/proc/sysrq-trigger
+wait "$scx_pid"
+cat /tmp/scx.log
+within 'sched_bore' 1 "$(cat /proc/sys/kernel/sched_bore)" 1
+[ "$(cat /sys/kernel/sched_ext/state)" = disabled ] && pass 'SysRq-S' || flunk 'SysRq-S'
+hogs 5 hi:any:4:0 lo:any:4:0
+ratio 'hi to lo with the fair class' 8 hi lo 100
+
+echo '--- SIGTERM unloads the scheduler'
+load_scheduler
+kill -TERM "$scx_pid"
+if wait "$scx_pid" && [ "$(cat /sys/kernel/sched_ext/state)" = disabled ]; then
+  pass 'SIGTERM'
+else
+  cat /tmp/scx.log
+  flunk "SIGTERM left sched_ext $(scx_state)"
+fi
+
+printf 'scx-rg-seat test: %d checks failed\n' "$fail"
+poweroff -f

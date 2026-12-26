@@ -129,6 +129,19 @@ reason for each patch.
 
 - `ci/zswap-mthp` swaps 64 KiB folios out to zswap and back in, in a KVM
   guest. `madvise`, `fork` and `swapoff` race with the faults there.
+- `scx_rg_seat` is a sched_ext scheduler that follows `cpu.weight` and
+  `cpu.max` of cgroups. The `scx` schedulers that the package recommends ignore
+  the weights. Nothing starts it. `docs/scheduler-userspace.org` has the use, the
+  measurements and the limits.
+  - Each CPU has its own queue and its own virtual clock, so what a cgroup runs
+    on one CPU does not delay its threads on another.
+  - 150 busy threads in a group of weight 5 beside four of weight 100 get their
+    twentieth of the CPUs, and none waits for more than a second.
+  - The watchdog of sched_ext unloads a scheduler that leaves a thread waiting
+    for 30 s. The longest wait in the tests was about 5 s, for example with a group
+    of weight 10000 beside 150 threads of weight 5.
+  - `ci/scx-rg-seat` checks weights, quotas and the longest wait of any thread in
+    a KVM guest.
 
 ## 7.4-10 - 2026-12-26
 

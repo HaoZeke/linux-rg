@@ -247,6 +247,53 @@ schedulers ignore =cpu.weight= and =scx_bpfland= stalls intermittently, a
 machine that holds its background work back with slices is better off without
 one.
 
+** scx_rg_seat
+
+=scx_rg_seat= is a sched_ext scheduler of this package that does follow
+=cpu.weight= and =cpu.max=. Nothing starts it: =asa-router= does not know it, and
+no unit loads it. Stop =asa-router= first, because only one sched_ext scheduler
+can be loaded. Both commands need root:
+
+: systemctl stop asa-router.service
+: scx_rg_seat --slice-us 2000
+
+It runs until Ctrl-C, =SIGTERM= or SysRq-S, and then all tasks return to the fair
+class. =--help= lists the options. The source is in =scx/rg_seat=.
+
+Each CPU has a queue and a virtual clock of its own. The weight of a cgroup is
+divided among its busy threads, and a thread goes to the CPU with the least
+weight on it. So a busy cgroup on one CPU does not delay its own threads on
+another.
+
+Measured in a KVM guest with four CPUs, busy loops only. The wait is the
+longest time that one thread waited for its turn, from the delay accounting of
+the kernel:
+
+| Load | CPU time | Longest wait |
+| weight 100 and 5, four loops each | 19.5 to 1 | 80 ms |
+| the same two weights pinned to one CPU | 19.9 to 1 | 80 ms |
+| four loops of weight 100, 150 loops in a group of weight 5 | 21.4 to 1 | 0.88 s |
+| three groups, 1000, 100 and 50 | 2.0 to 1 for the last two | 12 ms |
+| quota of 2 CPUs, four loops | 2.0 CPUs | 50 ms |
+
+What it does not do:
+
+- A turn ends at a timer tick, so it takes 1 ms or longer. Many light threads
+  beside heavy ones therefore wait long: 150 of weight 5 wait up to a second.
+- The kernel unloads a sched_ext scheduler that leaves a thread waiting for
+  30 s. Where the weights ask for such a wait, the heavy threads pay more for
+  their time, so that every thread gets a turn after about 5 s. 900 threads in a
+  group of weight 1 beside four of weight 100 get about 8% of the CPUs and not
+  1%.
+- A team with one pinned thread on each CPU gets less on the CPU that has the
+  most competition. The weight that its other threads leave unused does not go
+  to that one.
+- Weights below a quota are less exact, because every pause of the quota starts
+  the queues again. With one CPU for a group that holds weights 100 and 5, they
+  got 5 to 7 to 1 without KVM. The fair class gave 10 to 1.
+- Tasks of cgroups that are more than 16 levels deep count as tasks of level 16.
+- It knows no latency hints. The frame times above were not measured with it.
+
 * Sysctl floors
 
 =50-linux-rg-grokos.conf= is installed as

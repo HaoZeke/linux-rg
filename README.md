@@ -491,6 +491,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox, Landlock ABI 12, and `mseal`, in a virtual machine
 - `.github/workflows/scx-idle-accounting.yml` -- `sched_ext` idle-throttled cgroup `cpu.stat` and `cpu.max` accounting with `0089` and without it, plain and with KASAN+lockdep, in a virtual machine
+- `.github/workflows/scx-rg-seat.yml` -- `cpu.weight`, `cpu.max`, and the longest stall of a task under `scx_rg_seat`, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
