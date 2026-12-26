@@ -264,6 +264,23 @@ reason for each patch.
     Zen 6 does, keep the name that was written. That alias change is in
     the same three files.
 
+- `0093` backports Andreas Hindborg's `RingBuffer` v5 (`rust/kernel/alloc/ringbuffer.rs`,
+  re-exported as `kernel::ringbuffer`, with KUnit suite
+  `CONFIG_RUST_RINGBUFFER_KUNIT_TEST`) and adds `/dev/rg_shmring`
+  (`CONFIG_RG_SHMRING=m`, strictly `depends on RUST`, zero `unsafe` in driver
+  policy), a safe Rust zero-copy shared-memory ring-buffer IPC and telemetry
+  bus.
+  - Supports `mmap()`-backed SPSC and MPSC rings over zeroed
+    `GFP_KERNEL_ACCOUNT` pages (`RG_SHMRING_IOC_{CREATE,ATTACH,INFO,NOTIFY}`,
+    ioctl magic `0xE6`), `poll()`/`epoll()` wakeups with `POLLHUP` on peer
+    disconnect, same-UID peer isolation (`EACCES` across UIDs), bounded ring
+    and page quotas, `/proc/PID/fdinfo` metadata, and live
+    `/sys/kernel/debug/rg_shmring/{stats,rings,events}` throughput, overrun,
+    and page-accounting telemetry.
+  - Builds with zero warnings under `W=1` and `CLIPPY=1` when `CONFIG_RUST=y`,
+    and degrades cleanly with zero warnings when `CONFIG_RUST=n` (including
+    `LINUX_RG_LLVM=1` FineIBT-BHI builds).
+
 ### Machines
 
 - The files `51-linux-rg-net-*.conf` set `net.ipv4.icmp_timestamp_ignore_all`
@@ -273,6 +290,13 @@ reason for each patch.
   1. `generic` has no such file and keeps the defaults.
 
 ### Tools
+
+- `ci/rg-shmring` boots a QEMU/KVM Linux 7.4 guest with `rg_shmring.ko`,
+  verifies the `rust_kernel_ringbuffer` KUnit suite, runs validation/mmap/
+  epoll/UID-isolation/MPSC tests and a 1,000,000-message two-process IPC
+  benchmark (64 B and 4 KiB) against `AF_UNIX` `SOCK_SEQPACKET` and `pipe()`,
+  checks `debugfs` telemetry and clean zero-leak unload, and validates
+  `CONFIG_RUST=n` builds under GCC and Clang (`LLVM=1`).
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
   `kernel.perf_event_paranoid` to 3 for a machine that copies it to

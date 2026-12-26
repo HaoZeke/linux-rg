@@ -1,0 +1,115 @@
+#!/bin/sh
+# First process of the QEMU guest started by ci/rg-shmring/run.sh.
+# Loads rg_shmring.ko, verifies the backported kernel::ringbuffer KUnit suite,
+# runs functional tests and the 1,000,000-message two-process IPC benchmark
+# (64 B and 4 KiB payloads), checks debugfs telemetry, and unloads the module
+# with zero leaked pages.
+export PATH=/bin HOME=/tmp
+failed=0
+dbg=/sys/kernel/debug/rg_shmring
+
+title() { printf '\n=== %s\n' "$*"; }
+
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $3"
+	else
+		echo "FAIL  $3"
+		echo "      wanted: $1"
+		echo "      got:    $2"
+		failed=$((failed + 1))
+	fi
+}
+
+finish() {
+	echo
+	echo "rg-shmring test: $failed checks failed"
+	poweroff -f
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true
+chmod 1777 /tmp
+echo 'root:x:0:0::/tmp:/bin/sh
+u1000:x:1000:1000::/tmp:/bin/sh
+u1001:x:1001:1001::/tmp:/bin/sh' >/etc/passwd
+
+echo '=== the guest'
+cat /proc/version
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+
+title 'KUnit: rust_kernel_ringbuffer'
+dmesg | grep -E 'rust_kernel_ringbuffer|KTAP' || true
+if dmesg | grep -q 'ok [0-9]* rust_kernel_ringbuffer'; then
+	check pass pass 'rust_kernel_ringbuffer KUnit suite passed at boot'
+else
+	check pass fail 'rust_kernel_ringbuffer KUnit suite passed at boot'
+fi
+
+title 'Load rg_shmring.ko'
+insmod /lib/modules/rg_shmring.ko
+check 0 "$?" 'insmod /lib/modules/rg_shmring.ko succeeded'
+check present "$(test -c /dev/rg_shmring && echo present || echo absent)" '/dev/rg_shmring character device created'
+check present "$(test -d "$dbg" && echo present || echo absent)" '/sys/kernel/debug/rg_shmring directory created'
+chmod 0666 /dev/rg_shmring
+
+title 'Functional selftests (validation, mmap guards, epoll/POLLHUP, fdinfo, UID isolation, MPSC)'
+if shmring-bench selftest; then
+	check 0 0 'shmring-bench selftest passed'
+else
+	check 0 1 'shmring-bench selftest passed'
+fi
+
+title 'Two-process 1,000,000-message IPC benchmark (64 B and 4 KiB payloads)'
+n_msgs=$(sed -n 's/.*rg_shmring_msgs=\([0-9]*\).*/\1/p' /proc/cmdline)
+[ -n "$n_msgs" ] || n_msgs=1000000
+if shmring-bench bench "$n_msgs"; then
+	check 0 0 "shmring-bench bench $n_msgs passed"
+else
+	check 0 1 "shmring-bench bench $n_msgs passed"
+fi
+
+title 'debugfs telemetry after all rings closed'
+echo '--- /sys/kernel/debug/rg_shmring/stats ---'
+cat "$dbg/stats"
+echo '--- /sys/kernel/debug/rg_shmring/rings ---'
+cat "$dbg/rings"
+echo '--- /sys/kernel/debug/rg_shmring/events ---'
+cat "$dbg/events"
+
+active_rings=$(awk '/^active_rings:/{print $2}' "$dbg/stats")
+active_pages=$(awk '/^active_pages:/{print $2}' "$dbg/stats")
+pages_alloc=$(awk '/^pages_allocated:/{print $2}' "$dbg/stats")
+pages_freed=$(awk '/^pages_freed:/{print $2}' "$dbg/stats")
+leaked_pages=$(awk '/^leaked_pages:/{print $2}' "$dbg/stats")
+msgs_total=$(awk '/^msgs_total:/{print $2}' "$dbg/stats")
+
+check 0 "$active_rings" 'debugfs active_rings == 0'
+check 0 "$active_pages" 'debugfs active_pages == 0'
+check "$pages_alloc" "$pages_freed" 'debugfs pages_allocated == pages_freed'
+check 0 "$leaked_pages" 'debugfs leaked_pages == 0'
+if [ "${msgs_total:-0}" -ge $((n_msgs * 2)) ]; then
+	check ok ok "debugfs msgs_total ($msgs_total) >= $((n_msgs * 2))"
+else
+	check ok fail "debugfs msgs_total ($msgs_total) >= $((n_msgs * 2))"
+fi
+
+title 'Unload rg_shmring.ko'
+rmmod rg_shmring
+check 0 "$?" 'rmmod rg_shmring succeeded'
+check absent "$(test -e /dev/rg_shmring && echo present || echo absent)" '/dev/rg_shmring removed on unload'
+check absent "$(test -e "$dbg" && echo present || echo absent)" '/sys/kernel/debug/rg_shmring removed on unload'
+
+title 'Kernel messages for rg_shmring'
+dmesg | grep 'rg_shmring' || true
+if dmesg | grep -q 'rg_shmring: unloaded (active_pages=0, leaked_pages=0)'; then
+	check pass pass 'dmesg confirms unloaded with active_pages=0, leaked_pages=0'
+else
+	check pass fail 'dmesg confirms unloaded with active_pages=0, leaked_pages=0'
+fi
+
+finish
