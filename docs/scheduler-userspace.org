@@ -247,6 +247,61 @@ schedulers ignore =cpu.weight= and =scx_bpfland= stalls intermittently, a
 machine that holds its background work back with slices is better off without
 one.
 
+** scx_rg_seat
+
+=scx_rg_seat= is a sched_ext scheduler of this package that does follow
+=cpu.weight= and =cpu.max=. Nothing starts it: =asa-router= does not know it, and
+no unit loads it. Stop =asa-router= first, because only one sched_ext scheduler
+can be loaded. Both commands need root:
+
+: systemctl stop asa-router.service
+: scx_rg_seat --slice-us 2000
+
+It runs until Ctrl-C, =SIGTERM= or SysRq-S, and then all tasks return to the fair
+class. =--help= lists the options. The source is in =scx/rg_seat=.
+
+Each CPU has a queue and a virtual clock of its own. The weight of a cgroup is
+divided among its busy threads, and a thread goes to the CPU with the least
+weight on it. So a busy cgroup on one CPU does not delay its own threads on
+another.
+
+Measured in a KVM guest with four CPUs, busy loops only. The wait is the
+longest time that one thread waited for its turn, from the delay accounting of
+the kernel:
+
+| Load | CPU time | Longest wait |
+| weight 100 and 5, four loops each | 19 to 1 | 0.08 s |
+| the same two weights pinned to one CPU | 20 to 1 | 0.06 s |
+| four loops of weight 100, 150 loops in a group of weight 5 | 21 to 1 | 0.9 s |
+| three groups, 1000, 100 and 50 | 2.0 to 1 for the last two | 0.01 s |
+| quota of 2 CPUs, four loops | 2.0 CPUs | 0.05 s |
+| one loop whose weight is a 100 millionth of the other's, on one CPU | one turn each time | 4.3 s |
+
+What it does not do:
+
+- A turn ends at a timer tick, so it takes 1 ms or longer. Many light threads
+  beside heavy ones therefore wait long: 150 of weight 5 wait up to a second.
+- The kernel unloads a sched_ext scheduler that leaves a thread waiting for
+  30 s. Where the weights ask for a longer wait than 4.3 s, all threads on that
+  CPU pay more for their time. A thread then waits for 4.3 s and half a
+  =--slice-us= for each thread before it, and at least one timer tick for each.
+  So a very light thread gets more than its weight: 900 in a group of weight 1
+  beside four of weight 100 get about 9% of the CPUs and not 1%. About
+  25,000 busy threads on one CPU, or 1000 with =--slice-us 50000=, would still
+  have to wait for 30 s.
+- A real-time thread that keeps a CPU busy leaves about 5% of it to sched_ext.
+  The threads in the queue of that CPU move to others if they may. The one that
+  it interrupted stays, and pinned threads do too, so they wait up to a second
+  for each turn.
+- A team with one pinned thread on each CPU gets less on the CPU that has the
+  most competition. The weight that its other threads leave unused does not go
+  to that one.
+- Weights below a quota are less exact, because every pause of the quota starts
+  the queues again. With one CPU for a group that holds weights 100 and 5, they
+  got 6 to 7 to 1 without KVM. The fair class gave 3 to 10 to 1.
+- Tasks of cgroups that are more than 16 levels deep count as tasks of level 16.
+- It knows no latency hints. The frame times above were not measured with it.
+
 * Sysctl floors
 
 =50-linux-rg-grokos.conf= is installed as
@@ -295,7 +350,7 @@ guest (=qemu64=, 2 vCPUs, 512 MiB). =SO_SNDBUF= read back the same pair,
 and an 8 MiB request read back 8388608, on a stock 6.12 kernel rather
 than that guest. =docs/v74-11-evidence.org= has the table.
 Patch =0089= fixes =sched_ext= idle-tick accounting in the kernel. The
-userspace scheduler =scx_rg_seat= is not part of this series.
+userspace scheduler =scx_rg_seat= is a separate program, described above.
 
 * Session drop-in
 

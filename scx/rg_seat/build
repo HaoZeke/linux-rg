@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Builds scx_rg_seat, the safe-Rust loader with its CO-RE sched_ext BPF
+# program inside.
+#
+#   scx/rg_seat/build OUT TREE VMLINUX
+#
+# TREE is a Linux 7.4 kernel source tree. Its bpftool and libbpf are built in
+# OUT, and libbpf becomes part of the loader. VMLINUX is a kernel image with
+# BTF, or /sys/kernel/btf/vmlinux.
+#
+# Needs clang, gcc, cargo, rustc, make, and the headers of libelf and zlib.
+set -euo pipefail
+
+usage='usage: scx/rg_seat/build OUT TREE VMLINUX'
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+mkdir -p -- "${1:?$usage}"
+out=$(cd -- "$1" && pwd)
+tree=$(cd -- "${2:?$usage}" && pwd)
+vmlinux=$(realpath -- "${3:?$usage}")
+warnings=(-Wall -Wextra -Werror)
+
+prefix=(
+  -ffile-prefix-map="$here"=.
+  -ffile-prefix-map="$out"=.
+  -ffile-prefix-map="$tree"=.
+  -fdebug-prefix-map="$here"=.
+  -fdebug-prefix-map="$out"=.
+  -fdebug-prefix-map="$tree"=.
+)
+# Strip GCC LTO (-fno-lto) on C static archives linked into the Rust binary:
+# Arch's default makepkg.conf enables -flto=auto in CFLAGS, which emits
+# GIMPLE-only objects in librg_seat_ffi.a that rustc/ld cannot resolve.
+# shellcheck disable=SC2206
+cc_flags=(${CPPFLAGS-} ${CFLAGS--O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2} -fno-lto -fPIE "${prefix[@]}")
+libbpf_cflags=(-O2 -fno-lto "${prefix[@]}")
+case " ${CFLAGS-} " in
+  *" -g "* | *" -g3 "* | *" -ggdb "*) libbpf_cflags+=(-g) ;;
+esac
+
+mkdir -p "$out"/{bpftool,libbpf,skel,cargo-target}
+make -s -C "$tree/tools/bpf/bpftool" OUTPUT="$out/bpftool/" VMLINUX_BTF= VMLINUX_H= bootstrap
+make -s -C "$tree/tools/lib/bpf" OUTPUT="$out/libbpf/" DESTDIR="$out/libbpf/" prefix= \
+  EXTRA_CFLAGS="${libbpf_cflags[*]}" \
+  "$out/libbpf/libbpf.a" install_headers
+bpftool=$out/bpftool/bootstrap/bpftool
+
+"$bpftool" btf dump file "$vmlinux" format c >"$out/skel/vmlinux.h"
+clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 "${warnings[@]}" \
+  -Wno-unused-parameter -Wno-missing-declarations "${prefix[@]}" \
+  -I"$here" -isystem "$out/skel" -isystem "$tree/tools/sched_ext/include" \
+  -isystem "$out/libbpf/include" \
+  -c "$here/rg_seat.bpf.c" -o "$out/skel/rg_seat.bpf.o"
+"$bpftool" gen skeleton "$out/skel/rg_seat.bpf.o" name rg_seat_bpf >"$out/skel/rg_seat.bpf.skel.h"
+
+gcc "${cc_flags[@]}" "${warnings[@]}" \
+  -I"$here" -isystem "$out/skel" -isystem "$tree/tools/sched_ext/include" \
+  -isystem "$out/libbpf/include" \
+  -c "$here/ffi_shim.c" -o "$out/skel/ffi_shim.o"
+ar rcs "$out/skel/librg_seat_ffi.a" "$out/skel/ffi_shim.o"
+
+RG_SEAT_OUT="$out" \
+CARGO_TARGET_DIR="$out/cargo-target" \
+RUSTFLAGS="${RUSTFLAGS-} --remap-path-prefix=$here=. --remap-path-prefix=$out=. -C relocation-model=pie" \
+  cargo build --manifest-path "$here/Cargo.toml" --offline --release --features bpf
+
+install -m755 "$out/cargo-target/release/scx_rg_seat" "$out/scx_rg_seat"
