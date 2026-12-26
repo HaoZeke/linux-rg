@@ -109,6 +109,7 @@ _patches=(
   0094-mm-process-madvise-same-uid-willneed.patch
   0095-sched-intel-pstate-hybrid-eas-idle-pref.patch
   0096-mm-bpf-fault-ebpf-page-fault.patch
+  0098-net-sched-fq-deficit-refill-bound.patch
   0099-io-uring-copy-file-range.patch
 )
 

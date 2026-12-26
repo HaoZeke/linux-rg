@@ -152,6 +152,7 @@ block does not match.
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
 | 0095 | sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP | linux-rg <linux-rg@local>: Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and without SMT it needs schedutil, so intel_pstate has to leave its active mode. |
 | 0096 | mm: handle page faults of a memory range in BPF programs | linux-rg <linux-rg@local>: userfaultfd puts the thread that faults to sleep and wakes up another thread, which answers with a system call. |
+| 0098 | net/sched: bound the deficit-refill dequeue loops | Victor Nogueira <victor@mojatatu.com>: Backport of the net-next v5 series posted on 2026-12-21, which Linux 7.4 does not contain. |
 | 0099 | io_uring: add support for copy_file_range | Henrik Ma Johansson <dahankzter@gmail.com>: Backport of commit 00ec376dcd6550794a92abf7fa47191cc6390f1d from Jens Axboe's for-7.5/io_uring-20261221 pull request, which Linux 7.4 does not contain. commit 00ec376dcd65 |
 <!-- linux-rg-patch-table:end -->
 
@@ -446,6 +447,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
 - `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
+- `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
 - `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine

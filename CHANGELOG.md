@@ -7,6 +7,12 @@ reason for each patch.
 
 ### Kernel
 
+- `0098` stops `fq` and `fq_codel` from walking every backlogged flow once
+  per quantum when a size table inflates a packet. The quanta still owed
+  are added in one pass. `fq_pie`, `drr` and `sfq` get the same bound. A
+  normal drain keeps its service order. `ci/fq-deficit` checks this in a
+  KVM guest.
+
 - `0099` backports `IORING_OP_COPY_FILE_RANGE` (opcode 65) from Jens Axboe's
   Linux 7.5 `io_uring` pull (`00ec376dcd65`), routing `vfs_copy_file_range()`
   through `io-wq` so `io_uring` users can perform btrfs/XFS reflink copies and
