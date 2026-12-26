@@ -7,6 +7,21 @@ reason for each patch.
 
 ### Kernel
 
+- `0086` takes the zram work that Linux 7.5 merged. Each CPU had one stream
+  for both directions, so a read waited while a preempted write held it.
+  Compression and decompression now have streams of their own.
+  - lz4, lz4hc, lzo, lzo-rle and 842 decompress without a lock against other
+    readers. zstd and deflate borrow an idle stream of another CPU before they
+    wait.
+  - Writeback looks for a free block after the last one it used. It searched
+    from the start of the backing device for each page.
+  - zstd and deflate use more memory for a device: they have a decompression
+    context for each CPU beside the compression context.
+  - lz4 and lz4hc accept a dictionary of more than 64 KiB, and use its last
+    64 KiB.
+  - A writer of low priority gets less of a busy CPU than before, because
+    readers no longer wait for it.
+
 - `0087` lets a BPF program decide about the memory of a cgroup. A
   `struct memcg_bpf_ops` that is attached to a cgroup can take `memory.low`
   and `memory.min` away or give them, sees the charges, and can delay the task

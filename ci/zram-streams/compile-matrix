@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Compile drivers/block/zram with W=1 and GCC and Clang. Every combination of
+# CONFIG_ZRAM=m and y with CONFIG_ZRAM_MULTI_COMP, CONFIG_ZRAM_WRITEBACK and
+# CONFIG_ZRAM_MEMORY_TRACKING on and off has all backends. Then each backend
+# is compiled alone. Fails at the first line that a compiler prints.
+#
+#   ci/zram-streams/compile-matrix KERNEL_TREE WORKDIR
+set -euo pipefail
+export LC_ALL=C
+
+usage='usage: ci/zram-streams/compile-matrix KERNEL_TREE WORKDIR'
+src=$(cd -- "${1:?$usage}" && pwd)
+mkdir -p -- "${2:?$usage}"
+work=$(cd -- "$2" && pwd)
+
+backends=(LZ4 LZ4HC ZSTD DEFLATE 842 LZO)
+builds=0
+
+die() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# compile COMPILER NAME=VALUE...
+compile() {
+	local cc=$1 out=$work/$1 option log=$work/$1.log
+	local -a tool=()
+	shift
+	[[ $cc == gcc ]] || tool=(LLVM=1)
+	kmake() { make -C "$src" O="$out" ARCH=x86 "${tool[@]}" -s -j"$(nproc)" "$@"; }
+	if [[ ! -e $out/.base ]]; then
+		mkdir -p -- "$out"
+		kmake defconfig
+		cp -- "$out/.config" "$out/.base"
+	fi
+	printf 'CONFIG_%s\n' "$@" >"$out/.config"
+	# A symbol that is set twice makes olddefconfig print a warning.
+	grep -vE "CONFIG_($(printf '%s|' "${@%%=*}"))[= ]" "$out/.base" >>"$out/.config"
+	kmake olddefconfig
+	for option in "$@"; do
+		if [[ $option == *=n ]]; then
+			! grep -q "^CONFIG_${option%=n}=" "$out/.config" || die "$cc: $option did not survive"
+		else
+			grep -qx "CONFIG_$option" "$out/.config" || die "$cc: $option did not survive"
+		fi
+	done
+	kmake prepare
+	rm -rf -- "$out/drivers/block/zram"
+	kmake W=1 drivers/block/zram/ >"$log" 2>&1 || { cat -- "$log" >&2; die "$cc: $*"; }
+	[[ ! -s $log ]] || { cat -- "$log" >&2; die "$cc printed a warning: $*"; }
+	# zram=y has no zram.o, only built-in.a.
+	[[ -e $out/drivers/block/zram/zcomp.o && -e $out/drivers/block/zram/zram_drv.o ]] ||
+		die "$cc: zram was not compiled: $*"
+	builds=$((builds + 1))
+	printf 'ok: %s %s\n' "$cc" "$*"
+}
+
+all=("${backends[@]/#/ZRAM_BACKEND_}")
+for cc in gcc clang; do
+	for zram in m y; do
+		for multi in y n; do
+			for wb in y n; do
+				for track in y n; do
+					compile "$cc" "ZRAM=$zram" "${all[@]/%/=y}" \
+						"ZRAM_MULTI_COMP=$multi" "ZRAM_WRITEBACK=$wb" \
+						"ZRAM_MEMORY_TRACKING=$track" "ZRAM_TRACK_ENTRY_ACTIME=$track"
+				done
+			done
+		done
+	done
+	for one in "${backends[@]}"; do
+		options=()
+		for name in "${backends[@]}"; do
+			# Without another backend Kconfig turns LZO on by itself.
+			[[ $name == "$one" ]] && options+=("ZRAM_BACKEND_$name=y") ||
+				options+=("ZRAM_BACKEND_$name=n")
+		done
+		compile "$cc" ZRAM=m "${options[@]}" ZRAM_MULTI_COMP=y \
+			ZRAM_WRITEBACK=y ZRAM_MEMORY_TRACKING=y
+	done
+done
+printf 'ok: %s builds, no warning\n' "$builds"

@@ -1,0 +1,166 @@
+#!/bin/sh
+# PID 1 of the guest of ci/zram-streams/run.sh. The kernel command line gives
+#   zs.stage=check     every backend, dictionaries, recompression, writeback
+#                      to a full device, and CPU hotplug under load
+#   zs.stage=measure   read latency beside writers, and writeback by pass
+# Every line for the host starts with "zs: ". "zs: ok" is the last one.
+set -u
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs -o size=90% tmpfs /tmp
+
+stage=check seconds=10 zram_mb=1024 passes=16 pass_pages=32768
+for arg in $(cat /proc/cmdline); do
+	case $arg in
+	zs.stage=*) stage=${arg#*=} ;;
+	zs.seconds=*) seconds=${arg#*=} ;;
+	zs.zram_mb=*) zram_mb=${arg#*=} ;;
+	zs.passes=*) passes=${arg#*=} ;;
+	zs.pass_pages=*) pass_pages=${arg#*=} ;;
+	esac
+done
+z=/sys/block/zram0
+d=/dev/zram0
+cpus=$(grep -c '^processor' /proc/cpuinfo)
+
+say() { echo "zs: $*"; }
+fail() {
+	say "FAIL $*"
+	poweroff -f
+	sleep 60
+}
+put() { echo "$1" 2>/dev/null >"$z/$2" || fail "echo $1 > $2"; }
+io() { zram-io "$@" || fail "zram-io $*"; }
+stat_of() { cat "$z/$1"; }
+
+# new_device ALGORITHM MIB
+new_device() {
+	put 1 reset
+	put "$1" comp_algorithm
+	[ -z "${3:-}" ] || put "$3" algorithm_params
+	[ -z "${4:-}" ] || put "$4" recomp_algorithm
+	[ -z "${5:-}" ] || put "$5" backing_dev
+	put "$2M" disksize
+}
+
+# backing_file MIB
+backing_file() {
+	losetup -d /dev/loop0 2>/dev/null
+	rm -f /tmp/backing
+	truncate -s "$1M" /tmp/backing
+	losetup /dev/loop0 /tmp/backing || fail losetup
+}
+
+hotplug_under_load() {
+	local algo=$1 cpu round=0 pid
+	zram-io mixed $d 8192 6 "$cpus" "$cpus" 0 0 0 0 >/tmp/mixed &
+	pid=$!
+	while kill -0 $pid 2>/dev/null; do
+		cpu=1
+		while [ $cpu -lt "$cpus" ]; do
+			echo 0 >/sys/devices/system/cpu/cpu$cpu/online || fail "cpu$cpu offline"
+			echo 1 >/sys/devices/system/cpu/cpu$cpu/online || fail "cpu$cpu online"
+			cpu=$((cpu + 1))
+		done
+		round=$((round + 1))
+	done
+	wait $pid || fail "$algo: I/O during CPU hotplug: $(cat /tmp/mixed)"
+	[ $round -gt 0 ] || fail "$algo: no CPU went offline during the I/O"
+	io verify $d 0 4096 1 >/dev/null
+	say "hotplug $algo rounds=$round ok"
+}
+
+check() {
+	local algo before after
+	for algo in lzo-rle lzo lz4 lz4hc zstd deflate 842; do
+		new_device $algo 64
+		io fill $d 0 16384 1
+		say "backend $algo $(io verify $d 0 16384 1)"
+	done
+	for algo in lz4 zstd deflate; do
+		new_device $algo 32
+		io fill $d 0 8192 1
+		hotplug_under_load $algo
+	done
+
+	# lz4 and lz4hc use the last 64 KiB of a larger dictionary.
+	truncate -s 100K /tmp/dict
+	io fill /tmp/dict 0 25 9
+	for algo in lz4 lz4hc zstd; do
+		new_device $algo 32 "algo=$algo dict=/tmp/dict"
+		io fill $d 0 8192 1
+		say "dictionary $algo $(io verify $d 0 8192 1)"
+	done
+
+	for algo in zstd deflate lz4hc; do
+		new_device lz4 32 '' "algo=$algo priority=1"
+		io fill $d 0 8192 1
+		before=$(stat_of mm_stat | awk '{ print $2 }')
+		put all idle
+		put type=idle recompress
+		after=$(stat_of mm_stat | awk '{ print $2 }')
+		[ "$after" -lt "$before" ] || fail "recompress $algo: $before to $after bytes"
+		say "recompress lz4 to $algo $(io verify $d 0 8192 1)"
+	done
+
+	# The device has 4096 blocks. The first pass ends at block 4000. The
+	# next has to use the last 96 blocks, wrap, use the 1000 blocks that the
+	# rewrite freed, and stop with an error when none is left.
+	backing_file 16
+	new_device zstd 32 '' '' /dev/loop0
+	io fill $d 0 4000 1
+	put all idle
+	put idle writeback
+	say "wrap first pass: bd_stat $(stat_of bd_stat)"
+	io fill $d 0 1000 2
+	io fill $d 5000 1000 1
+	put all idle
+	echo idle 2>/dev/null >$z/writeback && fail 'writeback to a full device reported success'
+	say "wrap full: bd_stat $(stat_of bd_stat)"
+	[ "$(stat_of bd_stat | awk '{ print $1 }')" = 4096 ] || fail 'blocks left over'
+	io fill $d 2000 1 3
+	put all idle
+	echo idle 2>/dev/null >$z/writeback
+	[ "$(stat_of bd_stat | awk '{ print $1 }')" = 4096 ] || fail 'the freed block was not found'
+	io verify $d 0 1000 2 >/dev/null
+	io verify $d 1000 1000 1 >/dev/null
+	io verify $d 2000 1 3 >/dev/null
+	io verify $d 2001 1999 1 >/dev/null
+	io verify $d 5000 1000 1 >/dev/null
+	say 'wrap data ok'
+	put 1 reset
+}
+
+measure() {
+	local pages=$((zram_mb * 256)) total=$((passes * pass_pages)) got
+	new_device zstd "$zram_mb"
+	io fill $d 0 $pages 1
+	say "streams mm_stat before: $(stat_of mm_stat)"
+	say "streams same-nice $(io mixed $d $pages "$seconds" "$cpus" $((cpus * 2)) 0 0 0 0)"
+	say "streams background-writers $(io mixed $d $pages "$seconds" "$cpus" $((cpus * 2)) "$cpus" -19 19 0)"
+	say "streams paced-same-nice $(io mixed $d $pages "$seconds" "$cpus" $((cpus * 2)) 0 0 0 1000)"
+	say "streams paced-background-writers $(io mixed $d $pages "$seconds" "$cpus" $((cpus * 2)) "$cpus" -19 19 1000)"
+	say "streams mm_stat after: $(stat_of mm_stat)"
+	say "streams data $(io verify $d 0 $((pages / 2)) 1)"
+
+	backing_file $((total / 256))
+	new_device zstd $((total / 256)) '' '' /dev/loop0
+	io writeback $d $z "$pass_pages" "$passes"
+	say "writeback mm_stat $(stat_of mm_stat)"
+	say "writeback bd_stat $(stat_of bd_stat)"
+	[ "$(stat_of bd_stat | awk '{ print $1 }')" = $total ] || fail 'pages left in memory'
+	got=$(io verify $d 0 $total 1)
+	say "writeback data $got"
+	put 1 reset
+}
+
+say "version $(cat /proc/version)"
+say "cpus $cpus stage $stage"
+case $stage in
+check) check ;;
+measure) measure ;;
+*) fail "unknown stage $stage" ;;
+esac
+say ok
+poweroff -f
