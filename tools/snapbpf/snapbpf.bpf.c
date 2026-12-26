@@ -30,7 +30,27 @@ struct {
 	__type(value, struct snap_val);
 } working_set SEC(".maps");
 
-static __always_inline void note(struct address_space *mapping, __u64 index)
+/* PG_head is bit 6. A small folio is one page, and its _nr_pages field
+ * lives in the following page, so that field is read only for a large folio.
+ */
+static __always_inline __u32 folio_bytes(struct folio *folio)
+{
+	__u64 flags;
+	__u32 nr;
+
+	if (!folio)
+		return 4096;
+	flags = BPF_CORE_READ(folio, flags.f);
+	if ((flags & (1ULL << 6)) == 0)
+		return 4096;
+	nr = BPF_CORE_READ(folio, _nr_pages);
+	if (nr < 1 || nr > 4096)
+		return 4096;
+	return nr << 12;
+}
+
+static __always_inline void note(struct address_space *mapping,
+				 struct folio *folio, __u64 index)
 {
 	__u32 zero = 0;
 	__u32 *want;
@@ -63,7 +83,7 @@ static __always_inline void note(struct address_space *mapping, __u64 index)
 		old->hits += 1;
 		return;
 	}
-	val.len = 4096;
+	val.len = folio_bytes(folio);
 	val.hits = 1;
 	bpf_map_update_elem(&working_set, &key, &val, BPF_NOEXIST);
 }
@@ -73,7 +93,7 @@ int BPF_PROG(trace_filemap_add_folio, struct address_space *mapping,
 	     struct folio *folio, unsigned long index, unsigned int gfp,
 	     void **shadowp)
 {
-	note(mapping, index);
+	note(mapping, folio, index);
 	return 0;
 }
 
@@ -81,8 +101,9 @@ SEC("kprobe/__filemap_add_folio")
 int trace_filemap_add_folio_kprobe(struct pt_regs *ctx)
 {
 	struct address_space *mapping = (struct address_space *)PT_REGS_PARM1(ctx);
+	struct folio *folio = (struct folio *)PT_REGS_PARM2(ctx);
 	unsigned long index = (unsigned long)PT_REGS_PARM3(ctx);
 
-	note(mapping, index);
+	note(mapping, folio, index);
 	return 0;
 }

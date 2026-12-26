@@ -39,6 +39,12 @@ grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
 grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
 grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
 	fail "$wf missing concurrency auto-cancel"
+paths=$(awk '/^    paths:/{p=1} p{print} /^  workflow_dispatch:/{exit}' "$wf")
+printf '%s\n' "$paths" | grep -q "0094-\*\.patch" || fail "$wf paths must list 0094-*.patch"
+printf '%s\n' "$paths" | grep -q "tools/snapbpf/" || fail "$wf paths must list tools/snapbpf"
+printf '%s\n' "$paths" | grep -q "ci/snapbpf/" || fail "$wf paths must list ci/snapbpf"
+printf '%s\n' "$paths" | grep -q "'\*\.patch'" && fail "$wf paths must not list every patch" || true
+printf '%s\n' "$paths" | grep -q PKGBUILD && fail "$wf paths must not list PKGBUILD" || true
 
 command -v gcc >/dev/null || fail "gcc is required"
 tmp=$(mktemp -d)
@@ -46,3 +52,7 @@ trap 'rm -rf "$tmp"' EXIT
 gcc -O2 -Wall -Wextra -Werror -o "$tmp/ws-test" tools/snapbpf/ws.c tools/snapbpf/ws-test.c
 "$tmp/ws-test" | tee "$tmp/ws.out"
 grep -qx 'ws-test: 0 failed' "$tmp/ws.out" || fail "working-set file checks failed"
+gcc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	-o "$tmp/prefetch-test" tools/snapbpf/prefetch.c tools/snapbpf/prefetch-test.c
+"$tmp/prefetch-test" | tee "$tmp/prefetch.out"
+grep -qx 'prefetch-test: 0 failed' "$tmp/prefetch.out" || fail "prefetch sanitizer checks failed"

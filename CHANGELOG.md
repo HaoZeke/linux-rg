@@ -9,10 +9,12 @@ reason for each patch.
 
 - `0094` lets a program without `CAP_SYS_NICE` use `MADV_WILLNEED` of
   `process_madvise` on a process of the same user and group, when it could
-  already read that process (`PTRACE_MODE_READ_FSCREDS`). The hint may not
-  be larger than `RLIMIT_AS` or the target cgroup's `memory.max`.
-  `MADV_COLD` and `MADV_PAGEOUT` are unchanged. `MADV_COLLAPSE` still needs
-  the capability. `vm.process_madvise_same_uid=0` restores Linux 7.4.
+  already read that process (`PTRACE_MODE_READ_FSCREDS`). Each segment of
+  the hint counts as the pages it covers, not its raw length. That sum may
+  not exceed `RLIMIT_AS` or `memory.max` of the caller or the target, walking
+  parent cgroups. `swap.max` is not added. `MADV_COLD` and `MADV_PAGEOUT` are
+  unchanged. `MADV_COLLAPSE` still needs the capability.
+  `vm.process_madvise_same_uid=0` restores Linux 7.4.
 
 - `0059` adds `kernel.irq_restrict`, default 1. For a user that is neither
   root nor has `CAP_SYS_ADMIN`, `/proc/interrupts`, `/proc/irq/IRQ/spurious`,
@@ -124,9 +126,12 @@ reason for each patch.
 ### Tools
 
 - `snapbpf` records the file pages a command pulls into the cache
-  (`filemap_add_folio`) and, on the next launch, prefetches that working
-  set with `posix_fadvise` and `process_madvise(MADV_WILLNEED)`. The pages
-  stay in the shared page cache. `ci/snapbpf` checks this in a guest.
+  (`filemap_add_folio`), including the whole large folio, and, on the next
+  launch, prefetches that working set with `posix_fadvise` and
+  `process_madvise(MADV_WILLNEED)`. The pages stay in the shared page cache.
+  A refused batch cannot run past the end of the queue, and a working set of
+  many files closes the descriptors it is done with. `ci/snapbpf` checks this
+  in a guest.
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
   `kernel.perf_event_paranoid` to 3 for a machine that copies it to

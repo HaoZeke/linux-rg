@@ -14,6 +14,7 @@
 
 #include "snapbpf.h"
 #include "snapbpf.skel.h"
+#include "prefetch.h"
 #include "ws.h"
 
 #include <errno.h>
@@ -313,30 +314,6 @@ static void cmd_record(int argc, char **argv)
 		exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 
-struct fdcache {
-	char path[512];
-	int fd;
-};
-
-static int open_path(struct fdcache *cache, size_t *n, const char *path)
-{
-	size_t i;
-
-	if (strcmp(path, "-") == 0)
-		return -1;
-	for (i = 0; i < *n; i++) {
-		if (strcmp(cache[i].path, path) == 0)
-			return cache[i].fd;
-	}
-	if (*n == 32)
-		return open(path, O_RDONLY);
-	cache[*n].fd = open(path, O_RDONLY);
-	if (cache[*n].fd < 0)
-		return -1;
-	snprintf(cache[*n].path, sizeof(cache[*n].path), "%s", path);
-	return cache[(*n)++].fd;
-}
-
 static int read_maps(pid_t pid, struct mapent **out, size_t *n)
 {
 	char file[64], line[1024];
@@ -416,20 +393,11 @@ static int range_addr(struct mapent *maps, size_t nmaps, struct snap_range *rang
 	return 0;
 }
 
-static void flush_madvise(int pfd, struct iovec *iov, int *niov, long *total, int *err)
+static long call_willneed(int pfd, const struct iovec *iov, size_t niov, void *ctx)
 {
-	long ret;
-
-	if (*niov == 0 || *err)
-		return;
-	ret = syscall(SYS_process_madvise, pfd, iov, (size_t)*niov, MADV_WILLNEED, 0);
-	if (ret < 0) {
-		*err = errno;
-		*total = -1;
-	} else {
-		*total += ret;
-	}
-	*niov = 0;
+	(void)ctx;
+	return syscall(SYS_process_madvise, pfd, (struct iovec *)iov, niov,
+		       MADV_WILLNEED, 0);
 }
 
 static int warm_fd(int fd, unsigned long long offset, unsigned int len)
@@ -459,11 +427,10 @@ static void cmd_prefetch(int argc, char **argv)
 	pid_t pid = -1;
 	struct snap_range *ranges = NULL;
 	struct mapent *maps = NULL;
-	struct fdcache cache[32];
-	struct iovec iov[BATCH];
-	size_t n = 0, nmaps = 0, nc = 0, i;
-	int fadvise_ok = 0, niov = 0, pfd = -1, merr = 0;
-	long mret = 0;
+	struct snap_fdcache cache;
+	struct snap_batch batch;
+	size_t n = 0, nmaps = 0, i;
+	int fadvise_ok = 0, pfd = -1, fds_open = -1;
 	int arg;
 
 	for (arg = 0; arg < argc; arg++) {
@@ -482,17 +449,20 @@ static void cmd_prefetch(int argc, char **argv)
 	if (snap_ranges_read(file, &ranges, &n))
 		die(file);
 	snap_ranges_merge(ranges, &n);
+	snap_fdcache_init(&cache);
+	if (snap_batch_init(&batch, BATCH))
+		die("batch");
 	if (pid > 0) {
 		if (read_maps(pid, &maps, &nmaps))
 			die("maps");
 		pfd = (int)syscall(SYS_pidfd_open, pid, 0);
 		if (pfd < 0) {
-			merr = errno;
-			mret = -1;
+			batch.err = errno;
+			batch.total = -1;
 		}
 	}
 	for (i = 0; i < n; i++) {
-		int fd = open_path(cache, &nc, ranges[i].path);
+		int fd = snap_fdcache_open(&cache, ranges[i].path);
 		unsigned long addr;
 
 		if (fd >= 0) {
@@ -500,33 +470,36 @@ static void cmd_prefetch(int argc, char **argv)
 					  POSIX_FADV_WILLNEED) == 0)
 				fadvise_ok++;
 		}
-		if (pfd >= 0 && range_addr(maps, nmaps, &ranges[i], &addr)) {
-			if (niov == BATCH)
-				flush_madvise(pfd, iov, &niov, &mret, &merr);
-			iov[niov].iov_base = (void *)addr;
-			iov[niov].iov_len = ranges[i].len;
-			niov++;
-		}
+		if (pfd >= 0 && range_addr(maps, nmaps, &ranges[i], &addr))
+			snap_batch_add(&batch, pfd, (void *)addr, ranges[i].len,
+				       call_willneed, NULL);
 	}
 	if (pfd >= 0)
-		flush_madvise(pfd, iov, &niov, &mret, &merr);
+		snap_batch_flush(&batch, pfd, call_willneed, NULL);
 	/* fadvise and process_madvise submit the read and return. The touch
 	 * that follows has to see the pages resident, so finish the I/O here.
 	 */
 	for (i = 0; i < n; i++) {
-		int fd = open_path(cache, &nc, ranges[i].path);
+		int fd = snap_fdcache_open(&cache, ranges[i].path);
 
 		if (fd >= 0)
 			warm_fd(fd, ranges[i].offset, ranges[i].len);
 	}
+	fds_open = snap_count_fds();
 	printf("snapbpf fadvise=%d\n", fadvise_ok);
-	printf("snapbpf process_madvise_ret=%ld errno=%s\n", mret, errname(merr));
+	printf("snapbpf skipped=%d\n", cache.failed);
+	printf("snapbpf fd_open=%d\n", fds_open);
+	printf("snapbpf fd_peak=%lu\n", cache.peak);
+	printf("snapbpf process_madvise_ret=%ld errno=%s\n", batch.total,
+	       errname(batch.err));
 	if (pfd >= 0)
 		close(pfd);
-	for (i = 0; i < nc; i++)
-		close(cache[i].fd);
+	snap_fdcache_close(&cache);
+	snap_batch_free(&batch);
 	free(ranges);
 	free(maps);
+	if (cache.failed)
+		exit(1);
 }
 
 int main(int argc, char **argv)

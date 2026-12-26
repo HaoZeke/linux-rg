@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
 /*
  * A sparse 128 MiB file and the reads a cold start would do.
  *
@@ -22,6 +23,7 @@
 
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #define PAGE 4096UL
@@ -241,6 +243,162 @@ static void share(const char *path)
 	printf("proof instances=%d\n", got);
 }
 
+static void fill_file(const char *path, size_t bytes)
+{
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	char page[PAGE];
+	size_t done = 0;
+
+	if (fd < 0)
+		die(path);
+	memset(page, 'B', sizeof(page));
+	while (done < bytes) {
+		size_t chunk = bytes - done;
+
+		if (chunk > sizeof(page))
+			chunk = sizeof(page);
+		if (pwrite(fd, page, chunk, (off_t)done) != (ssize_t)chunk)
+			die("pwrite");
+		done += chunk;
+	}
+	if (fsync(fd))
+		die("fsync");
+	close(fd);
+}
+
+static void write_ws_header(FILE *file)
+{
+	if (fprintf(file, "SNAPBPF1\n") < 0)
+		die("ws");
+}
+
+static void ws_line(FILE *file, const struct stat *st, unsigned long long offset,
+		    unsigned int len, const char *path)
+{
+	if (fprintf(file, "%llu %llu %llu %u %s\n",
+		    (unsigned long long)st->st_dev,
+		    (unsigned long long)st->st_ino, offset, len, path) < 0)
+		die("ws");
+}
+
+/* COUNT ranges of one page, with a one-page gap so they do not merge. */
+static void gaps(const char *path, const char *ws, int count)
+{
+	struct stat st;
+	FILE *file;
+	int i;
+
+	fill_file(path, (size_t)count * 2 * PAGE);
+	if (stat(path, &st))
+		die(path);
+	file = fopen(ws, "w");
+	if (!file)
+		die(ws);
+	write_ws_header(file);
+	for (i = 0; i < count; i++)
+		ws_line(file, &st, (unsigned long long)i * 2 * PAGE, PAGE, path);
+	if (fclose(file))
+		die(ws);
+}
+
+static void hold(const char *path)
+{
+	struct stat st;
+	int fd = open(path, O_RDONLY);
+	void *p;
+
+	if (fd < 0)
+		die(path);
+	if (fstat(fd, &st))
+		die("fstat");
+	p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (p == MAP_FAILED)
+		die("mmap");
+	close(fd);
+	printf("proof hold_pid=%d\n", getpid());
+	fflush(stdout);
+	for (;;)
+		pause();
+}
+
+static void seq_read(const char *path)
+{
+	int fd = open(path, O_RDONLY);
+	char buf[1 << 20];
+	ssize_t n;
+
+	if (fd < 0)
+		die(path);
+	if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL))
+		die("fadvise");
+	do {
+		n = read(fd, buf, sizeof(buf));
+		if (n < 0)
+			die("read");
+	} while (n > 0);
+	close(fd);
+	printf("proof seq_read=1\n");
+}
+
+static void many(const char *dir, int count)
+{
+	char path[512], ws[512];
+	FILE *file;
+	int i;
+
+	if (mkdir(dir, 0755) && errno != EEXIST)
+		die(dir);
+	snprintf(ws, sizeof(ws), "%s/ws", dir);
+	file = fopen(ws, "w");
+	if (!file)
+		die(ws);
+	write_ws_header(file);
+	for (i = 0; i < count; i++) {
+		struct stat st;
+		int fd;
+
+		snprintf(path, sizeof(path), "%s/%d", dir, i);
+		fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+		if (fd < 0)
+			die(path);
+		if (write(fd, "x", 1) != 1)
+			die("write");
+		if (fstat(fd, &st))
+			die("fstat");
+		close(fd);
+		ws_line(file, &st, 0, PAGE, path);
+	}
+	if (fclose(file))
+		die(ws);
+	printf("proof many_files=%d\n", count);
+}
+
+static void ws_pages(const char *path)
+{
+	FILE *file = fopen(path, "r");
+	char line[1024];
+	unsigned long long pages = 0, entries = 0, max = 0;
+
+	if (!file)
+		die(path);
+	if (!fgets(line, sizeof(line), file))
+		die("header");
+	while (fgets(line, sizeof(line), file)) {
+		unsigned long long dev, ino, offset, len;
+
+		if (sscanf(line, "%llu %llu %llu %llu", &dev, &ino, &offset, &len) < 4)
+			continue;
+		pages += len / PAGE;
+		entries++;
+		if (len > max)
+			max = len;
+	}
+	fclose(file);
+	printf("proof seq_pages=%llu\n", pages);
+	printf("proof seq_entries=%llu\n", entries);
+	printf("proof seq_max_len=%llu\n", max);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "prepare") == 0)
@@ -251,6 +409,18 @@ int main(int argc, char **argv)
 		serve(argv[2], argv[3]);
 	else if (argc == 3 && strcmp(argv[1], "share") == 0)
 		share(argv[2]);
+	else if (argc == 3 && strcmp(argv[1], "seq-prepare") == 0)
+		fill_file(argv[2], 4UL * 1024 * 1024);
+	else if (argc == 3 && strcmp(argv[1], "seq") == 0)
+		seq_read(argv[2]);
+	else if (argc == 3 && strcmp(argv[1], "ws-pages") == 0)
+		ws_pages(argv[2]);
+	else if (argc == 5 && strcmp(argv[1], "gaps") == 0)
+		gaps(argv[2], argv[3], atoi(argv[4]));
+	else if (argc == 3 && strcmp(argv[1], "hold") == 0)
+		hold(argv[2]);
+	else if (argc == 4 && strcmp(argv[1], "many") == 0)
+		many(argv[2], atoi(argv[3]));
 	else {
 		fprintf(stderr, "see the top of snap-load.c\n");
 		return 2;
