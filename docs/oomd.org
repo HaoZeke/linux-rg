@@ -1,0 +1,136 @@
+#+TITLE: OOM policy for cgroups
+#+DATE: [2026-12-25 Fri]
+
+When memory runs out, Linux kills the task that uses the most. On a desktop
+that can be the browser or the model, while the workers that leak are smaller
+one by one. =linux-rg-oomd= loads a BPF policy into the hook of =0088=. It
+kills the cgroup with the highest priority instead, and leaves the ones that
+are marked alone. It runs in the kernel, so it needs no memory of its own when
+there is none.
+
+Nothing is loaded until a program or the unit does it. Without a policy the
+kernel selects a task as in 7.4.
+
+* The priority of a cgroup
+
+Extended attributes set it, on the scale of =oom_score_adj=:
+
+| Attribute | Priority |
+|-----------+----------|
+| =user.oomd_omit=1= | -1000: never chosen, nor a cgroup below it |
+| =user.oomd_avoid=1= | -500 |
+| =user.oomd_priority=N= | N, from -1000 to 1000 |
+| none | that of the nearest ancestor with one, or 0 |
+
+With more than one, the lowest value counts. Each cgroup that holds a task is
+compared with all others, at any depth. The highest priority dies, and among
+equals the one with the highest =memory.current=. Swap does not count.
+
+- Every task in the cgroup is killed, except those with an =oom_score_adj= of
+  -1000. A cgroup below one with =memory.oom.group=1= counts and dies as that
+  whole group, and a mark further down does not save a member of it.
+- Tasks in the root cgroup are never chosen, because it has no memory counter of
+  its own. systemd keeps only kernel threads there.
+- When a cgroup is over its =memory.max=, only cgroups in it are candidates.
+- A mark counts only if root owns the cgroup and nobody else can write its
+  directory. Otherwise each user could exempt his own programs. A user manager
+  owns the cgroups of its units, so a mark on one of those is ignored, and one
+  that root sets on =user@UID.service= or a slice above it is not.
+- A cgroup that is still exiting after an earlier kill is waited for. No second
+  one dies in that time.
+
+systemd sets the first two from =ManagedOOMPreference=omit= and =avoid=. The
+seat and the inference slice of =docs/ai-workload-slices.org= have =omit=. The
+priority has no key in systemd. This makes the agent slice of the system
+manager the first to go, until the slice stops:
+
+#+begin_src sh
+setfattr -n user.oomd_priority -v 100 \
+  /sys/fs/cgroup/linux.slice/linux-rg.slice/linux-rg-agent.slice
+#+end_src
+
+* When the kernel decides
+
+The policy returns the event to the kernel, which then selects a task as in
+7.4, when every cgroup is omitted or has nothing to kill, and when only the
+memory of a cpuset or of a NUMA policy is used up. In the first case a task of
+an omitted cgroup can die: one process less is better than a machine that
+hangs. SysRq+f never asks the policy.
+
+* Before memory runs out
+
+=--psi PERCENT= also loads a trigger. The kernel folds the memory pressure of
+each cgroup into its averages every two seconds. When =full avg10= of a cgroup
+reaches PERCENT, the policy runs for that cgroup, or for the whole system when
+it is the pressure of the root. It has to find a cgroup with priority 1 or
+more there, so without marks nothing dies early. A declared event is never
+returned to the kernel.
+
+After a kill nothing is declared for 15 seconds, in any cgroup, because the
+averages of its ancestors fall slowly. =--psi-cooldown SECONDS= and
+=--psi-min-priority N= change the two numbers. The trigger is off by default.
+=systemd-oomd= reads the same averages, and both can run at once.
+
+With =--cgroup DIRECTORY= the trigger looks at DIRECTORY and the cgroups below
+it. It ignores the pressure of all others and of the root, because the policy
+is not asked there.
+
+The kernel counts an event of the trigger in the =oom= line of =memory.events=
+of that cgroup, even when the policy finds nothing to kill. =oom_kill= counts
+the kills.
+
+* Commands
+
+#+begin_src sh
+linux-rg-oomd load [--cgroup DIRECTORY] [--psi PERCENT]
+    [--psi-min-priority N] [--psi-cooldown SECONDS]
+linux-rg-oomd status
+linux-rg-oomd unload
+#+end_src
+
+=load= attaches the policy to the root cgroup or to DIRECTORY and pins it below
+=/sys/fs/bpf/linux-rg-oomd=. It stays when the program ends, and a second
+=load= replaces it. A =load= that the kernel refuses changes nothing.
+=unload= stops the trigger and waits for an event that is under way before it
+removes the policy. =status= prints what the policy did:
+
+| Counter | What it counts |
+|---------+----------------|
+| =events= | how often the policy was asked |
+| =declared= | those that came from the trigger |
+| =handled= | those in which it killed a cgroup |
+| =waited= | those in which a victim was still exiting |
+| =fallback= | those that it returned to the kernel |
+| =tasks= | processes killed |
+
+The kernel log has =Out of memory (linux-rg-oomd): Killed process= for each
+one, and =oom bpf handler: linux_rg_oomd= in the report of the event.
+
+* Build and package
+
+=oomd/build OUT TREE VMLINUX= takes a kernel tree and its =vmlinux= with BTF
+and =0088=. It builds bpftool and libbpf from that tree, then
+=OUT/linux-rg-oomd=. =PKGBUILD= runs it from =build()= and installs
+=/usr/bin/linux-rg-oomd= and =linux-rg-oomd.service=. The unit is not enabled,
+and no other unit requires it. It reads its options from
+=/etc/linux-rg/oomd.conf= if that file exists:
+
+#+begin_src conf
+OOMD_OPTIONS=--psi 60
+#+end_src
+
+The kernel needs =CONFIG_MEMCG=, =CONFIG_CGROUP_BPF=, =CONFIG_BPF_EVENTS=, BTF,
+and =CONFIG_BPF_LSM=, which builds the function that reads the attributes.
+=bpf= does not have to be in =lsm==. The trigger needs =CONFIG_PSI=, and
+=psi=0= on the kernel command line turns it off. =config.x86_64= has all of
+them.
+
+* What the test does
+
+=ci/bpf-oom/run.sh TREE WORKDIR= boots a guest with 1 GiB of memory and no
+swap. A process of 300 MiB in a cgroup with =omit= runs beside four workers
+that leak in a cgroup with priority 100, ten times. Without a policy the kernel
+kills the large process each time, and with it the four workers die. The second
+guest then checks each rule above, among them that a policy for one cgroup
+kills nothing when the pressure is in another. It also checks that the verifier
+refuses programs that could wait for memory. =ACCEL=tcg= runs it without KVM.

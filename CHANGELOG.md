@@ -7,6 +7,15 @@ reason for each patch.
 
 ### Kernel
 
+- `0088` lets a BPF program that is attached to a cgroup decide what dies when
+  memory runs out (`bpf_oom_ops`, from version 6 of "mm: BPF OOM"). Without
+  one, or when it returns 0, the kernel selects a task as before.
+  - `linux-rg-oomd load` attaches a policy that kills the cgroup with the
+    highest priority. `user.oomd_omit`, `user.oomd_avoid` and
+    `user.oomd_priority` on a cgroup set it.
+  - `--psi PERCENT` also acts on memory pressure before an allocation fails.
+  - `linux-rg-oomd.service` is installed and not enabled. `docs/oomd.org` has
+    the rules.
 - `0099` backports `IORING_OP_COPY_FILE_RANGE` (opcode 65) from Jens Axboe's
   Linux 7.5 `io_uring` pull (`00ec376dcd65`), routing `vfs_copy_file_range()`
   through `io-wq` so `io_uring` users can perform btrfs/XFS reflink copies and

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# The unit loads the OOM policy and takes it away when it stops. No other unit
+# requires it: the policy stays opt-in.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+unit=$here/linux-rg-oomd.service
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+# values KEY: what the unit sets KEY to
+values() { sed -n "s/^$1=//p" "$unit"; }
+
+# systemd-analyze wants the program to exist.
+sed 's|/usr/bin/linux-rg-oomd|/bin/true|' "$unit" >"$tmp/linux-rg-oomd.service"
+said=$(systemd-analyze verify --man=no "$tmp/linux-rg-oomd.service" 2>&1) || fail "$said"
+[[ $said != *linux-rg-oomd.service* ]] || fail "$said"
+
+[[ -z $(values RequiredBy) ]] || fail "another unit pulls the policy in"
+[[ $(values WantedBy) == multi-user.target ]] || fail "enable has no boot target"
+[[ $(values RequiresMountsFor) == '/sys/fs/bpf /sys/fs/cgroup' ]] ||
+  fail "the loader can start before its file systems are mounted"
+[[ $(values RemainAfterExit) == yes ]] || fail "the unit is not active after the load"
+# shellcheck disable=SC2016
+[[ $(values ExecStart) == '/usr/bin/linux-rg-oomd load $OOMD_OPTIONS' ]] ||
+  fail "the unit does not load the policy"
+[[ $(values ExecStart) == "$(values ExecReload)" ]] || fail "a reload loads something else"
+[[ $(values ExecStop) == '/usr/bin/linux-rg-oomd unload' ]] || fail "a stop leaves the policy"
+[[ $(values EnvironmentFile) == '-/etc/linux-rg/oomd.conf' ]] ||
+  fail "options are not read from /etc/linux-rg/oomd.conf"
+
+echo 'oomd unit selftest: pass'
