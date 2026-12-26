@@ -5,6 +5,22 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0087` lets a BPF program decide about the memory of a cgroup. A
+  `struct memcg_bpf_ops` that is attached to a cgroup can take `memory.low`
+  and `memory.min` away or give them, sees the charges, and can delay the task
+  that charges. The kfunc `bpf_try_to_free_mem_cgroup_pages` reclaims from a
+  `bpf_wq`, before the cgroup reaches its limit. Nothing changes until a
+  program is attached. It is adapted from an RFC series by Hui Zhu that is not
+  merged.
+  - `linux-rg-memcg` is a policy for `linux-rg-seat.slice`,
+    `linux-rg-llm.slice` and `linux-rg-agent.slice`. An idle seat or model
+    loses its `memory.low` until it is used again, and the agents are reclaimed
+    in the background from 85% of their limit down to 75%.
+    `linux-rg-memcg.service` starts it, and is installed but not enabled.
+  - `ci/memcg-bpf-ops` checks both in a KVM guest.
+
 ### Tools
 
 - `linux-rg-sandbox enter` negotiates Landlock from ABI 6 through 12.

@@ -102,6 +102,7 @@ _patches=(
   0082-yama-relational-ptrace-mode-read.patch
   0083-mm-madv-wipeonrelease.patch
   0084-net-owner-only-sock-diag-and-proc-net.patch
+  0087-mm-memcg-bpf-ops-dynamic-reclaim.patch
   0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
   0093-misc-rust-rg-shmring-ipc.patch
   0094-mm-process-madvise-same-uid-willneed.patch
@@ -247,6 +248,7 @@ build() {
   "$startdir/net-qdisc/build" "$srcdir/qdisc-out" "$PWD" "$PWD/vmlinux"
   "$startdir/tools/uring-loop-build" "$srcdir/uring-out" "$PWD" "$PWD/vmlinux"
   "$startdir/tools/snapbpf/build" "$srcdir/snapbpf-out" "$PWD" "$PWD/vmlinux"
+  "$startdir/memcg-ops/build" "$srcdir/memcg-out" "$PWD" "$PWD/vmlinux"
 }
 
 # Workload slices for the seat, local inference, and coding-agent swarms.
@@ -403,6 +405,7 @@ _package() {
   install -Dm755 "$srcdir/qdisc-out/linux-rg-slice-fq" "$pkgdir/usr/bin/linux-rg-slice-fq"
   install -Dm755 "$srcdir/uring-out/linux-rg-uring-loop" "$pkgdir/usr/bin/linux-rg-uring-loop"
   install -Dm755 "$srcdir/snapbpf-out/snapbpf" "$pkgdir/usr/bin/snapbpf"
+  install -Dm755 "$srcdir/memcg-out/linux-rg-memcg" "$pkgdir/usr/bin/linux-rg-memcg"
   # The units are installed and not enabled. Options come from
   # /etc/linux-rg/*.conf, which the units read only when the files exist.
   install -Dm644 "$startdir/net-fence/linux-rg-fence.service" \
@@ -411,6 +414,8 @@ _package() {
     "$pkgdir/usr/lib/systemd/system/linux-rg-fence-bluetooth.service"
   install -Dm644 "$startdir/sandbox/linux-rg-sandbox.service" \
     "$pkgdir/usr/lib/systemd/system/linux-rg-sandbox.service"
+  install -Dm644 "$startdir/memcg-ops/linux-rg-memcg.service" \
+    "$pkgdir/usr/lib/systemd/system/linux-rg-memcg.service"
   install -Dt "$pkgdir/usr/lib/linux-rg" -m755 "$srcdir/linux-rg-frame"
   install -Dt "$pkgdir/usr/lib/systemd/system" -m644 \
     "$startdir/asa-router.service" "$startdir/asa-router-power.service" \

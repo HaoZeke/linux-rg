@@ -1,0 +1,850 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm: memcg: BPF struct_ops for protection and async reclaim
+
+memory.low is a number that stays the same when nobody uses the cgroup, so
+an idle desktop keeps its cache while a compiler next to it runs out of
+memory. And a cgroup that comes near memory.max reclaims in the task that
+allocates, which then waits.
+
+Add struct memcg_bpf_ops, which a BPF link attaches to a cgroup of the
+unified hierarchy, for that cgroup and all below:
+
+- below_low() and below_min() take the protection away, leave it to the
+  limit, or give it. The sign of the return value counts. A program that
+  takes it away also makes mem_cgroup_protection() return 0, because reclaim
+  would spare the part below the limit otherwise.
+- memcg_charged() and memcg_uncharged() see each batch of pages. The first
+  returns for how many milliseconds the caller sleeps, 2000 at most.
+  Kernel threads and tasks of another cgroup do not sleep, as for
+  memory.high with 0075.
+- handle_cgroup_online() and handle_cgroup_offline() come once each for a
+  cgroup that is made or removed below, or that gets or loses the memory
+  controller.
+
+The nearest struct_ops decides. One that is attached without
+BPF_F_ALLOW_OVERRIDE accepts no other below it, whichever came first. When
+nothing is attached the callers cost one static branch each, and memory.low
+and memory.min work as before.
+
+So a link can be updated while a cgroup below has another struct_ops in
+effect. replace_effective_prog() skips that cgroup, and warns only for
+BPF_F_ALLOW_MULTI, where each cgroup below has the program. As for other
+struct_ops, all of this needs CONFIG_BPF_JIT.
+
+Add the kfunc bpf_try_to_free_mem_cgroup_pages(). The callbacks run with
+locks held and cannot call it. They start a bpf_wq whose callback does. Only
+struct memcg_bpf_ops and BPF_PROG_TYPE_SYSCALL have it, because reclaim can
+deadlock on what a tracing program finds locked.
+
+The idea, the names and the callbacks are from version 7 of an RFC series by
+Hui Zhu of 2026-05-25, patches 6 and 7: "mm: memcontrol: Add BPF struct_ops
+for memory controller" and "mm/bpf: Add bpf_try_to_free_mem_cgroup_pages
+kfunc". What differs:
+
+- It attaches through the cgroup support for struct_ops that 7.4 has, in
+  place of a pointer in struct mem_cgroup with its own SRCU and locks.
+- below_low() and below_min() return bool there and can only add protection.
+- rmdir detaches BPF from a cgroup before its memory controller goes offline.
+  A notifier that runs before that sends handle_cgroup_offline(), and a memcg
+  that outlives its cgroup calls nothing.
+- A charge by a BPF program calls nothing, so that a callback cannot call
+  itself through a map.
+- The kfunc checks its arguments and reclaims 2 MiB at most in one call.
+
+The series is not merged. There is no upstream commit.
+
+---
+diff --git a/include/linux/bpf-cgroup-defs.h b/include/linux/bpf-cgroup-defs.h
+index 671f27b..a443743 100644
+--- a/include/linux/bpf-cgroup-defs.h
++++ b/include/linux/bpf-cgroup-defs.h
+@@ -4,6 +4,7 @@
+ 
+ #ifdef CONFIG_CGROUP_BPF
+ 
++#include <linux/jump_label.h>
+ #include <linux/list.h>
+ #include <linux/percpu-refcount.h>
+ #include <linux/workqueue.h>
+@@ -48,11 +49,15 @@ enum cgroup_bpf_attach_type {
+ 	CGROUP_UNIX_GETSOCKNAME,
+ 	CGROUP_INET_SOCK_RELEASE,
+ 	CGROUP_TCP_SOCK_OPS,
++	CGROUP_MEMCG_OPS,
+ 	CGROUP_LSM_START,
+ 	CGROUP_LSM_END = CGROUP_LSM_START + CGROUP_LSM_NUM - 1,
+ 	MAX_CGROUP_BPF_ATTACH_TYPE
+ };
+ 
++extern struct static_key_false cgroup_bpf_enabled_key[MAX_CGROUP_BPF_ATTACH_TYPE];
++#define cgroup_bpf_enabled(atype) static_branch_unlikely(&cgroup_bpf_enabled_key[atype])
++
+ /* Locking: see cgroup_bpf_mutex in kernel/bpf/cgroup.c */
+ struct cgroup_bpf {
+ 	/* array of effective progs in this cgroup */
+diff --git a/include/linux/bpf-cgroup.h b/include/linux/bpf-cgroup.h
+index dfa7a75..673c382 100644
+--- a/include/linux/bpf-cgroup.h
++++ b/include/linux/bpf-cgroup.h
+@@ -74,9 +74,6 @@ to_cgroup_bpf_attach_type(enum bpf_attach_type attach_type)
+ 
+ #undef CGROUP_ATYPE
+ 
+-extern struct static_key_false cgroup_bpf_enabled_key[MAX_CGROUP_BPF_ATTACH_TYPE];
+-#define cgroup_bpf_enabled(atype) static_branch_unlikely(&cgroup_bpf_enabled_key[atype])
+-
+ struct bpf_cgroup_storage_map;
+ 
+ struct bpf_storage_buffer {
+@@ -119,7 +116,16 @@ struct bpf_prog_list {
+ 
+ static inline bool cgroup_bpf_is_struct_ops_atype(enum cgroup_bpf_attach_type atype)
+ {
+-	return atype == CGROUP_TCP_SOCK_OPS;
++	return atype == CGROUP_TCP_SOCK_OPS || atype == CGROUP_MEMCG_OPS;
++}
++
++/*
++ * One struct_ops decides for a cgroup, the nearest one above it or on it.
++ * Without BPF_F_ALLOW_OVERRIDE it also decides for all of its descendants.
++ */
++static inline bool cgroup_bpf_struct_ops_is_single(enum cgroup_bpf_attach_type atype)
++{
++	return atype == CGROUP_MEMCG_OPS;
+ }
+ void cgroup_bpf_struct_ops_register(int atype, u32 type_id, void *cfi_stubs, bool mult_trace);
+ int cgroup_bpf_struct_ops_attach(struct bpf_map *map, const union bpf_attr *attr);
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 69e1bcc..5bef817 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -571,6 +571,100 @@ static inline bool mem_cgroup_disabled(void)
+ 	return !cgroup_subsys_enabled(memory_cgrp_subsys);
+ }
+ 
++/**
++ * enum memcg_bpf_verdict - what a BPF program says about memory protection
++ * @MEMCG_BPF_WITHDRAW: reclaim the cgroup as if the limit was 0
++ * @MEMCG_BPF_DEFAULT: compare the usage with the effective limit
++ * @MEMCG_BPF_PROTECT: the cgroup is protected, whatever its usage is
++ */
++enum memcg_bpf_verdict {
++	MEMCG_BPF_WITHDRAW = -1,
++	MEMCG_BPF_DEFAULT = 0,
++	MEMCG_BPF_PROTECT = 1,
++};
++
++/**
++ * struct memcg_bpf_ops - BPF policy for the memory of a cgroup
++ * @handle_cgroup_online: The cgroup came online below the attached one. This is
++ *	not called for the cgroups that exist when the struct_ops is attached.
++ * @handle_cgroup_offline: The cgroup is about to be removed, or it loses the
++ *	memory controller. No other callback runs for it after a removal.
++ * @below_low: Is the cgroup protected by memory.low? @elow is the effective
++ *	limit and @usage the usage, both in pages. The sign of the return value
++ *	counts, see enum memcg_bpf_verdict.
++ * @below_min: The same for memory.min and its effective limit @emin.
++ * @memcg_charged: @nr_pages were charged to the cgroup. If the caller is in the
++ *	cgroup and can block, it sleeps for the returned number of milliseconds,
++ *	2000 at most.
++ * @memcg_uncharged: @nr_pages were uncharged from the cgroup.
++ *
++ * It is attached to a cgroup of the unified hierarchy with a link and holds for
++ * all the cgroups below. Every callback is optional and none can sleep. They
++ * run in any context but NMI, some of them with locks held.
++ *
++ * The kernel charges and uncharges in batches, and leaves out the pages that
++ * reclaim, a caller that cannot spin, or a BPF program itself charges. Take
++ * both calls as a hint to read the usage, and not as the usage.
++ */
++struct memcg_bpf_ops {
++	void (*handle_cgroup_online)(struct mem_cgroup *memcg);
++	void (*handle_cgroup_offline)(struct mem_cgroup *memcg);
++	int (*below_low)(struct mem_cgroup *memcg, unsigned long elow,
++			 unsigned long usage);
++	int (*below_min)(struct mem_cgroup *memcg, unsigned long emin,
++			 unsigned long usage);
++	unsigned int (*memcg_charged)(struct mem_cgroup *memcg,
++				      unsigned int nr_pages);
++	void (*memcg_uncharged)(struct mem_cgroup *memcg, unsigned int nr_pages);
++};
++
++#if defined(CONFIG_CGROUP_BPF) && defined(CONFIG_BPF_JIT)
++/* False, and without a cost, until a struct memcg_bpf_ops is attached. */
++#define memcg_bpf_ops_enabled()	cgroup_bpf_enabled(CGROUP_MEMCG_OPS)
++
++void memcg_bpf_online(struct mem_cgroup *memcg);
++void memcg_bpf_offline(struct mem_cgroup *memcg);
++int memcg_bpf_below_low(const struct mem_cgroup *memcg, unsigned long elow,
++			unsigned long usage);
++int memcg_bpf_below_min(const struct mem_cgroup *memcg, unsigned long emin,
++			unsigned long usage);
++unsigned int memcg_bpf_charged(struct mem_cgroup *memcg, unsigned int nr_pages);
++void memcg_bpf_uncharged(struct mem_cgroup *memcg, unsigned int nr_pages);
++#else
++#define memcg_bpf_ops_enabled()	false
++
++static inline void memcg_bpf_online(struct mem_cgroup *memcg)
++{
++}
++
++static inline void memcg_bpf_offline(struct mem_cgroup *memcg)
++{
++}
++
++static inline int memcg_bpf_below_low(const struct mem_cgroup *memcg,
++				      unsigned long elow, unsigned long usage)
++{
++	return MEMCG_BPF_DEFAULT;
++}
++
++static inline int memcg_bpf_below_min(const struct mem_cgroup *memcg,
++				      unsigned long emin, unsigned long usage)
++{
++	return MEMCG_BPF_DEFAULT;
++}
++
++static inline unsigned int memcg_bpf_charged(struct mem_cgroup *memcg,
++					     unsigned int nr_pages)
++{
++	return 0;
++}
++
++static inline void memcg_bpf_uncharged(struct mem_cgroup *memcg,
++				       unsigned int nr_pages)
++{
++}
++#endif /* CONFIG_CGROUP_BPF && CONFIG_BPF_JIT */
++
+ static inline void mem_cgroup_protection(const struct mem_cgroup *root,
+ 					 const struct mem_cgroup *memcg,
+ 					 unsigned long *min,
+@@ -621,6 +715,14 @@ static inline void mem_cgroup_protection(const struct mem_cgroup *root,
+ 
+ 	*min = READ_ONCE(memcg->memory.emin);
+ 	*low = READ_ONCE(memcg->memory.elow);
++
++	if (memcg_bpf_ops_enabled()) {
++		/* Without this, reclaim spares the part below the limit. */
++		if (*min && memcg_bpf_below_min(memcg, *min, *usage) < 0)
++			*min = 0;
++		if (*low && memcg_bpf_below_low(memcg, *low, *usage) < 0)
++			*low = 0;
++	}
+ }
+ 
+ void mem_cgroup_calculate_protection(struct mem_cgroup *root,
+@@ -641,21 +743,43 @@ static inline bool mem_cgroup_unprotected(const struct mem_cgroup *target,
+ static inline bool mem_cgroup_below_low(const struct mem_cgroup *target,
+ 					const struct mem_cgroup *memcg)
+ {
++	unsigned long elow, usage;
++
+ 	if (mem_cgroup_unprotected(target, memcg))
+ 		return false;
+ 
+-	return READ_ONCE(memcg->memory.elow) >=
+-		page_counter_read(&memcg->memory);
++	elow = READ_ONCE(memcg->memory.elow);
++	usage = page_counter_read(&memcg->memory);
++
++	if (memcg_bpf_ops_enabled()) {
++		int verdict = memcg_bpf_below_low(memcg, elow, usage);
++
++		if (verdict)
++			return verdict > 0;
++	}
++
++	return elow >= usage;
+ }
+ 
+ static inline bool mem_cgroup_below_min(const struct mem_cgroup *target,
+ 					const struct mem_cgroup *memcg)
+ {
++	unsigned long emin, usage;
++
+ 	if (mem_cgroup_unprotected(target, memcg))
+ 		return false;
+ 
+-	return READ_ONCE(memcg->memory.emin) >=
+-		page_counter_read(&memcg->memory);
++	emin = READ_ONCE(memcg->memory.emin);
++	usage = page_counter_read(&memcg->memory);
++
++	if (memcg_bpf_ops_enabled()) {
++		int verdict = memcg_bpf_below_min(memcg, emin, usage);
++
++		if (verdict)
++			return verdict > 0;
++	}
++
++	return emin >= usage;
+ }
+ 
+ int __mem_cgroup_charge(struct folio *folio, struct mm_struct *mm, gfp_t gfp);
+diff --git a/kernel/bpf/cgroup.c b/kernel/bpf/cgroup.c
+index 3bf3081..4e478d4 100644
+--- a/kernel/bpf/cgroup.c
++++ b/kernel/bpf/cgroup.c
+@@ -1223,8 +1223,15 @@ static void replace_effective_prog(struct cgroup *cgrp,
+ 			continue;
+ 
+ 		pos = effective_prog_pos(desc, atype, pl);
+-		if (WARN_ON_ONCE(pos < 0))
++		if (pos < 0) {
++			/*
++			 * Without BPF_F_ALLOW_MULTI a descendant can have another
++			 * one in effect. That one overrides this one, or its cgroup
++			 * is removed and not yet released.
++			 */
++			WARN_ON_ONCE(cgrp->bpf.flags[atype] & BPF_F_ALLOW_MULTI);
+ 			continue;
++		}
+ 
+ 		progs = rcu_dereference_protected(
+ 				desc->bpf.effective[atype],
+@@ -3198,11 +3205,45 @@ static const struct bpf_link_ops cgroup_struct_ops_link_ops = {
+ 	.poll = cgroup_struct_ops_link_poll,
+ };
+ 
++/*
++ * Whether a struct_ops of which only one is in effect can be attached to @cgrp.
++ * A struct_ops without BPF_F_ALLOW_OVERRIDE rules its whole subtree, so there
++ * must be none above @cgrp, and @cgrp can only get one if there is none below.
++ */
++static int cgroup_bpf_struct_ops_single_allowed(struct cgroup *cgrp,
++						enum cgroup_bpf_attach_type atype,
++						u32 flags)
++{
++	struct cgroup_subsys_state *css;
++
++	lockdep_assert_held(&cgroup_bpf_mutex);
++
++	if (prog_list_length(&cgrp->bpf.progs[atype], NULL))
++		return -EBUSY;
++	if (!hierarchy_allows_attach(cgrp, atype))
++		return -EBUSY;
++	if (flags & BPF_F_ALLOW_OVERRIDE)
++		return 0;
++
++	css_for_each_descendant_pre(css, &cgrp->self) {
++		struct cgroup *desc = container_of(css, struct cgroup, self);
++
++		/* A removed cgroup keeps its struct_ops until its release runs. */
++		if (percpu_ref_is_dying(&desc->bpf.refcnt))
++			continue;
++		if (prog_list_length(&desc->bpf.progs[atype], NULL))
++			return -EBUSY;
++	}
++	return 0;
++}
++
+ int cgroup_bpf_struct_ops_attach(struct bpf_map *map, const union bpf_attr *attr)
+ {
++	enum cgroup_bpf_attach_type atype = bpf_struct_ops_map_cgroup_atype(map);
++	bool single = cgroup_bpf_struct_ops_is_single(atype);
+ 	u32 flags = attr->link_create.flags;
+-	u32 pl_flags = (flags & BPF_F_PREORDER) | BPF_F_ALLOW_MULTI;
+-	enum cgroup_bpf_attach_type atype;
++	u32 mode = single ? flags & BPF_F_ALLOW_OVERRIDE : BPF_F_ALLOW_MULTI;
++	u32 pl_flags = (flags & BPF_F_PREORDER) | mode;
+ 	struct bpf_link_primer link_primer;
+ 	struct bpf_cgroup_link *link;
+ 	struct bpf_prog_list *pl = NULL;
+@@ -3210,7 +3251,7 @@ int cgroup_bpf_struct_ops_attach(struct bpf_map *map, const union bpf_attr *attr
+ 	struct cgroup *cgrp;
+ 	int err;
+ 
+-	if (flags & ~BPF_F_LINK_ATTACH_MASK)
++	if (flags & ~(single ? BPF_F_ALLOW_OVERRIDE : BPF_F_LINK_ATTACH_MASK))
+ 		return -EINVAL;
+ 
+ 	/*
+@@ -3245,7 +3286,6 @@ int cgroup_bpf_struct_ops_attach(struct bpf_map *map, const union bpf_attr *attr
+ 	link->cgroup = cgrp;
+ 	init_waitqueue_head(&link->wait_hup);
+ 
+-	atype = bpf_struct_ops_map_cgroup_atype(map);
+ 	progs = &cgrp->bpf.progs[atype];
+ 
+ 	cgroup_bpf_lock_hierarchy();
+@@ -3262,6 +3302,12 @@ int cgroup_bpf_struct_ops_attach(struct bpf_map *map, const union bpf_attr *attr
+ 		goto unlock;
+ 	}
+ 
++	if (single) {
++		err = cgroup_bpf_struct_ops_single_allowed(cgrp, atype, flags);
++		if (err)
++			goto unlock;
++	}
++
+ 	if (prog_list_length(progs, NULL) >= BPF_CGROUP_MAX_PROGS) {
+ 		err = -E2BIG;
+ 		goto unlock;
+@@ -3275,10 +3321,10 @@ int cgroup_bpf_struct_ops_attach(struct bpf_map *map, const union bpf_attr *attr
+ 
+ 	pl->link = link;
+ 	pl->flags = pl_flags;
+-	cgrp->bpf.flags[atype] = BPF_F_ALLOW_MULTI;
++	cgrp->bpf.flags[atype] = mode;
+ 
+ 	err = insert_pl_to_hlist(pl, progs, NULL, link,
+-				 flags | BPF_F_ALLOW_MULTI, attr->link_create.cgroup.relative_fd);
++				 flags | mode, attr->link_create.cgroup.relative_fd);
+ 	if (err)
+ 		goto unlock;
+ 
+diff --git a/mm/bpf_memcontrol.c b/mm/bpf_memcontrol.c
+index d8f579c..5204d10 100644
+--- a/mm/bpf_memcontrol.c
++++ b/mm/bpf_memcontrol.c
+@@ -7,9 +7,252 @@
+ 
+ #include <linux/memcontrol.h>
+ #include <linux/bpf.h>
++#include <linux/bpf-cgroup.h>
++#include <linux/bpf_verifier.h>
++#include <linux/btf.h>
++#include <linux/btf_ids.h>
++#include <linux/cgroup.h>
++#include <linux/sizes.h>
+ 
+ #include "internal.h"
+ 
++#if defined(CONFIG_CGROUP_BPF) && defined(CONFIG_BPF_JIT)
++/*
++ * Returns the ops for @memcg, or NULL. The caller holds the RCU read lock until
++ * the callback returns: a grace period is all that a detach waits for.
++ *
++ * A memcg outlives its cgroup while pages are charged to it. The effective array
++ * of the cgroup is freed by then. cgroup_bpf_offline() marks the reference as
++ * dying at least a grace period before that.
++ */
++static const struct memcg_bpf_ops *memcg_bpf_ops_get(const struct mem_cgroup *memcg)
++{
++	struct cgroup *cgrp = memcg->css.cgroup;
++	const struct bpf_prog_array *array;
++
++	if (percpu_ref_is_dying(&cgrp->bpf.refcnt))
++		return NULL;
++
++	/* There is no array in a cgroup v1 hierarchy. */
++	array = rcu_dereference(cgrp->bpf.effective[CGROUP_MEMCG_OPS]);
++	return array ? READ_ONCE(array->items[0].kdata) : NULL;
++}
++
++/*
++ * A map or a kfunc can charge memory while a BPF program runs. Its callbacks
++ * would be called from within themselves then.
++ */
++static bool memcg_bpf_can_notify(void)
++{
++	return !in_nmi() && !current->bpf_ctx;
++}
++
++int memcg_bpf_below_low(const struct mem_cgroup *memcg, unsigned long elow,
++			unsigned long usage)
++{
++	const struct memcg_bpf_ops *ops;
++	int verdict = MEMCG_BPF_DEFAULT;
++
++	rcu_read_lock_dont_migrate();
++	ops = memcg_bpf_ops_get(memcg);
++	if (ops && ops->below_low)
++		verdict = ops->below_low((struct mem_cgroup *)memcg, elow, usage);
++	rcu_read_unlock_migrate();
++
++	return verdict;
++}
++
++int memcg_bpf_below_min(const struct mem_cgroup *memcg, unsigned long emin,
++			unsigned long usage)
++{
++	const struct memcg_bpf_ops *ops;
++	int verdict = MEMCG_BPF_DEFAULT;
++
++	rcu_read_lock_dont_migrate();
++	ops = memcg_bpf_ops_get(memcg);
++	if (ops && ops->below_min)
++		verdict = ops->below_min((struct mem_cgroup *)memcg, emin, usage);
++	rcu_read_unlock_migrate();
++
++	return verdict;
++}
++
++unsigned int memcg_bpf_charged(struct mem_cgroup *memcg, unsigned int nr_pages)
++{
++	const struct memcg_bpf_ops *ops;
++	unsigned int delay_ms = 0;
++
++	if (!memcg_bpf_can_notify())
++		return 0;
++
++	rcu_read_lock_dont_migrate();
++	ops = memcg_bpf_ops_get(memcg);
++	if (ops && ops->memcg_charged)
++		delay_ms = ops->memcg_charged(memcg, nr_pages);
++	rcu_read_unlock_migrate();
++
++	return delay_ms;
++}
++
++void memcg_bpf_uncharged(struct mem_cgroup *memcg, unsigned int nr_pages)
++{
++	const struct memcg_bpf_ops *ops;
++
++	if (!memcg_bpf_can_notify())
++		return;
++
++	rcu_read_lock_dont_migrate();
++	ops = memcg_bpf_ops_get(memcg);
++	if (ops && ops->memcg_uncharged)
++		ops->memcg_uncharged(memcg, nr_pages);
++	rcu_read_unlock_migrate();
++}
++
++void memcg_bpf_online(struct mem_cgroup *memcg)
++{
++	const struct memcg_bpf_ops *ops;
++
++	if (!memcg_bpf_ops_enabled())
++		return;
++
++	rcu_read_lock_dont_migrate();
++	ops = memcg_bpf_ops_get(memcg);
++	if (ops && ops->handle_cgroup_online)
++		ops->handle_cgroup_online(memcg);
++	rcu_read_unlock_migrate();
++}
++
++void memcg_bpf_offline(struct mem_cgroup *memcg)
++{
++	const struct memcg_bpf_ops *ops;
++
++	if (!memcg_bpf_ops_enabled())
++		return;
++
++	rcu_read_lock_dont_migrate();
++	ops = memcg_bpf_ops_get(memcg);
++	if (ops && ops->handle_cgroup_offline)
++		ops->handle_cgroup_offline(memcg);
++	rcu_read_unlock_migrate();
++}
++
++/*
++ * rmdir detaches the BPF programs from a cgroup before the memory controller
++ * goes offline, so the last call has to come from here.
++ */
++static int memcg_bpf_lifetime_notify(struct notifier_block *nb,
++				     unsigned long action, void *data)
++{
++	struct cgroup_subsys_state *css;
++	struct cgroup *cgrp = data;
++
++	if (action != CGROUP_LIFETIME_OFFLINE)
++		return NOTIFY_DONE;
++
++	css = rcu_dereference_protected(cgrp->subsys[memory_cgrp_id],
++					lockdep_is_held(&cgroup_mutex));
++	if (css)
++		memcg_bpf_offline(mem_cgroup_from_css(css));
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block memcg_bpf_lifetime_nb = {
++	.notifier_call = memcg_bpf_lifetime_notify,
++	/* before cgroup_bpf_lifetime_nb, which has 0 */
++	.priority = 1,
++};
++
++static void handle_cgroup_online_stub(struct mem_cgroup *memcg)
++{
++}
++
++static void handle_cgroup_offline_stub(struct mem_cgroup *memcg)
++{
++}
++
++static int below_low_stub(struct mem_cgroup *memcg, unsigned long elow,
++			  unsigned long usage)
++{
++	return MEMCG_BPF_DEFAULT;
++}
++
++static int below_min_stub(struct mem_cgroup *memcg, unsigned long emin,
++			  unsigned long usage)
++{
++	return MEMCG_BPF_DEFAULT;
++}
++
++static unsigned int memcg_charged_stub(struct mem_cgroup *memcg,
++				       unsigned int nr_pages)
++{
++	return 0;
++}
++
++static void memcg_uncharged_stub(struct mem_cgroup *memcg, unsigned int nr_pages)
++{
++}
++
++static struct memcg_bpf_ops memcg_bpf_ops_stubs = {
++	.handle_cgroup_online = handle_cgroup_online_stub,
++	.handle_cgroup_offline = handle_cgroup_offline_stub,
++	.below_low = below_low_stub,
++	.below_min = below_min_stub,
++	.memcg_charged = memcg_charged_stub,
++	.memcg_uncharged = memcg_uncharged_stub,
++};
++
++static int memcg_bpf_ops_init(struct btf *btf)
++{
++	BTF_TYPE_EMIT_ENUM(MEMCG_BPF_DEFAULT);
++	return 0;
++}
++
++static int memcg_bpf_ops_init_member(const struct btf_type *t,
++				     const struct btf_member *member,
++				     void *kdata, const void *udata)
++{
++	return 0;
++}
++
++static int memcg_bpf_ops_check_member(const struct btf_type *t,
++				      const struct btf_member *member,
++				      const struct bpf_prog *prog)
++{
++	return prog->sleepable ? -EINVAL : 0;
++}
++
++static int memcg_bpf_ops_validate(void *kdata)
++{
++	return 0;
++}
++
++static int memcg_bpf_ops_struct_access(struct bpf_verifier_log *log,
++				       const struct bpf_reg_state *reg,
++				       int off, int size)
++{
++	return -EACCES;
++}
++
++static const struct bpf_verifier_ops memcg_bpf_ops_verifier = {
++	.get_func_proto = bpf_base_func_proto,
++	.is_valid_access = bpf_tracing_btf_ctx_access,
++	.btf_struct_access = memcg_bpf_ops_struct_access,
++};
++
++static struct bpf_struct_ops bpf_memcg_bpf_ops = {
++	.verifier_ops = &memcg_bpf_ops_verifier,
++	.init = memcg_bpf_ops_init,
++	.init_member = memcg_bpf_ops_init_member,
++	.check_member = memcg_bpf_ops_check_member,
++	.validate = memcg_bpf_ops_validate,
++	.name = "memcg_bpf_ops",
++	.cgroup_atype = CGROUP_MEMCG_OPS,
++	.cfi_stubs = &memcg_bpf_ops_stubs,
++	.owner = THIS_MODULE,
++};
++#endif /* CONFIG_CGROUP_BPF && CONFIG_BPF_JIT */
++
+ __bpf_kfunc_start_defs();
+ 
+ /**
+@@ -206,6 +449,50 @@ __bpf_kfunc long bpf_proactive_reclaim(struct mem_cgroup *memcg,
+ 	return nr_reclaimed * PAGE_SIZE;
+ }
+ 
++#if defined(CONFIG_CGROUP_BPF) && defined(CONFIG_BPF_JIT)
++/**
++ * bpf_try_to_free_mem_cgroup_pages - reclaim memory from a memory cgroup
++ * @memcg: the memory cgroup to reclaim from
++ * @nr_pages: how many pages to reclaim, clamped to 2 MiB so that one call does
++ *            not hold up the RCU tasks trace grace period for long
++ * @gfp_mask: GFP_KERNEL, or that without __GFP_IO or __GFP_FS
++ * @reclaim_options: MEMCG_RECLAIM_MAY_SWAP, MEMCG_RECLAIM_PROACTIVE, both or 0
++ * @swappiness: in the range [MIN_SWAPPINESS, MAX_SWAPPINESS],
++ *              SWAPPINESS_ANON_ONLY, or -1 for that of the memory cgroup
++ *
++ * This is for the bpf_wq callback of a struct memcg_bpf_ops, which starts it when
++ * the usage comes near a limit. The callbacks of that struct cannot call it,
++ * because they cannot sleep. No other program has it but BPF_PROG_TYPE_SYSCALL:
++ * reclaim can deadlock on the locks that a program finds held.
++ *
++ * Return: The number of pages reclaimed, which can be more than @nr_pages, or a
++ * negative error.
++ */
++__bpf_kfunc long bpf_try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
++						  unsigned long nr_pages,
++						  gfp_t gfp_mask,
++						  unsigned int reclaim_options,
++						  int swappiness)
++{
++	if (!nr_pages || !gfpflags_allow_blocking(gfp_mask) ||
++	    (gfp_mask & ~GFP_KERNEL))
++		return -EINVAL;
++
++	if (reclaim_options & ~(MEMCG_RECLAIM_MAY_SWAP | MEMCG_RECLAIM_PROACTIVE))
++		return -EINVAL;
++
++	if (swappiness != -1 && swappiness != SWAPPINESS_ANON_ONLY &&
++	    (swappiness < MIN_SWAPPINESS || swappiness > MAX_SWAPPINESS))
++		return -EINVAL;
++
++	nr_pages = min(nr_pages, SZ_2M / PAGE_SIZE);
++
++	return try_to_free_mem_cgroup_pages(memcg, nr_pages, gfp_mask,
++					    reclaim_options,
++					    swappiness == -1 ? NULL : &swappiness);
++}
++#endif /* CONFIG_CGROUP_BPF && CONFIG_BPF_JIT */
++
+ __bpf_kfunc_end_defs();
+ 
+ BTF_KFUNCS_START(bpf_memcontrol_kfuncs)
+@@ -235,6 +522,54 @@ static const struct btf_kfunc_id_set bpf_memcontrol_reclaim_kfunc_set = {
+ 	.set            = &bpf_memcontrol_reclaim_kfuncs,
+ };
+ 
++#if defined(CONFIG_CGROUP_BPF) && defined(CONFIG_BPF_JIT)
++BTF_KFUNCS_START(memcg_bpf_ops_kfuncs)
++BTF_ID_FLAGS(func, bpf_try_to_free_mem_cgroup_pages, KF_SLEEPABLE)
++BTF_KFUNCS_END(memcg_bpf_ops_kfuncs)
++
++static int memcg_bpf_ops_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
++{
++	if (!btf_id_set8_contains(&memcg_bpf_ops_kfuncs, kfunc_id))
++		return 0;
++
++	if (prog->type == BPF_PROG_TYPE_SYSCALL ||
++	    (prog->type == BPF_PROG_TYPE_STRUCT_OPS &&
++	     prog->aux->st_ops == &bpf_memcg_bpf_ops))
++		return 0;
++
++	return -EACCES;
++}
++
++static const struct btf_kfunc_id_set memcg_bpf_ops_kfunc_set = {
++	.owner          = THIS_MODULE,
++	.set            = &memcg_bpf_ops_kfuncs,
++	.filter         = memcg_bpf_ops_kfunc_filter,
++};
++
++static int __init memcg_bpf_ops_register(void)
++{
++	int err;
++
++	/* First, so that no program is attached that would miss a removal. */
++	err = blocking_notifier_chain_register(&cgroup_lifetime_notifier,
++					       &memcg_bpf_lifetime_nb);
++	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_SYSCALL,
++					       &memcg_bpf_ops_kfunc_set);
++	err = err ?: register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
++					       &memcg_bpf_ops_kfunc_set);
++	err = err ?: register_bpf_struct_ops(&bpf_memcg_bpf_ops, memcg_bpf_ops);
++	if (err)
++		pr_warn("error registering memcg_bpf_ops: %d\n", err);
++
++	return err;
++}
++#else
++static int __init memcg_bpf_ops_register(void)
++{
++	return 0;
++}
++#endif /* CONFIG_CGROUP_BPF && CONFIG_BPF_JIT */
++
+ static int __init bpf_memcontrol_init(void)
+ {
+ 	int err;
+@@ -251,6 +586,6 @@ static int __init bpf_memcontrol_init(void)
+ 	if (err)
+ 		pr_warn("error registering bpf reclaim kfuncs: %d\n", err);
+ 
+-	return err;
++	return memcg_bpf_ops_register() ?: err;
+ }
+ late_initcall(bpf_memcontrol_init);
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 7edbadf..07b2cff 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2196,6 +2196,8 @@ static void memcg_uncharge(struct mem_cgroup *memcg, unsigned int nr_pages)
+ 	page_counter_uncharge(&memcg->memory, nr_pages);
+ 	if (do_memsw_account())
+ 		page_counter_uncharge(&memcg->memsw, nr_pages);
++	if (memcg_bpf_ops_enabled())
++		memcg_bpf_uncharged(memcg, nr_pages);
+ }
+ 
+ /*
+@@ -2771,6 +2773,26 @@ static void memcg_enforce_high(struct mem_cgroup *memcg, unsigned int nr_pages,
+ 		__mem_cgroup_handle_over_high(gfp_mask);
+ }
+ 
++/*
++ * Sleeps for the time that the memcg_charged() callback of a BPF program asked
++ * for. The limit is that of memory.high, and for the same reason. As with
++ * memory.high, kernel threads and remote charges do not wait for @memcg.
++ */
++static void memcg_bpf_throttle(struct mem_cgroup *memcg, unsigned int delay_ms)
++{
++	unsigned long delay = min(msecs_to_jiffies(delay_ms),
++				  MEMCG_MAX_HIGH_DELAY_JIFFIES);
++	unsigned long pflags;
++
++	if ((current->flags & PF_KTHREAD) || !current->mm ||
++	    !mm_match_cgroup(current->mm, memcg) || task_is_dying())
++		return;
++
++	psi_memstall_enter(&pflags);
++	schedule_timeout_killable(delay);
++	psi_memstall_leave(&pflags);
++}
++
+ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 			    unsigned int nr_pages)
+ {
+@@ -2785,6 +2807,7 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 	bool raised_max_event = false;
+ 	unsigned long pflags;
+ 	bool allow_spinning = gfpflags_allow_spinning(gfp_mask);
++	unsigned int bpf_delay_ms = 0;
+ 	int ret = 0;
+ 
+ retry:
+@@ -2934,7 +2957,13 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
+ 	if (batch > nr_pages)
+ 		refill_stock(memcg, batch - nr_pages);
+ 
++	if (memcg_bpf_ops_enabled() && allow_spinning)
++		bpf_delay_ms = memcg_bpf_charged(memcg, batch);
++
+ 	memcg_enforce_high(memcg, batch, gfp_mask);
++
++	if (unlikely(bpf_delay_ms) && gfpflags_allow_blocking(gfp_mask))
++		memcg_bpf_throttle(memcg, bpf_delay_ms);
+ 	return ret;
+ }
+ 
+@@ -4457,6 +4486,8 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
+ 	 */
+ 	xa_store(&mem_cgroup_private_ids, memcg->private_id, memcg->private_id_objcg, GFP_KERNEL);
+ 
++	memcg_bpf_online(memcg);
++
+ 	return 0;
+ free_objcg:
+ 	for_each_node(nid) {
+@@ -4487,6 +4518,9 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
+ {
+ 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+ 
++	/* This is for a cgroup that stays. The notifier did it for a removed one. */
++	memcg_bpf_offline(memcg);
++
+ 	memcg1_css_offline(memcg);
+ 
+ 	page_counter_set_min(&memcg->memory, 0);
