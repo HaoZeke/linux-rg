@@ -1,5 +1,5 @@
 #+TITLE: Warp userspace
-#+DATE: [2026-12-25 Thu]
+#+DATE: [2026-12-26 Sat]
 
 =warpctl= builds the interactive plane. =warp-portal= answers it from the
 underlay plane. The kernel side is =0043-warp-lsm-underlay-allowlist.patch=. The built-in
@@ -67,6 +67,15 @@ standard input, output and error before the seal, including network
 namespace descriptors. Opening =/proc/self/ns/net= from the sealed session
 is refused.
 
+Before the =warpctl boot= supervisor forks the session pid 1, it seals
+its own file-backed read-only and executable mappings with =mseal=, while
+=/proc= still names the supervisor. It prints the sealed =VmFlags= line
+before it writes =seal=, because that write stops the underlay from
+reading the supervisor's =smaps=. Writable data, the heap, the stack, and
+special mappings stay open. A kernel without =mseal= returns =ENOSYS= and
+the session still starts. =warp-portal= seals itself the same way.
+=docs/sandbox.org= describes the seal.
+
 * Portal
 
 The generic netlink family is =warp=, version 1.
@@ -132,7 +141,8 @@ When the last task of the plane exits, that count returns to 0 and the
 plane is gone.
 
 =warpctl session -- CMD ARGS= forks, writes =session_seal=, and execs CMD.
-The =warpctl= process that waits stays outside the plane.
+The =warpctl= process that waits stays outside the plane. That command
+does not call =mseal=.
 
 * Secret taint
 

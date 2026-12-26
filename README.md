@@ -50,7 +50,14 @@ is forwarded out the physical device, and an underlay device cannot move
 to another network namespace.
 
 The machine overlays share PSI, MGLRU (`min_ttl_ms` 1000 at boot), zswap
-(zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. Seat profiles install
+(zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. `0086` gives zram
+separate compression and decompression streams. A read then does not
+wait for a preempted write on the same CPU, and there is no switch.
+`0096` (`CONFIG_BPF_FAULT`, on in `config.x86_64`) lets a `fault_ops`
+program fill a missing page, or read a protected page before the first
+write, inside the fault. Nothing runs until a program is attached.
+Loading one needs `CAP_BPF` and `CAP_PERFMON`. Shared memory, tmpfs,
+hugetlb, and DAX are refused. Seat profiles install
 `50-linux-rg-mthp.conf`, which sets the 16K, 32K, and 64K transparent
 hugepage orders to `madvise` at boot. The 2M order keeps the top-level
 policy. Orders from 128K through 1024K stay off. `generic` and `warp-guest`
@@ -286,6 +293,16 @@ anonymous. Latency samples are paced across the hold and scored from
 the profile's min_age onward. The guest records reclaim counters,
 active-set faults, cold refaults, and active-set latency.
 
+`scripts/linux-rg-dmcrypt-ab` alternates the default dm-crypt write
+workqueue with `no_write_workqueue` on a LUKS `aes-xts-plain64` volume
+and btrfs. Beside two buffered 1 MiB writers, one thread writes 16 KiB
+and calls `fsync` every 50 ms, and another reads 4 KiB directly. `kvm`
+uses a virtio disk and an installed kernel. `loop` uses a file.
+`--smoke` is one round of 8 seconds. The default is 12 rounds of 40
+seconds. Each round prints the fsync median, the fsync 99th percentile, the
+direct-read 99th percentile, how many saves finished, and the bulk
+rate. A table then prints the median of those values across the rounds.
+
 ## A position for a test
 
 `linux-rg-location-profile` describes one position: coordinates, the regulatory
@@ -376,6 +393,15 @@ starts a command in the agent or inference slice.
 `docs/ai-workload-slices.org` lists the 16 GiB, 32 GiB, and 48 GiB
 drop-ins.
 
+`linux-rg-slice-fq` attaches `rg_slice_fq` as the root queue of one
+interface. A packet from the seat cgroup, including a child of it, is
+the first choice once its earliest departure time has arrived, and a
+bulk flood cannot take the seat packet slots. `linux-rg-uring-loop`
+submits every batch from one `io_uring_enter` on a socketpair. Neither
+program is a patch, and neither is loaded at boot. `docs/slice-fq.org`
+has the commands. `config.x86_64` sets `CONFIG_NET_SCH_BPF`,
+`CONFIG_IO_URING_BPF`, and `CONFIG_IO_URING_BPF_OPS`.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
@@ -383,35 +409,92 @@ drop-ins.
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `docs/ai-workload-slices.org` -- seat, inference, and agent cgroup slices
+- `docs/slice-fq.org` -- `rg_slice_fq` and the io_uring BPF loop
 - `docs/privacy-preset.org` -- the opt-in privacy preset, the host-clock shield, and the supplicant hook
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
-- `docs/sandbox.org` -- BPF fence for local sensors, and the io_uring sandbox
-- `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
-- `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, and a dry-run when a newer 7.4.y tarball is published
-- `.github/workflows/boot.yml` -- the series in a virtual machine
-- `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
-- `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
-- `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
-- `.github/workflows/net-secret.yml` -- ICMP Timestamp replies and the TCP secret of a network namespace in a virtual machine, with `0061` and without it
-- `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
-- `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine
+- `docs/agent-taint.org` -- cgroup latch after a marked file is opened
+- `docs/sandbox.org` -- sensor fence, io_uring sandbox, Landlock through ABI 12, and `mseal`
+- `docs/tailscale.org` -- policy rules beside the egress fence
+- `docs/warp.org` -- `warpctl`, the session plane, and secret taint
+- `docs/warp-vm.org` -- the virtio-only guest
+
+A push of any branch starts `ci.yml` and `large-files.yml`. Both also run
+on a pull request. The `upstream` job of `ci.yml` runs on Mondays and when
+started by hand. Each workflow in the first list runs when a push touches
+a path named in that file, except `ci.yml` and `large-files.yml`, which
+have no path list. Each of them except `large-files.yml` can also be
+started by hand.
+`cve-stable-watch.yml` also runs every day, and `eessi-client.yml` also
+runs on Mondays. The second list runs only when started by hand.
+`package.yml` runs on a `v*` tag and when started by hand.
+
+- `.github/workflows/agent-taint.yml` -- the cgroup taint latch and non-loopback egress, in a virtual machine
+- `.github/workflows/amd-pstate.yml` -- resume clamp, policy limits, and `amd_prefcore` with no value, in a virtual machine
+- `.github/workflows/aslr-ro-after-init.yml` -- sub-page brk and stack entropy, and read-only init data, in a virtual machine
+- `.github/workflows/boot.yml` -- the series in a virtual machine, plain and with KASAN
+- `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
+- `.github/workflows/bpf-fault.yml` -- BPF programs and userfaultfd that handle page faults, in a virtual machine
+- `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
+- `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
+- `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
-- `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
-- `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
+- `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, a dry-run when a newer 7.4.y tarball is published, and a run when its scripts change
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
+- `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and `/proc/net`, with `0084` and without it, in a virtual machine
+- `.github/workflows/dmcrypt-bench.yml` -- the default dm-crypt write workqueue against `no_write_workqueue` on a virtio disk; a push runs the short smoke on the runner's installed kernel
+- `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
+- `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
+- `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
+- `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
+- `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
+- `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
+- `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
+- `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine
+- `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval jitter, in a virtual machine
+- `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
+- `.github/workflows/landlock-tsync.yml` -- `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
+- `.github/workflows/large-files.yml` -- the history for a file over 1 MiB, on every push and every pull request
+- `.github/workflows/llvm-lto.yml` -- a small kernel built with Clang ThinLTO, in a virtual machine
+- `.github/workflows/location-surfaces.yml` -- sensors, IPv6 addresses, and Wi-Fi scans as a user without privilege, in a virtual machine
+- `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` and `kernel.yama.mdwe_privileged`, in a virtual machine
 - `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
-- `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload
+- `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then file-cache reads in a 512 MiB guest
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
+- `.github/workflows/net-fence.yml` -- the radio, Bluetooth, and egress fences in a virtual machine
+- `.github/workflows/net-fq-vsock.yml` -- `fq` on an Ethernet device and `/dev/vhost-vsock`, in a virtual machine
+- `.github/workflows/net-secret.yml` -- ICMP Timestamp replies and the TCP secret of a network namespace, with `0061` and without it
 - `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine
+- `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
+- `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with the open file that minted them, in a virtual machine
+- `.github/workflows/rg-shmring.yml` -- `/dev/rg_shmring`, including a 1000000-message run and the unload, in a virtual machine
+- `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through `/dev/uhid`, with Rust and without it, in a virtual machine
+- `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in a virtual machine
+- `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox, Landlock ABI 12, and `mseal`, in a virtual machine
+- `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
-- `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
-- `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
-- `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` at 0 and at 1 on a mocked hybrid processor, in a virtual machine
-- `.github/workflows/landlock-tsync.yml` -- `ps` and `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
-- `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with their holder, in a virtual machine
-- `.github/workflows/slab-canary.yml` -- overflows, double frees and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
-- `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` enforcement and `kernel.yama.mdwe_privileged` in a virtual machine
-- `.github/workflows/bpf-fault.yml` -- BPF programs and userfaultfd that handle page faults, in a virtual machine
+- `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
+- `.github/workflows/usb-deny.yml` -- new USB devices, a gadget, and alternate modes with `kernel.deny_new_usb` at 0 and at 1
+- `.github/workflows/vm-guest.yml` -- the `rgx1gen11` profile as a guest: virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`, and `binfmt_misc`
+- `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth peer, in a virtual machine
+- `.github/workflows/warp-userspace.yml` -- the sealed Warp session, plain and with KASAN
+- `.github/workflows/warp-vm.yml` -- the warp guest launcher in a virtual machine
+- `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
+- `.github/workflows/zram-streams.yml` -- zram in every configuration with GCC and Clang, then checked and measured with `0086` and without it, in a virtual machine
+
+Started by hand:
+
+- `.github/workflows/compare.yml` -- Arch's kernel against the generic profile, with programs from EESSI
+- `.github/workflows/disk.yml` -- `none`, `mq-deadline`, `kyber`, and `bfq`, and the dm-crypt write queues, on the disks named in `ci/disk/report.py`
+- `.github/workflows/fuse-uring.yml` -- `/dev/fuse` against FUSE over io_uring, with libfuse `passthrough_hp`
+- `.github/workflows/schedulers.yml` -- `scx_lavd`, `scx_bpfland`, `scx_p2dq`, and `scx_rusty` in a guest, and only from the default branch
+- `.github/workflows/tcp.yml` -- `cubic`, `bbr`, `bbr3`, and `bbrrg` on the lines in `ci/tcp/lines.json`
+- `.github/workflows/text-folios.yml` -- this kernel with `0037` and without it; `PKGBUILD` does not apply `0037`
+- `.github/workflows/thp.yml` -- transparent hugepage modes on EESSI programs
+- `.github/workflows/tmpfs-compaction.yml` -- tmpfs `huge=advise` against `huge=within_size`, and `vm.compaction_proactiveness` 20 (the kernel default) against 0
+
+On a `v*` tag, and when started by hand:
+
+- `.github/workflows/package.yml` -- build the Arch packages

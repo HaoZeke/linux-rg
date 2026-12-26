@@ -1,0 +1,76 @@
+#+TITLE: Slice qdisc and the io_uring loop
+#+DATE: [2026-12-26 Sat]
+
+=linux-rg-slice-fq= and =linux-rg-uring-loop= are BPF programs the package
+installs. Neither is a kernel patch. =config.x86_64= sets
+=CONFIG_NET_SCH_BPF=y=, =CONFIG_IO_URING_BPF=y=, and
+=CONFIG_IO_URING_BPF_OPS=y=. Nothing is attached until one of them is run.
+
+* linux-rg-slice-fq
+
+=rg_slice_fq= is a =Qdisc_ops= struct_ops program. It dequeues a packet of
+the seat cgroup, or of a child of that cgroup, before other flows. A seat
+packet whose earliest departure time is still in the future does not block
+a bulk packet that may leave. Seat and bulk keep separate packet caps, 512
+and 2048, so a bulk flood cannot take the seat slots. The fair path keeps
+per-flow credit and an earliest-departure timestamp.
+
+A socket is classified from its cgroup and up to 15 ancestors. A
+configured id beats a socket mark. Id 0 and mark 0 never match. An agent
+cgroup is bulk, and so is every packet that matches neither.
+=TIME_WAIT= and =NEW_SYN_RECV= sockets are smaller than =struct sock=,
+so those packets use only =skb->mark=.
+
+: linux-rg-slice-fq add IFACE --seat-cgid N --agent-cgid N
+: linux-rg-slice-fq del IFACE
+
+=--seat-mark= and =--agent-mark= replace the defaults =0x73656174= and
+=0x6167656e=. =--rate-bps= 0, the default, leaves the qdisc
+work-conserving. The shaper divides a non-zero value by 8 and counts
+tokens in bytes, so the flag is bits per second. =--burst= caps the
+bucket and defaults to 65536 bytes. A veth does not stop the driver when
+the peer is busy, so a root qdisc only orders packets when it is itself
+the rate limit. =--netns PATH= enters that network namespace after the
+pin. The default pin is =/sys/fs/bpf/rg_slice_fq=. The link stays after
+the process exits. =del= removes the qdisc and the pin.
+
+* linux-rg-uring-loop
+
+=linux-rg-uring-loop= loads an =io_uring_bpf_ops= program. One
+=io_uring_enter= submits batches of linked socketpair send and receive
+operations and waits for the last completion of each batch, until the
+message count is done. =bpf_io_uring_submit_sqes= may sleep, so the
+program is sleepable struct_ops.
+
+: linux-rg-uring-loop [--msgs N] [--batch N] [--unit]
+
+The default is 100000 messages, 64 bytes each way, with at most 8 in a
+batch. =--unit= checks the enter count of the ordinary path for that
+default, prints =uring-unit: ok=, and exits. Without it, the program runs
+the ordinary path and the BPF path and prints the enter count and the
+time of each on its standard output.
+
+* Guest
+
+=.github/workflows/bpf-qdisc-uring.yml= replays the series, then
+=scripts/linux-rg-bpf-qdisc-uring-test= builds that tree from =defconfig=,
+=kvm_guest.config=, and =ci/bpf-qdisc-uring/guest.config=. The qdisc and
+the loop are programs in the initramfs.
+
+The return path has 20 ms of netem. Stock =fq= is the child of an HTB
+class at =rate 50mbit=. =rg_slice_fq= is the root and is started with
+=--rate-bps 50000000=, which the shaper applies as 50 Mbit/s. The seat
+task is in =seat/app.scope= and sets no socket mark, so only an ancestor
+match classifies it.
+
+The guest fails unless each of those two arms keeps at least 15 seat
+samples and at least 20 Mbit/s of bulk, and the seat 99th percentile under
+=rg_slice_fq= is below the same percentile under =fq=. A second run floods
+the slice qdisc with bulk UDP. That run fails unless it keeps at least 8
+seat samples, at least 20 Mbit/s of bulk, and a seat 99th percentile under
+500000 us. The loop runs 100000 messages in batches of 8 and fails unless
+the BPF path calls =io_uring_enter= fewer times than the ordinary path.
+The console prints the samples and both enter counts.
+
+=net-qdisc/slice-fq-selftest= and =tools/uring-loop-selftest= check the
+sources without a kernel.
