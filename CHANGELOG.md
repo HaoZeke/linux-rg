@@ -45,6 +45,22 @@ reason for each patch.
   root no longer counts more than there is. amdgpu, nouveau and xe evict. They
   behave as before, and the root has `max` for them.
 
+- `0092` adds `UFQ` (`CONFIG_MQ_IOSCHED_UFQ=m`, `block/ufq-iosched.c`), a
+  BPF-extensible `blk-mq` I/O scheduler exposing `ufq_ops` `struct_ops`
+  (`init`, `exit`, `insert`, `dispatch`, `finish`, `merge`) over kernel-owned
+  FIFO and virtual-time dispatch queues with a built-in queue-wide FIFO
+  fallback on detach or BPF insert failure and oldest-request safety
+  watchdogs across all queues, `UFQ_ENQ_HEAD` insertions, fallback traffic,
+  and `queue/iostats=0` queues. The default elevator stays unchanged unless
+  `ufq` is selected via `/sys/block/<dev>/queue/scheduler`. Pairs with the
+  shipped CO-RE `PFQ` (Priority Fair Queue) BPF scheduler and `linux-rg-ufq`
+  loader (`ufq/`) to prioritize foreground interactive 4 KiB reads (`seat`
+  and nested child cgroups) over background write floods (`agent`), classify
+  unlisted `REQ_SYNC` writes (including `O_DIRECT` writes) in the `sync` tier
+  with bounded virtual-time lead and oldest-request anti-starvation floors,
+  and survive live attach/detach without hung I/O; tested in `ci/ufq/` on
+  both `virtio-blk` and saturated multi-queue `scsi_debug` disks.
+
 - `0097` brings two series from Linux 7.5 for the multi-gen LRU. A cached page
   that is read again moves to a younger generation before it is evicted
   (MGLRU-FG, Kairui Song). Reclaim that goes through many cgroups no longer

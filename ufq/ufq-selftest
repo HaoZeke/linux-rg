@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Host selftest for linux-rg-ufq CLI, config validation, and cgroup ID
+# resolution. Runs without root or a built kernel tree.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+bin=$tmp/linux-rg-ufq
+gcc -O2 -Wall -Wextra -Werror -DUFQ_CLI_ONLY -I"$here" \
+  -o "$bin" "$here/linux-rg-ufq.c"
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+# 1. Default config prints expected values.
+out=$("$bin" config)
+grep -qx 'bg_max_inflight_fg=1' <<<"$out" || fail "default bg_max_inflight_fg"
+grep -qx 'bg_max_inflight_idle=4' <<<"$out" || fail "default bg_max_inflight_idle"
+grep -qx 'fg_window_ms=250' <<<"$out" || fail "default fg_window_ms"
+grep -qx 'bg_starve_ms=250' <<<"$out" || fail "default bg_starve_ms"
+grep -qx 'seat_read_max_bytes=16384' <<<"$out" || fail "default seat_read_max_bytes"
+grep -qx 'fg_read_burst=8' <<<"$out" || fail "default fg_read_burst"
+
+# 2. Custom overrides work.
+out=$("$bin" config --bg-depth 2 --bg-idle-depth 8 --fg-window-ms 500 \
+  --starve-ms 400 --seat-read-max 32768 --fg-burst 16)
+grep -qx 'bg_max_inflight_fg=2' <<<"$out" || fail "override bg_max_inflight_fg"
+grep -qx 'bg_max_inflight_idle=8' <<<"$out" || fail "override bg_max_inflight_idle"
+grep -qx 'fg_window_ms=500' <<<"$out" || fail "override fg_window_ms"
+grep -qx 'bg_starve_ms=400' <<<"$out" || fail "override bg_starve_ms"
+grep -qx 'seat_read_max_bytes=32768' <<<"$out" || fail "override seat_read_max_bytes"
+grep -qx 'fg_read_burst=16' <<<"$out" || fail "override fg_read_burst"
+
+# 2b. Real cgroup2 directories resolve cleanly when cgroup2 is mounted.
+if [[ -d /sys/fs/cgroup ]] && [[ "$(stat -f -c %T /sys/fs/cgroup 2>/dev/null || true)" == "cgroup2fs" ]]; then
+  out=$("$bin" config --seat-cgroup /sys/fs/cgroup --agent-cgroup /sys/fs/cgroup)
+  grep -Eq '^cgroup=/sys/fs/cgroup class=seat id=[0-9]+$' <<<"$out" || fail "seat cgroup2 id"
+  grep -Eq '^cgroup=/sys/fs/cgroup class=agent id=[0-9]+$' <<<"$out" || fail "agent cgroup2 id"
+fi
+
+# 3. Invalid parameters and non-cgroup2 paths are rejected.
+if "$bin" config --bg-depth 0 >/dev/null 2>&1; then
+  fail "accepted bg-depth 0"
+fi
+if "$bin" config --starve-ms 999999 >/dev/null 2>&1; then
+  fail "accepted starve-ms out of range"
+fi
+if "$bin" config --seat-cgroup "$tmp/does-not-exist" >/dev/null 2>&1; then
+  fail "accepted missing cgroup path"
+fi
+touch "$tmp/not-a-dir"
+if "$bin" config --agent-cgroup "$tmp/not-a-dir" >/dev/null 2>&1; then
+  fail "accepted non-directory cgroup path"
+fi
+mkdir -p "$tmp/not-cgroup2"
+if "$bin" config --seat-cgroup "$tmp/not-cgroup2" >/dev/null 2>&1; then
+  fail "accepted non-cgroup2 directory"
+fi
+if "$bin" config --seat-cgroup /proc >/dev/null 2>&1; then
+  fail "accepted /proc as cgroup2 directory"
+fi
+
+# 4. Help exits 0.
+"$bin" --help >/dev/null || fail "--help failed"
+
+echo "ok: ufq-selftest"

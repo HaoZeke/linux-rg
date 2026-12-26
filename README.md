@@ -151,6 +151,7 @@ block does not match.
 | 0089 | softirq: Treat an interrupted idle task as idle in tick_irq_exit() | Radu Toader <radu.m.toader@gmail.com>: tick_irq_exit() only runs tick_nohz_irq_exit() if sched_core_idle_cpu(), which is idle_cpu() unless core scheduling is built in. idle_cpu() is false when the run queue has tasks while the idle task runs. commit 2d64c33370f8 |
 | 0090 | cgroup: add drm.weight and the size of dmem regions as a limit | linux-rg <linux-rg@local>: Port "DRM scheduling cgroup controller" by Tvrtko Ursulin to the fair policy of drm_sched in 7.4, and limit the regions of dmem to their size. |
 | 0091 | cpufreq: amd-pstate: clamp resume perf and enforce policy limits | Mario Limonciello <mario.limonciello@amd.com>: Backport of tag amd-pstate-v7.5-2026-12-04, tip 320d3b0a3b950c87c555333965895bb368b0bc06, which Linux 7.4 does not contain. commit 320d3b0a3b95 |
+| 0092 | block: add UFQ BPF-extensible blk-mq I/O scheduler | Rohit Goswami <rgoswami@ieee.org>: Inspired by Kaitao Cheng's UFQ RFC v3 (October 2026), add UFQ (User-programmable Flexible Queueing), a blk-mq I/O scheduler that delegates scheduling policy to a BPF struct_ops program while keeping request ownership, locking, and safe fallback queues inside the kernel. |
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
 | 0095 | sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP | linux-rg <linux-rg@local>: Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and without SMT it needs schedutil, so intel_pstate has to leave its active mode. |
@@ -493,6 +494,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
+- `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk regressions, multi-run benchmark against `none` and `mq-deadline`, and live attach/detach stress, in a virtual machine
 - `.github/workflows/usb-deny.yml` -- new USB devices, a gadget, and alternate modes with `kernel.deny_new_usb` at 0 and at 1
 - `.github/workflows/vm-guest.yml` -- the `rgx1gen11` profile as a guest: virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`, and `binfmt_misc`
 - `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth peer, in a virtual machine
