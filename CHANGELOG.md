@@ -124,14 +124,16 @@ reason for each patch.
   that patch and checks that the tests tell the two apart.
 
 - `linux-rg-slice-fq` loads `rg_slice_fq`, a `Qdisc_ops` struct_ops program.
-  It dequeues `seat.slice` traffic ahead of `agent.slice` uploads and keeps
-  EDT fairness for the rest. `CONFIG_NET_SCH_BPF` is already enabled.
+  A task in the configured seat cgroup, or in a child of it, is dequeued
+  ahead of agent uploads. Bulk packets cannot take the seat packet slots.
+  EDT fairness stays for the rest. `CONFIG_NET_SCH_BPF` is already enabled.
 - `linux-rg-uring-loop` runs an `io_uring_bpf_ops` loop. One `io_uring_enter`
   submits every batch of a socketpair ping-pong through
   `IOU_LOOP_CONTINUE`. `CONFIG_IO_URING_BPF` and `CONFIG_IO_URING_BPF_OPS`
   are already enabled.
-- `ci/bpf-qdisc-uring` boots a KVM guest and runs both programs. No kernel
-  patch is added for either one.
+- `ci/bpf-qdisc-uring` boots a guest. It compares seat RTT under HTB with
+  stock `fq` at 50 Mbit against `rg_slice_fq`, including a child cgroup and
+  a bulk UDP flood, and it runs the io_uring loop. No kernel patch is added.
 
 ## 7.4-7 - 2026-12-25
 

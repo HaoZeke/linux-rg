@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 /* rg_slice_fq: a bpf_qdisc (Qdisc_ops struct_ops) for Linux 7.4.
  *
- * Interactive seat.slice traffic is dequeued before agent.slice and any
- * other flow. The fair path is the bpf_fq algorithm shipped in the 7.4
- * selftests: per-flow credit, an EDT timestamp, and a delayed rbtree.
- * Seat packets keep their EDT timestamp. A seat packet whose timestamp is
- * still in the future does not block an eligible bulk packet.
+ * Interactive seat traffic is dequeued before agent and any other flow.
+ * The fair path is the bpf_fq algorithm shipped in the 7.4 selftests:
+ * per-flow credit, an EDT timestamp, and a delayed rbtree. Seat packets
+ * keep their EDT timestamp. A seat packet whose timestamp is still in
+ * the future does not block an eligible bulk packet.
  *
  * veth does not stop the driver when the peer is busy, so a root qdisc
  * only orders packets if it is itself the rate limit. rg_rate_bps, when
  * non-zero, is a token bucket in bytes per second. The bench sets it to
  * the 50 Mbit link. A zero rate leaves the qdisc work-conserving.
  *
- * Classification reads sk->sk_cgrp_data (the cgroup kernfs id, which is
- * the directory inode on this kernel) and skb->mark, which IP copies
- * from sk->sk_mark. The loader fills the ids and marks before load.
+ * A full socket is classified by its cgroup and that cgroup's parents
+ * (css->parent), so a process in a child scope of the seat cgroup is
+ * seat. skb->mark, copied from sk->sk_mark, is the fallback. SYN-ACK and
+ * TIME_WAIT sockets are smaller than struct sock, so those packets use
+ * only skb->mark. Seat and bulk have separate packet caps: a bulk flood
+ * cannot fill the slots kept for seat.
  */
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
@@ -37,6 +40,9 @@ const volatile __u64 rg_burst = 65536;
 #define NSEC_PER_SEC 1000000000L
 
 #define NUM_QUEUE 4096
+/* Bulk UDP used to fill one shared limit and drop seat at the tail. */
+#define RG_SEAT_QLIMIT 512u
+#define RG_BULK_QLIMIT 2048u
 
 struct fq_bpf_data {
 	u32 quantum;
@@ -54,6 +60,8 @@ struct fq_bpf_data {
 	u64 ktime_cache;
 	s64 tokens;
 	u64 token_stamp;
+	u32 seat_qlen;
+	u32 bulk_qlen;
 };
 
 enum {
@@ -256,26 +264,51 @@ static int fq_new_flow(void *flow_map, struct fq_stashed_flow **sflow, u64 hash)
 	return 0;
 }
 
+/* request_sock is 320 bytes and inet_timewait_sock is 248. sk_mark and
+ * sk_cgrp_data sit further into struct sock, so only a full socket may
+ * be read there. skc_state is in sock_common, which both small sockets
+ * have.
+ */
+static bool rg_fullsock(struct sock *sk)
+{
+	__u8 state;
+
+	if (!sk)
+		return false;
+	state = sk->__sk_common.skc_state;
+	return state != TCP_TIME_WAIT && state != TCP_NEW_SYN_RECV;
+}
+
 static int rg_pkt_class(struct sk_buff *skb)
 {
 	struct sock *sk = skb->sk;
-	struct cgroup *cg;
-	struct kernfs_node *kn;
-	__u64 cgid = 0;
+	__u64 ids[RG_CG_DEPTH] = {};
 	__u32 mark = skb->mark;
 
-	if (sk) {
+	if (rg_fullsock(sk)) {
+		struct cgroup *cg = sk->sk_cgrp_data.cgroup;
+
 		if (!mark)
 			mark = sk->sk_mark;
-		cg = sk->sk_cgrp_data.cgroup;
-		if (cg) {
-			kn = cg->kn;
-			if (kn)
-				cgid = kn->id;
+		/* Straight line, not a loop: each slot is a constant offset,
+		 * and a failed unroll must not become a warning.
+		 */
+#define RG_CG_STEP(N)								\
+		if (cg) {							\
+			struct kernfs_node *kn = cg->kn;			\
+			struct cgroup_subsys_state *parent = cg->self.parent;	\
+			if (kn)							\
+				ids[N] = kn->id;				\
+			cg = parent ? parent->cgroup : NULL;			\
 		}
+		RG_CG_STEP(0)  RG_CG_STEP(1)  RG_CG_STEP(2)  RG_CG_STEP(3)
+		RG_CG_STEP(4)  RG_CG_STEP(5)  RG_CG_STEP(6)  RG_CG_STEP(7)
+		RG_CG_STEP(8)  RG_CG_STEP(9)  RG_CG_STEP(10) RG_CG_STEP(11)
+		RG_CG_STEP(12) RG_CG_STEP(13) RG_CG_STEP(14) RG_CG_STEP(15)
+#undef RG_CG_STEP
 	}
-	return rg_slice_class(cgid, rg_seat_cgid, rg_agent_cgid,
-			      mark, rg_seat_mark, rg_agent_mark);
+	return rg_slice_from_ids(ids, rg_seat_cgid, rg_agent_cgid,
+				 mark, rg_seat_mark, rg_agent_mark);
 }
 
 static int
@@ -331,9 +364,6 @@ int BPF_PROG(bpf_fq_enqueue, struct sk_buff *skb, struct Qdisc *sch,
 	struct skb_node *skbn;
 	int ret;
 
-	if (sch->q.qlen >= sch->limit)
-		goto drop;
-
 	if (!skb->tstamp) {
 		time_to_send = q.ktime_cache = bpf_ktime_get_ns();
 	} else {
@@ -352,6 +382,12 @@ int BPF_PROG(bpf_fq_enqueue, struct sk_buff *skb, struct Qdisc *sch,
 	ret = fq_classify(skb, &sflow);
 	if (ret == CLS_RET_ERR)
 		goto drop;
+	if (ret == CLS_RET_PRIO) {
+		if (q.seat_qlen >= RG_SEAT_QLIMIT)
+			goto drop;
+	} else if (q.bulk_qlen >= RG_BULK_QLIMIT) {
+		goto drop;
+	}
 
 	flow = bpf_kptr_xchg(&sflow->flow, flow);
 	if (!flow)
@@ -399,6 +435,10 @@ int BPF_PROG(bpf_fq_enqueue, struct sk_buff *skb, struct Qdisc *sch,
 	flow->qlen++;
 	bpf_kptr_xchg_back(&sflow->flow, flow);
 
+	if (ret == CLS_RET_PRIO)
+		q.seat_qlen++;
+	else
+		q.bulk_qlen++;
 	sch->q.qlen++;
 	return NET_XMIT_SUCCESS;
 
@@ -698,6 +738,7 @@ struct sk_buff *BPF_PROG(bpf_fq_dequeue, struct Qdisc *sch)
 	u64 seat_expire = 0;
 	u64 now;
 	int blocked = 0;
+	int from_seat = 0;
 	int i;
 
 	if (!sch->q.qlen)
@@ -705,8 +746,10 @@ struct sk_buff *BPF_PROG(bpf_fq_dequeue, struct Qdisc *sch)
 
 	now = bpf_ktime_get_ns();
 	skb = fq_dequeue_prio(now, &seat_expire, &blocked);
-	if (skb)
+	if (skb) {
+		from_seat = 1;
 		goto dequeue;
+	}
 	if (blocked)
 		goto wait_shape;
 
@@ -720,6 +763,12 @@ struct sk_buff *BPF_PROG(bpf_fq_dequeue, struct Qdisc *sch)
 
 	if (skb) {
 dequeue:
+		if (from_seat) {
+			if (q.seat_qlen)
+				q.seat_qlen--;
+		} else if (q.bulk_qlen) {
+			q.bulk_qlen--;
+		}
 		sch->q.qlen--;
 		sch->qstats.backlog -= qdisc_pkt_len(skb);
 		bpf_qdisc_bstats_update(sch, skb);
@@ -812,6 +861,8 @@ void BPF_PROG(bpf_fq_reset, struct Qdisc *sch)
 
 	sch->q.qlen = 0;
 	sch->qstats.backlog = 0;
+	q.seat_qlen = 0;
+	q.bulk_qlen = 0;
 
 	bpf_for_each_map_elem(&fq_nonprio_flows, fq_remove_flows, &rf_ctx, 0);
 
@@ -838,7 +889,9 @@ int BPF_PROG(bpf_fq_init, struct Qdisc *sch, struct nlattr *opt,
 	if (fq_new_flow(&fq_prio_flows, &sflow, hash) < 0)
 		return -ENOMEM;
 
-	sch->limit = 2000;
+	sch->limit = RG_SEAT_QLIMIT + RG_BULK_QLIMIT;
+	q.seat_qlen = 0;
+	q.bulk_qlen = 0;
 	q.tokens = (s64)rg_burst;
 	q.token_stamp = 0;
 	q.initial_quantum = 10 * psched_mtu;

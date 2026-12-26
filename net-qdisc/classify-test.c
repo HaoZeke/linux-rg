@@ -27,6 +27,23 @@ int main(void)
 	expect(rg_slice_class(0, 0, 0, 0, 0, 0), RG_CLASS_BULK, "nothing matches");
 	expect(rg_slice_class(1, 0, 0, 1, RG_MARK_SEAT, RG_MARK_AGENT),
 	       RG_CLASS_BULK, "id zero is not a seat cgroup");
+	{
+		unsigned long long ids[RG_CG_DEPTH] = {0};
+
+		ids[0] = 40;
+		ids[1] = 5;
+		ids[2] = 1;
+		expect(rg_slice_from_ids(ids, 5, 9, 0, RG_MARK_SEAT, RG_MARK_AGENT),
+		       RG_CLASS_SEAT, "child of seat is seat");
+		ids[0] = 41;
+		ids[1] = 9;
+		expect(rg_slice_from_ids(ids, 5, 9, RG_MARK_SEAT, RG_MARK_SEAT, RG_MARK_AGENT),
+		       RG_CLASS_BULK, "child of agent stays bulk");
+		ids[0] = 40;
+		ids[1] = 0;
+		expect(rg_slice_from_ids(ids, 5, 9, 0, RG_MARK_SEAT, RG_MARK_AGENT),
+		       RG_CLASS_BULK, "unrelated child is bulk without a mark");
+	}
 	if (fails)
 		return 1;
 	printf("classify-test: ok\n");

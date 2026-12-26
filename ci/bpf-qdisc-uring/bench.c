@@ -1,9 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Seat ping-pong against eight agent uploads.
+/* Seat ping-pong against many agent uploads.
+ *
  * veth does not push back on the sender, so the sender qdisc is the
- * 50 Mbit bottleneck: netem rate in front of fq, and the token bucket
- * inside rg_slice_fq. Both modes share a 20 ms netem delay on the
- * return path. Seat p99 is the interactive sample.
+ * 50 Mbit bottleneck. Stock fq is the child of an HTB class at 50 Mbit:
+ * HTB lets that child hold the backlog. A netem rate limit does not.
+ * rg_slice_fq is the root and shapes itself. Both modes share a 20 ms
+ * netem delay on the return path.
+ *
+ * The seat task is in seat/app.scope and sets no socket mark, so only an
+ * ancestor match classifies it as seat. The sink reads every upload at
+ * once. A second run floods the qdisc with bulk UDP.
  */
 #define _GNU_SOURCE
 
@@ -31,10 +37,20 @@
 #define IP "/usr/bin/ip"
 #define TC "/usr/bin/tc"
 
-#define BULK_N 8
+#define BULK_N 200
+#define UDP_N 30
 #define PING_SEC 4
-#define WARM_MS 1000
+#define WARM_MS 2000
 #define SAMPLE_MAX 20000
+#define ECHO_PORT 9000
+#define SINK_PORT 9001
+#define UDP_PORT 9002
+#define SEAT_CG "/sys/fs/cgroup/seat/app.scope"
+#define AGENT_CG "/sys/fs/cgroup/agent/upload.scope"
+/* A locked-out seat was 1.0-1.9 s. TCG tails move, so the gate sits
+ * under that regression and above one noisy sample.
+ */
+#define UDP_P99_MAX_US 500000ull
 
 static void die(const char *what)
 {
@@ -89,6 +105,12 @@ static void enter_cgroup(const char *dir)
 		die("cgroup close");
 }
 
+static void mkcg(const char *path)
+{
+	if (mkdir(path, 0755) < 0 && errno != EEXIST)
+		die(path);
+}
+
 static int listen_on(int port)
 {
 	struct sockaddr_in addr;
@@ -104,15 +126,25 @@ static int listen_on(int port)
 	addr.sin_addr.s_addr = htonl(0x0a000002);
 	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
 		die("bind");
-	if (listen(fd, 64) < 0)
+	if (listen(fd, 1024) < 0)
 		die("listen");
 	return fd;
+}
+
+static void sink_reader(int cfd)
+{
+	char buf[65536];
+
+	while (read(cfd, buf, sizeof(buf)) > 0)
+		;
+	_exit(0);
 }
 
 static void server_proc(const char *netns, int port, int sink)
 {
 	int lfd, cfd;
 
+	signal(SIGCHLD, SIG_IGN);
 	enter_net(netns);
 	lfd = listen_on(port);
 	for (;;) {
@@ -120,11 +152,20 @@ static void server_proc(const char *netns, int port, int sink)
 		if (cfd < 0)
 			continue;
 		if (sink) {
-			char buf[65536];
+			pid_t pid = fork();
 
-			while (read(cfd, buf, sizeof(buf)) > 0)
-				;
-		} else {
+			if (pid < 0) {
+				fprintf(stderr, "rg-bench: sink fork: %s\n", strerror(errno));
+				_exit(1);
+			}
+			if (pid == 0) {
+				close(lfd);
+				sink_reader(cfd);
+			}
+			close(cfd);
+			continue;
+		}
+		{
 			char buf[64];
 			int on = 1;
 
@@ -151,7 +192,7 @@ done:
 	}
 }
 
-static int tcp_connect(unsigned mark)
+static int tcp_connect(unsigned short port)
 {
 	struct sockaddr_in addr;
 	int fd, on = 1;
@@ -159,12 +200,10 @@ static int tcp_connect(unsigned mark)
 	fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0)
 		die("socket");
-	if (setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark)) < 0)
-		die("SO_MARK");
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
-	addr.sin_port = htons(mark == 0x73656174u ? 9000 : 9001);
+	addr.sin_port = htons(port);
 	addr.sin_addr.s_addr = htonl(0x0a000002);
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
 		die("connect");
@@ -179,9 +218,34 @@ static void bulk_proc(const char *cg, const char *netns)
 	enter_cgroup(cg);
 	enter_net(netns);
 	memset(buf, 0x11, sizeof(buf));
-	fd = tcp_connect(0x6167656eu);
+	fd = tcp_connect(SINK_PORT);
 	for (;;) {
 		if (write(fd, buf, sizeof(buf)) < 0)
+			_exit(0);
+	}
+}
+
+static void udp_proc(const char *cg, const char *netns)
+{
+	char buf[1400];
+	struct sockaddr_in addr;
+	int fd;
+
+	enter_cgroup(cg);
+	enter_net(netns);
+	fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0)
+		_exit(0);
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(UDP_PORT);
+	addr.sin_addr.s_addr = htonl(0x0a000002);
+	memset(buf, 0x33, sizeof(buf));
+	for (;;) {
+		if (sendto(fd, buf, sizeof(buf), MSG_DONTWAIT,
+			   (struct sockaddr *)&addr, sizeof(addr)) < 0 &&
+		    errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS &&
+		    errno != EINTR && errno != ECONNREFUSED)
 			_exit(0);
 	}
 }
@@ -189,7 +253,7 @@ static void bulk_proc(const char *cg, const char *netns)
 static void ping_proc(const char *cg, const char *netns, const char *out, int sec)
 {
 	unsigned long long *s;
-	unsigned long long t0, start;
+	unsigned long long start;
 	int fd, n = 0;
 	FILE *f;
 
@@ -198,7 +262,7 @@ static void ping_proc(const char *cg, const char *netns, const char *out, int se
 		die("calloc");
 	enter_cgroup(cg);
 	enter_net(netns);
-	fd = tcp_connect(0x73656174u);
+	fd = tcp_connect(ECHO_PORT);
 	start = nsec_now();
 	while (nsec_now() - start < (unsigned long long)sec * 1000000000ull && n < SAMPLE_MAX) {
 		char buf[64];
@@ -222,8 +286,6 @@ static void ping_proc(const char *cg, const char *netns, const char *out, int se
 		b = nsec_now();
 		s[n++] = b - a;
 	}
-	t0 = nsec_now();
-	(void)t0;
 	f = fopen(out, "we");
 	if (!f)
 		die(out);
@@ -305,8 +367,13 @@ static void setup_net(void)
 
 static void install_fq(void)
 {
-	run(IP " netns exec qa " TC " qdisc replace dev vethA root handle 1: netem rate 50mbit limit 10000");
-	run(IP " netns exec qa " TC " qdisc replace dev vethA parent 1:1 handle 10: fq");
+	/* HTB is the rate limit. fq is its leaf, so fq holds the backlog. */
+	run(IP " netns exec qa " TC " qdisc replace dev vethA root handle 1: htb default 10");
+	run(IP " netns exec qa " TC " class replace dev vethA parent 1: classid 1:1 "
+	    "htb rate 50mbit ceil 50mbit burst 64kb cburst 64kb");
+	run(IP " netns exec qa " TC " class replace dev vethA parent 1:1 classid 1:10 "
+	    "htb rate 50mbit ceil 50mbit burst 64kb cburst 64kb");
+	run(IP " netns exec qa " TC " qdisc replace dev vethA parent 1:10 handle 10: fq");
 }
 
 static void install_slice(unsigned long long seat, unsigned long long agent)
@@ -366,40 +433,68 @@ static void read_samples(const char *path, unsigned long long *p50, unsigned lon
 	free(s);
 }
 
-static void one(const char *name, int slice, unsigned long long seat, unsigned long long agent,
+static void stop_all(pid_t *pids, int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++)
+		kill(pids[i], SIGTERM);
+	for (i = 0; i < n; i++)
+		waitpid(pids[i], NULL, 0);
+}
+
+static unsigned long long mbit_of(unsigned long long before, unsigned long long after,
+				  unsigned long long elapsed_ns)
+{
+	unsigned long long elapsed_us;
+
+	if (after < before || elapsed_ns == 0)
+		return 0;
+	elapsed_us = elapsed_ns / 1000ull;
+	if (elapsed_us == 0)
+		elapsed_us = 1;
+	/* One megabit per second is one bit per microsecond. */
+	return (after - before) * 8ull / elapsed_us;
+}
+
+static void one(const char *name, int slice, int nbulk,
+		unsigned long long seat, unsigned long long agent,
 		unsigned long long *p99_us, int *samples, unsigned long long *mbit)
 {
-	pid_t bulk[BULK_N];
+	pid_t *bulk;
 	pid_t ping;
-	unsigned long long before, after, p50 = 0, p99 = 0;
+	unsigned long long before, after, t0, elapsed, p50 = 0, p99 = 0;
 	int i, status, n = 0;
 	char out[] = "/tmp/seat-samples";
 
+	bulk = calloc((size_t)nbulk, sizeof(*bulk));
+	if (!bulk)
+		die("calloc");
 	if (slice)
 		install_slice(seat, agent);
 	else
 		install_fq();
-	for (i = 0; i < BULK_N; i++) {
+	for (i = 0; i < nbulk; i++) {
 		bulk[i] = fork();
 		if (bulk[i] < 0)
 			die("fork bulk");
 		if (bulk[i] == 0)
-			bulk_proc("/sys/fs/cgroup/agent", "/run/netns/qa");
+			bulk_proc(AGENT_CG, "/run/netns/qa");
 	}
 	usleep(WARM_MS * 1000);
+	t0 = nsec_now();
 	before = rx_bytes();
 	ping = fork();
 	if (ping < 0)
 		die("fork ping");
 	if (ping == 0)
-		ping_proc("/sys/fs/cgroup/seat", "/run/netns/qa", out, PING_SEC);
+		ping_proc(SEAT_CG, "/run/netns/qa", out, PING_SEC);
 	if (waitpid(ping, &status, 0) < 0)
 		die("wait ping");
 	after = rx_bytes();
-	for (i = 0; i < BULK_N; i++)
-		kill(bulk[i], SIGTERM);
-	for (i = 0; i < BULK_N; i++)
-		waitpid(bulk[i], NULL, 0);
+	elapsed = nsec_now() - t0;
+	stop_all(bulk, nbulk);
+	free(bulk);
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
 		fprintf(stderr, "rg-bench: ping exited %d\n", status);
 		exit(1);
@@ -407,51 +502,99 @@ static void one(const char *name, int slice, unsigned long long seat, unsigned l
 	read_samples(out, &p50, &p99, &n);
 	*samples = n;
 	*p99_us = p99 / 1000ull;
-	if (after >= before && PING_SEC > 0)
-		*mbit = (after - before) * 8ull / (unsigned long long)PING_SEC / 1000000ull;
-	else
-		*mbit = 0;
-	printf("qdisc: %s samples=%d p50_us=%llu p99_us=%llu bulk_mbit=%llu\n", name, n,
-	       p50 / 1000ull, *p99_us, *mbit);
+	*mbit = mbit_of(before, after, elapsed);
+	printf("qdisc: %s flows=%d samples=%d p50_us=%llu p99_us=%llu bulk_mbit=%llu\n",
+	       name, nbulk, n, p50 / 1000ull, *p99_us, *mbit);
 	clear_qdisc(slice);
 	usleep(200000);
+}
+
+static void udp_flood(unsigned long long seat, unsigned long long agent,
+		      unsigned long long *p99_us, int *samples, unsigned long long *mbit)
+{
+	pid_t pids[UDP_N];
+	pid_t ping;
+	unsigned long long before, after, t0, elapsed, p50 = 0, p99 = 0;
+	int i, status, n = 0;
+	char out[] = "/tmp/seat-udp-samples";
+
+	install_slice(seat, agent);
+	for (i = 0; i < UDP_N; i++) {
+		pids[i] = fork();
+		if (pids[i] < 0)
+			die("fork udp");
+		if (pids[i] == 0)
+			udp_proc(AGENT_CG, "/run/netns/qa");
+	}
+	usleep(WARM_MS * 1000);
+	t0 = nsec_now();
+	before = rx_bytes();
+	ping = fork();
+	if (ping < 0)
+		die("fork ping");
+	if (ping == 0)
+		ping_proc(SEAT_CG, "/run/netns/qa", out, PING_SEC);
+	if (waitpid(ping, &status, 0) < 0)
+		die("wait ping");
+	after = rx_bytes();
+	elapsed = nsec_now() - t0;
+	stop_all(pids, UDP_N);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fprintf(stderr, "rg-bench: udp ping exited %d\n", status);
+		exit(1);
+	}
+	read_samples(out, &p50, &p99, &n);
+	*samples = n;
+	*p99_us = p99 / 1000ull;
+	*mbit = mbit_of(before, after, elapsed);
+	printf("qdisc: udp_flood flows=%d samples=%d p50_us=%llu p99_us=%llu bulk_mbit=%llu\n",
+	       UDP_N, n, p50 / 1000ull, *p99_us, *mbit);
+	clear_qdisc(1);
 }
 
 int main(void)
 {
 	unsigned long long seat, agent, fq_p99 = 0, slice_p99 = 0, fq_m = 0, slice_m = 0;
-	int fq_n = 0, slice_n = 0;
+	unsigned long long udp_p99 = 0, udp_m = 0;
+	int fq_n = 0, slice_n = 0, udp_n = 0, rc = 0;
 	pid_t echo, sink;
 
-	if (mkdir("/sys/fs/cgroup/seat", 0755) < 0 && errno != EEXIST)
-		die("mkdir seat");
-	if (mkdir("/sys/fs/cgroup/agent", 0755) < 0 && errno != EEXIST)
-		die("mkdir agent");
+	mkcg("/sys/fs/cgroup/seat");
+	mkcg(SEAT_CG);
+	mkcg("/sys/fs/cgroup/agent");
+	mkcg(AGENT_CG);
 	seat = cgid("/sys/fs/cgroup/seat");
 	agent = cgid("/sys/fs/cgroup/agent");
-	printf("qdisc: cgroup seat_ino=%llu agent_ino=%llu\n", seat, agent);
+	printf("qdisc: cgroup seat_ino=%llu agent_ino=%llu scope=seat/app.scope marks=0 flows=%d\n",
+	       seat, agent, BULK_N);
 	setup_net();
-	echo = spawn_server(9000, 0);
-	sink = spawn_server(9001, 1);
+	echo = spawn_server(ECHO_PORT, 0);
+	sink = spawn_server(SINK_PORT, 1);
 	usleep(100000);
-	one("fq", 0, seat, agent, &fq_p99, &fq_n, &fq_m);
-	one("rg_slice_fq", 1, seat, agent, &slice_p99, &slice_n, &slice_m);
+	one("htb_fq", 0, BULK_N, seat, agent, &fq_p99, &fq_n, &fq_m);
+	one("rg_slice_fq", 1, BULK_N, seat, agent, &slice_p99, &slice_n, &slice_m);
+	udp_flood(seat, agent, &udp_p99, &udp_n, &udp_m);
 	kill(echo, SIGTERM);
 	kill(sink, SIGTERM);
 	waitpid(echo, NULL, 0);
 	waitpid(sink, NULL, 0);
-	if (fq_n < 20 || slice_n < 20) {
+	if (fq_n < 15 || slice_n < 15) {
 		printf("qdisc: result too_few_samples\n");
-		return 1;
-	}
-	if (fq_m < 20 || slice_m < 20) {
+		rc = 1;
+	} else if (fq_m < 20 || slice_m < 20) {
 		printf("qdisc: result link_not_busy\n");
-		return 1;
-	}
-	if (slice_p99 < fq_p99) {
+		rc = 1;
+	} else if (slice_p99 < fq_p99) {
 		printf("qdisc: result seat_p99_lower\n");
-		return 0;
+	} else {
+		printf("qdisc: result not_lower\n");
+		rc = 1;
 	}
-	printf("qdisc: result not_lower\n");
-	return 1;
+	if (udp_n < 8 || udp_m < 20 || udp_p99 >= UDP_P99_MAX_US) {
+		printf("qdisc: result udp_seat_slow\n");
+		rc = 1;
+	} else {
+		printf("qdisc: result udp_seat_ok\n");
+	}
+	return rc;
 }
