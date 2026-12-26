@@ -1,0 +1,93 @@
+name: zram-streams
+
+# Patch 0086: compile zram in every configuration with GCC and Clang, check
+# it in a KVM guest, and measure it with the patch and without it.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0086-zram-75-split-streams-writeback-cursor.patch
+      - ci/zram-streams/**
+      - .github/workflows/zram-streams.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  compile:
+    name: compile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm
+      - name: Compile
+        run: |
+          scripts/linux-rg-ci-replay "$HOME/linux-rg-srcdest" "$HOME/replay"
+          ci/zram-streams/compile-matrix "$HOME"/replay/linux-* "$HOME/matrix"
+  kvm:
+    name: kvm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Compiled objects of the last run
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: zram-streams-${{ hashFiles('*.patch', 'ci/zram-streams/*.config') }}
+          restore-keys: zram-streams-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            cpio busybox-static qemu-system-x86 ccache
+          if [ ! -e /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo udevadm settle
+          sudo chmod 666 /dev/kvm
+      - name: Boot
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/zram-streams/run.sh \
+            "$GITHUB_WORKSPACE" "$HOME/zram-work" "$HOME/linux-rg-srcdest"
+      - name: Keep the compiled objects
+        if: always() && steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Keep the logs of the guests
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zram-streams-serial
+          path: |
+            /home/runner/zram-work/*.log
+            /home/runner/zram-work/report.txt
+          if-no-files-found: warn
