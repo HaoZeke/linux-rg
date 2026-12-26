@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-9 - 2026-12-26
+
 ### Kernel
 
 - `0094` lets a program without `CAP_SYS_NICE` use `MADV_WILLNEED` of
