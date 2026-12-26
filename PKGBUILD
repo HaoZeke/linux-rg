@@ -102,6 +102,7 @@ _patches=(
   0082-yama-relational-ptrace-mode-read.patch
   0083-mm-madv-wipeonrelease.patch
   0084-net-owner-only-sock-diag-and-proc-net.patch
+  0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
