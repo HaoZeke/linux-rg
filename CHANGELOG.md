@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-11 - 2026-12-26
+
 `docs/v74-11-evidence.org` records the before and after for each change
 below, including the guest and the limits of the run. A QEMU TCG wall-clock
 time is software emulation. It is not a time on the four machines.
