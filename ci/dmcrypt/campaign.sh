@@ -151,22 +151,24 @@ verify_arm() {
 	printf 'dmcrypt arm %s: %s\n' "$1" "$safe"
 }
 
+# cryptsetup puts the volume key in the kernel keyring. Reloading that
+# reference with dmsetup fails with ENOKEY. refresh unlocks the same key
+# file again and sets the write-queue flag without printing the key.
 switch_arm() {
 	arm=$1
 	sync
-	secret=$(dmsetup table --showkeys "$name") || fail "no dm table"
-	new=$(rewrite_table "$arm" "$secret") || fail "cannot rewrite the dm table"
-	oldk=$(printf '%s\n' "$secret" | awk 'NR == 1 { print $5 }')
-	newk=$(printf '%s\n' "$new" | awk 'NR == 1 { print $5 }')
-	[ -n "$oldk" ] && [ "$oldk" = "$newk" ] || fail "rewrite changed the key"
-	dm suspend --nolockfs "$name" || fail "suspend"
-	if ! printf '%s\n' "$new" | dm reload "$name"; then
-		dm resume "$name" || true
-		unset secret new oldk newk
-		fail "reload"
-	fi
-	unset secret new oldk newk
-	dm resume "$name" || fail "resume"
+	case $arm in
+	default)
+		cryptsetup refresh --batch-mode --disable-external-tokens \
+			--disable-keyring --key-file "$keyfile" "$name" || fail "reload"
+		;;
+	no_write_workqueue)
+		cryptsetup refresh --batch-mode --disable-external-tokens \
+			--disable-keyring --key-file "$keyfile" \
+			--perf-no_write_workqueue "$name" || fail "reload"
+		;;
+	*) fail "no arm $1" ;;
+	esac
 	verify_arm "$arm"
 }
 
@@ -221,9 +223,8 @@ run_campaign() {
 	cryptsetup luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 \
 		--key-size 512 --sector-size 4096 --pbkdf pbkdf2 \
 		--pbkdf-force-iterations 1000 --key-file "$keyfile" "$device"
-	cryptsetup open --batch-mode --disable-external-tokens --key-file "$keyfile" \
-		"$device" "$name"
-	rm -f "$keyfile"
+	cryptsetup open --batch-mode --disable-external-tokens --disable-keyring \
+		--key-file "$keyfile" "$device" "$name"
 	mapper_node
 	verify_arm default
 	status=$(cryptsetup status "$name")
@@ -285,6 +286,7 @@ run_campaign() {
 	printf '%s\n' '{"kind":"end"}' >>"$records"
 	umount /mnt
 	cryptsetup close "$name" || true
+	rm -f "$keyfile"
 	trap - EXIT
 	printf 'dmcrypt: campaign finished\n'
 }
