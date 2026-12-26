@@ -81,6 +81,28 @@ reason for each patch.
   `siphash_2u64` over the TGID pidfs inode number and timer ID. Controlled at
   boot via `rg_keyed_kernel_hash=` (default `1`; `0` restores upstream
   `jhash2`) and exposed as the read-only sysctl `kernel.rg_keyed_kernel_hash`.
+
+- `0069` adds `kfence.skip_no_merge` (`0..2`, default `1`) and
+  `kfence.interval_jitter_pct` (`0..50`, default `25`) under
+  `/sys/module/kfence/parameters/` to exclude configured slab caches from the
+  shared KFENCE pool and jitter the sampling timer (motivated by the USENIX
+  Security 2026 Fence2Pwn paper). At `skip_no_merge=1`, KFENCE skips
+  `SLAB_NO_MERGE` caches before advancing the allocation gate; mode `2` also
+  skips `SLAB_ACCOUNT` caches, and `0` restores upstream behavior. With
+  `CONFIG_MEMCG=y` (unless `cgroup.memory=nokmem`), Linux 7.4 sets
+  `SLAB_NO_MERGE` on ordinary `KMALLOC_NORMAL` (`kmalloc-*`) caches in addition
+  to dedicated caches (`cred_jar`, `key_jar`, `SLAB_BUCKETS`,
+  `CONFIG_KMALLOC_PARTITION_CACHES`, `sheaf_capacity`, and separate
+  `KMALLOC_NO_OBJ_EXT`), so mode `1` removes ordinary `kmalloc()` from KFENCE
+  bug-detection coverage and the KFENCE KUnit suite requires
+  `kfence.skip_no_merge=0` (24 of 27 KFENCE KUnit cases fail at mode `1` vs 25
+  pass / 2 skip at mode `0`). Remaining eligible caches without the excluded
+  flags (such as `kmalloc-cg-*`, `kmalloc-rcl-*`, `inode_cache`, and `filp` at
+  mode `1`, and caches carrying neither flag at mode `2`) still share the
+  KFENCE pool. `interval_jitter_pct` applies uniform random +/- percentage
+  jitter in jiffies around `kfence.sample_interval` when re-arming the gate
+  timer (`0` keeps a fixed period). Out-of-range writes return `EINVAL`.
+
 - `0070` adds `fs.inotify.restrict_unreadable`. With 1, an inotify watch on a
   directory reports the use of a regular file in it only if whoever added the
   watch can read that file. The kernel default is 0. Profiles with

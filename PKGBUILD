@@ -85,6 +85,7 @@ _patches=(
   0066-rust-hid-report-guard.patch
   0067-rust-lsm-bindings-and-module.patch
   0068-kernel-keyed-siphash-futex-posix-timers.patch
+  0069-mm-kfence-skip-no-merge-and-jitter.patch
   0070-fs-inotify-restrict-unreadable-child.patch
   0071-drm-rust-edid-privacy-scrubber.patch
   0073-fuse-userns-mounts-disabled-sysctl.patch
