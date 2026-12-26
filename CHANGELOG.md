@@ -5,6 +5,17 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0094` lets a program without `CAP_SYS_NICE` use `MADV_WILLNEED` of
+  `process_madvise` on a process of the same user and group, when it could
+  already read that process (`PTRACE_MODE_READ_FSCREDS`). Each segment of
+  the hint counts as the pages it covers, not its raw length. That sum may
+  not exceed `RLIMIT_AS` or `memory.max` of the caller or the target, walking
+  parent cgroups. `swap.max` is not added. `MADV_COLD` and `MADV_PAGEOUT` are
+  unchanged. `MADV_COLLAPSE` still needs the capability.
+  `vm.process_madvise_same_uid=0` restores Linux 7.4.
+
 ### Tools
 
 - `linux-rg-slice-fq` loads `rg_slice_fq`, a `Qdisc_ops` struct_ops program.
@@ -18,6 +29,13 @@ reason for each patch.
 - `ci/bpf-qdisc-uring` boots a guest. It compares seat RTT under HTB with
   stock `fq` at 50 Mbit against `rg_slice_fq`, including a child cgroup and
   a bulk UDP flood, and it runs the io_uring loop. No kernel patch is added.
+- `snapbpf` records the file pages a command pulls into the cache
+  (`filemap_add_folio`), including the whole large folio, and, on the next
+  launch, prefetches that working set with `posix_fadvise` and
+  `process_madvise(MADV_WILLNEED)`. The pages stay in the shared page cache.
+  A refused batch cannot run past the end of the queue, and a working set of
+  many files closes the descriptors it is done with. `ci/snapbpf` checks this
+  in a guest.
 
 ## 7.4-8 - 2026-12-26
 

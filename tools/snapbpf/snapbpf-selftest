@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Offline selftest for the working-set file and for patch 0094 being wired
+# into the package. No root and no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0094-mm-process-madvise-same-uid-willneed.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q "=$patch=" docs/patches.org || fail "$patch missing from docs/patches.org"
+grep -q '| 0094 |' README.md || fail "0094 missing from README.md patch table"
+grep -q 'process_madvise_may_willneed' "$patch" || fail "helper missing from $patch"
+grep -q 'MADV_WILLNEED' "$patch" || fail "MADV_WILLNEED missing from $patch"
+
+for f in \
+	ci/snapbpf/guest.config \
+	ci/snapbpf/init \
+	ci/snapbpf/run.sh \
+	ci/snapbpf/snap-load.c \
+	ci/snapbpf/willneed-probe.c \
+	tools/snapbpf/build \
+	tools/snapbpf/snapbpf.bpf.c \
+	tools/snapbpf/snapbpf.c \
+	tools/snapbpf/ws.c \
+	.github/workflows/snapbpf.yml
+do
+	[[ -f $f ]] || fail "missing $f"
+done
+
+wf=.github/workflows/snapbpf.yml
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+paths=$(awk '/^    paths:/{p=1} p{print} /^  workflow_dispatch:/{exit}' "$wf")
+printf '%s\n' "$paths" | grep -q "0094-\*\.patch" || fail "$wf paths must list 0094-*.patch"
+printf '%s\n' "$paths" | grep -q "tools/snapbpf/" || fail "$wf paths must list tools/snapbpf"
+printf '%s\n' "$paths" | grep -q "ci/snapbpf/" || fail "$wf paths must list ci/snapbpf"
+printf '%s\n' "$paths" | grep -q "'\*\.patch'" && fail "$wf paths must not list every patch" || true
+printf '%s\n' "$paths" | grep -q PKGBUILD && fail "$wf paths must not list PKGBUILD" || true
+
+command -v gcc >/dev/null || fail "gcc is required"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gcc -O2 -Wall -Wextra -Werror -o "$tmp/ws-test" tools/snapbpf/ws.c tools/snapbpf/ws-test.c
+"$tmp/ws-test" | tee "$tmp/ws.out"
+grep -qx 'ws-test: 0 failed' "$tmp/ws.out" || fail "working-set file checks failed"
+gcc -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	-o "$tmp/prefetch-test" tools/snapbpf/prefetch.c tools/snapbpf/prefetch-test.c
+"$tmp/prefetch-test" | tee "$tmp/prefetch.out"
+grep -qx 'prefetch-test: 0 failed' "$tmp/prefetch.out" || fail "prefetch sanitizer checks failed"

@@ -104,6 +104,7 @@ _patches=(
   0084-net-owner-only-sock-diag-and-proc-net.patch
   0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
   0093-misc-rust-rg-shmring-ipc.patch
+  0094-mm-process-madvise-same-uid-willneed.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
@@ -243,6 +244,7 @@ build() {
   "$startdir/sandbox/build" "$srcdir/sandbox-out" "$PWD" "$PWD/vmlinux"
   "$startdir/net-qdisc/build" "$srcdir/qdisc-out" "$PWD" "$PWD/vmlinux"
   "$startdir/tools/uring-loop-build" "$srcdir/uring-out" "$PWD" "$PWD/vmlinux"
+  "$startdir/tools/snapbpf/build" "$srcdir/snapbpf-out" "$PWD" "$PWD/vmlinux"
 }
 
 # Workload slices for the seat, local inference, and coding-agent swarms.
@@ -397,6 +399,7 @@ _package() {
   install -Dm755 "$srcdir/sandbox-out/linux-rg-sandbox" "$pkgdir/usr/bin/linux-rg-sandbox"
   install -Dm755 "$srcdir/qdisc-out/linux-rg-slice-fq" "$pkgdir/usr/bin/linux-rg-slice-fq"
   install -Dm755 "$srcdir/uring-out/linux-rg-uring-loop" "$pkgdir/usr/bin/linux-rg-uring-loop"
+  install -Dm755 "$srcdir/snapbpf-out/snapbpf" "$pkgdir/usr/bin/snapbpf"
   # The units are installed and not enabled. Options come from
   # /etc/linux-rg/*.conf, which the units read only when the files exist.
   install -Dm644 "$startdir/net-fence/linux-rg-fence.service" \

@@ -1,0 +1,302 @@
+#!/bin/sh
+# First process of the guest. It checks same-uid MADV_WILLNEED, then a cold
+# start of a sparse file against the same start after snapbpf has prefetched
+# that working set. The proof lines are printed either way. The final count
+# is how many of the patched-kernel checks failed.
+export PATH=/bin HOME=/tmp
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+need() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $1  $3"
+	else
+		echo "FAIL  $1, not $2  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+need_gt() {
+	if [ -n "$1" ] && [ "$1" -gt "$2" ] 2>/dev/null; then
+		echo "ok    $1 > $2  $3"
+	else
+		echo "FAIL  $1 > $2  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+field() {
+	sed -n "s/^proof $1=//p" "$2" | tail -n 1
+}
+
+drop_cache() {
+	sync
+	echo 3 >/proc/sys/vm/drop_caches
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+chmod 1777 /tmp
+mkdir -p /disk /sys/fs/cgroup
+echo 'root:x:0:0::/tmp:/bin/sh
+agent:x:1000:1000::/tmp:/bin/sh
+nobody:x:65534:65534::/tmp:/bin/sh' >/etc/passwd
+echo 'root:x:0:
+agent:x:1000:
+nobody:x:65534:' >/etc/group
+uname -r
+
+title 'same-uid WILLNEED, then the resource caps'
+su -s /bin/sh agent -c 'willneed-probe same' | tee /tmp/same.out
+su -s /bin/sh agent -c 'willneed-probe rlimit' | tee /tmp/rlimit.out
+if ! mount -t cgroup2 none /sys/fs/cgroup ||
+	! echo +memory >/sys/fs/cgroup/cgroup.subtree_control; then
+	echo 'FAIL  cgroup2 memory'
+	failed=$((failed + 1))
+fi
+rm -f /tmp/cross
+su -s /bin/sh agent -c 'exec willneed-probe target /tmp/cross' &
+i=0
+while [ "$i" -lt 10 ]; do
+	[ -s /tmp/cross ] && break
+	i=$((i + 1))
+	sleep 1
+done
+su -s /bin/sh nobody -c 'willneed-probe other /tmp/cross' | tee /tmp/cross.out
+if [ -s /tmp/cross ]; then
+	kill "$(awk '{print $1; exit}' /tmp/cross)" 2>/dev/null || true
+fi
+wait || true
+
+title 'virtio disk'
+mounted=0
+i=0
+while [ "$i" -lt 10 ]; do
+	if mount -t ext4 /dev/vda /disk || mount -t ext4 /dev/vdb /disk; then
+		mounted=1
+		break
+	fi
+	i=$((i + 1))
+	sleep 1
+done
+if [ "$mounted" -ne 1 ]; then
+	echo 'FAIL  no virtio disk'
+	ls /dev
+	failed=$((failed + 1))
+else
+	title 'memory.max, parents, and swap'
+	if dd if=/dev/zero of=/disk/swap bs=1M count=64 &&
+		mkswap /disk/swap >/tmp/mkswap.out &&
+		swapon /disk/swap; then
+		echo 'proof swap=on'
+	else
+		echo 'proof swap=off'
+		echo 'FAIL  swap'
+		failed=$((failed + 1))
+	fi
+	if mkdir -p /sys/fs/cgroup/tiny &&
+		echo 16777216 >/sys/fs/cgroup/tiny/memory.max; then
+		sh -c 'echo $$ >/sys/fs/cgroup/tiny/cgroup.procs
+			exec su -s /bin/sh agent -c "willneed-probe memcg"' |
+			tee /tmp/memcg.out
+	else
+		echo 'proof memcg_errno=setup' | tee /tmp/memcg.out
+		echo 'FAIL  memcg cgroup'
+		failed=$((failed + 1))
+	fi
+	if mkdir -p /sys/fs/cgroup/wide/leaf &&
+		echo +memory >/sys/fs/cgroup/wide/cgroup.subtree_control &&
+		echo 16777216 >/sys/fs/cgroup/wide/memory.max; then
+		sh -c 'echo $$ >/sys/fs/cgroup/wide/leaf/cgroup.procs
+			exec su -s /bin/sh agent -c "willneed-probe memcg"' |
+			tee /tmp/parent.out
+	else
+		echo 'proof memcg_errno=setup' | tee /tmp/parent.out
+		echo 'FAIL  parent cgroup'
+		failed=$((failed + 1))
+	fi
+
+	title 'spanned pages under RLIMIT_AS'
+	snap-load seq-prepare /disk/span
+	drop_cache
+	su -s /bin/sh agent -c 'willneed-probe span /disk/span' | tee /tmp/span.out
+
+	title 'refused batch of many ranges'
+	snap-load gaps /disk/gaps /disk/gaps.ws 4097
+	chmod 644 /disk/gaps /disk/gaps.ws
+	if ! echo 0 >/proc/sys/vm/process_madvise_same_uid; then
+		echo 'FAIL  sysctl'
+		failed=$((failed + 1))
+	fi
+	su -s /bin/sh agent -c 'snap-load hold /disk/gaps' >/tmp/hold.out &
+	hpid=$!
+	i=0
+	while [ "$i" -lt 30 ]; do
+		grep -q '^proof hold_pid=' /tmp/hold.out && break
+		i=$((i + 1))
+		sleep 1
+	done
+	hold=$(sed -n 's/^proof hold_pid=//p' /tmp/hold.out | tail -n 1)
+	if [ -n "$hold" ]; then
+		su -s /bin/sh agent -c "snapbpf prefetch -p $hold /disk/gaps.ws" \
+			>/tmp/b1.out
+		echo "proof b1_exit=$?" | tee -a /tmp/b1.out
+		cat /tmp/b1.out
+		kill "$hold" 2>/dev/null || true
+	else
+		echo 'proof b1_exit=missing' | tee /tmp/b1.out
+		echo 'FAIL  hold did not start'
+		failed=$((failed + 1))
+	fi
+	wait "$hpid" 2>/dev/null || true
+	echo 1 >/proc/sys/vm/process_madvise_same_uid || true
+
+	title 'many files and the descriptor cache'
+	snap-load many /disk/many 1100
+	chmod 644 /disk/many/ws /disk/many/*
+	su -s /bin/sh agent -c 'ulimit -n 128; snapbpf prefetch /disk/many/ws' \
+		>/tmp/many.out
+	echo "proof many_exit=$?" | tee -a /tmp/many.out
+	cat /tmp/many.out
+
+	title 'sequential read with huge pages'
+	if [ -e /sys/kernel/mm/transparent_hugepage/enabled ]; then
+		echo always >/sys/kernel/mm/transparent_hugepage/enabled
+		echo "proof thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled)"
+	else
+		echo 'proof thp=missing'
+		echo 'FAIL  transparent hugepage sysfs'
+		failed=$((failed + 1))
+	fi
+	snap-load seq-prepare /disk/seq
+	chmod 644 /disk/seq
+	drop_cache
+	snapbpf record -o /tmp/seq.ws -f /disk/seq -- snap-load seq /disk/seq |
+		tee /tmp/seq.out || true
+	chmod 644 /tmp/seq.ws
+	snap-load ws-pages /tmp/seq.ws | tee /tmp/seq-pages.out
+
+	title 'cold working set'
+	snap-load prepare /disk/sparse
+	chmod 644 /disk/sparse
+	mkfifo /tmp/go
+	chmod 666 /tmp/go
+	drop_cache
+	snapbpf record -o /tmp/ws -f /disk/sparse -- snap-load cold /disk/sparse |
+		tee /tmp/record.out || true
+	if ! grep -q '^proof cold_majflt=' /tmp/record.out; then
+		snap-load cold /disk/sparse | tee -a /tmp/record.out
+	fi
+	chmod 644 /tmp/ws
+	drop_cache
+	su -s /bin/sh agent -c 'snap-load serve /disk/sparse /tmp/go' >/tmp/serve.out &
+	spid=$!
+	i=0
+	while [ "$i" -lt 30 ]; do
+		if grep -q '^proof ready pid=' /tmp/serve.out; then
+			break
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	pid=$(sed -n 's/^proof ready pid=//p' /tmp/serve.out | tail -n 1)
+	if [ -n "$pid" ]; then
+		su -s /bin/sh agent -c "snapbpf prefetch -p $pid /tmp/ws" |
+			tee /tmp/prefetch.out
+		echo x >/tmp/go
+		wait "$spid" || true
+	else
+		echo 'FAIL  serve did not become ready'
+		failed=$((failed + 1))
+		kill "$spid" 2>/dev/null || true
+		wait "$spid" 2>/dev/null || true
+	fi
+	echo '--- serve ---'
+	cat /tmp/serve.out
+	su -s /bin/sh agent -c 'snap-load share /disk/sparse' | tee /tmp/share.out
+fi
+
+title 'checks'
+need "$(field willneed_errno /tmp/same.out)" 0 'same-uid WILLNEED errno'
+need_gt "$(field willneed_ret /tmp/same.out)" 0 'same-uid WILLNEED bytes'
+need "$(field rlimit_errno /tmp/rlimit.out)" EPERM 'RLIMIT_AS caps the hint'
+need "$(field memcg_errno /tmp/memcg.out)" EPERM 'leaf memory.max caps the hint with swap on'
+need "$(field memcg_errno /tmp/parent.out)" EPERM 'parent memory.max caps the hint'
+need "$(field cross_errno /tmp/cross.out)" EACCES 'another user stays refused'
+need "$(field span_one_errno /tmp/span.out)" EPERM 'one 4 MiB segment stays under RLIMIT_AS'
+need "$(field span_many_errno /tmp/span.out)" EPERM '1024 one-byte segments count as pages'
+need "$(field span_one_rss_kb /tmp/span.out)" 0 'the 4 MiB segment was not resident'
+need "$(field span_many_rss_kb /tmp/span.out)" 0 'the short segments were not resident'
+need "$(field b1_exit /tmp/b1.out)" 0 'a refused batch of 4097 ranges exits'
+b1err=$(sed -n 's/^snapbpf process_madvise_ret=.* errno=//p' /tmp/b1.out | tail -n 1)
+b1fad=$(sed -n 's/^snapbpf fadvise=//p' /tmp/b1.out | tail -n 1)
+need "${b1err:-missing}" EPERM 'refused batch reports EPERM'
+need_gt "${b1fad:-0}" 4096 'refused batch still advises every range'
+need "$(field many_exit /tmp/many.out)" 0 'many files exit'
+many_skip=$(sed -n 's/^snapbpf skipped=//p' /tmp/many.out | tail -n 1)
+many_fad=$(sed -n 's/^snapbpf fadvise=//p' /tmp/many.out | tail -n 1)
+many_fd=$(sed -n 's/^snapbpf fd_open=//p' /tmp/many.out | tail -n 1)
+need "${many_skip:-missing}" 0 'no file was skipped'
+need "${many_fad:-missing}" 1100 'every file was advised'
+if [ -n "$many_fd" ] && [ "$many_fd" -le 48 ]; then
+	echo "ok    $many_fd  open descriptors stay in the cache"
+else
+	echo "FAIL  $many_fd open descriptors stay in the cache"
+	failed=$((failed + 1))
+fi
+seq_pages=$(field seq_pages /tmp/seq-pages.out)
+seq_max=$(field seq_max_len /tmp/seq-pages.out)
+need_gt "${seq_pages:-0}" 1023 'sequential read recorded every page'
+need_gt "${seq_max:-0}" 4096 'a large folio was recorded whole'
+rec=$(sed -n 's/^snapbpf record entries=//p' /tmp/record.out | tail -n 1)
+echo "proof recorded=${rec:-0}"
+need_gt "${rec:-0}" 0 'recorded pages'
+cold_maj=$(field cold_majflt /tmp/record.out)
+pre_maj=$(field prefetch_majflt /tmp/serve.out)
+cold_ms=$(field cold_ms /tmp/record.out)
+pre_ms=$(field prefetch_ms /tmp/serve.out)
+need_gt "${cold_maj:-0}" 800 'cold start took major faults'
+if [ -n "$pre_maj" ] && [ -n "$cold_maj" ] &&
+	[ $((pre_maj * 2)) -lt "$cold_maj" ]; then
+	echo "ok    prefetch faults $pre_maj under half of $cold_maj"
+else
+	echo "FAIL  prefetch faults $pre_maj not under half of $cold_maj"
+	failed=$((failed + 1))
+fi
+if [ -n "$pre_ms" ] && [ -n "$cold_ms" ] && [ "$pre_ms" -lt "$cold_ms" ]; then
+	echo "ok    prefetch ${pre_ms}ms under cold ${cold_ms}ms"
+else
+	echo "FAIL  prefetch ${pre_ms}ms not under cold ${cold_ms}ms"
+	failed=$((failed + 1))
+fi
+perr=$(sed -n 's/^snapbpf process_madvise_ret=.* errno=//p' /tmp/prefetch.out | tail -n 1)
+pret=$(sed -n 's/^snapbpf process_madvise_ret=\([-0-9]*\).*/\1/p' /tmp/prefetch.out | tail -n 1)
+echo "proof prefetch_errno=${perr:-missing}"
+echo "proof prefetch_ret=${pret:-missing}"
+need "${perr:-missing}" 0 'prefetch process_madvise errno'
+need_gt "${pret:-0}" 0 'prefetch process_madvise bytes'
+shared=$(field shared_clean_kb /tmp/share.out)
+priv=$(field private_clean_kb /tmp/share.out)
+pss=$(field pss_sum_kb /tmp/share.out)
+rss=$(field rss_sum_kb /tmp/share.out)
+need "$(field instances /tmp/share.out)" 4 'four readers'
+if [ -n "$shared" ] && [ -n "$priv" ] && [ "$shared" -gt "$priv" ]; then
+	echo "ok    shared clean ${shared}kB above private ${priv}kB"
+else
+	echo "FAIL  shared clean ${shared}kB not above private ${priv}kB"
+	failed=$((failed + 1))
+fi
+if [ -n "$pss" ] && [ -n "$rss" ] && [ $((pss * 3)) -lt "$rss" ]; then
+	echo "ok    pss ${pss}kB shared across rss ${rss}kB"
+else
+	echo "FAIL  pss ${pss}kB not shared across rss ${rss}kB"
+	failed=$((failed + 1))
+fi
+
+echo
+echo "snapbpf test: $failed checks failed"
+poweroff -f

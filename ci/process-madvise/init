@@ -7,7 +7,9 @@ failed=0
 knob=/proc/sys/vm/process_madvise_same_uid
 scope=/proc/sys/kernel/yama/ptrace_scope
 test=process-madvise-test
-refused='MADV_WILLNEED=EPERM MADV_COLLAPSE=EPERM MADV_DONTNEED=EINVAL MADV_FREE=EINVAL'
+rest='MADV_COLLAPSE=EPERM MADV_DONTNEED=EINVAL MADV_FREE=EINVAL'
+will_no='MADV_WILLNEED=EPERM'
+will_yes='MADV_WILLNEED=ok'
 
 title() { printf '\n=== %s\n' "$*"; }
 
@@ -55,12 +57,12 @@ check 1 "$(cat $scope)" "$scope after boot"
 
 title 'vm.process_madvise_same_uid = 0: every hint needs CAP_SYS_NICE'
 put 0 $knob
-as agent "$test child MADV_COLD=EPERM MADV_PAGEOUT=EPERM $refused"
+as agent "$test child MADV_COLD=EPERM MADV_PAGEOUT=EPERM $will_no $rest"
 
 title 'vm.process_madvise_same_uid = 1: a parent can reclaim its child'
 put 1 $knob
-as agent "$test child MADV_COLD=ok MADV_PAGEOUT=ok $refused"
-as agent "$test child -u MADV_COLD=EACCES MADV_PAGEOUT=EACCES"
+as agent "$test child MADV_COLD=ok MADV_PAGEOUT=ok $will_yes $rest"
+as agent "$test child -u MADV_COLD=EACCES MADV_PAGEOUT=EACCES MADV_WILLNEED=EACCES"
 
 title 'a process that is not a descendant'
 su -s /bin/sh agent -c "exec $test target /tmp/target" &
@@ -69,21 +71,22 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 	sleep 1
 done
 both='MADV_COLD=EPERM MADV_PAGEOUT=EPERM'
-as agent "$test other /tmp/target $both $refused"
+as agent "$test other /tmp/target $both $will_yes $rest"
 # Another user fails the older check for read access, which returns EACCES.
-# CAP_PERFMON passes that check, and then the check for attach has to refuse.
-as nobody "$test other /tmp/target MADV_COLD=EACCES MADV_PAGEOUT=EACCES"
-as root "$test other -p 65534 /tmp/target $both $refused"
+# CAP_PERFMON passes that check. WILLNEED still needs the same user, and the
+# check for attach refuses COLD and PAGEOUT.
+as nobody "$test other /tmp/target MADV_COLD=EACCES MADV_PAGEOUT=EACCES MADV_WILLNEED=EACCES"
+as root "$test other -p 65534 /tmp/target $both $will_no $rest"
 
 title 'kernel.yama.ptrace_scope = 0: any process of the same user'
 put 0 $scope
-as nobody "$test other /tmp/target MADV_COLD=EACCES MADV_PAGEOUT=EACCES"
-as root "$test other -p 65534 /tmp/target $both"
-as agent "$test other /tmp/target MADV_COLD=ok MADV_PAGEOUT=ok $refused"
+as nobody "$test other /tmp/target MADV_COLD=EACCES MADV_PAGEOUT=EACCES MADV_WILLNEED=EACCES"
+as root "$test other -p 65534 /tmp/target $both $will_no"
+as agent "$test other /tmp/target MADV_COLD=ok MADV_PAGEOUT=ok $will_yes $rest"
 
 title 'kernel.yama.ptrace_scope = 2: attach needs CAP_SYS_PTRACE'
 put 2 $scope
-as agent "$test child $both"
+as agent "$test child $both $will_yes"
 put 1 $scope
 
 title 'the sysctl itself, and root'
@@ -92,7 +95,7 @@ check 1 "$(cat $knob)" "$knob after a write of 2"
 su -s /bin/sh agent -c "echo 0 >$knob" 2>/dev/null
 check 1 "$(cat $knob)" "$knob after a write by agent"
 put 0 $knob
-as agent "$test child $both"
+as agent "$test child $both $will_no"
 as root "$test child MADV_COLD=ok MADV_PAGEOUT=ok MADV_WILLNEED=ok MADV_DONTNEED=EINVAL MADV_FREE=EINVAL"
 
 echo

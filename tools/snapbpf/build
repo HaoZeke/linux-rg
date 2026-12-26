@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Builds snapbpf, the working-set recorder and prefetcher.
+#
+#   tools/snapbpf/build OUT TREE VMLINUX
+#
+# TREE is a kernel source tree. Its bpftool and libbpf are built in OUT.
+# VMLINUX is a kernel with BTF, or /sys/kernel/btf/vmlinux. The types are
+# relocated at load time.
+#
+# Needs clang, gcc, make, and the headers of libelf and zlib.
+set -euo pipefail
+
+usage='usage: tools/snapbpf/build OUT TREE VMLINUX'
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+mkdir -p -- "${1:?$usage}"
+out=$(cd -- "$1" && pwd)
+tree=$(cd -- "${2:?$usage}" && pwd)
+vmlinux=$(realpath -- "${3:?$usage}")
+warnings=(-Wall -Wextra -Werror)
+
+prefix=(
+  -ffile-prefix-map="$here"=.
+  -ffile-prefix-map="$out"=.
+  -ffile-prefix-map="$tree"=.
+  -fdebug-prefix-map="$here"=.
+  -fdebug-prefix-map="$out"=.
+  -fdebug-prefix-map="$tree"=.
+)
+# shellcheck disable=SC2206
+cc_flags=(${CPPFLAGS-} ${CFLAGS--O2 -fstack-protector-strong -D_FORTIFY_SOURCE=2} -fPIE "${prefix[@]}")
+# shellcheck disable=SC2206
+ld_flags=(${LDFLAGS--Wl,-z,relro,-z,now} -pie)
+libbpf_cflags=(-O2 "${prefix[@]}")
+case " ${CFLAGS-} " in
+  *" -g "* | *" -g3 "* | *" -ggdb "*) libbpf_cflags+=(-g) ;;
+esac
+
+mkdir -p "$out"/{bpftool,libbpf,skel}
+make -s -C "$tree/tools/bpf/bpftool" OUTPUT="$out/bpftool/" VMLINUX_BTF= VMLINUX_H= bootstrap
+make -s -C "$tree/tools/lib/bpf" OUTPUT="$out/libbpf/" DESTDIR="$out/libbpf/" prefix= \
+  EXTRA_CFLAGS="${libbpf_cflags[*]}" \
+  "$out/libbpf/libbpf.a" install_headers
+bpftool=$out/bpftool/bootstrap/bpftool
+
+"$bpftool" btf dump file "$vmlinux" format c >"$out/skel/vmlinux.h"
+clang -O2 -g -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 "${warnings[@]}" \
+  -Wno-unused-parameter -Wno-missing-declarations "${prefix[@]}" \
+  -I"$here" -I"$out/skel" -isystem "$out/libbpf/include" \
+  -c "$here/snapbpf.bpf.c" -o "$out/skel/snapbpf.bpf.o"
+"$bpftool" gen skeleton "$out/skel/snapbpf.bpf.o" name snapbpf_bpf >"$out/skel/snapbpf.skel.h"
+gcc "${cc_flags[@]}" "${warnings[@]}" \
+  -I"$here" -I"$out/skel" -isystem "$out/libbpf/include" \
+  -o "$out/snapbpf" "$here/snapbpf.c" "$here/ws.c" "$here/prefetch.c" \
+  "${ld_flags[@]}" "$out/libbpf/libbpf.a" -lelf -lz

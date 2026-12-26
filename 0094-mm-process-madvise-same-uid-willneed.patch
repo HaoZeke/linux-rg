@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm/madvise: allow same-uid read-only remote WILLNEED
+
+process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE.
+
+A caller that already passed PTRACE_MODE_READ_FSCREDS and has the same
+user and group can start readahead. One hint may not exceed RLIMIT_AS
+or the memory.max of the caller or the target, walking parent cgroups.
+The hint is counted in whole pages, and swap.max is not added, so it
+cannot pin another user's pages or an unbounded cache. MADV_COLD and
+MADV_PAGEOUT are unchanged. MADV_COLLAPSE still needs the capability.
+Setting vm.process_madvise_same_uid to 0 restores Linux 7.4.
+
+There is no upstream commit.
+
+diff --git a/mm/madvise.c b/mm/madvise.c
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -34,6 +34,9 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/swap_ops.h>
+ #include <linux/sysctl.h>
++#include <linux/cred.h>
++#include <linux/memcontrol.h>
++#include <linux/sched/signal.h>
+ 
+ #include <asm/tlb.h>
+ 
+@@ -2145,8 +2148,8 @@ subsys_initcall(madvise_sysctl_init);
+  * A caller that may attach to @task with ptrace can already make it call
+  * madvise() itself, so MADV_COLD and MADV_PAGEOUT give it no new power. The
+  * attach check covers the credentials, dumpability and the LSMs, so Yama with
+- * ptrace_scope 1 limits this to descendants. Every other behavior keeps
+- * needing the capability.
++ * ptrace_scope 1 limits this to descendants. MADV_WILLNEED is decided
++ * on its own. Every other behavior keeps needing the capability.
+  */
+ static bool process_madvise_may_reclaim(struct task_struct *task,
+ 		struct mm_struct *mm, int behavior)
+@@ -2173,6 +2176,120 @@ static bool process_madvise_may_reclaim(struct task_struct *task,
+ 	return same;
+ }
+ 
++
++/*
++ * Bytes of readahead one hint would start. madvise rounds each segment
++ * out to the pages it touches, so a one-byte segment covers its whole
++ * page. Overflow refuses the hint.
++ */
++static bool willneed_span_bytes(const struct iovec *iov, unsigned long nr,
++				unsigned long *bytes)
++{
++	unsigned long i, total = 0;
++
++	for (i = 0; i < nr; i++) {
++		unsigned long start, end, span;
++		size_t len = iov[i].iov_len;
++
++		if (!len)
++			continue;
++		start = (unsigned long)iov[i].iov_base;
++		if (len > (unsigned long)-1 - start)
++			return false;
++		end = start + len;
++		start &= PAGE_MASK;
++		if (end & (PAGE_SIZE - 1)) {
++			if (end > (unsigned long)-1 - (PAGE_SIZE - 1))
++				return false;
++			end = (end + PAGE_SIZE - 1) & PAGE_MASK;
++		}
++		if (end < start)
++			return false;
++		span = end - start;
++		if (span > (unsigned long)-1 - total)
++			return false;
++		total += span;
++	}
++	*bytes = total;
++	return true;
++}
++
++#ifdef CONFIG_MEMCG
++/* memory.max of this cgroup and of every ancestor, in pages. */
++static unsigned long memcg_memory_max_pages(struct mem_cgroup *memcg)
++{
++	unsigned long limit = PAGE_COUNTER_MAX;
++
++	while (memcg && !mem_cgroup_is_root(memcg)) {
++		unsigned long max = READ_ONCE(memcg->memory.max);
++
++		if (max < limit)
++			limit = max;
++		memcg = parent_mem_cgroup(memcg);
++	}
++	return limit;
++}
++
++/* Puts @memcg. Swap is not added to the limit. */
++static bool pages_fit_memcg(struct mem_cgroup *memcg, unsigned long pages)
++{
++	unsigned long limit;
++
++	if (!memcg)
++		return true;
++	limit = memcg_memory_max_pages(memcg);
++	mem_cgroup_put(memcg);
++	if (limit == PAGE_COUNTER_MAX)
++		return true;
++	return pages <= limit;
++}
++#endif
++
++/*
++ * May the caller start readahead on @task without CAP_SYS_NICE?
++ *
++ * mm_access() already required PTRACE_MODE_READ_FSCREDS. The ids must
++ * match too, so another user with CAP_SYS_PTRACE cannot pull this task's
++ * file pages into the cache. The hint is the pages each segment covers.
++ * That may not pass RLIMIT_AS, or memory.max of the caller or the target
++ * or any parent cgroup. Swap is not part of the limit.
++ */
++static bool process_madvise_may_willneed(struct task_struct *task,
++		struct mm_struct *mm, int behavior, const struct iovec *iov,
++		unsigned long nr)
++{
++	const struct cred *cred = current_cred(), *tcred;
++	unsigned long bytes, limit;
++	bool same;
++
++	if (!READ_ONCE(sysctl_process_madvise_same_uid) ||
++	    behavior != MADV_WILLNEED)
++		return false;
++	rcu_read_lock();
++	tcred = __task_cred(task);
++	same = uid_eq(cred->uid, tcred->uid) &&
++	       uid_eq(cred->euid, tcred->euid) &&
++	       gid_eq(cred->gid, tcred->gid) &&
++	       gid_eq(cred->egid, tcred->egid);
++	rcu_read_unlock();
++	if (!same)
++		return false;
++	if (!iov || !willneed_span_bytes(iov, nr, &bytes))
++		return false;
++	limit = task_rlimit(current, RLIMIT_AS);
++	if (limit != RLIM_INFINITY && bytes > limit)
++		return false;
++#ifdef CONFIG_MEMCG
++	if (!pages_fit_memcg(get_mem_cgroup_from_mm(mm), bytes >> PAGE_SHIFT))
++		return false;
++	if (!pages_fit_memcg(get_mem_cgroup_from_current(), bytes >> PAGE_SHIFT))
++		return false;
++#else
++	(void)mm;
++#endif
++	return true;
++}
++
+ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
+ 		size_t, vlen, int, behavior, unsigned int, flags)
+ {
+@@ -2224,10 +2341,18 @@ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
+ 	 * Require CAP_SYS_NICE for influencing process performance. Note that
+ 	 * only non-destructive hints are currently supported for remote
+ 	 * processes. vm.process_madvise_same_uid lets a caller that may ptrace
+-	 * the target reclaim its memory without the capability.
++	 * the target reclaim its memory, or that passed the read check and has
++	 * the same user, start readahead, without the capability.
++	 *
++	 * import_iovec() stores one segment as ITER_UBUF and then clears the
++	 * iov pointer. Two to eight segments stay in the on-stack array, which
++	 * it also drops from that pointer. The bytes vector_madvise() will
++	 * touch are iter_iov().
+ 	 */
+ 	if (mm != current->mm && !capable(CAP_SYS_NICE) &&
+-	    !process_madvise_may_reclaim(task, mm, behavior)) {
++	    !process_madvise_may_reclaim(task, mm, behavior) &&
++	    !process_madvise_may_willneed(task, mm, behavior, iter_iov(&iter),
++					  iter.nr_segs)) {
+ 		ret = -EPERM;
+ 		goto release_mm;
+ 	}
+diff --git a/Documentation/admin-guide/sysctl/vm.rst b/Documentation/admin-guide/sysctl/vm.rst
+--- a/Documentation/admin-guide/sysctl/vm.rst
++++ b/Documentation/admin-guide/sysctl/vm.rst
+@@ -1033,21 +1033,32 @@ this default behavior.
+ process_madvise_same_uid
+ ========================
+ 
+-This controls whether process_madvise(2) with MADV_COLD or MADV_PAGEOUT on
+-another process always needs CAP_SYS_NICE.
++This controls whether process_madvise(2) with MADV_COLD, MADV_PAGEOUT or
++MADV_WILLNEED on another process always needs CAP_SYS_NICE.
+ 
+ = =====================================================================
+ 0 The caller needs CAP_SYS_NICE for every behavior.
+ 1 A caller without CAP_SYS_NICE can use MADV_COLD and MADV_PAGEOUT when
+-  it could attach to the target with ptrace. MADV_WILLNEED and
+-  MADV_COLLAPSE still need the capability.
++  it could attach to the target with ptrace, and MADV_WILLNEED when it
++  could read the target and has the same user and group. Whole pages of
++  each segment count. The hint may not pass RLIMIT_AS or memory.max of
++  the caller or the target, walking parent cgroups. Swap is not added.
++  MADV_COLLAPSE still needs the capability.
+ = =====================================================================
+ 
+-The ptrace check (PTRACE_MODE_ATTACH_FSCREDS) needs equal user and group IDs
+-and a dumpable target, or CAP_SYS_PTRACE in the user namespace of the target.
+-The security modules can refuse it. With kernel.yama.ptrace_scope = 1 the
+-target has to be a descendant of the caller or name it with PR_SET_PTRACER.
+-With kernel.yama.ptrace_scope = 0 it can be any process of the same user.
++MADV_COLD and MADV_PAGEOUT use PTRACE_MODE_ATTACH_FSCREDS. That needs equal
++user and group IDs and a dumpable target, or CAP_SYS_PTRACE in the user
++namespace of the target. The security modules can refuse it. With
++kernel.yama.ptrace_scope = 1 the target has to be a descendant of the caller
++or name it with PR_SET_PTRACER. With kernel.yama.ptrace_scope = 0 it can be
++any process of the same user.
++
++MADV_WILLNEED uses the PTRACE_MODE_READ_FSCREDS check process_madvise(2)
++already made, then the user and group ids. It does not follow ptrace_scope.
++Each segment counts as the pages from its start through the page of its
++end. That sum may not exceed RLIMIT_AS. It also may not exceed memory.max
++of the caller or of the target, or of any parent cgroup. memory.max is
++read on its own: swap.max is not added. The readahead is read-only.
+ 
+ The default value is 1.
+ 
