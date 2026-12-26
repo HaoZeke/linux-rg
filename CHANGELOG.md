@@ -257,6 +257,41 @@ reason for each patch.
   with `--json`. No profile changes it.
 - `ci/kvm/run.sh` tests `0062`. The workflow also boots a kernel without
   that patch and checks that the tests tell the two apart.
+- `linux-rg-ai-slices-selftest` decides the changelog check in `awk`.
+  A match can no longer fail the test with `SIGPIPE` under `pipefail`.
+  Notes from `7.4-7` downward stay byte-identical.
+- `linux-rg-grokos-sessiond-check-selftest` removes its temporary directory
+  with `rm`, so the check passes on a machine that has no `rtrash`.
+  `linux-rg-profile-selftest` calls that check.
+- The `selftests` job of `ci.yml` installs `dwarves` (`pahole`), so
+  `linux-rg-heap-cfi-selftest` keeps `CONFIG_DEBUG_INFO_BTF` through
+  `olddefconfig`. Each job of `ci.yml` stops after 45 minutes.
+- The nested guest in `ci/kvm` runs QEMU under `timeout -s KILL`. BusyBox
+  `timeout` sends `SIGTERM` by default, and QEMU exits 0 on that signal,
+  so a timed-out guest looked successful. `SIGKILL` exits 137. The guest
+  prints that status with the end of its serial log, and the outer run
+  fails on that line. The boot without kvmclock has 300 seconds. The
+  other nested boots have 120 seconds.
+- Selftests that matched command output with `rg -q` or `grep -q` on a
+  pipe now match a here-string. A hit can no longer fail the test with
+  `SIGPIPE` under `pipefail`.
+- `boot.yml` runs when a patch the boot guest checks changes, including
+  `0070`, `0073`, `0077`, and `0083`, and when `ci/fuse-userns-test.c`
+  or `ci/wipeonrelease-test.c` changes.
+  It does not run for every patch. `diag-owner-only` runs for `0084`
+  and its harness.
+- The Rust jobs of `ci.yml`, `edid-scrub`, and `rust-hid-guard` install
+  `rustfmt` with `rust-src`, so bindgen does not report that `rustfmt`
+  is missing.
+- `linux-rg-warp-guest` sets the console log level to 1 before it prints
+  `warp-*` lines. A kernel warning cannot split a value on the serial log.
+  `finish()` prints `dmesg` before it reboots, so the host still sees
+  `WARNING:`, `BUG:` and `KASAN:` lines.
+- A workflow for one patch or harness runs when that patch or harness
+  changes, on `main`, `develop`, and every other branch. An unrelated
+  patch does not start it. `llvm-lto` and `net-fq-vsock` keep a `ccache`
+  of the kernel objects. The `vm-guest` cache key includes the patch
+  series. `mglru-ttl` and the large-file audit run on `ubuntu-24.04`.
 
 - `ci/hwid-boundary` boots the kernel under KVM with an NVMe, a SCSI, a SATA
   and a USB disk, a USB keyboard and a board that have serial numbers. It

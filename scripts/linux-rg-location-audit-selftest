@@ -202,13 +202,17 @@ expect_all "$tmp/leaky.out" FAIL
 expect_all "$tmp/hard.out" PASS
 grep -q 'location-audit pass=22 warn=0 fail=0 skip=0' "$tmp/hard.out" || fail "hardened summary"
 grep -q 'location-audit pass=0 warn=0 fail=22 skip=0' "$tmp/leaky.out" || fail "leaky summary"
-grep 'radio.wifi-scan' "$tmp/leaky.out" | grep -q 'aa:bb:cc:dd:ee:ff' || fail "scan missed the BSS line"
-grep 'radio.wifi-scan' "$tmp/leaky.out" | grep -q 'de:ad:be:ef:00:01' && fail "scan kept a non-BSS address"
-grep 'net.slaac-ra' "$tmp/leaky.out" | grep -q 'eth0.100' || fail "vlan slaac was missed"
-grep 'net.slaac-ra' "$tmp/leaky.out" | grep -q 'wg0' && fail "tunnel slaac was flagged"
-grep 'net.slaac-ra' "$tmp/leaky.out" | grep -q 'wlan0' && fail "disabled ipv6 was flagged"
-grep 'hw.iio' "$tmp/leaky.out" | grep -q 'bmp280' || fail "pressure channel was missed"
-grep 'radio.regdom' "$tmp/hard.out" | grep -q '^PASS ' || fail "self-managed country did not win"
+scan=$(grep 'radio.wifi-scan' "$tmp/leaky.out" || true)
+slaac=$(grep 'net.slaac-ra' "$tmp/leaky.out" || true)
+iio=$(grep 'hw.iio' "$tmp/leaky.out" || true)
+regdom=$(grep 'radio.regdom' "$tmp/hard.out" || true)
+grep -q 'aa:bb:cc:dd:ee:ff' <<<"$scan" || fail "scan missed the BSS line"
+grep -q 'de:ad:be:ef:00:01' <<<"$scan" && fail "scan kept a non-BSS address"
+grep -q 'eth0.100' <<<"$slaac" || fail "vlan slaac was missed"
+grep -q 'wg0' <<<"$slaac" && fail "tunnel slaac was flagged"
+grep -q 'wlan0' <<<"$slaac" && fail "disabled ipv6 was flagged"
+grep -q 'bmp280' <<<"$iio" || fail "pressure channel was missed"
+grep -q '^PASS ' <<<"$regdom" || fail "self-managed country did not win"
 
 set +e
 json=$("$audit" --json --fixture-root "$tmp/leaky" --expect-country US --expect-tz UTC)

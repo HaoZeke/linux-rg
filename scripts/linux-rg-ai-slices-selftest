@@ -472,7 +472,7 @@ attr_has "$repo/ai-slices/attrs/48g" "linux-rg-seat.slice cpu.uclamp.min 20.00"
 attr_has "$repo/ai-slices/attrs/48g" "linux-rg-llm.slice cpu.uclamp.min 50.00"
 attr_has "$repo/ai-slices/attrs/48g" "linux-rg-agent.slice cpu.max.burst 200000"
 attr_has "$repo/ai-slices/attrs/48g" "linux-rg-agent.slice memory.oom.group 1"
-if grep -vE '^[[:space:]]*(#|$)' "$repo/ai-slices/attrs/48g" | grep -q 'cpu.uclamp.max'; then
+if grep -vE '^[[:space:]]*(#|$)' "$repo/ai-slices/attrs/48g" | grep -F 'cpu.uclamp.max' >/dev/null; then
   fail "48 GiB attrs set cpu.uclamp.max"
 fi
 
@@ -512,13 +512,21 @@ else
   printf 'verify skipped\n'
 fi
 
-# The tagged notes stay byte-identical. Only Unreleased grows.
-old_notes=$(git -C "$repo" show HEAD:CHANGELOG.md | sed -n '/^## 7\.4-5 - 2026-12-25$/,$p')
-new_notes=$(sed -n '/^## 7\.4-5 - 2026-12-25$/,$p' "$repo/CHANGELOG.md")
-[[ $old_notes == "$new_notes" ]] || fail "CHANGELOG.md below Unreleased changed"
+# The tagged notes stay byte-identical from the newest release down.
+# Only Unreleased grows.
+old_notes=$(git -C "$repo" show HEAD:CHANGELOG.md | sed -n '/^## 7\.4-7 - 2026-12-25$/,$p')
+new_notes=$(sed -n '/^## 7\.4-7 - 2026-12-25$/,$p' "$repo/CHANGELOG.md")
+[[ $old_notes == "$new_notes" ]] || fail "CHANGELOG.md from 7.4-7 downward changed"
 grep -q 'linux-rg-agent.slice' "$repo/CHANGELOG.md" || fail "CHANGELOG.md does not name the agent slice"
-awk 'BEGIN{p=0} /^## Unreleased$/{p=1} /^## 7\.4-5/{p=0} p' "$repo/CHANGELOG.md" \
-  | grep -q '16 GiB' || fail "Unreleased does not name the 16 GiB drop-in"
+# Decide inside awk. "grep -q" under pipefail closes the pipe on the first
+# match, awk is still writing, and the pipeline status is SIGPIPE.
+awk '
+  BEGIN { p = 0; hit = 0 }
+  /^## Unreleased$/ { p = 1; next }
+  /^## 7\.4-5/ { p = 0 }
+  p && index($0, "16 GiB") { hit = 1 }
+  END { exit (hit ? 0 : 1) }
+' "$repo/CHANGELOG.md" || fail "Unreleased does not name the 16 GiB drop-in"
 
 # --- packaging ---
 
@@ -618,9 +626,10 @@ for config in "$repo"/*.config; do
   cmp -s "$repo/scripts/linux-rg-agent-run" "$dest/usr/bin/linux-rg-agent-run" \
     || fail "$profile helper differs"
   if [[ $tier == none ]]; then
-    if find "$dest" \( -path '*/linux-rg-agent.slice.d/*' -o \
+    hits=$(find "$dest" \( -path '*/linux-rg-agent.slice.d/*' -o \
       -path '*/linux-rg-llm.slice.d/*' -o -path '*/linux-rg.slice.d/*' -o \
-      -path '*/ai-slices/attrs' \) | grep -q .; then
+      -path '*/ai-slices/attrs' \) -print)
+    if [[ -n $hits ]]; then
       fail "$profile installs a per-machine drop-in or an attrs file"
     fi
     read_field "$dest/usr/lib/systemd/system/linux-rg.slice" MemoryLow
