@@ -7,6 +7,18 @@ reason for each patch.
 
 ### Kernel
 
+- `0089` ports Radu Toader's `softirq: Treat an interrupted idle task as idle
+  in tick_irq_exit()` (CachyOS `2d64c33370f8`, upstream `b251360cb2e6`).
+  `tick_irq_exit()` now checks `is_idle_task(current)` instead of
+  `sched_core_idle_cpu(cpu)` and removes `sched_core_idle_cpu()`, fixing
+  `sched_ext` cgroup `cpu.stat` idle over-accounting on unstable
+  `sched_clock` systems when a BPF scheduler holds a runnable task back while
+  its CPU idles. Touches only `include/linux/sched.h`,
+  `kernel/sched/syscalls.c`, and `kernel/softirq.c` (zero `fair.c` edits).
+  - `ci/scx-idle-accounting` verifies base 7.4 against `0089` in plain and
+    KASAN+lockdep QEMU/KVM guests using a minimal BPF `sched_ext` throttle
+    probe.
+
 - `0090` adds `drm.weight` to cgroup v2 (`CONFIG_CGROUP_DRM`), from 1 to 10000
   and 100 by default. It divides the time of a GPU among the clients of
   different cgroups. It takes `+drm` in `cgroup.subtree_control`.

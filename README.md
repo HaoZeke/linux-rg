@@ -147,6 +147,7 @@ block does not match.
 | 0084 | net: add opt-in owner-only visibility for inet_diag and /proc/net | linux-rg <linux-rg@local>: Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact lookups, IPv4 and IPv6) and /proc/net/{tcp,tcp6,udp,udp6,raw,raw6} to sockets owned by the reader's effective UID unless the reader holds CAP_NET_ADMIN in the target network namespace. |
 | 0086 | zram: separate read and write streams and a cursor for writeback | Sergey Senozhatsky <senozhatsky@chromium.org>: Backport of 19 zram commits that mainline merged for Linux 7.5. commit 93069ce4a264 |
 | 0087 | mm: memcg: BPF struct_ops for protection and async reclaim | linux-rg <linux-rg@local>: memory.low is a number that stays the same when nobody uses the cgroup, so an idle desktop keeps its cache while a compiler next to it runs out of memory. |
+| 0089 | softirq: Treat an interrupted idle task as idle in tick_irq_exit() | Radu Toader <radu.m.toader@gmail.com>: tick_irq_exit() only runs tick_nohz_irq_exit() if sched_core_idle_cpu(), which is idle_cpu() unless core scheduling is built in. idle_cpu() is false when the run queue has tasks while the idle task runs. commit 2d64c33370f8 |
 | 0090 | cgroup: add drm.weight and the size of dmem regions as a limit | linux-rg <linux-rg@local>: Port "DRM scheduling cgroup controller" by Tvrtko Ursulin to the fair policy of drm_sched in 7.4, and limit the regions of dmem to their size. |
 | 0091 | cpufreq: amd-pstate: clamp resume perf and enforce policy limits | Mario Limonciello <mario.limonciello@amd.com>: Backport of tag amd-pstate-v7.5-2026-12-04, tip 320d3b0a3b950c87c555333965895bb368b0bc06, which Linux 7.4 does not contain. commit 320d3b0a3b95 |
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
@@ -483,6 +484,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through `/dev/uhid`, with Rust and without it, in a virtual machine
 - `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox, Landlock ABI 12, and `mseal`, in a virtual machine
+- `.github/workflows/scx-idle-accounting.yml` -- `sched_ext` idle-throttled cgroup `cpu.stat` and `cpu.max` accounting with `0089` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
