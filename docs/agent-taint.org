@@ -1,13 +1,13 @@
 #+TITLE: Agent anti-exfiltration taint fence
-#+DATE: [2026-12-25 Fri]
+#+DATE: [2026-12-26 Sat]
 
 =net-fence/agent-taint.bpf.c= and =linux-rg-agent-taint= enforce an in-kernel
-monotonic taint latch on an agent cgroup v2 using Linux 7.4 non-sleepable
-=BPF_LSM_CGROUP= hooks. Once any process inside the attached cgroup opens a
-marked sensitive file or a file beneath a marked sensitive directory, the
-kernel taints the cgroup in =BPF_MAP_TYPE_CGRP_STORAGE= and denies all
-non-loopback =AF_INET= and =AF_INET6= egress with =EPERM=, while keeping
-=AF_UNIX= and loopback (=127.0.0.0/8=, =::1=, =::ffff:127.0.0.0/104=) open.
+monotonic taint latch on an agent cgroup v2 on Linux 7.4. Once any process
+inside the attached cgroup (or any descendant cgroup) opens a marked sensitive
+file or a file beneath a marked sensitive directory, the kernel taints the
+cgroup in =BPF_MAP_TYPE_CGRP_STORAGE= and denies all non-loopback =AF_INET=
+and =AF_INET6= egress with =EPERM=, while keeping =AF_UNIX= and loopback
+(=127.0.0.0/8=, =::1=, =::ffff:127.0.0.0/104=) open.
 
 * Build
 
@@ -22,16 +22,22 @@ in =build()= and installs =/usr/bin/linux-rg-agent-taint=.
 
 * Hooks and maps
 
-All four hooks attach as non-sleepable =lsm_cgroup= programs (Linux 7.4
-disallows =BPF_F_SLEEPABLE= on =BPF_LSM_CGROUP= and uses return value =1= for
-allow and =0= for deny with =EPERM=):
+All four hooks are non-sleepable. =file_open= and =file_receive= attach to the
+target cgroup as =lsm_cgroup= programs (Linux 7.4 disallows =BPF_F_SLEEPABLE=
+on =BPF_LSM_CGROUP= and uses return value =1= for allow and =0= for deny with
+=EPERM=). =socket_connect= and =socket_sendmsg= attach as global =lsm= hooks
+(return =0= for allow, =-EPERM= for deny) and key off the calling task's
+cgroup (checking =target_cgroup_id= directly and at =target_cgroup_level= via
+=bpf_cgroup_ancestor=), because =lsm_cgroup/socket_*= dispatches on the
+socket's creation cgroup rather than the calling task's cgroup and would
+otherwise miss pre-taint inherited or =SCM_RIGHTS=-imported socket FDs.
 
 | Hook | Behavior |
 |------+----------|
 | =lsm_cgroup/file_open= | Matches =inode->i_sb->s_dev= and =i_ino= (plus up to 8 parent directory dentries) against =sensitive_inodes=. Sets =AGENT_TAINT_SECRET_READ= in =cgroup_taint=, records =first_taint_ns= and =taint_ino=, emits a ringbuf event, and returns =1=. |
-| =lsm_cgroup/socket_connect= | When tainted, allows =AF_UNIX= and loopback, and denies non-loopback =AF_INET=/=AF_INET6= with =EPERM=. |
-| =lsm_cgroup/socket_sendmsg= | When tainted, checks =msg->msg_name= on unconnected datagram sockets and =skc_daddr=/=skc_v6_daddr= on pre-connected sockets; denies non-loopback =AF_INET=/=AF_INET6= with =EPERM=. |
 | =lsm_cgroup/file_receive= | Taints when receiving a sensitive file FD and denies receiving non-loopback =AF_INET=/=AF_INET6= socket FDs over =SCM_RIGHTS= into a tainted cgroup. |
+| =lsm/socket_connect= | When the calling task's cgroup (or target ancestor) is tainted, allows =AF_UNIX=, =AF_UNSPEC= disconnect, and loopback, and denies non-loopback =AF_INET=/=AF_INET6= with =-EPERM= on any socket FD. |
+| =lsm/socket_sendmsg= | When the calling task's cgroup (or target ancestor) is tainted, checks =skc_daddr=/=skc_v6_daddr= on =SOCK_STREAM= sockets regardless of any spoofed =msg->msg_name= (loopback, =AF_UNSPEC=, or =AF_UNIX=), checks =msg->msg_name= (strict loopback IP only, rejecting =AF_UNSPEC=) or peer on =SOCK_DGRAM=, and denies non-loopback egress with =-EPERM= on any socket FD including pre-taint inherited and =SCM_RIGHTS=-imported FDs. |
 
 =sensitive_inodes= is keyed by ={dev, ino}= where =dev= is
 =new_encode_dev(inode->i_sb->s_dev)= resolved from =/proc/self/mountinfo= via
@@ -61,6 +67,9 @@ returning =EPERM=.
 - =ci/agent-taint/run.sh= and =.github/workflows/agent-taint.yml= boot the
   patched Linux 7.4 kernel under KVM, confirm non-loopback veth peer traffic
   succeeds before reading =/tmp/secret.key=, and verify that after opening the
-  secret file non-loopback =connect()=, =sendmsg()= (both unconnected and
-  pre-connected), sub-cgroup egress, and =SCM_RIGHTS= external socket transfer
-  fail with =EPERM= while loopback and =AF_UNIX= remain open.
+  secret file non-loopback =connect()=, =sendmsg()= (unconnected, pre-connected,
+  established TCP with spoofed loopback/=AF_UNSPEC=/=AF_UNIX= =msg_name=, UDP
+  with spoofed =AF_UNSPEC=), pre-taint inherited and =SCM_RIGHTS=-imported
+  root-cgroup socket FDs, sub-cgroup egress, and post-taint =SCM_RIGHTS=
+  external socket transfer all fail with =EPERM= and deliver 0 bytes while
+  loopback and =AF_UNIX= remain open.

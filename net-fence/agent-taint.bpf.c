@@ -2,22 +2,25 @@
 /*
  * In-kernel AI-agent "lethal trifecta" anti-exfiltration taint tracking.
  *
- * Attached to an agent cgroup v2 via non-sleepable BPF_LSM_CGROUP hooks:
- *   - lsm_cgroup/file_open:      latches AGENT_TAINT_SECRET_READ on the cgroup
- *                                when any process opens a sensitive file or a
- *                                file beneath a marked sensitive directory.
- *   - lsm_cgroup/socket_connect: once tainted, allows AF_UNIX and loopback
- *                                (127.0.0.0/8, ::1, ::ffff:127.0.0.0/104) and
- *                                denies non-loopback AF_INET/AF_INET6 (EPERM).
- *   - lsm_cgroup/socket_sendmsg: once tainted, denies non-loopback AF_INET /
- *                                AF_INET6 egress on both unconnected sockets
- *                                (msg_name) and pre-connected sockets (sk peer).
- *   - lsm_cgroup/file_receive:   taints on receiving a sensitive file FD and
- *                                denies receiving non-loopback AF_INET/AF_INET6
- *                                socket FDs via SCM_RIGHTS into a tainted cgroup.
- *
- * Linux 7.4 BPF_LSM_CGROUP convention: return 1 to allow, 0 to deny (-EPERM).
- * BPF_F_SLEEPABLE is disallowed on BPF_LSM_CGROUP (kernel/bpf/verifier.c).
+ * Hooks:
+ *   - lsm_cgroup/file_open (non-sleepable, 1=allow / 0=deny):
+ *       latches AGENT_TAINT_SECRET_READ on the target cgroup when any task in
+ *       that cgroup (or any descendant) opens a sensitive file or a file under
+ *       a marked sensitive directory.
+ *   - lsm_cgroup/file_receive (non-sleepable, 1=allow / 0=deny):
+ *       taints on receiving a sensitive file FD and denies receiving
+ *       non-loopback AF_INET/AF_INET6 socket FDs via SCM_RIGHTS into a tainted
+ *       cgroup.
+ *   - lsm/socket_connect (non-sleepable global LSM, 0=allow / -EPERM=deny):
+ *       checks the calling task's cgroup (and target ancestor), so any tainted
+ *       task calling connect() on any socket FD (including inherited FDs
+ *       created outside the cgroup) is restricted to AF_UNIX and loopback.
+ *   - lsm/socket_sendmsg (non-sleepable global LSM, 0=allow / -EPERM=deny):
+ *       checks the calling task's cgroup (and target ancestor), closing both
+ *       the socket-cgroup vs task-cgroup bypass on inherited/SCM_RIGHTS FDs
+ *       and the established-TCP msg_name spoof bypass: on SOCK_STREAM sockets,
+ *       a spoofed loopback/AF_UNSPEC/AF_UNIX msg_name never overrides the
+ *       connected peer check (skc_daddr / skc_v6_daddr).
  */
 #include "vmlinux.h"
 #include <bpf/bpf_core_read.h>
@@ -28,10 +31,14 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
+#define EPERM 1
 #define AF_UNSPEC 0
 #define AF_UNIX 1
 #define AF_INET 2
 #define AF_INET6 10
+#define SOCK_STREAM_VAL 1
+#define SOCK_DGRAM_VAL 2
+#define TCP_CLOSE_VAL 7
 #define S_IFMT 0170000
 #define S_IFSOCK 0140000
 
@@ -41,6 +48,7 @@ extern void bpf_cgroup_release(struct cgroup *cgrp) __ksym;
 /* Frozen before attach: changing mode or target requires a new load. */
 const volatile bool audit;
 const volatile __u64 target_cgroup_id;
+const volatile __s32 target_cgroup_level = -1;
 const volatile char target_cgroup[AGENT_TAINT_PATH_MAX];
 
 /* Sensitive files and directories populated by userspace before attach. */
@@ -109,6 +117,11 @@ static __always_inline void emit_event(__u32 type, __u64 ino, __u16 family,
 	bpf_ringbuf_submit(ev, 0);
 }
 
+static __always_inline __u64 cgroup_id_of(struct cgroup *cgrp)
+{
+	return BPF_CORE_READ(cgrp, kn, id);
+}
+
 static __always_inline bool set_taint_state(struct agent_taint_state *state,
 					    __u64 ino)
 {
@@ -140,11 +153,36 @@ static __always_inline bool mark_tainted(__u64 ino)
 	if (!cgrp)
 		return false;
 
-	state = bpf_cgrp_storage_get(&cgroup_taint, cgrp, NULL, 0);
-	if (state)
+	if (cgroup_id_of(cgrp) == target_cgroup_id) {
+		state = bpf_cgrp_storage_get(&cgroup_taint, cgrp, NULL,
+					     BPF_LOCAL_STORAGE_GET_F_CREATE);
+		if (!state)
+			return false;
 		return set_taint_state(state, ino);
+	}
 
-	level = cgrp->level;
+	level = BPF_CORE_READ(cgrp, level);
+	if (target_cgroup_level >= 0 && level > target_cgroup_level) {
+		struct cgroup *anc = bpf_cgroup_ancestor(cgrp, target_cgroup_level);
+
+		if (anc) {
+			bool matched = cgroup_id_of(anc) == target_cgroup_id;
+			bool newly = false;
+
+			if (matched) {
+				state = bpf_cgrp_storage_get(&cgroup_taint, anc,
+							     NULL,
+							     BPF_LOCAL_STORAGE_GET_F_CREATE);
+				if (state)
+					newly = set_taint_state(state, ino);
+			}
+			bpf_cgroup_release(anc);
+			if (matched)
+				return newly;
+		}
+	}
+
+	/* Fallback when level metadata is unavailable (e.g. nested cgroupns). */
 	for (step = 1; step <= AGENT_TAINT_MAX_CGRP_DEPTH; step++) {
 		struct cgroup *anc;
 		int target = level - step;
@@ -154,21 +192,20 @@ static __always_inline bool mark_tainted(__u64 ino)
 		anc = bpf_cgroup_ancestor(cgrp, target);
 		if (!anc)
 			continue;
-		state = bpf_cgrp_storage_get(&cgroup_taint, anc, NULL, 0);
-		if (state) {
-			bool newly = set_taint_state(state, ino);
+		if (cgroup_id_of(anc) == target_cgroup_id) {
+			bool newly = false;
 
+			state = bpf_cgrp_storage_get(&cgroup_taint, anc, NULL,
+						     BPF_LOCAL_STORAGE_GET_F_CREATE);
+			if (state)
+				newly = set_taint_state(state, ino);
 			bpf_cgroup_release(anc);
 			return newly;
 		}
 		bpf_cgroup_release(anc);
 	}
 
-	state = bpf_cgrp_storage_get(&cgroup_taint, cgrp, NULL,
-				     BPF_LOCAL_STORAGE_GET_F_CREATE);
-	if (!state)
-		return false;
-	return set_taint_state(state, ino);
+	return false;
 }
 
 static __always_inline bool is_tainted(void)
@@ -188,11 +225,34 @@ static __always_inline bool is_tainted(void)
 	if (!cgrp)
 		return false;
 
-	state = bpf_cgrp_storage_get(&cgroup_taint, cgrp, NULL, 0);
-	if (state)
-		return (state->taint_flags & AGENT_TAINT_SECRET_READ) != 0;
+	if (cgroup_id_of(cgrp) == target_cgroup_id) {
+		state = bpf_cgrp_storage_get(&cgroup_taint, cgrp, NULL, 0);
+		return state && (state->taint_flags & AGENT_TAINT_SECRET_READ) != 0;
+	}
 
-	level = cgrp->level;
+	level = BPF_CORE_READ(cgrp, level);
+	if (target_cgroup_level >= 0) {
+		struct cgroup *anc;
+
+		if (level <= target_cgroup_level)
+			return false;
+		anc = bpf_cgroup_ancestor(cgrp, target_cgroup_level);
+		if (!anc)
+			return false;
+		if (cgroup_id_of(anc) == target_cgroup_id) {
+			bool tainted = false;
+
+			state = bpf_cgrp_storage_get(&cgroup_taint, anc, NULL, 0);
+			if (state)
+				tainted = (state->taint_flags &
+					   AGENT_TAINT_SECRET_READ) != 0;
+			bpf_cgroup_release(anc);
+			return tainted;
+		}
+		bpf_cgroup_release(anc);
+		return false;
+	}
+
 	for (step = 1; step <= AGENT_TAINT_MAX_CGRP_DEPTH; step++) {
 		struct cgroup *anc;
 		int target = level - step;
@@ -202,11 +262,13 @@ static __always_inline bool is_tainted(void)
 		anc = bpf_cgroup_ancestor(cgrp, target);
 		if (!anc)
 			continue;
-		state = bpf_cgrp_storage_get(&cgroup_taint, anc, NULL, 0);
-		if (state) {
-			bool tainted = (state->taint_flags &
-					AGENT_TAINT_SECRET_READ) != 0;
+		if (cgroup_id_of(anc) == target_cgroup_id) {
+			bool tainted = false;
 
+			state = bpf_cgrp_storage_get(&cgroup_taint, anc, NULL, 0);
+			if (state)
+				tainted = (state->taint_flags &
+					   AGENT_TAINT_SECRET_READ) != 0;
 			bpf_cgroup_release(anc);
 			return tainted;
 		}
@@ -288,21 +350,33 @@ static __always_inline bool ipv6_is_loopback(const __u32 addr[4])
 	return false;
 }
 
-/* Returns 1 to allow, 0 to deny (-EPERM). */
-static __always_inline int check_sockaddr(const void *addr, int addrlen,
-					  __u32 way, __u32 event_type)
+/*
+ * Check a destination sockaddr for socket_connect (strict_ip=false: allows
+ * AF_UNIX and AF_UNSPEC disconnect) or socket_sendmsg on AF_INET/AF_INET6
+ * (strict_ip=true: requires explicit AF_INET/AF_INET6 loopback address;
+ * rejects AF_UNSPEC, AF_UNIX, and truncated/unreadable addresses).
+ * Returns true to allow, false to deny.
+ */
+static __always_inline bool allow_sockaddr(const void *addr, int addrlen,
+					   bool strict_ip, __u32 way,
+					   __u32 event_type)
 {
 	__u16 family = 0;
 
-	if (!addr || addrlen < (int)sizeof(family))
-		return 1;
+	if (!addr || addrlen < (int)sizeof(family)) {
+		if (!strict_ip)
+			return true;
+		count_hit(way);
+		emit_event(event_type, 0, 0, 0, NULL, 0, !audit);
+		return audit;
+	}
 	if (bpf_probe_read_kernel(&family, sizeof(family), addr)) {
 		count_hit(way);
 		emit_event(event_type, 0, 0, 0, NULL, 0, !audit);
-		return audit ? 1 : 0;
+		return audit;
 	}
-	if (family == AF_UNIX || family == AF_UNSPEC)
-		return 1;
+	if (!strict_ip && (family == AF_UNIX || family == AF_UNSPEC))
+		return true;
 	if (family == AF_INET) {
 		struct sockaddr_in sin = {};
 
@@ -310,14 +384,14 @@ static __always_inline int check_sockaddr(const void *addr, int addrlen,
 		    bpf_probe_read_kernel(&sin, sizeof(sin), addr)) {
 			count_hit(way);
 			emit_event(event_type, 0, AF_INET, 0, NULL, 0, !audit);
-			return audit ? 1 : 0;
+			return audit;
 		}
 		if (ipv4_is_loopback(sin.sin_addr.s_addr))
-			return 1;
+			return true;
 		count_hit(way);
 		emit_event(event_type, 0, AF_INET, bpf_ntohs(sin.sin_port),
 			   &sin.sin_addr.s_addr, 4, !audit);
-		return audit ? 1 : 0;
+		return audit;
 	}
 	if (family == AF_INET6) {
 		struct sockaddr_in6 sin6 = {};
@@ -326,39 +400,45 @@ static __always_inline int check_sockaddr(const void *addr, int addrlen,
 		    bpf_probe_read_kernel(&sin6, sizeof(sin6), addr)) {
 			count_hit(way);
 			emit_event(event_type, 0, AF_INET6, 0, NULL, 0, !audit);
-			return audit ? 1 : 0;
+			return audit;
 		}
 		if (ipv6_is_loopback(sin6.sin6_addr.in6_u.u6_addr32))
-			return 1;
+			return true;
 		count_hit(way);
 		emit_event(event_type, 0, AF_INET6, bpf_ntohs(sin6.sin6_port),
 			   &sin6.sin6_addr.in6_u.u6_addr32, 16, !audit);
-		return audit ? 1 : 0;
+		return audit;
 	}
-	return 1;
+	if (strict_ip) {
+		/* Reject AF_UNSPEC / AF_UNIX / unknown families on IP sendmsg. */
+		count_hit(way);
+		emit_event(event_type, 0, family, 0, NULL, 0, !audit);
+		return audit;
+	}
+	return true;
 }
 
-/* Check peer address on an existing AF_INET/AF_INET6 sock. Returns 1/0. */
-static __always_inline int check_sock_peer(struct sock *sk, __u32 way,
-					   __u32 event_type)
+/* Check peer address on an AF_INET/AF_INET6 sock. Returns true to allow. */
+static __always_inline bool allow_sock_peer(struct sock *sk, __u32 way,
+					    __u32 event_type)
 {
 	__u16 family;
 
 	if (!sk)
-		return 1;
+		return true;
 	family = BPF_CORE_READ(sk, __sk_common.skc_family);
 	if (family == AF_UNIX)
-		return 1;
+		return true;
 	if (family == AF_INET) {
 		__be32 daddr = BPF_CORE_READ(sk, __sk_common.skc_daddr);
 		__be16 dport = BPF_CORE_READ(sk, __sk_common.skc_dport);
 
 		if (ipv4_is_loopback(daddr))
-			return 1;
+			return true;
 		count_hit(way);
 		emit_event(event_type, 0, AF_INET, bpf_ntohs(dport),
 			   &daddr, 4, !audit);
-		return audit ? 1 : 0;
+		return audit;
 	}
 	if (family == AF_INET6) {
 		struct in6_addr daddr6 = {};
@@ -366,15 +446,16 @@ static __always_inline int check_sock_peer(struct sock *sk, __u32 way,
 
 		BPF_CORE_READ_INTO(&daddr6, sk, __sk_common.skc_v6_daddr);
 		if (ipv6_is_loopback(daddr6.in6_u.u6_addr32))
-			return 1;
+			return true;
 		count_hit(way);
 		emit_event(event_type, 0, AF_INET6, bpf_ntohs(dport),
 			   &daddr6.in6_u.u6_addr32, 16, !audit);
-		return audit ? 1 : 0;
+		return audit;
 	}
-	return 1;
+	return true;
 }
 
+/* lsm_cgroup hooks: return 1 = allow, 0 = deny (-EPERM). */
 SEC("lsm_cgroup/file_open")
 int BPF_PROG(on_file_open, struct file *file)
 {
@@ -386,47 +467,6 @@ int BPF_PROG(on_file_open, struct file *file)
 		emit_event(AGENT_EVENT_TAINT, matched_ino, 0, 0, NULL, 0, false);
 	}
 	return 1;
-}
-
-SEC("lsm_cgroup/socket_connect")
-int BPF_PROG(on_socket_connect, struct socket *sock, struct sockaddr *address,
-	     int addrlen)
-{
-	if (!is_tainted())
-		return 1;
-	return check_sockaddr(address, addrlen, AGENT_TAINT_WAY_CONNECT_DENY,
-			      AGENT_EVENT_DENY_CONNECT);
-}
-
-SEC("lsm_cgroup/socket_sendmsg")
-int BPF_PROG(on_socket_sendmsg, struct socket *sock, struct msghdr *msg,
-	     int size)
-{
-	struct sock *sk;
-	__u16 family;
-	void *msg_name;
-	int msg_namelen;
-
-	if (!is_tainted())
-		return 1;
-	sk = BPF_CORE_READ(sock, sk);
-	if (!sk)
-		return 1;
-	family = BPF_CORE_READ(sk, __sk_common.skc_family);
-	if (family == AF_UNIX)
-		return 1;
-	if (family != AF_INET && family != AF_INET6)
-		return 1;
-
-	msg_name = BPF_CORE_READ(msg, msg_name);
-	msg_namelen = BPF_CORE_READ(msg, msg_namelen);
-	if (msg_name && msg_namelen > 0)
-		return check_sockaddr(msg_name, msg_namelen,
-				      AGENT_TAINT_WAY_SENDMSG_DENY,
-				      AGENT_EVENT_DENY_SENDMSG);
-
-	return check_sock_peer(sk, AGENT_TAINT_WAY_SENDMSG_DENY,
-			       AGENT_EVENT_DENY_SENDMSG);
 }
 
 SEC("lsm_cgroup/file_receive")
@@ -460,7 +500,87 @@ int BPF_PROG(on_file_receive, struct file *file)
 		if (!sock)
 			return 1;
 		sk = BPF_CORE_READ(sock, sk);
-		return check_sock_peer(sk, AGENT_TAINT_WAY_FD_RECV_DENY,
-				       AGENT_EVENT_DENY_FD_RECV);
+		return allow_sock_peer(sk, AGENT_TAINT_WAY_FD_RECV_DENY,
+				       AGENT_EVENT_DENY_FD_RECV) ? 1 : 0;
+	}
+}
+
+/* Global lsm hooks: return 0 = allow, -EPERM = deny.
+ * Keyed on the calling task's cgroup (including descendants), so inherited and
+ * pre-taint SCM_RIGHTS socket FDs created outside the cgroup cannot bypass.
+ */
+SEC("lsm/socket_connect")
+int BPF_PROG(on_socket_connect, struct socket *sock, struct sockaddr *address,
+	     int addrlen)
+{
+	if (!is_tainted())
+		return 0;
+	return allow_sockaddr(address, addrlen, false,
+			      AGENT_TAINT_WAY_CONNECT_DENY,
+			      AGENT_EVENT_DENY_CONNECT) ? 0 : -EPERM;
+}
+
+SEC("lsm/socket_sendmsg")
+int BPF_PROG(on_socket_sendmsg, struct socket *sock, struct msghdr *msg,
+	     int size)
+{
+	struct sock *sk;
+	__u16 family;
+	short sock_type;
+	void *msg_name;
+	int msg_namelen;
+
+	if (!is_tainted())
+		return 0;
+	sk = BPF_CORE_READ(sock, sk);
+	if (!sk)
+		return 0;
+	family = BPF_CORE_READ(sk, __sk_common.skc_family);
+	if (family == AF_UNIX)
+		return 0;
+	if (family != AF_INET && family != AF_INET6)
+		return 0;
+
+	sock_type = BPF_CORE_READ(sock, type);
+	msg_name = BPF_CORE_READ(msg, msg_name);
+	msg_namelen = BPF_CORE_READ(msg, msg_namelen);
+
+	/*
+	 * On datagram sockets, msg_name overrides the destination when set
+	 * (and AF_UNSPEC is rejected by strict_ip=true so udp_sendmsg cannot
+	 * send using a spoofed AF_UNSPEC header).
+	 */
+	if (sock_type == SOCK_DGRAM_VAL) {
+		if (msg_name && msg_namelen > 0)
+			return allow_sockaddr(msg_name, msg_namelen, true,
+					      AGENT_TAINT_WAY_SENDMSG_DENY,
+					      AGENT_EVENT_DENY_SENDMSG) ? 0 : -EPERM;
+		return allow_sock_peer(sk, AGENT_TAINT_WAY_SENDMSG_DENY,
+				       AGENT_EVENT_DENY_SENDMSG) ? 0 : -EPERM;
+	}
+
+	/*
+	 * On SOCK_STREAM (TCP) and other connection-oriented sockets, the
+	 * established send path ignores msg_name and transmits to skc_daddr /
+	 * skc_v6_daddr. Never let a loopback, AF_UNSPEC, or AF_UNIX msg_name
+	 * bypass the connected peer check. Only an unconnected (TCP_CLOSE)
+	 * MSG_FASTOPEN send uses msg_name as its destination.
+	 */
+	{
+		unsigned char sk_state = BPF_CORE_READ(sk, __sk_common.skc_state);
+
+		if (sk_state == TCP_CLOSE_VAL && msg_name && msg_namelen > 0)
+			return allow_sockaddr(msg_name, msg_namelen, true,
+					      AGENT_TAINT_WAY_SENDMSG_DENY,
+					      AGENT_EVENT_DENY_SENDMSG) ? 0 : -EPERM;
+		if (!allow_sock_peer(sk, AGENT_TAINT_WAY_SENDMSG_DENY,
+				     AGENT_EVENT_DENY_SENDMSG))
+			return -EPERM;
+		if (msg_name && msg_namelen > 0 &&
+		    !allow_sockaddr(msg_name, msg_namelen, true,
+				    AGENT_TAINT_WAY_SENDMSG_DENY,
+				    AGENT_EVENT_DENY_SENDMSG))
+			return -EPERM;
+		return 0;
 	}
 }

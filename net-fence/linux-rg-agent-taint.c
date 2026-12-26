@@ -2,7 +2,8 @@
 /*
  * Controller for net-fence/agent-taint.bpf.c.
  *
- * Attaches the non-sleepable BPF_LSM_CGROUP anti-exfiltration taint tracker to
+ * Attaches the non-sleepable BPF LSM anti-exfiltration taint tracker
+ * (lsm_cgroup/file_{open,receive} and global lsm/socket_{connect,sendmsg}) to
  * a target cgroup v2 directory, populates sensitive file/directory inodes,
  * pins links and maps under /sys/fs/bpf/linux-rg-agent-taint/NAME/GENERATION/,
  * inspects taint status, streams ringbuf audit events, and detaches cleanly.
@@ -410,7 +411,10 @@ static bool attach_programs(struct bpf_object *object, const char *dir,
 		char *pin;
 		int err;
 
-		link = bpf_program__attach_cgroup(program, cgroup_fd);
+		if (bpf_program__expected_attach_type(program) == BPF_LSM_CGROUP)
+			link = bpf_program__attach_cgroup(program, cgroup_fd);
+		else
+			link = bpf_program__attach(program);
 		if (!link)
 			return false;
 		pin = xasprintf("%s/link_%s", dir, bpf_program__name(program));
@@ -420,6 +424,42 @@ static bool attach_programs(struct bpf_object *object, const char *dir,
 			return false;
 	}
 	return true;
+}
+
+static int cgroup_v2_level(const char *resolved_path)
+{
+	char buf[PATH_MAX];
+	char mount_root[PATH_MAX];
+	struct stat st;
+	int level = 0;
+
+	if (strlen(resolved_path) >= sizeof(buf))
+		return -1;
+	strcpy(buf, resolved_path);
+	strcpy(mount_root, resolved_path);
+	for (;;) {
+		struct statfs fs;
+		char *slash;
+
+		if (strcmp(buf, "/") == 0)
+			break;
+		slash = strrchr(buf, '/');
+		if (!slash)
+			break;
+		if (slash == buf)
+			buf[1] = '\0';
+		else
+			*slash = '\0';
+		if (statfs(buf, &fs) ||
+		    (unsigned long)fs.f_type != CGROUP2_SUPER_MAGIC)
+			break;
+		strcpy(mount_root, buf);
+		level++;
+	}
+	/* Inside a non-root cgroup namespace, root ino != 1; use fallback walk. */
+	if (stat(mount_root, &st) || st.st_ino != 1)
+		return -1;
+	return level;
 }
 
 static int open_cgroup_v2(const char *dir, __u64 *cgroup_id_out)
@@ -500,6 +540,7 @@ static int cmd_attach(int argc, char **argv)
 		die("cannot open BPF skeleton: %s", strerror(errno));
 	skel->rodata->audit = audit_mode;
 	skel->rodata->target_cgroup_id = cgroup_id;
+	skel->rodata->target_cgroup_level = cgroup_v2_level(resolved);
 	memcpy((void *)skel->rodata->target_cgroup, resolved,
 	       strlen(resolved) + 1);
 
@@ -555,7 +596,9 @@ static bool link_acts(const char *pin)
 	close(fd);
 	if (!acts)
 		return false;
-	return info.type == BPF_LINK_TYPE_CGROUP && info.cgroup.cgroup_id != 0;
+	if (info.type == BPF_LINK_TYPE_CGROUP)
+		return info.cgroup.cgroup_id != 0;
+	return info.type == BPF_LINK_TYPE_TRACING;
 }
 
 static bool read_config(const char *dir, const struct bpf_map *map, void *config)
