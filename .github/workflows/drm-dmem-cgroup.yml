@@ -1,0 +1,69 @@
+name: drm-dmem-cgroup
+
+# drm.weight with clients of the mock GPU of drm_sched, and dmem.max with a
+# region of 256 MiB, in a KVM guest with the patched kernel. It boots with the
+# default policy of drm_sched and with the fair one.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0090-drm-cgroup-weight-and-dmem-cap.patch
+      - 'ci/drm-dmem-cgroup/**'
+      - .github/workflows/drm-dmem-cgroup.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: drm-dmem-cgroup-${{ hashFiles('*.patch', 'ci/drm-dmem-cgroup/guest.config') }}
+          restore-keys: drm-dmem-cgroup-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache kmod rsync
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run the guest
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/drm-dmem-cgroup/run.sh \
+            ~/replay/linux-* ~/drm-dmem-cgroup-work
+      - name: The touched objects have no warning with W=1
+        # The guest has no driver of a real GPU, so this is a build of its own.
+        run: |
+          export PATH=/usr/lib/ccache:$PATH
+          tree=$(echo ~/replay/linux-*)
+          ci/drm-dmem-cgroup/w1.sh "$tree" ~/drm-dmem-cgroup-w1 2>&1 | tee ~/w1.log
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: drm-dmem-cgroup
+          path: |
+            ~/drm-dmem-cgroup-work/serial-*.log
+            ~/w1.log

@@ -147,6 +147,7 @@ block does not match.
 | 0084 | net: add opt-in owner-only visibility for inet_diag and /proc/net | linux-rg <linux-rg@local>: Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact lookups, IPv4 and IPv6) and /proc/net/{tcp,tcp6,udp,udp6,raw,raw6} to sockets owned by the reader's effective UID unless the reader holds CAP_NET_ADMIN in the target network namespace. |
 | 0086 | zram: separate read and write streams and a cursor for writeback | Sergey Senozhatsky <senozhatsky@chromium.org>: Backport of 19 zram commits that mainline merged for Linux 7.5. commit 93069ce4a264 |
 | 0087 | mm: memcg: BPF struct_ops for protection and async reclaim | linux-rg <linux-rg@local>: memory.low is a number that stays the same when nobody uses the cgroup, so an idle desktop keeps its cache while a compiler next to it runs out of memory. |
+| 0090 | cgroup: add drm.weight and the size of dmem regions as a limit | linux-rg <linux-rg@local>: Port "DRM scheduling cgroup controller" by Tvrtko Ursulin to the fair policy of drm_sched in 7.4, and limit the regions of dmem to their size. |
 | 0091 | cpufreq: amd-pstate: clamp resume perf and enforce policy limits | Mario Limonciello <mario.limonciello@amd.com>: Backport of tag amd-pstate-v7.5-2026-12-04, tip 320d3b0a3b950c87c555333965895bb368b0bc06, which Linux 7.4 does not contain. commit 320d3b0a3b95 |
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
@@ -444,6 +445,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and `/proc/net`, with `0084` and without it, in a virtual machine
 - `.github/workflows/dmcrypt-bench.yml` -- the default dm-crypt write workqueue against `no_write_workqueue` on a virtio disk; a push runs the short smoke on the runner's installed kernel
+- `.github/workflows/drm-dmem-cgroup.yml` -- `drm.weight` and the size of device-memory regions, in a virtual machine
 - `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
 - `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine

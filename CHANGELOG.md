@@ -7,6 +7,22 @@ reason for each patch.
 
 ### Kernel
 
+- `0090` adds `drm.weight` to cgroup v2 (`CONFIG_CGROUP_DRM`), from 1 to 10000
+  and 100 by default. It divides the time of a GPU among the clients of
+  different cgroups. It takes `+drm` in `cgroup.subtree_control`.
+  - On amdgpu it also takes `gpu_sched.sched_policy=2` on the kernel command
+    line. That is the fair policy of the GPU scheduler, which Linux 7.4 calls
+    experimental. The default is still FIFO, which knows no weights.
+  - xe follows the weights in three steps, with each policy. Other drivers
+    ignore them.
+  - The fair policy no longer makes a client wait for the time that it had the
+    GPU alone, or for long after its weight was low for a short time.
+- `0090` also adds a read-only `dmem.max` to the root cgroup. It has the size of
+  each region of device memory whose driver cannot evict. There an allocation
+  that exceeds this or the `dmem.max` of a cgroup fails with `ENOMEM`, and the
+  root no longer counts more than there is. amdgpu, nouveau and xe evict. They
+  behave as before, and the root has `max` for them.
+
 - `0098` stops `fq` and `fq_codel` from walking every backlogged flow once
   per quantum when a size table inflates a packet. The quanta still owed
   are added in one pass. `fq_pie`, `drr` and `sfq` get the same bound. A
