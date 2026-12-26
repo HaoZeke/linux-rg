@@ -156,6 +156,7 @@ block does not match.
 | 0097 | mm/mglru: promote by access frequency, rotate memcgs in constant time | linux-rg <linux-rg@local>: Two series that mainline merged for 7.5, and what they need in 7.4. |
 | 0098 | net/sched: bound the deficit-refill dequeue loops | Victor Nogueira <victor@mojatatu.com>: Backport of the net-next v5 series posted on 2026-12-21, which Linux 7.4 does not contain. |
 | 0099 | io_uring: add support for copy_file_range | Henrik Ma Johansson <dahankzter@gmail.com>: Backport of commit 00ec376dcd6550794a92abf7fa47191cc6390f1d from Jens Axboe's for-7.5/io_uring-20261221 pull request, which Linux 7.4 does not contain. commit 00ec376dcd65 |
+| 0100 | erofs: buffered RWF_DONTCACHE reads and larger file-backed requests | Wenjie Qi <qiwenjie@xiaomi.com>: Backport of two commits of the tag erofs-for-7.5-rc1, tip 4df0770d65011cc5d96925561c8db5089f4d5b10, which Linux 7.4 does not contain. commit 9968f13782b0 |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -449,6 +450,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/drm-dmem-cgroup.yml` -- `drm.weight` and the size of device-memory regions, in a virtual machine
 - `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
 - `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
+- `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and uncompressed EROFS images with a memory limit, with `0100` and without it, in a virtual machine
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
 - `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
 - `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM

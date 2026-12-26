@@ -1,0 +1,142 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. From the kernel command
+# line come test.parts (checks and speed), test.rounds, test.mixed (seconds) and
+# test.first (cached or dontcache), the way that reads first.
+export PATH=/bin
+failed=0
+cgroup=/sys/fs/cgroup/reader
+# The limit of the measurement in the commit message of 9968f13782b0.
+limit=255852544
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check TEXT COMMAND... runs a command, and counts when it fails.
+check() {
+	text=$1
+	shift
+	if "$@"; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+option() { sed -n "s/.*test\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+wanted() { case ",$(option parts)," in *",$1,"*) return 0 ;; esac; return 1; }
+forget() { sync; echo 3 >/proc/sys/vm/drop_caches; }
+
+reader() {
+	mkdir $cgroup
+	echo $limit >$cgroup/memory.max
+	echo 0 >$cgroup/memory.swap.max
+}
+
+# within COMMAND... runs a command in the capped cgroup.
+within() { sh -c 'echo 0 >"$0/cgroup.procs" && exec "$@"' $cgroup "$@"; }
+
+# sum FILE HOW compares the checksum of FILE with the one from the host.
+sum() {
+	forget
+	got=$(within erofs-read cat "$1" "$2" | sha256sum | cut -d' ' -f1)
+	echo "sha256 $got"
+	[ "$got" = "$(cat /sum)" ]
+}
+
+# measure IMAGE HOW prints one RESULT line.
+measure() {
+	forget
+	reader
+	if line=$(erofs-read stream /mnt/$1/data $2 $cgroup 2>/tmp/error); then
+		echo "RESULT $1 $2 $line"
+	else
+		echo "RESULT $1 $2 refused: $(cat /tmp/error)"
+	fi
+	rmdir $cgroup
+}
+
+# backing_reads counts the reads of the image files since the last call.
+backing_reads() {
+	now=$(sed -n 's/^ *image_read *\([0-9]*\) .*/\1/p' /sys/kernel/tracing/kprobe_profile)
+	echo $((now - ${counted:-0}))
+}
+
+title 'the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t cgroup2 none /sys/fs/cgroup
+mount -t tracefs tracefs /sys/kernel/tracing
+echo '+memory' >/sys/fs/cgroup/cgroup.subtree_control
+uname -rv
+grep -q hypervisor /proc/cpuinfo && echo 'under a hypervisor'
+modprobe erofs || failed=$((failed + 1))
+mkdir -p /mnt/lz4 /mnt/plain /mnt/ext4 /mnt/lz4-file /mnt/plain-file
+mount -t erofs -o ro /dev/vda /mnt/lz4 || failed=$((failed + 1))
+mount -t erofs -o ro /dev/vdb /mnt/plain || failed=$((failed + 1))
+mount -t ext4 -o noatime /dev/vdc /mnt/ext4 || failed=$((failed + 1))
+
+if wanted checks; then
+	reader
+	if erofs-read verify /mnt/lz4/data dontcache 2>/tmp/error; then
+		supported=1
+	else
+		supported=
+	fi
+	echo "RWF_DONTCACHE on EROFS: ${supported:+works}$(cat /tmp/error)"
+	for image in lz4 plain; do
+		erofs-read mount /mnt/ext4/$image.erofs /mnt/$image-file || failed=$((failed + 1))
+	done
+
+	for image in lz4 plain lz4-file plain-file; do
+		title "the $image image, in a cgroup with $((limit / 1048576)) MiB"
+		data=/mnt/$image/data
+		check 'cached reads have the checksum of the host' sum $data cached
+		[ -n "$supported" ] || continue
+		check 'RWF_DONTCACHE reads have it as well' sum $data dontcache
+		check 'cached, RWF_DONTCACHE and mapped reads at the same time' \
+			within erofs-read mixed $data "$(option mixed)"
+		check 'RWF_DONTCACHE of another user keeps the pages that root cached' \
+			erofs-read others $data
+		check 'the cgroup had no OOM kill' grep -qx 'oom_kill 0' $cgroup/memory.events
+	done
+	rmdir $cgroup
+
+	title 'reads of the image file with a readahead of 1 MiB'
+	for bdi in /sys/class/bdi/erofs-*; do echo 1024 >"$bdi/read_ahead_kb"; done
+	echo 'p:image_read vfs_iocb_iter_read' >/sys/kernel/tracing/kprobe_events
+	echo 1 >/sys/kernel/tracing/events/kprobes/image_read/enable
+	for image in lz4 plain; do
+		forget
+		counted=$(($(backing_reads) + ${counted:-0}))
+		erofs-read verify /mnt/$image-file/data cached || failed=$((failed + 1))
+		echo "RESULT $image-file requests $(backing_reads)"
+	done
+	echo 0 >/sys/kernel/tracing/events/kprobes/image_read/enable
+	echo >/sys/kernel/tracing/kprobe_events
+fi
+
+if wanted speed; then
+	title "one read of the file in 1 MiB steps, in a cgroup with $((limit / 1048576)) MiB"
+	round=0
+	first=$(option first)
+	while [ $round -lt "$(option rounds)" ]; do
+		if [ "$first" = cached ]; then second=dontcache; else second=cached; fi
+		for image in lz4 plain; do
+			measure $image $first
+			measure $image $second
+		done
+		first=$second
+		round=$((round + 1))
+	done
+fi
+
+title 'the end'
+for image in lz4-file plain-file ext4 lz4 plain; do
+	grep -q " /mnt/$image " /proc/mounts || continue
+	umount /mnt/$image || failed=$((failed + 1))
+done
+check 'the module can be removed' rmmod erofs
+echo "erofs-dontcache test: $failed checks failed"
+sleep 1
+poweroff -f

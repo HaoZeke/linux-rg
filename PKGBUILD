@@ -113,6 +113,7 @@ _patches=(
   0097-mm-mglru-frequency-guided-promotion-memcg-rotation.patch
   0098-net-sched-fq-deficit-refill-bound.patch
   0099-io-uring-copy-file-range.patch
+  0100-fs-erofs-rwf-dontcache-fileio-bioset.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
