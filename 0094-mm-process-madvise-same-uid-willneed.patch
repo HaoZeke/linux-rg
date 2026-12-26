@@ -15,7 +15,6 @@ Setting vm.process_madvise_same_uid to 0 restores Linux 7.4.
 
 There is no upstream commit.
 
----
 diff --git a/mm/madvise.c b/mm/madvise.c
 --- a/mm/madvise.c
 +++ b/mm/madvise.c
@@ -161,18 +160,23 @@ diff --git a/mm/madvise.c b/mm/madvise.c
  SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
  		size_t, vlen, int, behavior, unsigned int, flags)
  {
-@@ -2224,10 +2341,13 @@ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
+@@ -2224,10 +2341,18 @@ SYSCALL_DEFINE5(process_madvise, int, pidfd, const struct iovec __user *, vec,
  	 * Require CAP_SYS_NICE for influencing process performance. Note that
  	 * only non-destructive hints are currently supported for remote
  	 * processes. vm.process_madvise_same_uid lets a caller that may ptrace
 -	 * the target reclaim its memory without the capability.
 +	 * the target reclaim its memory, or that passed the read check and has
 +	 * the same user, start readahead, without the capability.
++	 *
++	 * import_iovec() stores one segment as ITER_UBUF and then clears the
++	 * iov pointer. Two to eight segments stay in the on-stack array, which
++	 * it also drops from that pointer. The bytes vector_madvise() will
++	 * touch are iter_iov().
  	 */
  	if (mm != current->mm && !capable(CAP_SYS_NICE) &&
 -	    !process_madvise_may_reclaim(task, mm, behavior)) {
 +	    !process_madvise_may_reclaim(task, mm, behavior) &&
-+	    !process_madvise_may_willneed(task, mm, behavior, iov,
++	    !process_madvise_may_willneed(task, mm, behavior, iter_iov(&iter),
 +					  iter.nr_segs)) {
  		ret = -EPERM;
  		goto release_mm;
