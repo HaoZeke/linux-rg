@@ -57,6 +57,9 @@ reason for each patch.
   and pre-taint inherited or `SCM_RIGHTS`-imported socket FDs), and post-taint
   `SCM_RIGHTS` external socket FD receipt with `EPERM` while keeping `AF_UNIX`
   and loopback (`127.0.0.0/8`, `::1`) open.
+- `ci/guest-memfd` boots this kernel and creates a guest_memfd on its KVM.
+  A normal VM maps the file, punches a hole, and binds it. A
+  software-protected VM moves one page between shared and private memory.
 
 ## 7.4-8 - 2026-12-26
 
