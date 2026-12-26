@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+# Compare dm-crypt's default write workqueue with no_write_workqueue.
+#
+#   linux-rg-dmcrypt-ab kvm --out DIR [--smoke] [--rounds N] [--seconds N]
+#   linux-rg-dmcrypt-ab loop --out DIR [--smoke] [--rounds N] [--seconds N]
+#   linux-rg-dmcrypt-ab run --device PATH --out DIR [--smoke] [--rounds N] [--seconds N]
+#   linux-rg-dmcrypt-ab plan [--smoke] [--rounds N] [--seconds N]
+#   linux-rg-dmcrypt-ab kernels
+#   linux-rg-dmcrypt-ab report FILE
+#   linux-rg-dmcrypt-ab check FILE
+#
+# kvm boots a kernel installed on this machine. The disk is virtio-blk. loop
+# uses a file on this machine. Both format LUKS aes-xts-plain64 and btrfs. Each arm
+# runs two buffered 1 MiB writers, a 16 KiB write and fsync every 50 ms, and
+# 4 KiB direct reads. --smoke is one round of 8 seconds. The full default is
+# 12 rounds of 40 seconds. Odd rounds run the default arm first.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+report=$repo/ci/dmcrypt/report.py
+campaign=$repo/ci/dmcrypt/campaign.sh
+BULK=256
+READMIB=64
+DISK=2048
+SMOKE=0
+ROUNDS=
+SPAN=
+OUT=
+DEVICE=
+mods=()
+seen=
+stage=
+
+die() {
+  printf 'linux-rg-dmcrypt-ab: %s\n' "$1" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF' >&2
+usage: linux-rg-dmcrypt-ab kvm --out DIR [--smoke] [--rounds N] [--seconds N]
+       linux-rg-dmcrypt-ab loop --out DIR [--smoke] [--rounds N] [--seconds N]
+       linux-rg-dmcrypt-ab run --device PATH --out DIR [--smoke] [--rounds N] [--seconds N]
+       linux-rg-dmcrypt-ab plan [--smoke] [--rounds N] [--seconds N]
+       linux-rg-dmcrypt-ab kernels
+       linux-rg-dmcrypt-ab report FILE
+       linux-rg-dmcrypt-ab check FILE
+EOF
+}
+
+resolve() {
+  if [[ $SMOKE -eq 1 ]]; then
+    : "${ROUNDS:=1}"
+    : "${SPAN:=8}"
+  else
+    : "${ROUNDS:=12}"
+    : "${SPAN:=40}"
+  fi
+  case $ROUNDS in
+  '' | 0* | *[!0-9]*) die "rounds must be 1 to 100" ;;
+  esac
+  case $SPAN in
+  '' | 0* | *[!0-9]*) die "seconds must be 1 to 600" ;;
+  esac
+  [[ $ROUNDS -le 100 ]] || die "rounds must be 1 to 100"
+  [[ $SPAN -le 600 ]] || die "seconds must be 1 to 600"
+}
+
+need_out() {
+  [[ -n $OUT ]] || die "missing --out"
+  mkdir -p -- "$OUT"
+  OUT=$(cd -- "$OUT" && pwd)
+}
+
+compile_work() {
+  gcc -O2 -Wall -Wextra -Werror -pthread -o "$1" "$repo/ci/dmcrypt/work.c"
+}
+
+stage_file() {
+  local src=$1 dest=$2
+  [[ -e $src ]] || die "missing $src"
+  mkdir -p -- "$(dirname -- "$dest")"
+  cp -a "$(readlink -f "$src")" "$dest"
+}
+
+stage_program() {
+  local src=$1 name=$2 bin lib
+  bin=$(readlink -f "$src")
+  stage_file "$bin" "$stage/bin/$name"
+  while read -r lib; do
+    case $lib in
+    '' | linux-vdso.so*) continue ;;
+    esac
+    stage_file "$lib" "$stage$lib"
+  done < <(ldd "$bin" | awk '/\// { for (i = 1; i <= NF; i++) if ($i ~ /^\//) { print $i; break } }')
+}
+
+finish_report() {
+  local records=$OUT/records.jsonl clean
+  [[ -f $records ]] || die "no records"
+  clean=$(mktemp)
+  tr -d '\r' <"$records" >"$clean"
+  mv -- "$clean" "$records"
+  python3 "$report" text "$records" | tee "$OUT/report.txt"
+  python3 "$report" json "$records" >"$OUT/result.json"
+}
+
+run_campaign() {
+  local mode=$1
+  shift
+  need_out
+  resolve
+  if [[ $mode == loop-file ]]; then
+    truncate -s "${DISK}M" "$1"
+  fi
+  compile_work "$OUT/work"
+  : >"$OUT/records.jsonl"
+  if [[ $(id -u) -eq 0 ]]; then
+    LINUX_RG_DMCRYPT_WORK=$OUT/work "$campaign" "$mode" "$@" \
+      "$OUT/records.jsonl" "$SPAN" "$ROUNDS" "$BULK" "$READMIB"
+  else
+    sudo -E env LINUX_RG_DMCRYPT_WORK="$OUT/work" "$campaign" "$mode" "$@" \
+      "$OUT/records.jsonl" "$SPAN" "$ROUNDS" "$BULK" "$READMIB"
+  fi
+  finish_report
+}
+
+add_mod() {
+  local name=$1 line cmd path
+  line=$(modprobe -S "$KVER" --show-depends "$name" 2>/dev/null || true)
+  [[ -n $line ]] || return 0
+  while read -r cmd path _; do
+    [[ $cmd == insmod && -n ${path:-} && -f $path ]] || continue
+    case " $seen " in
+    *" $path "*) continue ;;
+    esac
+    seen="$seen $path"
+    mods+=("$path")
+  done <<EOF
+$line
+EOF
+}
+
+# The image package may leave modules.dep unwritten. The text indexes ship
+# in the modules package and list both built-in and external modules.
+index_has() {
+  local needle=$1 f
+  for f in modules.dep modules.builtin modules.order; do
+    [[ -f /lib/modules/$KVER/$f ]] || continue
+    grep -F -q -- "$needle" "/lib/modules/$KVER/$f" && return 0
+  done
+  return 1
+}
+
+ensure_indexes() {
+  local dep="/lib/modules/$KVER/modules.dep" map="/boot/System.map-$KVER"
+  [[ -s $dep ]] && return 0
+  [[ -e $map ]] || return 0
+  if [[ $(id -u) -eq 0 ]]; then
+    depmod -a -F "$map" "$KVER" || true
+  elif command -v sudo >/dev/null; then
+    sudo -n depmod -a -F "$map" "$KVER" || true
+  fi
+}
+
+feature_ok() {
+  local name line
+  for name in "$@"; do
+    # Capture the whole listing. A pipe into grep -q closes early, and
+    # pipefail then treats the module as missing.
+    line=$(modprobe -S "$KVER" --show-depends "$name" 2>/dev/null || true)
+    case $line in
+    *insmod* | *builtin*) return 0 ;;
+    esac
+    index_has "/${name//-/_}.ko" && return 0
+    index_has "/${name//_/-}.ko" && return 0
+  done
+  return 1
+}
+
+find_vmlinuz() {
+  local ver=$1 cand
+  # The packaged image is mode 600, so the runner cannot read it. Existence
+  # is enough here; kvm copies it to a readable file before qemu opens it.
+  for cand in "/boot/vmlinuz-$ver" "/usr/lib/modules/$ver/vmlinuz" "/lib/modules/$ver/vmlinuz"; do
+    if [[ -f $cand ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+readable_kernel() {
+  local src=$1 dest=$2
+  if [[ -r $src ]]; then
+    cp -a -- "$src" "$dest"
+    chmod a+r -- "$dest"
+    return 0
+  fi
+  [[ -e $src ]] || die "missing $src"
+  if [[ $(id -u) -eq 0 ]]; then
+    cp -a -- "$src" "$dest"
+    chmod a+r -- "$dest"
+    return 0
+  fi
+  command -v sudo >/dev/null || die "cannot read $src"
+  sudo -n cp -a -- "$src" "$dest"
+  sudo -n chmod a+r -- "$dest"
+}
+
+kernel_ok() {
+  KVER=$1
+  feature_ok virtio_blk virtio-blk &&
+    feature_ok dm-crypt dm_crypt &&
+    feature_ok btrfs &&
+    feature_ok xts &&
+    feature_ok aes-x86_64 aes_x86_64 aesni-intel aes_generic
+}
+
+# The running kernel first, then any other installed image. GitHub's runner
+# image often has modules and no /boot/vmlinuz until the image package is
+# installed, and that image may not include virtio-blk.
+choose_kernel() {
+  local ver img
+  local -a versions=()
+  kver=
+  vmlinuz=
+  versions+=("$(uname -r)")
+  if [[ -d /lib/modules ]]; then
+    while read -r ver; do
+      [[ -n $ver && $ver != "$(uname -r)" ]] && versions+=("$ver")
+    done < <(ls -1 /lib/modules | sort -Vr)
+  fi
+  for ver in "${versions[@]}"; do
+    img=$(find_vmlinuz "$ver") || continue
+    KVER=$ver
+    ensure_indexes
+    kernel_ok "$ver" || continue
+    kver=$ver
+    vmlinuz=$img
+    return 0
+  done
+  die "no bootable kernel with dm-crypt, btrfs, virtio-blk, xts, and aes (tried ${versions[*]})"
+}
+
+kvm() {
+  local timeout_s rc=0 name guest
+  mods=()
+  seen=
+  need_out
+  resolve
+  [[ $(uname -m) == x86_64 ]] || die "kvm guest is x86_64 only"
+  [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm ]] || die "kvm is not usable"
+  for name in qemu-system-x86_64 busybox cpio gzip gcc python3 cryptsetup dmsetup mkfs.btrfs modprobe zstd xz; do
+    command -v "$name" >/dev/null || die "missing $name"
+  done
+  choose_kernel
+  readable_kernel "$vmlinuz" "$OUT/vmlinuz"
+  vmlinuz=$OUT/vmlinuz
+  for name in virtio_ring virtio virtio_pci virtio-pci virtio_blk virtio-blk \
+    dm-mod dm_mod dm-crypt dm_crypt aes-x86_64 aes_x86_64 aes_generic \
+    xts aesni-intel aesni_intel crc32c crc32c-intel btrfs; do
+    add_mod "$name"
+  done
+  stage=$(mktemp -d)
+  trap 'rm -rf -- "${stage:-}"' EXIT
+  mkdir -p "$stage"/{bin,dev,proc,sys,tmp,mnt,run,sbin}
+  for name in $(busybox --list); do
+    ln -s busybox "$stage/bin/$name"
+  done
+  install "$(command -v busybox)" "$stage/bin/busybox"
+  printf '%s\n' '#!/bin/sh' 'exit 0' >"$stage/sbin/modprobe"
+  chmod 755 "$stage/sbin/modprobe"
+  stage_program "$(command -v cryptsetup)" cryptsetup
+  stage_program "$(command -v dmsetup)" dmsetup
+  stage_program "$(command -v mkfs.btrfs)" mkfs.btrfs
+  if [[ -f /etc/ld.so.cache ]]; then
+    mkdir -p "$stage/etc"
+    cp -a /etc/ld.so.cache "$stage/etc/"
+  fi
+  compile_work "$stage/bin/work"
+  install "$campaign" "$stage/bin/campaign.sh"
+  install "$repo/ci/dmcrypt/init.sh" "$stage/init"
+  : >"$stage/modules.load"
+  for name in "${mods[@]+"${mods[@]}"}"; do
+    guest=$name
+    case $name in
+    *.ko.zst) guest=${name%.zst} ;;
+    *.ko.xz) guest=${name%.xz} ;;
+    esac
+    mkdir -p -- "$stage$(dirname -- "$guest")"
+    case $name in
+    *.ko.zst) zstd -d -q -c "$name" >"$stage$guest" ;;
+    *.ko.xz) xz -dc "$name" >"$stage$guest" ;;
+    *) cp -a "$name" "$stage$guest" ;;
+    esac
+    printf '%s\n' "$guest" >>"$stage/modules.load"
+  done
+  (cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip) >"$OUT/initramfs.gz"
+  truncate -s "${DISK}M" "$OUT/disk.img"
+  timeout_s=$((90 + ROUNDS * 2 * (SPAN + 45)))
+  [[ $timeout_s -lt 180 ]] && timeout_s=180
+  printf 'linux-rg-dmcrypt-ab: kernel %s, %s modules, %s rounds of %s seconds\n' \
+    "$kver" "${#mods[@]}" "$ROUNDS" "$SPAN"
+  : >"$OUT/console.log"
+  : >"$OUT/records.jsonl"
+  set +e
+  timeout --kill-after=10 "$timeout_s" qemu-system-x86_64 \
+    -accel kvm -cpu host -smp 4 -m 2048 \
+    -display none -monitor none -no-reboot \
+    -serial "file:$OUT/console.log" \
+    -serial "file:$OUT/records.jsonl" \
+    -kernel "$vmlinuz" -initrd "$OUT/initramfs.gz" \
+    -drive "file=$OUT/disk.img,format=raw,if=none,id=disk,cache=none,aio=threads" \
+    -device virtio-blk-pci,drive=disk \
+    -append "console=ttyS0,115200n8 panic=-1 loglevel=4 mitigations=off 8250.nr_uarts=2 rdinit=/init dmcrypt.rounds=$ROUNDS dmcrypt.seconds=$SPAN dmcrypt.bulk=$BULK dmcrypt.readmib=$READMIB"
+  rc=$?
+  set -e
+  if ! grep -q '"kind":"end"' "$OUT/records.jsonl"; then
+    printf 'linux-rg-dmcrypt-ab: the guest did not finish (qemu %s)\n' "$rc" >&2
+    tail -n 80 "$OUT/console.log" >&2 || true
+    exit 1
+  fi
+  finish_report
+  rm -f -- "$OUT/disk.img" "$OUT/initramfs.gz"
+}
+
+plan() {
+  resolve
+  cat <<EOF
+cipher=aes-xts-plain64
+filesystem=btrfs
+sector_size=4096
+luks=LUKS2
+arms=default,no_write_workqueue
+rounds=$ROUNDS
+seconds=$SPAN
+bulk_mib=$BULK
+read_mib=$READMIB
+disk_mib=$DISK
+workload=two buffered 1 MiB writers, a 16 KiB fsync every 50 ms, 4 KiB direct reads
+EOF
+}
+
+parse_flags() {
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+    --smoke) SMOKE=1 ;;
+    --rounds)
+      [[ $# -ge 2 ]] || die "missing rounds"
+      ROUNDS=$2
+      shift
+      ;;
+    --seconds)
+      [[ $# -ge 2 ]] || die "missing seconds"
+      SPAN=$2
+      shift
+      ;;
+    --out)
+      [[ $# -ge 2 ]] || die "missing directory"
+      OUT=$2
+      shift
+      ;;
+    --device)
+      [[ $# -ge 2 ]] || die "missing device"
+      DEVICE=$2
+      shift
+      ;;
+    -h | --help) usage; exit 0 ;;
+    *) die "unknown argument $1" ;;
+    esac
+    shift
+  done
+}
+
+cmd=${1:-}
+case $cmd in
+-h | --help | help) usage; exit 0 ;;
+report)
+  [[ $# -eq 2 && -f ${2:-} ]] || die "usage: linux-rg-dmcrypt-ab report FILE"
+  python3 "$report" text "$2"
+  exit
+  ;;
+check)
+  [[ $# -eq 2 && -f ${2:-} ]] || die "usage: linux-rg-dmcrypt-ab check FILE"
+  python3 "$report" check "$2"
+  exit
+  ;;
+kvm | loop | run | plan | kernels) shift ;;
+*) usage; exit 2 ;;
+esac
+parse_flags "$@"
+case $cmd in
+plan) plan ;;
+kernels)
+  choose_kernel
+  printf 'kver=%s\nvmlinuz=%s\n' "$kver" "$vmlinuz"
+  ;;
+kvm) kvm ;;
+loop) run_campaign loop-file "$OUT/disk.img" ;;
+run)
+  [[ -n $DEVICE ]] || die "missing --device"
+  run_campaign run "$DEVICE"
+  ;;
+esac

@@ -1,0 +1,88 @@
+name: dmcrypt-bench
+
+# LUKS aes-xts-plain64 and btrfs on one virtio disk. The harness in the
+# checked-out commit compares the default dm-crypt write workqueue with
+# no_write_workqueue. Push runs the short smoke. A dispatch can ask for
+# the full rounds. The guest kernel is an image installed on the runner.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - scripts/linux-rg-dmcrypt-ab
+      - scripts/linux-rg-dmcrypt-ab-selftest
+      - ci/dmcrypt/**
+      - .github/workflows/dmcrypt-bench.yml
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: Short run
+        type: boolean
+        default: true
+      rounds:
+        description: Interleaved rounds
+        type: string
+        default: "12"
+      seconds:
+        description: Seconds on each arm
+        type: string
+        default: "40"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 busybox-static cpio \
+            cryptsetup btrfs-progs kmod zstd gcc python3 xz-utils
+          kver=$(uname -r)
+          if [ ! -r "/boot/vmlinuz-$kver" ]; then
+            sudo apt-get install -y -qq --no-install-recommends "linux-image-$kver" \
+              || sudo apt-get install -y -qq --no-install-recommends "linux-image-unsigned-$kver" \
+              || true
+          fi
+          if ! scripts/linux-rg-dmcrypt-ab kernels; then
+            sudo apt-get install -y -qq --no-install-recommends linux-image-generic || true
+            scripts/linux-rg-dmcrypt-ab kernels
+          fi
+          if [ ! -c /dev/kvm ]; then
+            echo "this runner has no /dev/kvm" >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Benchmark
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = workflow_dispatch ] && [ "${{ inputs.smoke }}" = "false" ]; then
+            scripts/linux-rg-dmcrypt-ab kvm --out "$HOME/dmcrypt-out" \
+              --rounds "${{ inputs.rounds }}" --seconds "${{ inputs.seconds }}"
+          else
+            scripts/linux-rg-dmcrypt-ab kvm --smoke --out "$HOME/dmcrypt-out"
+          fi
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f "$HOME/dmcrypt-out/report.txt" ]; then
+            cat "$HOME/dmcrypt-out/report.txt" >>"$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep the guest log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dmcrypt-bench
+          path: |
+            ~/dmcrypt-out/console.log
+            ~/dmcrypt-out/records.jsonl
+            ~/dmcrypt-out/report.txt
+            ~/dmcrypt-out/result.json
+          if-no-files-found: warn

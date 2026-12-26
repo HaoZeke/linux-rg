@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# The save interval, the dm table rewrite, and the report. No root and no KVM.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ab=$repo/scripts/linux-rg-dmcrypt-ab
+campaign=$repo/ci/dmcrypt/campaign.sh
+report=$repo/ci/dmcrypt/report.py
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -pthread -o "$tmp/work" "$repo/ci/dmcrypt/work.c"
+printf '1\n2\n3\n4\n5\n' | "$tmp/work" --percentile 50 | grep -qx 3
+printf '1\n2\n3\n4\n5\n' | "$tmp/work" --percentile 99 | grep -qx 5
+seq 1 100 | "$tmp/work" --percentile 50 | grep -qx 50
+seq 1 100 | "$tmp/work" --percentile 99 | grep -qx 99
+"$tmp/work" --percentile 0 >/dev/null 2>&1 && fail "percentile 0 was accepted"
+"$tmp/work" >/dev/null 2>&1 && fail "work without arguments was accepted"
+
+mkdir -p "$tmp/buffered"
+"$tmp/work" --dir "$tmp/buffered" --seconds 1 --round 1 --arm default \
+  --bulk-mib 1 --read-mib 1 --buffered-read >"$tmp/buffered.json"
+python3 - "$tmp/buffered.json" <<'PY'
+import json, sys
+got = json.load(open(sys.argv[1]))
+assert got["direct"] == 0, got
+assert got["arm"] == "default" and got["round"] == 1, got
+assert 4 <= got["saves"] <= 40, got["saves"]
+assert got["fsync_p99_us"] >= got["fsync_median_us"] > 0, got
+assert got["bulk_bytes"] >= 1024 * 1024, got
+assert got["read_count"] >= 1 and got["read_p99_us"] >= 0, got
+assert got["elapsed_us"] >= 1000000, got
+PY
+
+mkdir -p "$tmp/direct"
+set +e
+"$tmp/work" --dir "$tmp/direct" --seconds 1 --round 1 --arm default \
+  --bulk-mib 1 --read-mib 1 >"$tmp/direct.json" 2>"$tmp/direct.err"
+direct_rc=$?
+set -e
+if [[ $direct_rc -ne 0 ]]; then
+  grep -q 'direct read failed' "$tmp/direct.err" || fail "direct read did not say why"
+else
+  python3 - "$tmp/direct.json" <<'PY'
+import json, sys
+got = json.load(open(sys.argv[1]))
+assert got["direct"] == 1 and got["read_count"] >= 1, got
+assert got["saves"] >= 1 and got["bulk_bytes"] >= 1024 * 1024, got
+PY
+fi
+
+table() {
+  local arm=$1 line=$2
+  shift 2
+  printf '%s\n' "$line" | "$campaign" table "$arm"
+}
+
+expect_table() {
+  local arm=$1 line=$2 want=$3 got
+  got=$(table "$arm" "$line")
+  [[ $got == "$want" ]] || fail "table $arm: $got"
+}
+
+base='0 1000 crypt aes-xts-plain64 aabbcc 0 /dev/vda 16'
+expect_table no_write_workqueue "$base 1 sector_size:4096" \
+  "$base 2 sector_size:4096 no_write_workqueue"
+expect_table default "$base 2 sector_size:4096 no_write_workqueue" \
+  "$base 1 sector_size:4096"
+expect_table no_write_workqueue \
+  "$base 3 sector_size:4096 allow_discards no_read_workqueue" \
+  "$base 3 sector_size:4096 allow_discards no_write_workqueue"
+expect_table default "$base" "$base 0"
+expect_table no_write_workqueue "$base" "$base 1 no_write_workqueue"
+printf '%s\n' '0 1000 linear 1 2' | "$campaign" table default >/dev/null 2>&1 &&
+  fail "a linear table was accepted"
+if command -v busybox >/dev/null; then
+  got=$(printf '%s\n' "$base 1 sector_size:4096" | busybox sh "$campaign" table no_write_workqueue)
+  [[ $got == "$base 2 sector_size:4096 no_write_workqueue" ]] || fail "busybox table: $got"
+fi
+
+status='  type:    LUKS2
+  cipher:  aes-xts-plain64
+  keysize: 512 bits
+  device:  /dev/vda
+  sector size:  4096'
+[[ $(printf '%s\n' "$status" | "$campaign" field cipher) == aes-xts-plain64 ]]
+[[ $(printf '%s\n' "$status" | "$campaign" field type) == LUKS2 ]]
+[[ $(printf '%s\n' "$status" | "$campaign" field keysize) == 512 ]]
+[[ $(printf '%s\n' "$status" | "$campaign" field device) == /dev/vda ]]
+[[ $(printf '%s\n' "$status" | "$campaign" field sector) == 4096 ]]
+grep -q -- '--buffered-read' "$campaign" && fail "the campaign reads through the page cache"
+grep -Fq 'aes-xts-plain64' "$campaign"
+grep -Fq 'no_write_workqueue' "$campaign"
+grep -Fq 'mkfs.btrfs' "$campaign"
+grep -Fq -- '--disable-keyring' "$campaign"
+grep -Fq 'cryptsetup refresh' "$campaign"
+grep -Fq -- '--perf-no_write_workqueue' "$campaign"
+grep -Fq 'fsync' "$repo/ci/dmcrypt/work.c"
+
+plan=$("$ab" plan --smoke)
+[[ $plan == *"cipher=aes-xts-plain64"* ]]
+[[ $plan == *"filesystem=btrfs"* ]]
+[[ $plan == *"arms=default,no_write_workqueue"* ]]
+[[ $plan == *"rounds=1"* ]]
+[[ $plan == *"seconds=8"* ]]
+[[ $plan == *"two buffered 1 MiB writers, a 16 KiB fsync every 50 ms, 4 KiB direct reads"* ]]
+plan=$("$ab" plan --rounds 4 --seconds 10)
+[[ $plan == *"rounds=4"* && $plan == *"seconds=10"* ]]
+plan=$("$ab" plan --smoke --rounds 3)
+[[ $plan == *"rounds=3"* && $plan == *"seconds=8"* ]]
+"$ab" plan --rounds 0 >/dev/null 2>&1 && fail "rounds 0 was accepted"
+"$ab" >/dev/null 2>&1 && fail "no command was accepted"
+[[ $? -eq 0 ]] || true
+set +e
+"$ab" >/dev/null 2>"$tmp/usage"
+usage_rc=$?
+"$ab" kvm >/dev/null 2>"$tmp/kvm"
+kvm_rc=$?
+set -e
+[[ $usage_rc -eq 2 ]] || fail "usage status $usage_rc"
+[[ $kvm_rc -eq 1 ]] || fail "kvm without --out status $kvm_rc"
+grep -q 'missing --out' "$tmp/kvm"
+set +e
+"$ab" kernels >"$tmp/kernels" 2>"$tmp/kernels.err"
+kernel_rc=$?
+set -e
+if [[ $kernel_rc -eq 0 ]]; then
+  grep -q '^kver=' "$tmp/kernels"
+  grep -q '^vmlinuz=' "$tmp/kernels"
+else
+  grep -q 'no bootable kernel' "$tmp/kernels.err"
+fi
+
+python3 - "$tmp/records.jsonl" <<'PY'
+import json, sys
+path = sys.argv[1]
+probe = {
+    "kind": "probe", "cipher": "aes-xts-plain64", "sector_size": 4096,
+    "filesystem": "btrfs", "device": "virtio-blk", "luks": "LUKS2",
+    "no_write_workqueue": 0, "no_read_workqueue": 0, "rounds": 1, "seconds": 8,
+}
+def run(arm, med, p99, read_p99, saves, bulk):
+    return {
+        "kind": "run", "round": 1, "arm": arm, "seconds": 8, "direct": 1,
+        "saves": saves, "fsync_median_us": med, "fsync_p99_us": p99,
+        "read_count": 1000, "read_p99_us": read_p99, "bulk_bytes": bulk,
+        "elapsed_us": 8000000,
+    }
+rows = [
+    probe,
+    run("default", 2000, 5000, 400, 100, 80000000),
+    run("no_write_workqueue", 1000, 3000, 700, 140, 96000000),
+    {"kind": "end"},
+]
+open(path, "w").write("".join(json.dumps(row) + "\n" for row in rows))
+PY
+out=$("$report" text "$tmp/records.jsonl")
+[[ $out == *"dm-crypt LUKS aes-xts-plain64 on btrfs (virtio-blk)."* ]]
+[[ $out == *"16 KiB write and fsync every 50 ms"* ]]
+[[ $out == *"4 KiB direct reads."* ]]
+[[ $out == *"1 MiB writers"* ]]
+grep -Fq '| fsync median ms | 2.000 | 1.000 |' <<<"$out"
+grep -Fq '| fsync p99 ms | 5.000 | 3.000 |' <<<"$out"
+grep -Fq '| direct-read p99 ms | 0.400 | 0.700 |' <<<"$out"
+grep -Fq '| saves completed | 100 | 140 |' <<<"$out"
+grep -Fq '| bulk write MB/s | 10.000 | 12.000 |' <<<"$out"
+grep -Fq 'round 1 default: fsync median 2.000 ms, fsync p99 5.000 ms, direct-read p99 0.400 ms, saves 100, bulk 10.000 MB/s' <<<"$out"
+"$report" check "$tmp/records.jsonl" | grep -qx ok
+"$ab" report "$tmp/records.jsonl" | grep -Fq '| saves completed | 100 | 140 |'
+"$ab" check "$tmp/records.jsonl" | grep -qx ok
+
+python3 - "$tmp/two.jsonl" <<'PY'
+import json, sys
+probe = {
+    "kind": "probe", "cipher": "aes-xts-plain64", "sector_size": 4096,
+    "filesystem": "btrfs", "device": "loop", "luks": "LUKS2",
+    "no_write_workqueue": 0, "no_read_workqueue": 0, "rounds": 2, "seconds": 8,
+}
+def run(rnd, arm, med, saves, bulk):
+    return {
+        "kind": "run", "round": rnd, "arm": arm, "seconds": 8, "direct": 1,
+        "saves": saves, "fsync_median_us": med, "fsync_p99_us": med,
+        "read_count": 10, "read_p99_us": 100, "bulk_bytes": bulk,
+        "elapsed_us": 8000000,
+    }
+rows = [
+    probe,
+    run(1, "default", 2000, 100, 80000000),
+    run(1, "no_write_workqueue", 1000, 140, 96000000),
+    run(2, "no_write_workqueue", 3000, 140, 96000000),
+    run(2, "default", 4000, 120, 88000000),
+    {"kind": "end"},
+]
+open(sys.argv[1], "w").write("".join(json.dumps(row) + "\n" for row in rows))
+PY
+out=$("$report" text "$tmp/two.jsonl")
+grep -Fq '| fsync median ms | 3.000 | 2.000 |' <<<"$out"
+grep -Fq '| saves completed | 110 | 140 |' <<<"$out"
+grep -Fq '| bulk write MB/s | 10.500 | 12.000 |' <<<"$out"
+
+python3 - "$tmp/records.jsonl" "$tmp/bad-order.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+rows[1]["arm"], rows[2]["arm"] = rows[2]["arm"], rows[1]["arm"]
+pathlib.Path(sys.argv[2]).write_text("".join(json.dumps(row) + "\n" for row in rows))
+PY
+"$report" check "$tmp/bad-order.jsonl" >"$tmp/order.out" && fail "a reversed round was accepted"
+grep -Fq 'fault: round 1 order' "$tmp/order.out"
+
+python3 - "$tmp/records.jsonl" "$tmp/open.jsonl" <<'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+pathlib.Path(sys.argv[2]).write_text("\n".join(lines[:-1]) + "\n")
+PY
+"$report" text "$tmp/open.jsonl" >"$tmp/open.out" && fail "a guest that did not finish was accepted"
+grep -Fq 'fault: the guest did not finish' "$tmp/open.out"
+
+python3 - "$tmp/records.jsonl" "$tmp/cipher.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+rows[0]["cipher"] = "cipher-null"
+pathlib.Path(sys.argv[2]).write_text("".join(json.dumps(row) + "\n" for row in rows))
+PY
+"$report" check "$tmp/cipher.jsonl" >"$tmp/cipher.out" && fail "the wrong cipher was accepted"
+grep -Fq 'fault: cipher cipher-null' "$tmp/cipher.out"
+
+python3 - "$tmp/records.jsonl" "$tmp/buffered-run.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text().splitlines()]
+rows[1]["direct"] = 0
+pathlib.Path(sys.argv[2]).write_text("".join(json.dumps(row) + "\n" for row in rows))
+PY
+"$report" check "$tmp/buffered-run.jsonl" >"$tmp/direct.out" && fail "buffered reads were accepted"
+grep -Fq 'fault: reads were not direct' "$tmp/direct.out"
+
+wf=$repo/.github/workflows/dmcrypt-bench.yml
+grep -Fq 'runs-on: ubuntu-24.04' "$wf"
+grep -Fq "branches: ['**']" "$wf"
+grep -Fq 'scripts/linux-rg-dmcrypt-ab kvm --smoke' "$wf"
+grep -q pull_request "$wf" && fail "the workflow tests a pull request"
+
+printf 'ok\n'
