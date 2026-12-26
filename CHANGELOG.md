@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-8 - 2026-12-26
+
 ### Kernel
 
 - `0058` leaves hardware serial numbers and power readings to root. Mode
