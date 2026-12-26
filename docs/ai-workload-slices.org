@@ -64,10 +64,29 @@ alone. systemd mounts the hierarchy with =memory_recursiveprot=, so until
 then the slices that use memory, the agents too, share the floor that the
 ancestors carry for it.
 
-=MemoryLow= is best effort. When the whole machine runs short, the
-multi-gen LRU passes over such a slice once and then reclaims from it as
-well. In a guest with 4 GiB, a server that slept with 200 MiB was swapped
-out down to its =MemoryMin= of 64 MiB while other programs read files.
+=MemoryLow= is best effort above =MemoryMin=. When the whole machine runs
+short, the multi-gen LRU passes over such a slice once and then reclaims
+from it as well. In a guest with 3930 MiB of RAM and 283 MiB of swap in
+use, a server that slept on 200 MiB was reclaimed to =memory.current= of
+67092480 bytes, the 64 MiB minimum, while other programs read files.
+=memory.events= counted =low= 16683 times. =MemoryLow=256M= did not hold
+the 200 MiB.
+
+=ManagedOOMPreference=omit= was measured on a watched =linux.slice= that
+kills at 10% pressure. A child scope without =omit= was killed at 26.63%,
+above 10.00%. A child scope with =omit= set on the scope itself was left
+alone: the killer considered 0 cgroups at 30.19% pressure.
+
+In a guest running systemd-oomd, an allocating scope in the agent slice
+was killed and a server scope in the herdr slice survived. The same server
+scope, moved into the agent slice under the same load, was killed after
+the agent. On a kernel with =0087=, a sleeping server had =memory.low=
+withdrawn in 0 checks, the agent role did 30 reclaim passes over 4050168
+pages, and an idle seat was withdrawn in 3468 checks. A later KVM run of
+=ci/memcg-bpf-ops= kept a 902 MiB server cache (withdrawn in 0 checks) and
+reclaimed 784941 pages from the agent. =docs/v74-11-evidence.org= has both
+runs. The =make W=1= step of that workflow, including a build with
+=CONFIG_BPF_JIT=n=, finished with no warning.
 
 * Ancestor floors
 

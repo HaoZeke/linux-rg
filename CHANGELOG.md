@@ -5,6 +5,10 @@ reason for each patch.
 
 ## Unreleased
 
+`docs/v74-11-evidence.org` records the before and after for each change
+below, including the guest and the limits of the run. A QEMU TCG wall-clock
+time is software emulation. It is not a time on the four machines.
+
 ### Kernel
 
 - `0085` updates zswap to the state of Linux 7.5 and reads large folios back
@@ -16,12 +20,26 @@ reason for each patch.
     by page. `swpin_fallback` in
     `/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/` counts it, and
     `swpin` there now counts folios from zswap as well.
-  - A page in zswap is read without swap readahead.
-  - A program that reads only one page of each 64 KiB folio decompresses all
-    16 of them. `never` in `hugepages-64kB/enabled` turns that off.
-  - A program that keeps swapping single pages took 3 % longer on an emulated
-    CPU when it read them in order, and 2 % less time in random order. This is
-    not timed on real hardware yet.
+  - A page in zswap is read without swap readahead. A 256 MiB swap file in a
+    128 MiB cgroup did 172196 readahead pages in sequential order before and 0
+    after, and 13222 to 0 in random order.
+  - On an instruction-count guest, 0 of 8192 swapped-out 64 KiB folios came
+    back whole before and all 8192 after. A 512 MiB swap-in used 4.865 billion
+    instructions before and 4.355 billion after. The swap-out stayed at 21.737
+    billion to 21.742 billion. Reading one page of each folio used 0.038
+    billion before and 0.543 billion after, because all 16 pages are
+    decompressed. `never` in `hugepages-64kB/enabled` turns that off.
+  - Wall clock is QEMU TCG, eight paired rounds of that 256 MiB workload:
+    157.4 s to 162.6 s sequential (paired median +2.7%). Random order was
+    169.1 s (153.1 s to 274.8 s) before and 164.3 s (149.6 s to 271.1 s)
+    after. The paired median is -2.4%, and the ranges overlap, so that is not
+    a demonstrated speedup. On a series without `0097`, fifteen rounds (one
+    boot crash left out) were +4.0% sequential and +3.8% random. This is not
+    timed on real hardware.
+  - Races of `madvise`, `fork` and `swapoff` dropped 2017 large folios before
+    they were mapped. A debug kernel with failing allocations dropped 1289
+    more. No page was lost. `zswap_load_commit()` marks the folio dirty only
+    after it is mapped.
   - `zswap_store()` handles a large folio four pages at a time, and writeback
     from zswap merges adjacent pages into one IO.
   - A zero-filled page no longer leaves an old copy of itself in zswap, which
@@ -36,6 +54,11 @@ reason for each patch.
   - `--psi PERCENT` also acts on memory pressure before an allocation fails.
   - `linux-rg-oomd.service` is installed and not enabled. `docs/oomd.org` has
     the rules.
+  - In a 1 GiB KVM guest with no swap, a 300 MiB seat with `user.oomd_omit=1`
+    survived 0 of 10 rounds before the policy and 10 of 10 after. The agent
+    (`user.oomd_priority=100`) was terminated 0 of 10 before and 10 of 10
+    after. On the pressure path the agent died with 658 MiB still available.
+    Pressure outside the attached cgroup, and at the root, killed nothing.
 
 - `0089` ports Radu Toader's `softirq: Treat an interrupted idle task as idle
   in tick_irq_exit()` (CachyOS `2d64c33370f8`, upstream `b251360cb2e6`).
@@ -45,9 +68,16 @@ reason for each patch.
   `sched_clock` systems when a BPF scheduler holds a runnable task back while
   its CPU idles. Touches only `include/linux/sched.h`,
   `kernel/sched/syscalls.c`, and `kernel/softirq.c` (zero `fair.c` edits).
-  - `ci/scx-idle-accounting` verifies base 7.4 against `0089` in plain and
-    KASAN+lockdep QEMU/KVM guests using a minimal BPF `sched_ext` throttle
-    probe.
+  - `ci/scx-idle-accounting` boots 4 vCPUs and 1 GiB with `clocksource=hpet
+    tsc=unstable no-kvmclock`, and loads a BPF `sched_ext` throttle probe
+    that is not installed by the package. The userspace scheduler
+    `scx_rg_seat` is not part of this series. Idle `cpu.stat` / wall time
+    went from 4.220x to 1.046x on QEMU TCG and from 3.951x to 1.003x on KVM.
+    A 200% `cpu.max` quota went from 322.5% to 205.4% on TCG and from 319.7%
+    to 205.5% on KVM. With no `sched_ext` scheduler the TCG ratio stayed
+    1.102x to 1.112x. KVM needs `no-kvmclock` or kvmclock hides the
+    over-count. The KASAN+lockdep KVM guest read 1.044x with the probe and
+    1.041x without it, and 204.9% of the 200% quota, with no kernel fault.
 
 - `0090` adds `drm.weight` to cgroup v2 (`CONFIG_CGROUP_DRM`), from 1 to 10000
   and 100 by default. It divides the time of a GPU among the clients of
@@ -64,6 +94,16 @@ reason for each patch.
   that exceeds this or the `dmem.max` of a cgroup fails with `ENOMEM`, and the
   root no longer counts more than there is. amdgpu, nouveau and xe evict. They
   behave as before, and the root has `max` for them.
+  - The times are from the mock GPU of the `drm_sched` tests, not from a real
+    GPU. QEMU TCG, fair policy (`gpu_sched.sched_policy=2`): foreground share
+    at weights 1000:10 went from 1.00 to 75.49, median job wait from 60.55 ms
+    to 14.68 ms, and frames in 8 s from 60 to 173. Two allocations of 192 MiB
+    used 384 MiB at the root before; after, the root stopped at 192 MiB and
+    the second returned `ENOMEM`. The synthetic 256 MiB region reads
+    `dmem.max` 268435456. The default boot stays FIFO (`sched_policy=1`),
+    where the two clients' shares were 1.59 and 1.61. A KVM run of the fair
+    policy recorded median frame time 42.41 ms to 17.49 ms and median wait
+    34.99 ms to 11.42 ms. Those are not the TCG times.
 
 - `0092` adds `UFQ` (`CONFIG_MQ_IOSCHED_UFQ=m`, `block/ufq-iosched.c`), a
   BPF-extensible `blk-mq` I/O scheduler exposing `ufq_ops` `struct_ops`
@@ -80,39 +120,74 @@ reason for each patch.
   with bounded virtual-time lead and oldest-request anti-starvation floors,
   and survive live attach/detach without hung I/O; tested in `ci/ufq/` on
   both `virtio-blk` and saturated multi-queue `scsi_debug` disks.
+  - Four QEMU TCG iterations, 4 vCPUs, 2 GiB, virtio-blk IOPS cap, 4 KiB
+    foreground reads against a 128 KiB write flood. Against `mq-deadline`,
+    read p50 went from 22.5 ms (22.2 to 26.3) to 1.5 ms (1.1 to 2.0), read
+    IOPS from 37.2 (25.6 to 41.4) to 235.9 (176.0 to 325.2), and background
+    write IOPS from 46.8 (46.5 to 48.0) to 19.4 (17.5 to 20.9). The foreground
+    gain is paid for in background write throughput. A KVM run of the same
+    harness reported 22.2 ms to 2.1 ms, 38.8 to 338.6 read IOPS, and 46.8 to
+    18.5 write IOPS. On a depth-4 `scsi_debug` disk, live detach drained 6 of
+    6 queued writes in 290 ms. A KASAN guest finished the faulty-policy cases
+    with no kernel fault.
 
 - `0097` brings two series from Linux 7.5 for the multi-gen LRU. A cached page
   that is read again moves to a younger generation before it is evicted
   (MGLRU-FG, Kairui Song). Reclaim that goes through many cgroups no longer
   walks a list for each of them (Max Kellermann). `Active` and `Inactive` in
   `/proc/meminfo` and `memory.stat` now follow how often a page was used.
-  - `ci/mglru-fg` compares both kernels in a KVM guest. With a file four times
-    the size of its cgroup, reads were 25% more per second with 21% fewer
-    refaults, and mapped reads 6% more with 6% fewer major faults. With 1500
-    cgroups, reclaim went through them about 4 times as fast.
+  - `ci/mglru-fg` boots 4 vCPUs and 2 GiB. The file is 512 MiB, the cgroup is
+    128 MiB, and disk readahead is 0. Five QEMU TCG rounds: buffered reads per
+    second 15155 to 18878, buffered refaults 249809 to 197734, disk wait
+    57.536 s to 45.600 s, mapped reads per second 15673 to 17109, mapped major
+    faults 255301 to 233914, and reclaim of 1500 cgroups 3.1 to 17.3 writes
+    per second. Three KVM rounds of the same harness: buffered reads 15145 to
+    18824, refaults 249823 to 198205, mapped reads 16034 to 17082, major
+    faults 249496 to 234187, reclaim 17.5 to 63.4 writes per second. The KVM
+    reclaim rate is not the TCG rate. A KASAN and lockdep guest reported no
+    fault.
 
 - `0098` stops `fq` and `fq_codel` from walking every backlogged flow once
   per quantum when a size table inflates a packet. The quanta still owed
   are added in one pass. `fq_pie`, `drr` and `sfq` get the same bound. A
   normal drain keeps its service order. `ci/fq-deficit` checks this in a
-  KVM guest.
+  KVM guest. Five alternating QEMU TCG boots, with a size table that inflates
+  a packet toward 1 MiB and a 256-byte quantum: the longest `fq` dequeue went
+  from 1205258 us to 1137 us, and `fq_codel` from 551548 us to 2504 us. Drops
+  stayed 0. A separate three-run TCG trace of the same size table measured
+  `fq_pie` 494-505 ms to 0.5-0.7 ms, `sfq` 333-521 ms to 0.3-0.5 ms, and
+  `drr` (1024 classes, one run) 163 ms to 1.1 ms. That second trace is not
+  the five-boot sample. A normal drain reordered 0 packets (longest run 6).
+  The KASAN and lockdep guest finished with no warning.
 
 - `0099` backports `IORING_OP_COPY_FILE_RANGE` (opcode 65) from Jens Axboe's
   Linux 7.5 `io_uring` pull (`00ec376dcd65`), routing `vfs_copy_file_range()`
   through `io-wq` so `io_uring` users can perform btrfs/XFS reflink copies and
   same-filesystem copies without a worker thread pool or two-stage pipe splice.
-  - `ci/io-uring-copy-file-range` verifies base 7.4 (`-EINVAL`) against `0099`
-    on btrfs reflink vs two-stage `io_uring` splice, ext4, cross-fs, fixed
-    files, SQE128/SQE_MIXED/IOPOLL rings, invalid flags, and error paths in
-    plain and KASAN+lockdep KVM guests.
+  - `ci/io-uring-copy-file-range` boots 2 vCPUs and 2 GiB. Base 7.4 rejects
+    opcode 65 with `-EINVAL`. On QEMU TCG, five rounds of a 64 MiB btrfs file:
+    base splice median 1024.827 ms and 67743744 bytes written; after the
+    patch, reflink median 7.844 ms (range 6.983 to 17.502) and 241664 bytes
+    written, beside a patched splice median of 1018.964 ms. The guest's
+    129.91 times is 7.844 ms against that patched splice, not against
+    1024.827 ms. A KVM run recorded reflink 1.990 ms and patched splice
+    297.241 ms, with the same byte counts. The same guests check ext4,
+    cross-fs, fixed files, SQE128, SQE_MIXED, IOPOLL, invalid flags and error
+    paths, plain and with KASAN+lockdep. XFS was not timed.
 
 - `0100` lets `preadv2` with `RWF_DONTCACHE` read a file on EROFS, which gave
   `EOPNOTSUPP` before. The pages that the read brings into the page cache are
   dropped once they are copied, so an image that is read once does not push
-  other pages out. It saves memory and not time: with a limit of 244 MiB the
-  reads took about 11 MiB and not 208, and were 5 to 39 percent slower than
-  cached reads on LZ4 and 13 to 60 percent slower on an uncompressed image,
-  depending on the machine. Reads without the flag are unchanged. A mount of
+  other pages out. It saves memory and not time. With a 244 MiB limit the
+  mean cgroup memory of a compressed read went from 203.0 MiB to 10.8 MiB,
+  and the file data left cached went from 242.0 MiB to 0. Cached reads stayed
+  at 203.1 MiB. On KVM, LZ4 `RWF_DONTCACHE` was -34% on an AMD EPYC host
+  (3397.7 to 2230.9 MiB/s) and -5% on an Intel Xeon host (2581.8 to 2453.6
+  MiB/s). Uncompressed was -59% (13023.0 to 5308.1 MiB/s) and -13% (5611.6 to
+  4891.3 MiB/s) on those hosts. Cached reads without the flag did not get
+  slower (EPYC LZ4 3397.7 to 3503.1 MiB/s). The author's 2.5x speedup did not
+  show up. LZ4 file-backed backing reads at 1 MiB readahead went from 8322 to
+  1154. Reads without the flag are unchanged. A mount of
   an image file without a loop device now reads up to 256 segments in one
   request and not 16. Both are commits of Linux 7.5, by Wenjie Qi and Daejun
   Park.
@@ -126,20 +201,40 @@ reason for each patch.
   them. It has `MemoryMin=64M`, `MemoryLow=256M` and no limit. The floors of
   `linux-rg.slice` and `linux.slice` grow by the same amounts. Nothing puts
   the server there yet; `docs/ai-workload-slices.org` says why.
+  `ManagedOOMPreference=omit` on the slice does not apply to a child scope.
+  Under a watched `linux.slice` (kill at 10%), a scope without `omit` was
+  killed at 26.63% pressure and a scope with `omit` set on itself was left
+  alone at 30.19% (0 cgroups considered). `MemoryLow=256M` is best effort
+  above `MemoryMin=64M`: in a guest with 3930 MiB of RAM, a server that slept
+  on 200 MiB was reclaimed to 67092480 bytes while `low` fired 16683 times.
+  With the server in `linux-rg-herdr.slice`, systemd-oomd killed the agent
+  and the server survived. With that server moved into `linux-rg-agent.slice`,
+  oomd killed the server after the agent.
 - `linux-rg-memcg` has a role for that slice (`--herdr`). It keeps
   `memory.low` for as long as a process runs in it, also when the server only
-  waits, and the reclaim from the agents leaves it alone.
+  waits, and the reclaim from the agents leaves it alone. A sleeping server
+  had `memory.low` withdrawn in 0 checks. In that run the agent role did 30
+  reclaim passes over 4050168 pages, and an idle seat was withdrawn in 3468
+  checks. A later KVM run kept a 902 MiB server cache (withdrawn in 0 checks)
+  and reclaimed 784941 pages from the agent.
 
 ### Packaging
 
 - `50-linux-rg-grokos.conf` sets `fs.pipe-user-pages-soft` to 262144
   pages (1 GiB). The kernel default of 16384 pages is 64 MiB for one
   user. Past that, `F_SETPIPE_SZ` returns EPERM and a new pipe is 8192
-  bytes. The hard cap and `fs.pipe-max-size` stay at the kernel default.
+  bytes. Two 1 MiB `F_SETPIPE_SZ` calls under a 64 MiB pipe hog returned
+  `EPERM` and left the pipes at 8192 bytes at the default soft cap, and
+  succeeded at 1048576 bytes with 262144. `CAP_SYS_RESOURCE` and
+  `CAP_SYS_ADMIN` are exempt from that `EPERM`. The hard cap and
+  `fs.pipe-max-size` stay at the kernel default.
 - Each `51-linux-rg-net-*.conf` profile sets `net.core.rmem_max` and
   `net.core.wmem_max` to 4194304. An unprivileged socket buffer request
   is capped there and then doubled, so a 2 MiB request is stored as 4
-  MiB. `rmem_default` and `wmem_default` stay at the kernel default.
+  MiB. A UDP `SO_RCVBUF` of 2 MiB read back 425984 at the kernel default and
+  4194304 with this cap. `SO_SNDBUF` read back the same pair, and an 8 MiB
+  request read back 8388608. `rmem_default` and `wmem_default` stay at the
+  kernel default.
 
 ### Tools
 
