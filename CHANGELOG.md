@@ -7,6 +7,26 @@ reason for each patch.
 
 ### Kernel
 
+- `0085` updates zswap to the state of Linux 7.5 and reads large folios back
+  from it.
+  - A 64 KiB folio that was swapped out to zswap comes back as one folio.
+    Linux 7.4 reads single pages once zswap is on. This needs a swap
+    partition; with a swap file the pages come back one by one, as before.
+  - If writeback moved a part of the folio to the disk, the fault reads page
+    by page. `swpin_fallback` in
+    `/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/` counts it, and
+    `swpin` there now counts folios from zswap as well.
+  - A page in zswap is read without swap readahead.
+  - A program that reads only one page of each 64 KiB folio decompresses all
+    16 of them. `never` in `hugepages-64kB/enabled` turns that off.
+  - A program that keeps swapping single pages took 3 % longer on an emulated
+    CPU when it read them in order, and 2 % less time in random order. This is
+    not timed on real hardware yet.
+  - `zswap_store()` handles a large folio four pages at a time, and writeback
+    from zswap merges adjacent pages into one IO.
+  - A zero-filled page no longer leaves an old copy of itself in zswap, which
+    writeback could bring back.
+
 - `0088` lets a BPF program that is attached to a cgroup decide what dies when
   memory runs out (`bpf_oom_ops`, from version 6 of "mm: BPF OOM"). Without
   one, or when it returns 0, the kernel selects a task as before.
@@ -104,6 +124,11 @@ reason for each patch.
   `net.core.wmem_max` to 4194304. An unprivileged socket buffer request
   is capped there and then doubled, so a 2 MiB request is stored as 4
   MiB. `rmem_default` and `wmem_default` stay at the kernel default.
+
+### Tools
+
+- `ci/zswap-mthp` swaps 64 KiB folios out to zswap and back in, in a KVM
+  guest. `madvise`, `fork` and `swapoff` race with the faults there.
 
 ## 7.4-10 - 2026-12-26
 

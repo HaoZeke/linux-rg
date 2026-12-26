@@ -1,0 +1,1425 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm/zswap: swap large folios in from zswap, and the zswap changes of 7.5
+
+Backport of ten zswap commits from after Linux 7.4, with large-folio swapin
+and a batched zswap_store() on top.
+
+The ten commits, with the numbers that they have in CachyOS branch 7.4/zswap:
+
+- bae6af98ce57 ("mm: zswap: use separate compression and decompression
+  requests") and e8304eb5980f ("mm: zswap: use stack requests for synchronous
+  decompression"), Usama Arif. A load does not wait for a store on the same
+  CPU, and with a synchronous compressor not for another load either.
+- 07eb94ba8c9e ("crypto: acomp - enforce MAX_SYNC_COMP_REQSIZE"), Herbert Xu.
+  The request on the stack needs it.
+- 077256d7f30c ("mm/zswap: batch the writeback IO of consecutive entries") and
+  101f51e8d16a ("mm/zswap: plug the writeback IO of an LRU walk"),
+  Alexandre Ghiti.
+- 266fe0ad68d1 ("mm: bypass swap readahead for zswap"), Alexandre Ghiti, and
+  5151bc644627 ("mm/shmem: bypass swap readahead for zswap"), Usama Arif.
+- 8c5bf293d521 ("mm/zswap: drop the stale zswap entry of a zero folio"),
+  Josef Bacik.
+- 425d58b52a10 ("mm/zswap: validate dlen and normalize comp_ret on compression
+  success"), Suseendran Bhaskaran.
+- be747de8761e ("zswap: do not free the entry if its pool is NULL"),
+  Sergey Senozhatsky.
+
+They are unchanged.
+
+Large-folio swapin follows the idea of the series "mm: support zswap-backed
+large folio swapin" by fujunjie, RFC v2 of 2026-05-29, which is not merged. A
+swapped out folio came back as single pages from the moment that zswap was
+first enabled. Now a fault can read a range as one folio when every slot of it
+is in zswap. Writeback from zswap works on single slots, so a range can be
+split between zswap and the swap device. The RFC reports that case from
+zswap_load() and retries. 7.4 has a common place where a swapin folio enters
+the swap cache, so here the range is checked there, under the cluster lock and
+together with the checks for the swap count and the zero bit. A range that is
+split returns -EBUSY, and the existing fallback tries the next smaller order.
+Once the folio is in the swap cache, neither a store nor a writeback can touch
+the range.
+
+An order-0 load frees the entry and leaves the page dirty. A large folio cannot
+do that yet when it is loaded. do_swap_page(), unuse_pte() and shmem drop a
+large folio from the swap cache if it does not fit what they map, for example
+after a concurrent MADV_DONTNEED, mprotect() or swapoff, and the pages are then
+read again from the slots. So zswap_load() keeps a large folio clean and leaves
+its entries in place, and do_swap_page() calls zswap_load_commit() once the
+folio is mapped. That marks it dirty and frees the entries. If the fault frees
+the swap slots right away, their entries go with them. A folio that is dropped
+is decompressed again, and zswpin counts that again.
+
+Swap files are left out. Adjacent slots of a swap file can lie in different
+extents, and swap IO looks up only the extent of the first slot of a folio.
+The slot allocator refuses large orders on a swap file for that reason, but
+single slots can be adjacent by chance. A folio from zswap stays in the swap
+cache and can reach the device later. So thp_swapin_suitable_orders() asks for
+a block device, also when zswap is off. shmem still reads single pages.
+
+The heuristics of the RFC for locality are not here. A program that reads one
+page of a 64 KiB folio decompresses all 16. This is what 7.4 does for a swap
+device with synchronous IO, such as zram, and it only happens for the mTHP
+sizes that are enabled for the mapping.
+
+The batched store takes patches 3 to 5 of "Batched zswap_store() framework with
+compression batching" by Kanchana P. Sridhar, v7 of 2026-12-15, also not
+merged. zswap_store() handles a large folio four pages at a time and takes the
+pool references, the objcg references and the charge once for the four. An
+order-0 folio keeps the store function of 7.4. The batch differs from v7 in the
+error path: the entries get their references, their charge and their place on
+the LRU only after all of them are in the tree, so a failed xa_store() has
+nothing to undo but the tree. The batched compression of
+patches 6 to 10 is left out. No compressor in 7.4 compresses in batches, the
+series costs four buffers for each CPU, and a maintainer of zswap rejected that
+part.
+
+---
+diff --git a/Documentation/admin-guide/mm/transhuge.rst b/Documentation/admin-guide/mm/transhuge.rst
+index b187d61..981109a 100644
+--- a/Documentation/admin-guide/mm/transhuge.rst
++++ b/Documentation/admin-guide/mm/transhuge.rst
+@@ -669,13 +669,14 @@ zswpout
+ 	piece without splitting.
+ 
+ swpin
+-	is incremented every time a huge page is swapped in from a non-zswap
+-	swap device in one piece.
++	is incremented every time a huge page is swapped in from zswap or
++	from a swap device in one piece.
+ 
+ swpin_fallback
+ 	is incremented if swapin fails to allocate or charge a huge page
+ 	and instead falls back to using huge pages with lower orders or
+-	small pages.
++	small pages. This includes a range that is partly in zswap and partly
++	on the swap device.
+ 
+ swpin_fallback_charge
+ 	is incremented if swapin fails to charge a huge page and instead
+diff --git a/Documentation/admin-guide/mm/zswap.rst b/Documentation/admin-guide/mm/zswap.rst
+index 2464425..e89b09c 100644
+--- a/Documentation/admin-guide/mm/zswap.rst
++++ b/Documentation/admin-guide/mm/zswap.rst
+@@ -69,6 +69,17 @@ During a page fault on a PTE that is a swap entry, the swapin code calls the
+ zswap load function to decompress the page into the page allocated by the page
+ fault handler.
+ 
++If the swap area is a block device, the fault handler can allocate a large
++folio, as it does for a swap device with synchronous IO. The mTHP size has to
++be enabled below ``/sys/kernel/mm/transparent_hugepage/`` for the VMA, and the
++pages of the folio need adjacent swap entries that are either all in zswap or
++all on the device. Zswap writeback works on single pages, so a range can end
++up with some of its pages on the device. Such a range is read page by page.
++
++The compressed copies of a large folio are freed when the folio is mapped. If
++the mapping has changed in the meantime and the folio does not fit any more, it
++is dropped, and its pages are decompressed again one by one.
++
+ Once there are no PTEs referencing a swap page stored in zswap (i.e. the count
+ in the swap_map goes to 0) the swap code calls the zswap invalidate function
+ to free the compressed entry.
+diff --git a/crypto/acompress.c b/crypto/acompress.c
+index 4de1a2a..c8b4b85 100644
+--- a/crypto/acompress.c
++++ b/crypto/acompress.c
+@@ -92,10 +92,6 @@ static int crypto_acomp_init_tfm(struct crypto_tfm *tfm)
+ 		if (IS_ERR(fb))
+ 			return PTR_ERR(fb);
+ 
+-		err = -EINVAL;
+-		if (crypto_acomp_reqsize(fb) > MAX_SYNC_COMP_REQSIZE)
+-			goto out_free_fb;
+-
+ 		tfm->fb = crypto_acomp_tfm(fb);
+ 	}
+ 
+@@ -105,15 +101,19 @@ static int crypto_acomp_init_tfm(struct crypto_tfm *tfm)
+ 
+ 	acomp->base.exit = crypto_acomp_exit_tfm;
+ 
+-	if (!alg->init)
+-		return 0;
+-
+-	err = alg->init(acomp);
+-	if (err)
++	if (alg->init && ((err = alg->init(acomp))))
+ 		goto out_free_fb;
+ 
++	err = -EINVAL;
++	if (!acomp_is_async(acomp) &&
++	    crypto_acomp_reqsize(acomp) > MAX_SYNC_COMP_REQSIZE)
++		goto out_exit_tfm;
++
+ 	return 0;
+ 
++out_exit_tfm:
++	if (alg->exit)
++		alg->exit(acomp);
+ out_free_fb:
+ 	crypto_free_acomp(fb);
+ 	return err;
+diff --git a/include/linux/memcontrol.h b/include/linux/memcontrol.h
+index 69e1bcc..77ef739 100644
+--- a/include/linux/memcontrol.h
++++ b/include/linux/memcontrol.h
+@@ -1264,6 +1264,11 @@ struct mem_cgroup *mem_cgroup_from_css(struct cgroup_subsys_state *css)
+ 	return NULL;
+ }
+ 
++static inline void obj_cgroup_get_many(struct obj_cgroup *objcg,
++				       unsigned long nr)
++{
++}
++
+ static inline void obj_cgroup_get(struct obj_cgroup *objcg)
+ {
+ }
+@@ -1945,7 +1950,9 @@ static inline void mem_cgroup_calculate_protection_path(struct mem_cgroup *root,
+ 
+ #if defined(CONFIG_MEMCG) && defined(CONFIG_ZSWAP)
+ bool obj_cgroup_may_zswap(struct obj_cgroup *objcg);
+-void obj_cgroup_charge_zswap(struct obj_cgroup *objcg, size_t size);
++void obj_cgroup_charge_zswap_many(struct obj_cgroup *objcg, size_t size,
++				  unsigned int nr_pages,
++				  unsigned int nr_incompressible);
+ void obj_cgroup_uncharge_zswap(struct obj_cgroup *objcg, size_t size);
+ bool mem_cgroup_zswap_writeback_enabled(const struct mem_cgroup *memcg);
+ #else
+@@ -1953,8 +1960,10 @@ static inline bool obj_cgroup_may_zswap(struct obj_cgroup *objcg)
+ {
+ 	return true;
+ }
+-static inline void obj_cgroup_charge_zswap(struct obj_cgroup *objcg,
+-					   size_t size)
++static inline void obj_cgroup_charge_zswap_many(struct obj_cgroup *objcg,
++						size_t size,
++						unsigned int nr_pages,
++						unsigned int nr_incompressible)
+ {
+ }
+ static inline void obj_cgroup_uncharge_zswap(struct obj_cgroup *objcg,
+diff --git a/include/linux/zswap.h b/include/linux/zswap.h
+index df6cafb..899b6e0 100644
+--- a/include/linux/zswap.h
++++ b/include/linux/zswap.h
+@@ -27,6 +27,7 @@ struct zswap_lruvec_state {
+ unsigned long zswap_total_pages(void);
+ bool zswap_store(struct folio *folio);
+ int zswap_load(struct folio *folio);
++void zswap_load_commit(struct folio *folio);
+ void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries);
+ int zswap_swapon(int type, unsigned long nr_pages);
+ void zswap_swapoff(int type);
+@@ -35,6 +36,8 @@ void zswap_lruvec_state_init(struct lruvec *lruvec);
+ void zswap_folio_swapin(struct folio *folio);
+ bool zswap_is_enabled(void);
+ bool zswap_never_enabled(void);
++bool zswap_is_present(swp_entry_t entry, unsigned int nr);
++bool zswap_range_is_uniform(swp_entry_t entry, unsigned int nr);
+ #else
+ 
+ struct zswap_lruvec_state {};
+@@ -49,6 +52,10 @@ static inline int zswap_load(struct folio *folio)
+ 	return -ENOENT;
+ }
+ 
++static inline void zswap_load_commit(struct folio *folio)
++{
++}
++
+ static inline void zswap_invalidate(int type, pgoff_t offset,
+ 		unsigned long nr_entries)
+ {
+@@ -73,6 +80,16 @@ static inline bool zswap_never_enabled(void)
+ 	return true;
+ }
+ 
++static inline bool zswap_is_present(swp_entry_t entry, unsigned int nr)
++{
++	return false;
++}
++
++static inline bool zswap_range_is_uniform(swp_entry_t entry, unsigned int nr)
++{
++	return true;
++}
++
+ #endif
+ 
+ #endif /* _LINUX_ZSWAP_H */
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 7edbadf..8f3ca8e 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -6345,14 +6345,18 @@ bool obj_cgroup_may_zswap(struct obj_cgroup *objcg)
+ }
+ 
+ /**
+- * obj_cgroup_charge_zswap - charge compression backend memory
++ * obj_cgroup_charge_zswap_many - charge compression backend memory
+  * @objcg: the object cgroup
+- * @size: size of compressed object
++ * @size: total size of the compressed objects
++ * @nr_pages: number of pages that were stored
++ * @nr_incompressible: how many of them were stored without compression
+  *
+  * This forces the charge after obj_cgroup_may_zswap() allowed
+  * compression and storage in zswap for this cgroup to go ahead.
+  */
+-void obj_cgroup_charge_zswap(struct obj_cgroup *objcg, size_t size)
++void obj_cgroup_charge_zswap_many(struct obj_cgroup *objcg, size_t size,
++				  unsigned int nr_pages,
++				  unsigned int nr_incompressible)
+ {
+ 	struct mem_cgroup *memcg;
+ 
+@@ -6371,9 +6375,9 @@ void obj_cgroup_charge_zswap(struct obj_cgroup *objcg, size_t size)
+ 	rcu_read_lock();
+ 	memcg = obj_cgroup_memcg(objcg);
+ 	mod_memcg_state(memcg, MEMCG_ZSWAP_B, size);
+-	mod_memcg_state(memcg, MEMCG_ZSWAPPED, 1);
+-	if (size == PAGE_SIZE)
+-		mod_memcg_state(memcg, MEMCG_ZSWAP_INCOMP, 1);
++	mod_memcg_state(memcg, MEMCG_ZSWAPPED, nr_pages);
++	if (nr_incompressible)
++		mod_memcg_state(memcg, MEMCG_ZSWAP_INCOMP, nr_incompressible);
+ 	rcu_read_unlock();
+ }
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+index b693bf0..2a4e97a 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -4866,8 +4866,10 @@ static bool can_swapin_thp(struct vm_fault *vmf, pte_t *ptep, int nr_pages)
+ 		return false;
+ 	/*
+ 	 * swap_read_folio() can't handle the case a large folio is hybridly
+-	 * from different backends. And they are likely corner cases. Similar
+-	 * things might be added once zswap support large folios.
++	 * from different backends. Different swap devices are ruled out here.
++	 * A mix of zswap and the swap device behind it is not visible in the
++	 * page table: __swap_cache_alloc_folio() checks for it under the
++	 * cluster lock and falls back to a smaller order.
+ 	 */
+ 	if (swap_pte_batch(ptep, nr_pages, pte) != nr_pages)
+ 		return false;
+@@ -4897,7 +4899,8 @@ static inline unsigned long thp_swap_suitable_orders(pgoff_t swp_offset,
+ 	return orders;
+ }
+ 
+-static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf)
++static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf,
++						struct swap_info_struct *si)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	unsigned long orders;
+@@ -4915,11 +4918,14 @@ static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf)
+ 		return 0;
+ 
+ 	/*
+-	 * A large swapped out folio could be partially or fully in zswap. We
+-	 * lack handling for such cases, so fallback to swapping in order-0
+-	 * folio.
++	 * Adjacent slots of a swap file can be in different extents, and IO on
++	 * a folio only looks up the extent of its first slot. The allocator
++	 * hands out no large range on a swap file for that reason, but order-0
++	 * slots that are adjacent by chance pass the checks below. A folio
++	 * from zswap stays in the swap cache and can be written to the device
++	 * later, so this matters for zswap as well.
+ 	 */
+-	if (!zswap_never_enabled())
++	if (!(si->flags & SWP_BLKDEV))
+ 		return 0;
+ 
+ 	entry = softleaf_from_pte(vmf->orig_pte);
+@@ -4958,7 +4964,8 @@ static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf)
+ 	return orders;
+ }
+ #else /* !CONFIG_TRANSPARENT_HUGEPAGE */
+-static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf)
++static unsigned long thp_swapin_suitable_orders(struct vm_fault *vmf,
++						struct swap_info_struct *si)
+ {
+ 	return 0;
+ }
+@@ -5015,6 +5022,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 	rmap_t rmap_flags = RMAP_NONE;
+ 	bool exclusive = false;
+ 	bool rwp_restore = false;
++	bool new_large = false;
+ 	softleaf_t entry;
+ 	pte_t pte;
+ 	vm_fault_t ret = 0;
+@@ -5096,10 +5104,10 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 	if (folio)
+ 		swap_update_readahead(folio, vma, vmf->address);
+ 	if (!folio) {
+-		/* Swapin bypasses readahead for SWP_SYNCHRONOUS_IO devices */
+-		if (data_race(si->flags & SWP_SYNCHRONOUS_IO))
++		/* Swapin bypasses readahead for SWP_SYNCHRONOUS_IO devices and zswap */
++		if (swap_entry_synchronous(si, entry))
+ 			folio = swapin_sync(entry, GFP_HIGHUSER_MOVABLE,
+-					    thp_swapin_suitable_orders(vmf) | BIT(0),
++					    thp_swapin_suitable_orders(vmf, si) | BIT(0),
+ 					    vmf, NULL, 0);
+ 		else
+ 			folio = swapin_readahead(entry, GFP_HIGHUSER_MOVABLE, vmf);
+@@ -5341,6 +5349,7 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 		VM_WARN_ON_ONCE_FOLIO(folio_mapped(folio), folio);
+ 		folio_add_new_anon_rmap(folio, vma, address, rmap_flags);
+ 		folio_put_swap(folio, NULL);
++		new_large = nr_pages > 1;
+ 	} else {
+ 		VM_WARN_ON_ONCE(nr_pages != 1 && nr_pages != folio_nr_pages(folio));
+ 		folio_add_anon_rmap_ptes(folio, page, nr_pages, vma, address,
+@@ -5364,6 +5373,14 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
+ 	if (should_try_to_free_swap(si, folio, vma, exclusive, vmf->flags))
+ 		folio_free_swap(folio);
+ 
++	/*
++	 * zswap kept its copy of a large folio, in case the folio had to be
++	 * dropped above. Freeing the swap has freed that copy. If the folio is
++	 * still in the swap cache, free it here.
++	 */
++	if (new_large && folio_test_swapcache(folio))
++		zswap_load_commit(folio);
++
+ 	folio_unlock(folio);
+ 	if (unlikely(folio != swapcache)) {
+ 		/*
+diff --git a/mm/page_io.c b/mm/page_io.c
+index c6824fc..65681ee 100644
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -224,7 +224,17 @@ int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
+ 	 * acquired internally by swap_zeromap_folio_set/clear.
+ 	 */
+ 	if (is_folio_zero_filled(folio)) {
++		swp_entry_t entry = folio->swap;
++
+ 		swap_zeromap_folio_set(folio);
++
++		/*
++		 * The folio may have been stored in zswap before and dirtied
++		 * again while it stayed in the swap cache. Drop the old copy,
++		 * or zswap writeback would bring it back into the swap cache.
++		 */
++		zswap_invalidate(swp_type(entry), swp_offset(entry),
++				 folio_nr_pages(folio));
+ 		goto out_unlock;
+ 	}
+ 
+diff --git a/mm/shmem.c b/mm/shmem.c
+index f6b97f9..6433306 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2575,8 +2575,8 @@ static int shmem_swapin_folio(struct inode *inode, pgoff_t index,
+ 	/* Look it up and read it in.. */
+ 	folio = swap_cache_get_folio(swap);
+ 	if (!folio) {
+-		if (data_race(si->flags & SWP_SYNCHRONOUS_IO)) {
+-			/* Direct swapin skipping swap cache & readahead */
++		if (swap_entry_synchronous(si, swap)) {
++			/* Skip readahead: synchronous device or zswap */
+ 			folio = shmem_swap_alloc_folio(inode, vmf, index,
+ 						       swap, order, gfp);
+ 		} else {
+diff --git a/mm/swap.h b/mm/swap.h
+index 7779ccf..d488a69 100644
+--- a/mm/swap.h
++++ b/mm/swap.h
+@@ -94,6 +94,7 @@ static inline int mem_cgroup_swappiness(const struct mem_cgroup *memcg)
+ 
+ #ifdef CONFIG_SWAP
+ #include <linux/swapops.h> /* for swp_offset */
++#include <linux/zswap.h> /* for zswap_is_present */
+ #include <linux/blk_types.h> /* for bio_end_io_t */
+ 
+ static inline unsigned int swp_cluster_offset(swp_entry_t entry)
+@@ -336,6 +337,24 @@ struct folio *swapin_sync(swp_entry_t entry, gfp_t flag, unsigned long orders,
+ void swap_update_readahead(struct folio *folio, struct vm_area_struct *vma,
+ 			   unsigned long addr);
+ 
++/**
++ * swap_entry_synchronous - check if @entry is read synchronously
++ * @si: the swap device of @entry
++ * @entry: the swap entry
++ *
++ * SWP_SYNCHRONOUS_IO devices and zswap complete a read in the faulting
++ * context, so swap readahead has no asynchronous I/O to overlap.
++ *
++ * Context: The caller must hold a reference on @si. The answer is a hint: the
++ * entry can be written back from zswap or freed concurrently.
++ */
++static inline bool swap_entry_synchronous(struct swap_info_struct *si,
++					  swp_entry_t entry)
++{
++	return data_race(si->flags & SWP_SYNCHRONOUS_IO) ||
++	       zswap_is_present(entry, 1);
++}
++
+ #else /* CONFIG_SWAP */
+ 
+ static inline struct swap_cluster_info *swap_cluster_get_and_lock(
+@@ -423,6 +442,12 @@ static inline void swap_update_readahead(struct folio *folio,
+ {
+ }
+ 
++static inline bool swap_entry_synchronous(struct swap_info_struct *si,
++					  swp_entry_t entry)
++{
++	return false;
++}
++
+ static inline int swap_writeout(struct swap_io_ctx *ctx, struct folio *folio)
+ {
+ 	return 0;
+diff --git a/mm/swap_state.c b/mm/swap_state.c
+index d9e36c5..3ecf83f 100644
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -164,7 +164,7 @@ void *swap_cache_get_shadow(swp_entry_t entry)
+  * Check if all slots covered by given range have a swap count >= 1.
+  * Retrieves the shadow if there is one. If @memcg_id is not NULL, also
+  * checks if all slots belong to the same cgroup and return the cgroup
+- * private id.
++ * private id. A range that is partly in zswap is not suitable either.
+  *
+  * Context: Caller must lock the cluster.
+  * Return: 0 if success, error code if failed.
+@@ -213,6 +213,11 @@ static int __swap_cache_add_check(struct swap_cluster_info *ci,
+ 			return -EBUSY;
+ 	} while (++ci_off < ci_end);
+ 
++	/* A folio can be read from zswap or from the device, not from both. */
++	targ_entry.val = round_down(targ_entry.val, nr);
++	if (!zswap_range_is_uniform(targ_entry, nr))
++		return -EBUSY;
++
+ 	return 0;
+ }
+ 
+diff --git a/mm/zswap.c b/mm/zswap.c
+index ae19e30..955a4bf 100644
+--- a/mm/zswap.c
++++ b/mm/zswap.c
+@@ -20,6 +20,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/types.h>
+ #include <linux/atomic.h>
++#include <linux/blkdev.h>
+ #include <linux/swap_ops.h>
+ #include <linux/crypto.h>
+ #include <linux/scatterlist.h>
+@@ -86,6 +87,9 @@ static bool zswap_pool_reached_full;
+ 
+ static int zswap_setup(void);
+ 
++/* Pages of a large folio that zswap_store() handles in one pass. */
++#define ZSWAP_STORE_BATCH 4U
++
+ /* Enable/disable zswap */
+ static DEFINE_STATIC_KEY_MAYBE(CONFIG_ZSWAP_DEFAULT_ON, zswap_ever_enabled);
+ static bool zswap_enabled = IS_ENABLED(CONFIG_ZSWAP_DEFAULT_ON);
+@@ -137,14 +141,25 @@ bool zswap_never_enabled(void)
+ * data structures
+ **********************************/
+ 
+-struct crypto_acomp_ctx {
+-	struct crypto_acomp *acomp;
++struct zswap_acomp_req {
+ 	struct acomp_req *req;
+ 	struct crypto_wait wait;
+-	u8 *buffer;
+ 	struct mutex mutex;
+ };
+ 
++/* The compression mutex also protects the output buffer. */
++struct zswap_comp_ctx {
++	struct zswap_acomp_req areq;
++	u8 *buffer;
++};
++
++/* Separate requests, so that decompression does not wait for compression. */
++struct crypto_acomp_ctx {
++	struct crypto_acomp *acomp;
++	struct zswap_comp_ctx comp;
++	struct zswap_acomp_req decomp;	/* unused with on-stack requests */
++};
++
+ /*
+  * The lock ordering is zswap_tree.lock -> zswap_pool.lru_lock.
+  * The only case where lru_lock is not acquired while holding tree.lock is
+@@ -211,7 +226,7 @@ struct zswap_entry {
+ 
+ /*
+  * No RCU section is needed around the returned pointer: a stored entry pins
+- * its pool via percpu_ref (taken in zswap_store_page()), so the id cannot be
++ * its pool via percpu_ref (taken when it is stored), so the id cannot be
+  * reused under us.  Callers WARN and handle a NULL from a corrupt pool_idx.
+  */
+ static struct zswap_pool *zswap_entry_pool(struct zswap_entry *entry)
+@@ -270,14 +285,10 @@ static void acomp_ctx_free(struct crypto_acomp_ctx *acomp_ctx)
+ 	if (!acomp_ctx)
+ 		return;
+ 
+-	/*
+-	 * If there was an error in allocating @acomp_ctx->req, it
+-	 * would be set to NULL.
+-	 */
+-	if (acomp_ctx->req)
+-		acomp_request_free(acomp_ctx->req);
+-
+-	acomp_ctx->req = NULL;
++	acomp_request_free(acomp_ctx->comp.areq.req);
++	acomp_ctx->comp.areq.req = NULL;
++	acomp_request_free(acomp_ctx->decomp.req);
++	acomp_ctx->decomp.req = NULL;
+ 
+ 	/*
+ 	 * We have to handle both cases here: an error pointer return from
+@@ -289,8 +300,8 @@ static void acomp_ctx_free(struct crypto_acomp_ctx *acomp_ctx)
+ 
+ 	acomp_ctx->acomp = NULL;
+ 
+-	kfree(acomp_ctx->buffer);
+-	acomp_ctx->buffer = NULL;
++	kfree(acomp_ctx->comp.buffer);
++	acomp_ctx->comp.buffer = NULL;
+ }
+ 
+ static struct zswap_pool *zswap_pool_create(char *compressor)
+@@ -456,9 +467,9 @@ static int __must_check zswap_pool_tryget(struct zswap_pool *pool)
+ }
+ 
+ /* The caller must already have a reference. */
+-static void zswap_pool_get(struct zswap_pool *pool)
++static void zswap_pool_get_many(struct zswap_pool *pool, unsigned int nr)
+ {
+-	percpu_ref_get(&pool->ref);
++	percpu_ref_get_many(&pool->ref, nr);
+ }
+ 
+ static void zswap_pool_put(struct zswap_pool *pool)
+@@ -779,10 +790,11 @@ static void zswap_entry_free(struct zswap_entry *entry)
+ 	struct zswap_pool *pool = zswap_entry_pool(entry);
+ 
+ 	zswap_lru_del(entry);
+-	if (!WARN_ON_ONCE(!pool)) {
+-		zs_free(pool->zs_pool, entry->handle);
+-		zswap_pool_put(pool);
+-	}
++	if (WARN_ON_ONCE(!pool))
++		return;
++
++	zs_free(pool->zs_pool, entry->handle);
++	zswap_pool_put(pool);
+ 	if (entry->objcg) {
+ 		obj_cgroup_uncharge_zswap(entry->objcg, entry->length);
+ 		obj_cgroup_put(entry->objcg);
+@@ -796,6 +808,33 @@ static void zswap_entry_free(struct zswap_entry *entry)
+ /*********************************
+ * compressed storage functions
+ **********************************/
++static void zswap_set_acomp_req_callback(struct acomp_req *req,
++					 struct crypto_wait *wait)
++{
++	/*
++	 * if the backend of acomp is async zip, crypto_req_done() will wakeup
++	 * crypto_wait_req(); if the backend of acomp is scomp, the callback
++	 * won't be called, crypto_wait_req() will return without blocking.
++	 */
++	acomp_request_set_callback(req, CRYPTO_TFM_REQ_MAY_BACKLOG,
++				   crypto_req_done, wait);
++}
++
++static int zswap_acomp_req_init(struct zswap_acomp_req *areq,
++				struct crypto_acomp *acomp)
++{
++	/* acomp_request_alloc() returns NULL in case of an error. */
++	areq->req = acomp_request_alloc(acomp);
++	if (!areq->req)
++		return -ENOMEM;
++
++	crypto_init_wait(&areq->wait);
++	zswap_set_acomp_req_callback(areq->req, &areq->wait);
++
++	mutex_init(&areq->mutex);
++	return 0;
++}
++
+ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
+ {
+ 	struct zswap_pool *pool = hlist_entry(node, struct zswap_pool, node);
+@@ -811,8 +850,8 @@ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
+ 		return 0;
+ 	}
+ 
+-	acomp_ctx->buffer = kmalloc_node(PAGE_SIZE, GFP_KERNEL, cpu_to_node(cpu));
+-	if (!acomp_ctx->buffer)
++	acomp_ctx->comp.buffer = kmalloc_node(PAGE_SIZE, GFP_KERNEL, cpu_to_node(cpu));
++	if (!acomp_ctx->comp.buffer)
+ 		return ret;
+ 
+ 	/*
+@@ -827,27 +866,21 @@ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
+ 		goto fail;
+ 	}
+ 
+-	/* acomp_request_alloc() returns NULL in case of an error. */
+-	acomp_ctx->req = acomp_request_alloc(acomp_ctx->acomp);
+-	if (!acomp_ctx->req) {
+-		pr_err("could not alloc crypto acomp_request %s\n",
+-		       pool->tfm_name);
+-		goto fail;
+-	}
+-
+-	crypto_init_wait(&acomp_ctx->wait);
++	ret = zswap_acomp_req_init(&acomp_ctx->comp.areq, acomp_ctx->acomp);
++	if (ret)
++		goto req_fail;
+ 
+-	/*
+-	 * if the backend of acomp is async zip, crypto_req_done() will wakeup
+-	 * crypto_wait_req(); if the backend of acomp is scomp, the callback
+-	 * won't be called, crypto_wait_req() will return without blocking.
+-	 */
+-	acomp_request_set_callback(acomp_ctx->req, CRYPTO_TFM_REQ_MAY_BACKLOG,
+-				   crypto_req_done, &acomp_ctx->wait);
++	/* Skip the per-CPU request when decompression can use the stack. */
++	if (acomp_is_async(acomp_ctx->acomp)) {
++		ret = zswap_acomp_req_init(&acomp_ctx->decomp, acomp_ctx->acomp);
++		if (ret)
++			goto req_fail;
++	}
+ 
+-	mutex_init(&acomp_ctx->mutex);
+ 	return 0;
+ 
++req_fail:
++	pr_err("could not alloc crypto acomp_request %s\n", pool->tfm_name);
+ fail:
+ 	acomp_ctx_free(acomp_ctx);
+ 	return ret;
+@@ -856,7 +889,7 @@ static int zswap_cpu_comp_prepare(unsigned int cpu, struct hlist_node *node)
+ static bool zswap_compress(struct folio *folio, long index,
+ 			   struct zswap_entry *entry, struct zswap_pool *pool)
+ {
+-	struct crypto_acomp_ctx *acomp_ctx;
++	struct zswap_comp_ctx *comp_ctx;
+ 	struct scatterlist input, output;
+ 	int comp_ret = 0, alloc_ret = 0;
+ 	unsigned int dlen = PAGE_SIZE;
+@@ -865,15 +898,16 @@ static bool zswap_compress(struct folio *folio, long index,
+ 	u8 *dst;
+ 	bool mapped = false;
+ 
+-	acomp_ctx = raw_cpu_ptr(pool->acomp_ctx);
+-	mutex_lock(&acomp_ctx->mutex);
++	comp_ctx = &raw_cpu_ptr(pool->acomp_ctx)->comp;
++	mutex_lock(&comp_ctx->areq.mutex);
+ 
+-	dst = acomp_ctx->buffer;
++	dst = comp_ctx->buffer;
+ 	sg_init_table(&input, 1);
+ 	sg_set_folio(&input, folio, PAGE_SIZE, index * PAGE_SIZE);
+ 
+ 	sg_init_one(&output, dst, PAGE_SIZE);
+-	acomp_request_set_params(acomp_ctx->req, &input, &output, PAGE_SIZE, dlen);
++	acomp_request_set_params(comp_ctx->areq.req, &input, &output,
++				 PAGE_SIZE, dlen);
+ 
+ 	/*
+ 	 * it maybe looks a little bit silly that we send an asynchronous request,
+@@ -885,10 +919,18 @@ static bool zswap_compress(struct folio *folio, long index,
+ 	 * existing method to send the second page before the first page is done
+ 	 * in one thread doing zswap.
+ 	 * but in different threads running on different cpu, we have different
+-	 * acomp instance, so multiple threads can do (de)compression in parallel.
++	 * acomp instance, and compression and decompression use separate
++	 * requests, so multiple threads can do (de)compression in parallel.
+ 	 */
+-	comp_ret = crypto_wait_req(crypto_acomp_compress(acomp_ctx->req), &acomp_ctx->wait);
+-	dlen = acomp_ctx->req->dlen;
++	comp_ret = crypto_wait_req(crypto_acomp_compress(comp_ctx->areq.req),
++				   &comp_ctx->areq.wait);
++	dlen = comp_ctx->areq.req->dlen;
++	if (!comp_ret) {
++		if (dlen == PAGE_SIZE)
++			comp_ret = -ENOSPC;
++		else if (WARN_ON_ONCE(!dlen || dlen > PAGE_SIZE))
++			comp_ret = -EINVAL;
++	}
+ 
+ 	/*
+ 	 * If a page cannot be compressed into a size smaller than PAGE_SIZE,
+@@ -897,11 +939,10 @@ static bool zswap_compress(struct folio *folio, long index,
+ 	 * only adds metadata overhead.  swap_writeout() will put the page back
+ 	 * to the active LRU list in the case.
+ 	 */
+-	if (comp_ret || !dlen || dlen >= PAGE_SIZE) {
++	if (comp_ret) {
+ 		rcu_read_lock();
+ 		if (!mem_cgroup_zswap_writeback_enabled(folio_memcg(folio))) {
+ 			rcu_read_unlock();
+-			comp_ret = comp_ret ? comp_ret : -EINVAL;
+ 			goto unlock;
+ 		}
+ 		rcu_read_unlock();
+@@ -932,23 +973,19 @@ static bool zswap_compress(struct folio *folio, long index,
+ 	else if (alloc_ret)
+ 		zswap_reject_alloc_fail++;
+ 
+-	mutex_unlock(&acomp_ctx->mutex);
++	mutex_unlock(&comp_ctx->areq.mutex);
+ 	return comp_ret == 0 && alloc_ret == 0;
+ }
+ 
+-static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
++static bool __zswap_decompress(struct zswap_entry *entry,
++			       struct zswap_pool *pool, struct acomp_req *req,
++			       struct crypto_wait *wait, struct folio *folio,
++			       long index)
+ {
+-	struct zswap_pool *pool = zswap_entry_pool(entry);
+ 	struct scatterlist input[2]; /* zsmalloc returns an SG list 1-2 entries */
+ 	struct scatterlist output;
+-	struct crypto_acomp_ctx *acomp_ctx;
+ 	int ret = 0, dlen;
+ 
+-	if (WARN_ON_ONCE(!pool))
+-		return false;
+-
+-	acomp_ctx = raw_cpu_ptr(pool->acomp_ctx);
+-	mutex_lock(&acomp_ctx->mutex);
+ 	zs_obj_read_sg_begin(pool->zs_pool, entry->handle, input, entry->length);
+ 
+ 	/* zswap entries of length PAGE_SIZE are not compressed. */
+@@ -957,23 +994,21 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
+ 
+ 		WARN_ON_ONCE(input->length != PAGE_SIZE);
+ 
+-		dst = kmap_local_folio(folio, 0);
++		dst = kmap_local_folio(folio, index * PAGE_SIZE);
+ 		memcpy_from_sglist(dst, input, 0, PAGE_SIZE);
+ 		dlen = PAGE_SIZE;
+ 		kunmap_local(dst);
+ 		flush_dcache_folio(folio);
+ 	} else {
+ 		sg_init_table(&output, 1);
+-		sg_set_folio(&output, folio, PAGE_SIZE, 0);
+-		acomp_request_set_params(acomp_ctx->req, input, &output,
+-					 entry->length, PAGE_SIZE);
+-		ret = crypto_acomp_decompress(acomp_ctx->req);
+-		ret = crypto_wait_req(ret, &acomp_ctx->wait);
+-		dlen = acomp_ctx->req->dlen;
++		sg_set_folio(&output, folio, PAGE_SIZE, index * PAGE_SIZE);
++		acomp_request_set_params(req, input, &output, entry->length, PAGE_SIZE);
++		ret = crypto_acomp_decompress(req);
++		ret = crypto_wait_req(ret, wait);
++		dlen = req->dlen;
+ 	}
+ 
+ 	zs_obj_read_sg_end(pool->zs_pool, entry->handle);
+-	mutex_unlock(&acomp_ctx->mutex);
+ 
+ 	if (!ret && dlen == PAGE_SIZE)
+ 		return true;
+@@ -987,9 +1022,55 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
+ 	return false;
+ }
+ 
++/* Decompress @entry into the page at @index of @folio. */
++static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio,
++			     long index)
++{
++	struct zswap_pool *pool = zswap_entry_pool(entry);
++	struct crypto_acomp_ctx *acomp_ctx;
++	bool ret;
++
++	if (WARN_ON_ONCE(!pool))
++		return false;
++
++	acomp_ctx = raw_cpu_ptr(pool->acomp_ctx);
++	/*
++	 * Use a private on-stack request when the transform supports it.
++	 * Otherwise serialize decompression on the shared per-CPU request.
++	 */
++	if (!acomp_ctx->decomp.req) {
++		ACOMP_REQUEST_ON_STACK(req, acomp_ctx->acomp);
++		DECLARE_CRYPTO_WAIT(wait);
++
++		zswap_set_acomp_req_callback(req, &wait);
++		return __zswap_decompress(entry, pool, req, &wait, folio, index);
++	}
++
++	mutex_lock(&acomp_ctx->decomp.mutex);
++	ret = __zswap_decompress(entry, pool, acomp_ctx->decomp.req,
++				 &acomp_ctx->decomp.wait, folio, index);
++	mutex_unlock(&acomp_ctx->decomp.mutex);
++	return ret;
++}
++
+ /*********************************
+ * writeback code
+ **********************************/
++/* State shared by all the entries written back by one LRU walk. */
++struct zswap_shrink_ctl {
++	/*
++	 * Collects the writeback of consecutive entries into as few IOs as
++	 * possible. The owner of the walk must submit what is left in it
++	 * once it is done.
++	 */
++	struct swap_io_ctx io_ctx;
++	/*
++	 * If not NULL, stop the walk when writeback finds a folio already in
++	 * the swap cache, and set it to true.
++	 */
++	bool *encountered_page_in_swapcache;
++};
++
+ /*
+  * Attempts to free an entry by adding a folio to the swap cache,
+  * decompressing the entry data into the folio, and issuing a
+@@ -1001,8 +1082,12 @@ static bool zswap_decompress(struct zswap_entry *entry, struct folio *folio)
+  * in the first place.  After the folio has been decompressed into
+  * the swap cache, the compressed version stored by zswap can be
+  * freed.
++ *
++ * The folio is only added to @ctx here, it is up to the owner of @ctx to
++ * submit the IO.
+  */
+-static int zswap_writeback_entry(struct zswap_entry *entry,
++static int zswap_writeback_entry(struct swap_io_ctx *ctx,
++				 struct zswap_entry *entry,
+ 				 swp_entry_t swpentry)
+ {
+ 	struct xarray *tree;
+@@ -1010,7 +1095,6 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 	struct folio *folio;
+ 	struct mempolicy *mpol;
+ 	struct swap_info_struct *si;
+-	struct swap_io_ctx ctx = {};
+ 	int ret = 0;
+ 
+ 	/* try to allocate swap cache folio */
+@@ -1050,7 +1134,7 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 		goto err;
+ 	}
+ 
+-	if (!zswap_decompress(entry, folio)) {
++	if (!zswap_decompress(entry, folio, 0)) {
+ 		ret = -EIO;
+ 		goto err;
+ 	}
+@@ -1082,8 +1166,7 @@ static int zswap_writeback_entry(struct zswap_entry *entry,
+ 	folio_put(folio);
+ 
+ 	/* start writeback */
+-	__swap_writeout(&ctx, folio);
+-	swap_write_submit(&ctx);
++	__swap_writeout(ctx, folio);
+ 
+ 	return 0;
+ 
+@@ -1123,7 +1206,7 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
+ 				       void *arg)
+ {
+ 	struct zswap_entry *entry = container_of(item, struct zswap_entry, lru);
+-	bool *encountered_page_in_swapcache = (bool *)arg;
++	struct zswap_shrink_ctl *ctl = arg;
+ 	swp_entry_t swpentry;
+ 	enum lru_status ret = LRU_REMOVED_RETRY;
+ 	int writeback_result;
+@@ -1178,7 +1261,7 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
+ 	 */
+ 	spin_unlock(&l->lock);
+ 
+-	writeback_result = zswap_writeback_entry(entry, swpentry);
++	writeback_result = zswap_writeback_entry(&ctl->io_ctx, entry, swpentry);
+ 
+ 	if (writeback_result) {
+ 		zswap_reject_reclaim_fail++;
+@@ -1189,9 +1272,9 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
+ 		 * into the warmer region. We should terminate shrinking (if we're in the dynamic
+ 		 * shrinker context).
+ 		 */
+-		if (writeback_result == -EEXIST && encountered_page_in_swapcache) {
++		if (writeback_result == -EEXIST && ctl->encountered_page_in_swapcache) {
+ 			ret = LRU_STOP;
+-			*encountered_page_in_swapcache = true;
++			*ctl->encountered_page_in_swapcache = true;
+ 		}
+ 	} else {
+ 		zswap_written_back_pages++;
+@@ -1203,8 +1286,12 @@ static enum lru_status shrink_memcg_cb(struct list_head *item, struct list_lru_o
+ static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
+ 		struct shrink_control *sc)
+ {
+-	unsigned long shrink_ret;
+ 	bool encountered_page_in_swapcache = false;
++	struct zswap_shrink_ctl ctl = {
++		.encountered_page_in_swapcache = &encountered_page_in_swapcache,
++	};
++	unsigned long shrink_ret;
++	struct blk_plug plug;
+ 
+ 	if (!zswap_shrinker_enabled ||
+ 			!mem_cgroup_zswap_writeback_enabled(sc->memcg)) {
+@@ -1212,8 +1299,12 @@ static unsigned long zswap_shrinker_scan(struct shrinker *shrinker,
+ 		return SHRINK_STOP;
+ 	}
+ 
++	blk_start_plug(&plug);
+ 	shrink_ret = list_lru_shrink_walk(&zswap_list_lru, sc, &shrink_memcg_cb,
+-		&encountered_page_in_swapcache);
++		&ctl);
++
++	swap_write_submit(&ctl.io_ctx);
++	blk_finish_plug(&plug);
+ 
+ 	if (encountered_page_in_swapcache)
+ 		return SHRINK_STOP;
+@@ -1319,7 +1410,9 @@ static struct shrinker *zswap_alloc_shrinker(void)
+  */
+ static int shrink_memcg(struct mem_cgroup *memcg)
+ {
++	struct zswap_shrink_ctl ctl = {};
+ 	int nid, shrunk = 0, scanned = 0;
++	struct blk_plug plug;
+ 
+ 	if (!mem_cgroup_zswap_writeback_enabled(memcg))
+ 		return -ENOENT;
+@@ -1331,14 +1424,18 @@ static int shrink_memcg(struct mem_cgroup *memcg)
+ 	if (memcg && !mem_cgroup_online(memcg))
+ 		return -ENOENT;
+ 
++	blk_start_plug(&plug);
+ 	for_each_node_state(nid, N_NORMAL_MEMORY) {
+ 		unsigned long nr_to_walk = SWAP_CLUSTER_MAX;
+ 
+ 		shrunk += list_lru_walk_one(&zswap_list_lru, nid, memcg,
+-					    &shrink_memcg_cb, NULL, &nr_to_walk);
++					    &shrink_memcg_cb, &ctl, &nr_to_walk);
+ 		scanned += SWAP_CLUSTER_MAX - nr_to_walk;
+ 	}
+ 
++	swap_write_submit(&ctl.io_ctx);
++	blk_finish_plug(&plug);
++
+ 	/* Nothing was scanned: every LRU under @memcg was empty. */
+ 	if (!scanned)
+ 		return -ENOENT;
+@@ -1437,11 +1534,11 @@ static void shrink_worker(struct work_struct *w)
+ * main API
+ **********************************/
+ 
+-static bool zswap_store_page(struct folio *folio, long index,
+-			     struct obj_cgroup *objcg,
++/* Store an order-0 folio. */
++static bool zswap_store_page(struct folio *folio, struct obj_cgroup *objcg,
+ 			     struct zswap_pool *pool)
+ {
+-	swp_entry_t page_swpentry = folio_swap_entry(folio, index);
++	swp_entry_t page_swpentry = folio->swap;
+ 	struct zswap_entry *entry, *old;
+ 
+ 	/* allocate entry */
+@@ -1451,7 +1548,7 @@ static bool zswap_store_page(struct folio *folio, long index,
+ 		return false;
+ 	}
+ 
+-	if (!zswap_compress(folio, index, entry, pool))
++	if (!zswap_compress(folio, 0, entry, pool))
+ 		goto compress_failed;
+ 
+ 	/*
+@@ -1487,10 +1584,11 @@ static bool zswap_store_page(struct folio *folio, long index,
+ 	 * The opposite actions will be performed by zswap_entry_free()
+ 	 * when the entry is removed from the tree.
+ 	 */
+-	zswap_pool_get(pool);
++	zswap_pool_get_many(pool, 1);
+ 	if (objcg) {
+ 		obj_cgroup_get(objcg);
+-		obj_cgroup_charge_zswap(objcg, entry->length);
++		obj_cgroup_charge_zswap_many(objcg, entry->length, 1,
++					     entry->length == PAGE_SIZE);
+ 	}
+ 	atomic_long_inc(&zswap_stored_pages);
+ 	if (entry->length == PAGE_SIZE)
+@@ -1523,15 +1621,133 @@ static bool zswap_store_page(struct folio *folio, long index,
+ 	return false;
+ }
+ 
++/*
++ * Store @nr pages of @folio, starting with the page at @index. Each step runs
++ * over the whole batch before the next one starts, and the pool references,
++ * the objcg charge and the counters are updated once for the batch.
++ *
++ * On failure no entry of this batch is left in the tree. The caller removes
++ * the entries of earlier batches with zswap_invalidate().
++ *
++ * This is for large folios. An order-0 folio gains nothing from the array and
++ * the four loops, and goes through zswap_store_page().
++ */
++static noinline_for_stack bool
++zswap_store_batch(struct folio *folio, long index, unsigned int nr,
++		  struct obj_cgroup *objcg, struct zswap_pool *pool)
++{
++	struct zswap_entry *entries[ZSWAP_STORE_BATCH];
++	unsigned int allocated, compressed = 0, stored = 0;
++	unsigned int i, nr_incompressible = 0;
++	size_t size = 0;
++
++	for (allocated = 0; allocated < nr; allocated++) {
++		struct zswap_entry *entry;
++
++		entry = zswap_entry_cache_alloc(GFP_KERNEL, folio_nid(folio));
++		if (!entry) {
++			zswap_reject_kmemcache_fail++;
++			goto fail;
++		}
++
++		/*
++		 * Fill in the entry before the xa_store() below publishes it,
++		 * or a concurrent reader could resolve a stale pool_idx left by
++		 * slab reuse to an unrelated live pool.
++		 */
++		entry->swpentry = folio_swap_entry(folio, index + allocated);
++		entry->pool_idx = pool->idx;
++		entry->objcg = objcg;
++		entry->referenced = true;
++		INIT_LIST_HEAD(&entry->lru);
++		entries[allocated] = entry;
++	}
++
++	for (; compressed < nr; compressed++) {
++		struct zswap_entry *entry = entries[compressed];
++
++		if (!zswap_compress(folio, index + compressed, entry, pool))
++			goto fail;
++		size += entry->length;
++		if (entry->length == PAGE_SIZE)
++			nr_incompressible++;
++	}
++
++	for (; stored < nr; stored++) {
++		struct zswap_entry *entry = entries[stored], *old;
++
++		old = xa_store(swap_zswap_tree(entry->swpentry),
++			       swp_offset(entry->swpentry), entry, GFP_KERNEL);
++		if (xa_is_err(old)) {
++			int err = xa_err(old);
++
++			WARN_ONCE(err != -ENOMEM, "unexpected xarray error: %d\n", err);
++			zswap_reject_alloc_fail++;
++			goto fail;
++		}
++
++		/*
++		 * We may have had an existing entry that became stale when
++		 * the folio was redirtied and now the new version is being
++		 * swapped out. Get rid of the old.
++		 */
++		if (old)
++			zswap_entry_free(old);
++	}
++
++	/*
++	 * The entries are compressed and stored in the tree, there is no
++	 * further possibility of failure. Grab refs to the pool and objcg,
++	 * charge zswap memory, and increment zswap_stored_pages.
++	 * The opposite actions will be performed by zswap_entry_free()
++	 * when an entry is removed from the tree.
++	 */
++	zswap_pool_get_many(pool, nr);
++	if (objcg) {
++		obj_cgroup_get_many(objcg, nr);
++		obj_cgroup_charge_zswap_many(objcg, size, nr, nr_incompressible);
++	}
++	atomic_long_add(nr, &zswap_stored_pages);
++	if (nr_incompressible)
++		atomic_long_add(nr_incompressible,
++				&zswap_stored_incompressible_pages);
++
++	/*
++	 * The entries are already in the xarray without their references and
++	 * charges. This is safe because:
++	 *
++	 * 1. Concurrent stores, loads and invalidations are excluded by the
++	 *    folio lock.
++	 *
++	 * 2. Writeback is excluded by the entries not being on the LRU yet.
++	 *    The publishing order matters to prevent writeback from seeing
++	 *    an incoherent entry.
++	 */
++	for (i = 0; i < nr; i++)
++		zswap_lru_add(entries[i]);
++
++	return true;
++
++fail:
++	for (i = 0; i < stored; i++)
++		xa_erase(swap_zswap_tree(entries[i]->swpentry),
++			 swp_offset(entries[i]->swpentry));
++	for (i = 0; i < compressed; i++)
++		zs_free(pool->zs_pool, entries[i]->handle);
++	for (i = 0; i < allocated; i++)
++		zswap_entry_cache_free(entries[i]);
++	return false;
++}
++
+ bool zswap_store(struct folio *folio)
+ {
+-	long nr_pages = folio_nr_pages(folio);
++	unsigned long nr_pages = folio_nr_pages(folio);
+ 	swp_entry_t swp = folio->swap;
+ 	struct obj_cgroup *objcg = NULL;
+ 	struct mem_cgroup *memcg = NULL;
+ 	struct zswap_pool *pool;
+ 	bool ret = false;
+-	long index;
++	unsigned long index;
+ 
+ 	VM_WARN_ON_ONCE(!folio_test_locked(folio));
+ 	VM_WARN_ON_ONCE(!folio_test_swapcache(folio));
+@@ -1565,8 +1781,14 @@ bool zswap_store(struct folio *folio)
+ 		mem_cgroup_put(memcg);
+ 	}
+ 
+-	for (index = 0; index < nr_pages; ++index) {
+-		if (!zswap_store_page(folio, index, objcg, pool))
++	if (nr_pages == 1 && !zswap_store_page(folio, objcg, pool))
++		goto put_pool;
++
++	for (index = 0; nr_pages > 1 && index < nr_pages;
++	     index += ZSWAP_STORE_BATCH) {
++		if (!zswap_store_batch(folio, index,
++				       min(nr_pages - index, ZSWAP_STORE_BATCH),
++				       objcg, pool))
+ 			goto put_pool;
+ 	}
+ 
+@@ -1596,6 +1818,27 @@ bool zswap_store(struct folio *folio)
+ 	return ret;
+ }
+ 
++static noinline_for_stack bool zswap_range_is_present(swp_entry_t entry,
++						      unsigned int nr)
++{
++	pgoff_t offset = swp_offset(entry);
++	struct xarray *tree = swap_zswap_tree(entry);
++	unsigned long index = offset;
++
++	if (xa_empty(tree))
++		return false;
++
++	/*
++	 * A pinned range is at most SWAPFILE_CLUSTER slots and is aligned to
++	 * its own size, so one tree covers all of it and a single lookup is
++	 * enough. Scanning only part of the range would report a false
++	 * "absent" and let the caller read a stale copy from the device.
++	 */
++	BUILD_BUG_ON(SWAPFILE_CLUSTER > ZSWAP_ADDRESS_SPACE_PAGES);
++
++	return xa_find(tree, &index, offset + nr - 1, XA_PRESENT);
++}
++
+ /**
+  * zswap_is_present() - is any slot in [entry, entry + nr) in zswap?
+  * @entry: base swap entry of the range
+@@ -1605,34 +1848,111 @@ bool zswap_store(struct folio *folio)
+  * change under it.
+  * Return: true if at least one slot in the range is in zswap.
+  */
+-static bool zswap_is_present(swp_entry_t entry, unsigned int nr)
++bool zswap_is_present(swp_entry_t entry, unsigned int nr)
++{
++	if (zswap_never_enabled())
++		return false;
++
++	/* Each fault on a swap entry asks for one slot. */
++	if (nr == 1)
++		return xa_load(swap_zswap_tree(entry), swp_offset(entry));
++
++	return zswap_range_is_present(entry, nr);
++}
++
++/**
++ * zswap_range_is_uniform() - is all of [entry, entry + nr) in one backend?
++ * @entry: base swap entry of the range, aligned to @nr
++ * @nr: number of contiguous slots to check, at most SWAPFILE_CLUSTER
++ *
++ * One folio can be read from zswap or from the swap device, not from both.
++ * Zswap writeback works on single slots, so a range that was stored as one
++ * large folio can be split between the two.
++ *
++ * Context: The caller must hold the lock of the swap cluster and have checked
++ * that no slot of the range is in the swap cache. A store, a load and a
++ * writeback each need a locked folio in the swap cache before they change the
++ * tree, and the cluster lock keeps such a folio out.
++ * Return: true if either every slot of the range is in zswap or none is.
++ */
++bool zswap_range_is_uniform(swp_entry_t entry, unsigned int nr)
+ {
+ 	pgoff_t offset = swp_offset(entry);
+ 	struct xarray *tree = swap_zswap_tree(entry);
+-	unsigned long index = offset;
++	XA_STATE(xas, tree, offset);
++	unsigned int present = 0;
++	void *item;
++
++	if (zswap_never_enabled() || xa_empty(tree))
++		return true;
++
++	rcu_read_lock();
++	xas_for_each(&xas, item, offset + nr - 1) {
++		if (!xas_retry(&xas, item))
++			present++;
++	}
++	rcu_read_unlock();
++
++	return !present || present == nr;
++}
++
++/*
++ * Decompress a large folio. It stays clean, and its entries stay in the tree.
++ *
++ * Until a fault maps the folio, whoever cannot use it as a whole may drop it
++ * from the swap cache, see swap_cache_folio_mappable(). That is only right
++ * while the swapped out copy still exists. The fault that maps the folio calls
++ * zswap_load_commit().
++ */
++static noinline_for_stack int zswap_load_large(struct folio *folio)
++{
++	swp_entry_t swp = folio->swap;
++	pgoff_t offset = swp_offset(swp);
++	struct xarray *tree = swap_zswap_tree(swp);
++	long index, nr_pages = folio_nr_pages(folio);
++	struct zswap_entry *entry;
+ 
+ 	/*
+-	 * A pinned range is at most SWAPFILE_CLUSTER slots and is aligned to
+-	 * its own size, so one tree covers all of it and a single lookup is
+-	 * enough. Scanning only part of the range would report a false
+-	 * "absent" and let the caller read a stale copy from the device.
++	 * A large folio only gets into the swap cache if the whole range is in
++	 * zswap or none of it is, see zswap_range_is_uniform(). From then on
++	 * zswap cannot start a store or a writeback into the range.
+ 	 */
+-	BUILD_BUG_ON(SWAPFILE_CLUSTER > ZSWAP_ADDRESS_SPACE_PAGES);
++	if (!zswap_is_present(swp, nr_pages))
++		return -ENOENT;
+ 
+-	return xa_find(tree, &index, offset + nr - 1, XA_PRESENT);
++	for (index = 0; index < nr_pages; index++) {
++		entry = xa_load(tree, offset + index);
++		if (WARN_ON_ONCE(!entry) ||
++		    !zswap_decompress(entry, folio, index)) {
++			folio_unlock(folio);
++			return -EIO;
++		}
++		count_vm_event(ZSWPIN);
++		if (entry->objcg)
++			count_objcg_events(entry->objcg, ZSWPIN, 1);
++	}
++
++	folio_mark_uptodate(folio);
++	count_mthp_stat(folio_order(folio), MTHP_STAT_SWPIN);
++
++	folio_unlock(folio);
++	return 0;
+ }
+ 
+ /**
+  * zswap_load() - load a folio from zswap
+  * @folio: folio to load
+  *
++ * An order-0 folio takes the place of its entry: it is dirty on return, and
++ * the entry is gone. A large folio is clean on return and its entries are
++ * still there, until zswap_load_commit().
++ *
+  * Return: 0 on success, with the folio unlocked and marked up-to-date, or one
+  * of the following error codes:
+  *
+  *  -EIO: if the swapped out content was in zswap but could not be handed
+- *  back, either because decompression failed or because a slot in a
+- *  large-folio range is still in zswap and zswap cannot reconstruct a large
+- *  folio from per-page entries. The folio is unlocked, but NOT marked
++ *  back, either because decompression failed or because only a part of the
++ *  range of a large folio is in zswap. The folio is unlocked, but NOT marked
+  *  up-to-date, so that an IO error is emitted (e.g. do_swap_page() will
+  *  SIGBUS).
+  *
+@@ -1652,26 +1972,14 @@ int zswap_load(struct folio *folio)
+ 	if (zswap_never_enabled())
+ 		return -ENOENT;
+ 
+-	/*
+-	 * A large folio can legitimately reach zswap_load() with its whole
+-	 * range on the backing device, so scan the range rather than rejecting
+-	 * it outright. The caller has pinned every slot, so zswap cannot start
+-	 * a store or a writeback into the range while we look.
+-	 */
+-	if (folio_test_large(folio)) {
+-		if (WARN_ON_ONCE(zswap_is_present(swp,
+-						  folio_nr_pages(folio)))) {
+-			folio_unlock(folio);
+-			return -EIO;
+-		}
+-		return -ENOENT;
+-	}
++	if (folio_test_large(folio))
++		return zswap_load_large(folio);
+ 
+ 	entry = xa_load(tree, offset);
+ 	if (!entry)
+ 		return -ENOENT;
+ 
+-	if (!zswap_decompress(entry, folio)) {
++	if (!zswap_decompress(entry, folio, 0)) {
+ 		folio_unlock(folio);
+ 		return -EIO;
+ 	}
+@@ -1697,6 +2005,38 @@ int zswap_load(struct folio *folio)
+ 	return 0;
+ }
+ 
++/**
++ * zswap_load_commit() - drop the zswap entries of a large folio
++ * @folio: large folio in the swap cache that was just mapped
++ *
++ * After zswap_load() both a large folio and its entries hold the data. Once
++ * the folio is mapped nobody drops it for its size any more, and it becomes
++ * the only copy, like an order-0 folio in zswap_load(). Does nothing if the
++ * folio came from the swap device.
++ *
++ * A folio that is split before it is mapped does not get here. Its pages keep
++ * their entries, which is safe: a clean page can be dropped, the writeout of a
++ * dirty one replaces or invalidates the entry, and freeing the slot frees it.
++ *
++ * Context: The caller holds the folio lock. A page table lock may be held.
++ */
++void zswap_load_commit(struct folio *folio)
++{
++	swp_entry_t swp = folio->swap;
++	long nr_pages = folio_nr_pages(folio);
++
++	VM_WARN_ON_ONCE_FOLIO(!folio_test_locked(folio), folio);
++	VM_WARN_ON_ONCE_FOLIO(!folio_test_swapcache(folio), folio);
++	VM_WARN_ON_ONCE_FOLIO(!folio_test_anon(folio), folio);
++
++	if (!zswap_is_present(swp, nr_pages))
++		return;
++
++	/* Reclaim may drop a clean folio, so this comes first. */
++	folio_mark_dirty(folio);
++	zswap_invalidate(swp_type(swp), swp_offset(swp), nr_pages);
++}
++
+ void zswap_invalidate(int type, pgoff_t offset, unsigned long nr_entries)
+ {
+ 	struct zswap_entry *entry;

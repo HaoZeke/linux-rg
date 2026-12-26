@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Offline selftest for patch 0085 (zswap of 7.5, large-folio swapin) and its
+# ci/zswap-mthp guest. No root, no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0085-mm-zswap-75-mthp-large-folio.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q "=$patch=" docs/patches.org || fail "$patch missing from docs/patches.org"
+grep -q '| 0085 |' README.md || fail "0085 missing from README.md patch table"
+
+added=$(grep '^+' "$patch")
+for name in ZSWAP_STORE_BATCH zswap_store_batch zswap_range_is_uniform \
+	zswap_load_commit obj_cgroup_charge_zswap_many MAX_SYNC_COMP_REQSIZE swap_entry_synchronous; do
+	grep -q "$name" <<<"$added" || fail "$patch does not add $name"
+done
+# A folio on a swap file must not be read or written with the extent of its
+# first slot.
+grep -q '^+	if (!(si->flags & SWP_BLKDEV))$' "$patch" ||
+	fail "$patch lets a large folio in from a swap file"
+if grep -q '^diff --git a/drivers/block/zram/' "$patch"; then
+	fail "$patch touches zram"
+fi
+
+dir=ci/zswap-mthp
+wf=.github/workflows/zswap-mthp.yml
+for f in $dir/{guest.config,debug.config,init,run.sh,zswap-mthp-test.c} "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh ]] || fail "$dir/init and run.sh must be executable"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+
+# Each race has to be run, and has to show that it hit the window.
+for race in dontneed fork swapoff; do
+	grep -q "^	*race_test $race$" $dir/init || fail "$dir/init does not run the race $race"
+	grep -q "strcmp(kind, \"$race\")" $dir/zswap-mthp-test.c || fail "no race $race in the test program"
+done
+grep -q '^	check large_folios_dropped -gt 0$' $dir/init ||
+	fail "$dir/init does not check that a race was hit"
+
+# Each name that the guest checks has to be one that the test program prints.
+while read -r name; do
+	grep -q "result(\"$name\"" $dir/zswap-mthp-test.c ||
+		fail "$dir/init checks $name, which the test program does not print"
+done < <(sed -n 's/^\t*check \([a-z0-9_]*\) -.*/\1/p' $dir/init | sort -u)
+
+if command -v gcc >/dev/null 2>&1; then
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	gcc -O2 -Wall -Wextra -Werror -pthread -o "$tmp/test" $dir/zswap-mthp-test.c
+	status=0
+	"$tmp/test" 2>/dev/null || status=$?
+	[[ $status == 2 ]] || fail "the test program without arguments exits with $status, not 2"
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error $dir/init $dir/run.sh scripts/linux-rg-zswap-mthp-selftest
+fi
+
+echo "ok: patch 0085 metadata, workflow, scripts, and the test program"

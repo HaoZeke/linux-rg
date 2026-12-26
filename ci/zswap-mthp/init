@@ -1,0 +1,188 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It swaps memory out to
+# zswap and back in, on a swap disk and on a swap file. Each line that is not
+# what patch 0085 has to give is a FAIL.
+#
+# zswap_test.mb and zswap_test.stress on the kernel command line are the size
+# of the region in MiB and the seconds of the stress test and of each race, 0
+# for none.
+export PATH=/bin
+failed=0
+thp=/sys/kernel/mm/transparent_hugepage
+zswap=/sys/module/zswap/parameters
+cgroup=/sys/fs/cgroup/capped
+test=zswap-mthp-test
+mb=512
+stress=20
+
+title() { printf '\n=== %s\n' "$*"; }
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+put() {
+	echo "\$ echo $1 > $2"
+	echo "$1" >"$2" || fail "write $2"
+}
+
+# Runs the test program and keeps its output for the checks.
+run() {
+	echo "\$ $*"
+	"$@" >/tmp/out || fail "exit status of $*"
+	cat /tmp/out
+}
+
+# check NAME TEST NUMBER, for example: check mthp64_swpin -eq 0
+check() {
+	got=$(awk -v name="$1" '$1 == name { print $2 }' /tmp/out)
+	if [ -n "$got" ] && test "$got" "$2" "$3"; then
+		echo "ok    $1 $got ($2 $3)"
+	else
+		fail "$1 ${got:-missing} ($2 $3)"
+	fi
+}
+
+# After swapoff no page is left in zswap, and no memory is left in its pool.
+check_empty() {
+	for name in stored_pages pool_total_size; do
+		got=$(cat /sys/kernel/debug/zswap/$name)
+		if [ "$got" = 0 ]; then
+			echo "ok    zswap $name 0 after swapoff"
+		else
+			fail "zswap $name $got after swapoff"
+		fi
+	done
+}
+
+# race_test KIND [writeback]
+race_test() {
+	title "swap disk: $1 races with the fault that reads a folio${2:+, with $2 from zswap}"
+	[ -z "$2" ] || put Y $zswap/shrinker_enabled
+	run $test race "$stress" "$@"
+	[ -z "$2" ] || put N $zswap/shrinker_enabled
+	check large_folios_dropped -gt 0
+	[ -z "$2" ] || check zswpwb -gt 0
+	check zswap_entries_left -eq 0
+	check zeroed_pages -eq 0
+	check corrupt_pages -eq 0
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+for word in $(cat /proc/cmdline); do
+	case $word in
+	zswap_test.mb=*) mb=${word#*=} ;;
+	zswap_test.stress=*) stress=${word#*=} ;;
+	esac
+done
+
+echo '=== the guest'
+uname -r
+dmesg | grep -m 1 -i 'hypervisor detected' || echo 'no hypervisor detected'
+echo "zswap enabled $(cat $zswap/enabled), compressor $(cat $zswap/compressor)"
+echo +memory >/sys/fs/cgroup/cgroup.subtree_control
+mkdir "$cgroup"
+put never $thp/hugepages-2048kB/enabled
+put madvise $thp/hugepages-64kB/enabled
+put N $zswap/shrinker_enabled
+# A virtual disk calls itself a rotating one. An SSD does not, and its slots are
+# read ahead by address.
+echo 0 >/sys/block/vda/queue/rotational
+echo 0 >/sys/block/vdb/queue/rotational
+
+folios=$((mb * 16))
+pages=$((mb * 256))
+
+title "swap disk: $mb MiB in 64 KiB folios"
+mkswap /dev/vda >/dev/null
+swapon /dev/vda || fail swapon
+run $test refault "$mb"
+check folios_64k_before -eq $folios
+check mthp64_zswpout -eq $folios
+check mthp64_swpin -eq $folios
+check folios_64k_after -eq $folios
+check zswpin -eq $pages
+check swap_ra -eq 0
+check zswap_entries_left -eq 0
+check corrupt_pages -eq 0
+
+title 'swap disk: one page of each folio is read'
+run $test refault 64 16
+check mthp64_swpin -eq 1024
+check corrupt_pages -eq 0
+
+# A scan through debugfs does nothing while the shrinker is off.
+title 'swap disk: one page of each folio is on the disk, 15 are in zswap'
+put Y $zswap/shrinker_enabled
+run $test mixed 64
+put N $zswap/shrinker_enabled
+check folios_with_1_page_on_disk -eq 64
+check read_page_by_page -eq 64
+check mthp64_swpin -eq 0
+check mthp64_swpin_fallback -ge 64
+check folios_64k_after -eq 0
+check corrupt_pages -eq 0
+
+capped() {
+	title "$1: 4 KiB pages, $((mb / 2)) MiB in a cgroup of $((mb / 4)) MiB, $2 order"
+	put $((mb / 4))M $cgroup/memory.max
+	run sh -c "echo \$\$ >$cgroup/cgroup.procs && exec $test cap $((mb / 2)) $2"
+	check swap_ra -eq 0
+	check pswpin -eq 0
+	check corrupt_pages -eq 0
+}
+
+if [ "$stress" -gt 0 ]; then
+	title 'swap disk: threads write and check, with writeback from zswap'
+	put $((mb / 4))M $cgroup/memory.max
+	put $((mb / 32))M $cgroup/memory.zswap.max
+	run sh -c "echo \$\$ >$cgroup/cgroup.procs && exec $test stress $((mb / 2)) $stress 4"
+	check mthp64_swpin -gt 0
+	check zswpwb -gt 0
+	check corrupt_pages -eq 0
+	put max $cgroup/memory.zswap.max
+
+	race_test dontneed
+	race_test dontneed writeback
+	race_test fork
+	race_test fork writeback
+fi
+swapoff /dev/vda || fail swapoff
+check_empty
+
+# The test program turns the swap disk on and off by itself here.
+if [ "$stress" -gt 0 ]; then
+	race_test swapoff
+	race_test swapoff writeback
+	check_empty
+fi
+
+mkdir /tmp/disk
+mount -t ext4 /dev/vdb /tmp/disk || fail mount
+dd if=/dev/zero of=/tmp/disk/swapfile bs=1M count=$((mb * 3 / 2)) 2>/dev/null
+chmod 600 /tmp/disk/swapfile
+mkswap /tmp/disk/swapfile >/dev/null
+swapon /tmp/disk/swapfile || fail swapon
+
+capped 'swap file' seq
+capped 'swap file' random
+
+# The allocator hands out no slots for a whole folio on a swap file, so the
+# folio is split on the way out and comes back page by page.
+title 'swap file: 64 MiB in 64 KiB folios'
+run $test refault 64
+check mthp64_zswpout -eq 0
+check mthp64_swpin -eq 0
+check corrupt_pages -eq 0
+swapoff /tmp/disk/swapfile || fail swapoff
+check_empty
+
+echo
+echo "zswap-mthp test: $failed checks failed"
+poweroff -f
