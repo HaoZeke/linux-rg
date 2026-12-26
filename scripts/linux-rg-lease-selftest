@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# The headers of 0072 as a C compiler sees them, with and without the driver,
+# and the files of the guest test. ci/rg-lease/run.sh tests the driver itself.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+patch=$repo/0072-misc-rust-rg-lease-broker.patch
+test=$repo/ci/rg-lease
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work"/{kernel,uapi}/linux
+
+# added FILE: the content of a file that the patch creates
+added() {
+	sed -n "\\,^+++ b/$1\$,,/^diff /{/^+++/d;s/^+//p}" "$patch"
+}
+added include/linux/rg_lease.h >"$work/kernel/linux/rg_lease.h"
+added include/uapi/linux/rg_lease.h >"$work/uapi/linux/rg_lease.h"
+for file in "$work"/{kernel,uapi}/linux/rg_lease.h; do
+	[[ -s $file ]] || fail "0072 does not add ${file#"$work"/}"
+done
+
+# The types that the kernel's own linux/types.h gives.
+cat >"$work/kernel/linux/types.h" <<'TYPES'
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+TYPES
+cat >"$work/caller.c" <<'CALLER'
+#include <linux/rg_lease.h>
+int main(void) { return rg_lease_active(1, 2); }
+CALLER
+flags=(-std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter)
+
+gcc "${flags[@]}" -I "$work/kernel" -o "$work/stub" "$work/caller.c" \
+	|| fail "the stub does not build"
+"$work/stub" || fail "the stub does not return false"
+gcc "${flags[@]}" -DCONFIG_RG_AGENT_LEASE -I "$work/kernel" \
+	-c -o "$work/caller.o" "$work/caller.c" \
+	|| fail "the declaration does not build"
+nm -u "$work/caller.o" | grep -qw rg_lease_active \
+	|| fail "with the driver a caller does not ask for the symbol"
+added drivers/misc/rg_lease_export.c | grep -qx 'EXPORT_SYMBOL_GPL(rg_lease_active);' \
+	|| fail "the symbol is not exported"
+
+# open() and ioctl() each have to ask, and for the initial user namespace.
+driver=$(added drivers/misc/rg_lease.rs)
+grep -q 'bindings::capable(bindings::CAP_SYS_ADMIN ' <<<"$driver" \
+	|| fail "the driver does not check CAP_SYS_ADMIN"
+! grep -q 'ns_capable' <<<"$driver" \
+	|| fail "the driver accepts a capability of another user namespace"
+for function in open ioctl; do
+	sed -n "/^    fn $function(/,/^    }/p" <<<"$driver" | grep -qx '        require_admin()?;' \
+		|| fail "$function() does not check the capability"
+done
+
+# The numbers are ABI. A 32-bit program has to get the same ones.
+cat >"$work/abi.c" <<'ABI'
+#include <linux/rg_lease.h>
+_Static_assert(sizeof(struct rg_lease_mint) == 16, "mint size");
+_Static_assert(sizeof(struct rg_lease_query) == 16, "query size");
+_Static_assert(__builtin_offsetof(struct rg_lease_mint, cap_bit) == 8, "cap_bit");
+_Static_assert(__builtin_offsetof(struct rg_lease_mint, ttl_ms) == 12, "ttl_ms");
+_Static_assert(__builtin_offsetof(struct rg_lease_query, remaining_ms) == 12, "remaining_ms");
+_Static_assert(RG_LEASE_IOCTL_MINT == 0x4010bb00, "mint number");
+_Static_assert(RG_LEASE_IOCTL_QUERY == 0xc010bb01, "query number");
+ABI
+gcc "${flags[@]}" -I "$work/uapi" -c -o "$work/abi.o" "$work/abi.c" \
+	|| fail "the ABI changed"
+if echo 'int x;' | gcc -m32 -xc -c -o /dev/null - 2>/dev/null &&
+	echo '#include <linux/types.h>' | gcc -m32 -xc -c -o /dev/null - 2>/dev/null; then
+	gcc -m32 "${flags[@]}" -I "$work/uapi" -c -o "$work/abi32.o" "$work/abi.c" \
+		|| fail "a 32-bit program gets another ABI"
+fi
+
+grep -qx '  0072-misc-rust-rg-lease-broker.patch' "$repo/PKGBUILD" \
+	|| fail "PKGBUILD does not apply 0072"
+grep -qx 'CONFIG_RG_AGENT_LEASE=y' "$repo/config.x86_64" \
+	|| fail "config.x86_64 does not build the driver"
+
+gcc "${flags[@]}" -I "$work/uapi" -o "$work/lease-test" "$test/lease-test.c" \
+	|| fail "lease-test.c does not build"
+rc=0
+"$work/lease-test" >/dev/null 2>&1 || rc=$?
+((rc == 2)) || fail "lease-test without arguments exits with $rc, not 2"
+bash -n "$test/run.sh" || fail "run.sh does not parse"
+sh -n "$test/init" || fail "init does not parse"
+
+echo 'linux-rg-lease-selftest: ok'

@@ -1,0 +1,98 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It shows the device, runs
+# lease-test on it, and compares the counters and the log of the driver with
+# what the test did.
+export PATH=/bin HOME=/tmp
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+finish() {
+	echo
+	echo "rg-lease test: $failed checks failed"
+	poweroff -f
+	# The power goes off a moment after poweroff returns.
+	sleep 60
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+chmod 1777 /tmp
+echo 'root:x:0:0::/tmp:/bin/sh
+nobody:x:65534:65534::/tmp:/bin/sh' >/etc/passwd
+uname -r
+grep -E '^CONFIG_(RUST|RG_AGENT_LEASE)=' /kernel.config
+cgroups=/sys/fs/cgroup
+mkdir -p $cgroups/agent/tool $cgroups/other
+
+title 'the device'
+echo '# ls -l /dev/rg_lease'
+ls -l /dev/rg_lease 2>&1
+check 600 "$(stat -c %a /dev/rg_lease 2>/dev/null)" 'mode of /dev/rg_lease'
+if [ -e /dev/rg_lease ]; then
+	su -s /bin/sh nobody -c ': <>/dev/rg_lease' 2>/tmp/err && echo opened >/tmp/err
+	check 1 "$(grep -c 'Permission denied' /tmp/err)" 'nobody is refused'
+fi
+if [ -e /lease-probe.ko ]; then
+	insmod /lease-probe.ko || check loaded failed 'the module that asks'
+fi
+
+limit=$(sed -n 's/.*rg_lease\.max_ttl_ms=\([0-9]*\).*/\1/p' /proc/cmdline)
+title 'the leases'
+echo "# lease-test check $cgroups/agent $cgroups/other $cgroups/agent/tool $limit"
+lease-test check $cgroups/agent $cgroups/other $cgroups/agent/tool "$limit"
+check 0 $? 'exit status of lease-test check'
+# A kernel without the driver has nothing more to show.
+[ -e /dev/rg_lease ] || finish
+
+title 'the view of the driver'
+active=/sys/kernel/debug/rg_lease/active
+# Another process holds a lease while the table is shown.
+lease-test hold $cgroups/agent 9 60000 &
+holder=$!
+sleep 1
+echo "# cat $active"
+cat $active
+row=$(awk 'table { print $2, $4 } /^cgroup_id/ { table = 1 }' $active 2>/dev/null)
+check "9 $holder" "$row" 'the only row names the bit and the process'
+kill -9 $holder
+wait $holder 2>/dev/null
+
+title 'the log of the driver'
+echo '# dmesg | grep "rg_lease: .* cap=[1-9] "'
+dmesg | grep 'rg_lease: .* cap=[1-9] ' | tee /tmp/log
+for reason in expired closed; do
+	found=no
+	grep -q "revoked .* reason=$reason" /tmp/log && found=yes
+	check yes $found "the log has a lease with reason=$reason"
+done
+
+title 'many holders at once'
+echo "# lease-test stress $cgroups/agent"
+lease-test stress $cgroups/agent
+check 0 $? 'exit status of lease-test stress'
+sleep 2
+echo "# cat $active"
+cat $active
+value() { awk -v name="$1" '$1 == name { print $2 }' $active 2>/dev/null; }
+check 0 "$(value leases)" 'no lease is left'
+check "$(value minted)" \
+	"$(($(value replaced) + $(value revoked_expired) + $(value revoked_closed)))" \
+	'every minted lease is replaced, expired or closed'
+
+finish

@@ -130,6 +130,16 @@ reason for each patch.
     `DRM_IOCTL_MODE_GETPROPBLOB`.
   - A `LINUX_RG_LLVM=1` build that turns Rust off does not scrub, and has no
     such parameter.
+- `0072` adds `/dev/rg_lease`, a Rust driver for capability leases. A lease
+  lets one cgroup hold one capability bit until a deadline, and it ends at
+  once when the process that minted it closes the device, exits or is killed.
+  Opening the device and each ioctl need `CAP_SYS_ADMIN` in the initial user
+  namespace, also through a file that another process opened.
+  `rg_lease.max_ttl_ms` caps the lifetime at 5 minutes. Kernel code asks
+  `rg_lease_active()`. No patch calls it yet, so a lease changes nothing by
+  itself. `config.x86_64` sets `CONFIG_RG_AGENT_LEASE=y`. A build with
+  `LINUX_RG_LLVM=1` that turns Rust off has no driver, and the function
+  returns false there.
 - `0073` adds `fs.fuse.userns_mounts_disabled`, from Christian Brauner's
   series of 7 December 2026. At 1 a FUSE mount and an open of `/dev/cuse` from
   a user namespace other than the initial one get `EPERM`. At 2 the value also
@@ -247,6 +257,8 @@ reason for each patch.
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
   `kernel.perf_event_paranoid` to 3 for a machine that copies it to
   `/etc/sysctl.d/`.
+- `ci/rg-lease` boots the patched kernel with lock debugging and checks when a
+  lease ends and who is refused.
 
 - `ci/rust-lsm` checks `rg_rust_lsm` in a KVM guest, with the oldest `rustc`
   and `bindgen` that Linux 7.4 accepts and with those of `config.x86_64`, and

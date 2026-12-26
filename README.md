@@ -125,6 +125,7 @@ block does not match.
 | 0069 | mm/kfence: skip isolated slab caches and jitter sample interval | linux-rg <linux-rg@local>: Exclude SLAB_NO_MERGE caches from the KFENCE pool and jitter the KFENCE sample timer to reduce slab-segregation overlap and timing predictability. |
 | 0070 | inotify: optionally hide events on files the watcher cannot read | linux-rg <linux-rg@local>: inotify_add_watch() wants read permission on what it watches. |
 | 0071 | drm: hide the serial number of a monitor from unprivileged reads | linux-rg <linux-rg@local>: Every program can read the EDID of a connected monitor at /sys/class/drm/card*-*/edid. |
+| 0072 | misc: rg_lease: capability leases with a deadline and a deadman switch | linux-rg <linux-rg@local>: A supervisor that lifts a restriction for a cgroup for a short time has to put it back itself, and it never does when it crashes, is killed or is stopped. |
 | 0073 | fuse: allow to refuse mounts from user namespaces | Christian Brauner <brauner@kernel.org>: Backport of the three patches of https://lore.kernel.org/r/20261207-work-fuse-userns_sysctl-v1-0-80c8613af5f9@kernel.org to Linux 7.4 on top of the read-only passthrough. |
 | 0074 | landlock: serialize TSYNC without exec_update_lock | Christian Brauner <brauner@kernel.org>: Backport of the upstream commits 111ba87e521a ("landlock: use TASK_IDLE in the TSYNC task work"), 504648012463 ("landlock: wait for the TSYNC siblings in TASK_IDLE"), a739eede4a0a ("landlock: serialize TSYNC without exec_update_lock") and a66d6f5a7e08 ("selftests/landlock: add a TSYNC test with a sibling in vfork()"). commit a739eede4a0a |
 | 0075 | memcg: clean up memory.high enforcement | Shakeel Butt <shakeel.butt@linux.dev>: Five upstream commits of the mm pull for 7.5, the v2 series "memcg: clean up memory.high enforcement", as one patch. commit c9359f2b66a7 |
@@ -399,5 +400,6 @@ drop-ins.
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `ps` and `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
+- `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with their holder, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` enforcement and `kernel.yama.mdwe_privileged` in a virtual machine
