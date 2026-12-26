@@ -143,6 +143,7 @@ block does not match.
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
 | 0095 | sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP | linux-rg <linux-rg@local>: Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and without SMT it needs schedutil, so intel_pstate has to leave its active mode. |
+| 0097 | mm/mglru: promote by access frequency, rotate memcgs in constant time | linux-rg <linux-rg@local>: Two series that mainline merged for 7.5, and what they need in 7.4. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It

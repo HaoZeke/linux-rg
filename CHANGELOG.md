@@ -20,6 +20,15 @@ reason for each patch.
     in the background from 85% of their limit down to 75%.
     `linux-rg-memcg.service` starts it, and is installed but not enabled.
   - `ci/memcg-bpf-ops` checks both in a KVM guest.
+- `0097` brings two series from Linux 7.5 for the multi-gen LRU. A cached page
+  that is read again moves to a younger generation before it is evicted
+  (MGLRU-FG, Kairui Song). Reclaim that goes through many cgroups no longer
+  walks a list for each of them (Max Kellermann). `Active` and `Inactive` in
+  `/proc/meminfo` and `memory.stat` now follow how often a page was used.
+  - `ci/mglru-fg` compares both kernels in a KVM guest. With a file four times
+    the size of its cgroup, reads were 25% more per second with 21% fewer
+    refaults, and mapped reads 6% more with 6% fewer major faults. With 1500
+    cgroups, reclaim went through them about 4 times as fast.
 
 ### Tools
 

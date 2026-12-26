@@ -1,0 +1,155 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. The kernel command line
+# has the parts to run in fg.parts, the kernel in fg.kernel, new with 0097 and
+# old without, and the size of the loads. The old kernel runs the same loads,
+# and none of the checks that need 0097.
+export PATH=/bin
+failed=0
+root=/sys/fs/cgroup
+
+title() { printf '\n=== %s\n' "$*"; }
+
+option() { sed -n "s/.*fg\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+
+wanted() {
+	case ",$(option parts)," in *",$1,"* | ,all,) return 0 ;; esac
+	return 1
+}
+
+# check TEXT CONDITION... prints one line, and counts what does not hold.
+check() {
+	text=$1
+	shift
+	if [ "$@" ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+put() {
+	echo "\$ echo $1 > $2"
+	echo "$1" >"$2" || failed=$((failed + 1))
+}
+
+# within CGROUP COMMAND... runs a command in a cgroup.
+within() {
+	procs=$root/$1/cgroup.procs
+	shift
+	echo "\$ $*" >/dev/console
+	sh -c 'echo 0 >"$0" && exec "$@"' "$procs" "$@"
+}
+
+stat() { sed -n "s/^$2 //p" "$root/$1/memory.stat"; }
+mib() { echo $(($(stat "$1" "$2") / 1048576)); }
+# The time in ms that some task of the cgroup waited for the disk.
+stall() { sed -n 's/^some.*total=\([0-9]*\)...$/\1/p' "$root/$1/io.pressure"; }
+
+# counters CGROUP: major faults, refaults and pages from the disk, stall
+counters() {
+	set -- "$1" $(cat /sys/block/vda/stat)
+	echo "$(stat "$1" pgmajfault) $(stat "$1" workingset_refault_file) $(($4 / 8)) $(stall "$1")"
+}
+
+zipf() {
+	title "zipf, $1 of $(($(wc -c </data/blob) / 1048576)) MiB in 128 MiB"
+	echo 3 >/proc/sys/vm/drop_caches
+	# A miss reads the one page that is wanted.
+	put 0 /sys/block/vda/queue/read_ahead_kb
+	mkdir $root/zipf
+	put 128M $root/zipf/memory.max
+	FG_MARK=/tmp/mark within zipf fg-load zipf "$1" /data/blob \
+		"$(option warmup)" "$(option ops)" 4 >/tmp/zipf &
+	load=$!
+	cat /tmp/mark
+	before=$(counters zipf)
+	: >/tmp/mark
+	wait $load || failed=$((failed + 1))
+	set -- "$1" $before $(counters zipf) $(cat /tmp/zipf)
+	echo "RESULT zipf-$1 seconds=${10} ops_per_second=${11} major_faults=$(($6 - $2)) refaults=$(($7 - $3)) pages_read=$(($8 - $4)) io_stall_ms=$(($9 - $5))"
+	rmdir $root/zipf
+}
+
+vmstat() { sed -n "s/^$1 //p" /proc/vmstat; }
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t cgroup2 none $root
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t ext4 -o noatime /dev/vda /data
+mkfifo /tmp/mark
+kernel=$(option kernel)
+uname -rv
+echo "$kernel kernel, lru_gen $(cat /sys/kernel/mm/lru_gen/enabled)"
+put '+memory +io' $root/cgroup.subtree_control
+
+if wanted refs; then
+	title 'a file of 32 MiB is read once, twice and three times'
+	for count in 1 2 3; do
+		echo 3 >/proc/sys/vm/drop_caches
+		mkdir $root/refs
+		within refs fg-load passes /data/small $count
+		inactive=$(mib refs inactive_file)
+		active=$(mib refs active_file)
+		echo "RESULT refs-$count inactive_file=$inactive active_file=$active"
+		if [ "$kernel" = new ]; then
+			if [ $count = 3 ]; then
+				check 'the third read makes it active' "$active" -ge 31
+			else
+				check "$count reads leave it inactive" "$active" -eq 0
+			fi
+		fi
+		rmdir $root/refs
+	done
+fi
+
+wanted zipf && zipf read
+wanted zipf && zipf mmap
+
+if wanted rotate; then
+	groups=$(option groups)
+	title "$groups empty cgroups, and 8 threads that reclaim from all of them"
+	echo 3 >/proc/sys/vm/drop_caches
+	mkdir $root/many
+	i=0
+	put '+memory' $root/many/cgroup.subtree_control
+	while [ $i -lt "$groups" ]; do
+		mkdir $root/many/$i
+		i=$((i + 1))
+	done
+	echo "\$ fg-load rotate $root/memory.reclaim 8 $(option seconds)"
+	set -- $(fg-load rotate $root/memory.reclaim 8 "$(option seconds)")
+	echo "RESULT rotate groups=$groups writes_per_second=$1 mean_us=$2"
+	rmdir $root/many/*/ $root/many
+fi
+
+if wanted stress; then
+	title 'cgroups come and go under pressure'
+	echo 1G >/sys/block/zram0/disksize
+	mkswap /dev/zram0 >/dev/null
+	swapon /dev/zram0
+	echo always >/sys/kernel/mm/transparent_hugepage/enabled
+	mkdir $root/stress
+	put 96M $root/stress/memory.high
+	put '+memory' $root/stress/cgroup.subtree_control
+	echo "\$ fg-load stress $root/stress /data/small $(option seconds) 4"
+	fg-load stress $root/stress /data/small "$(option seconds)" 4 || failed=$((failed + 1))
+	echo "swapped out $(vmstat pswpout) pages, migrated $(vmstat pgmigrate_success), split $(vmstat thp_split_page) huge pages"
+	echo "refaults of anon $(vmstat workingset_refault_anon) and of file $(vmstat workingset_refault_file)"
+	rmdir $root/stress
+	sleep 2
+	# A counter that is below zero gets a line in the log.
+	echo 1 >/proc/sys/vm/stat_refresh || failed=$((failed + 1))
+	fg-load lists
+	check 'the active and inactive pages are what is on the lists' $? -eq 0
+	check 'pages were swapped' "$(vmstat pswpout)" -gt 0
+	check 'pages were migrated' "$(vmstat pgmigrate_success)" -gt 0
+fi
+
+echo
+echo "mglru-fg test: $failed checks failed"
+sync
+poweroff -f

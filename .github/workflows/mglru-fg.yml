@@ -1,0 +1,81 @@
+name: mglru-fg
+
+# The two series of 0097 in a KVM guest: the page cache and the rotation of
+# cgroups against the same kernel without 0097, and once more with lockdep and
+# KASAN.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0097-mm-mglru-frequency-guided-promotion-memcg-rotation.patch
+      - 'ci/mglru-fg/**'
+      - .github/workflows/mglru-fg.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [compare, debug, warnings]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: mglru-fg-${{ matrix.name }}-${{ hashFiles('*.patch', 'ci/mglru-fg/*.config') }}
+          restore-keys: mglru-fg-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev zlib1g-dev \
+            libssl-dev cpio clang lld llvm e2fsprogs busybox-static \
+            qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Compare with the kernel without 0097
+        if: matrix.name == 'compare'
+        run: |
+          cp -a ~/replay/linux-* ~/without
+          patch -d ~/without -Rp1 -F0 --batch < 0097-*.patch
+          ci/mglru-fg/ab.sh ~/without ~/replay/linux-* ~/work 3
+      - name: Run the checks with KASAN and lockdep
+        if: matrix.name == 'debug'
+        run: |
+          OPS=200000 WARMUP=200000 SECONDS_NR=60 ci/mglru-fg/run.sh \
+            ~/replay/linux-* ~/work/debug ci/mglru-fg/debug.config
+      - name: The touched objects have no warning with W=1
+        if: matrix.name == 'warnings'
+        run: ci/mglru-fg/w1.sh ~/replay/linux-* ~/work
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: mglru-fg-${{ matrix.name }}
+          path: |
+            ~/work/results
+            ~/work/*/serial.log
+            ~/work/*/w1.log
+          if-no-files-found: warn
