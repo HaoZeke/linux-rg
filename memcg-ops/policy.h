@@ -10,6 +10,7 @@ enum memcg_role {
 	ROLE_SEAT,
 	ROLE_LLM,
 	ROLE_AGENT,
+	ROLE_HERDR,
 	ROLE_COUNT,
 };
 
@@ -27,6 +28,7 @@ struct role_state {
 	unsigned long long level;	/* depth below the root of the hierarchy */
 	unsigned long long limit;	/* min(memory.high, memory.max), 0 is none */
 	unsigned long long sampled_ns;	/* when the loader last looked */
+	unsigned long long held;	/* memory.low stays, however long it is idle */
 
 	/* written by both */
 	unsigned long long active_ns;
@@ -44,13 +46,16 @@ struct role_state {
 /*
  * Whether memory.low is withdrawn from a role that nobody uses. The answer is no
  * when the loader has not looked for stale_ns. It is stopped or hangs then, and
- * a role that computes without allocating would seem to be idle.
+ * a role that computes without allocating would seem to be idle. It is also no for
+ * a role that is held: a server that waits for input is not idle.
  */
 static inline int policy_withdraw(unsigned long long now,
 				  const struct role_state *role,
 				  unsigned long long idle_ns,
 				  unsigned long long stale_ns)
 {
+	if (role->held)
+		return 0;
 	if (!role->sampled_ns || (long long)(now - role->sampled_ns) > (long long)stale_ns)
 		return 0;
 	return (long long)(now - role->active_ns) > (long long)idle_ns;

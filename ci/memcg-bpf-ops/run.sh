@@ -12,7 +12,7 @@
 #   ACCEL      kvm. Without /dev/kvm, tcg,thread=single works
 #   CPU        max. With tcg, max,-erms,-fsrm copies faster
 #   TIMEOUT    of the guest, 600 seconds. tcg needs more
-#   PARTS      all, or hooks, protection and reclaim with commas
+#   PARTS      all, or hooks, protection, server and reclaim with commas
 #   TOOLS      the tools directory of an earlier run, for a kernel without 0087.
 #              The programs cannot be built from that one, and the checks that
 #              need the policy do not run

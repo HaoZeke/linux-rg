@@ -36,6 +36,11 @@ int main(void)
 	check(!policy_withdraw(now, &role, idle, stale), "a loader that hangs is trusted");
 	role.sampled_ns = 0;
 	check(!policy_withdraw(now, &role, idle, stale), "a role without a sample is idle");
+	role.sampled_ns = now;
+	role.held = 1;
+	check(!policy_withdraw(now, &role, idle, stale), "a held role loses memory.low");
+	role.held = 0;
+	check(policy_withdraw(now, &role, idle, stale), "a role that is let go keeps memory.low");
 
 	high = policy_mark(limit, 85);
 	check(high == 6963, "85 percent of 8192 pages");

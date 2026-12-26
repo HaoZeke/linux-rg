@@ -393,10 +393,12 @@ parameter is absent. `generic` and `rgam5terra` do not install the rule.
 
 `linux-rg-seat.slice`, `linux-rg-llm.slice`, and `linux-rg-agent.slice`
 keep the Wayland seat, local inference, and coding-agent swarms on
-separate cgroup v2 budgets. `linux-rg.slice` and a `linux.slice`
-drop-in hold the seat and inference memory floors, because a child
-floor is clamped to zero when an ancestor is zero. `linux-rg-agent-run`
-starts a command in the agent or inference slice.
+separate cgroup v2 budgets. `linux-rg-herdr.slice` is for the herdr
+server alone, so that it survives when systemd-oomd kills an agent; its
+panes belong in the agent slice. `linux-rg.slice` and a `linux.slice`
+drop-in hold the seat, inference, and herdr memory floors, because a
+child floor is clamped to zero when an ancestor is zero.
+`linux-rg-agent-run` starts a command in the agent or inference slice.
 `docs/ai-workload-slices.org` lists the 16 GiB, 32 GiB, and 48 GiB
 drop-ins.
 
@@ -415,7 +417,7 @@ has the commands. `config.x86_64` sets `CONFIG_NET_SCH_BPF`,
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
-- `docs/ai-workload-slices.org` -- seat, inference, and agent cgroup slices
+- `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr cgroup slices
 - `docs/slice-fq.org` -- `rg_slice_fq` and the io_uring BPF loop
 - `docs/privacy-preset.org` -- the opt-in privacy preset, the host-clock shield, and the supplicant hook
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open

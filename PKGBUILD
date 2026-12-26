@@ -261,8 +261,8 @@ build() {
   "$startdir/oomd/build" "$srcdir/oomd-out" "$PWD" "$PWD/vmlinux"
 }
 
-# Workload slices for the seat, local inference, and coding-agent swarms.
-# Every package gets the three units, their two ancestors, and
+# Workload slices for the seat, local inference, coding-agent swarms, and
+# the herdr server. Every package gets the four units, their two ancestors, and
 # linux-rg-agent-run. linux-rg.slice is a unit. linux.slice is a
 # drop-in, because that ancestor is created by the dash in the child
 # names and is not a unit this tree owns outright. A fleet profile
@@ -278,11 +278,13 @@ _linux_rg_install_ai_slices() {
     "$startdir/ai-slices/linux-rg-seat.slice" \
     "$startdir/ai-slices/linux-rg-llm.slice" \
     "$startdir/ai-slices/linux-rg-agent.slice" \
+    "$startdir/ai-slices/linux-rg-herdr.slice" \
     "$startdir/ai-slices/linux-rg.slice"
   install -Dt "$pkgdir/usr/lib/systemd/user" -m644 \
     "$startdir/ai-slices/linux-rg-seat.slice" \
     "$startdir/ai-slices/linux-rg-llm.slice" \
     "$startdir/ai-slices/linux-rg-agent.slice" \
+    "$startdir/ai-slices/linux-rg-herdr.slice" \
     "$startdir/ai-slices/linux-rg.slice"
   for tree in system user; do
     install -Dm644 "$startdir/ai-slices/linux.slice/10-linux-rg.conf" \

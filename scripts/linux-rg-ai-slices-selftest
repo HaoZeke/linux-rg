@@ -126,7 +126,8 @@ ascii_file() {
 # --- files the package ships ---
 
 current=base
-for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice linux-rg.slice; do
+for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice \
+  linux-rg-herdr.slice linux-rg.slice; do
   ascii_file "$repo/ai-slices/$unit"
   load_unit "$repo/ai-slices/$unit"
   must_before=0
@@ -192,11 +193,31 @@ must MemoryLow 0
 absent AllowedCPUs
 absent ManagedOOMPreference
 
+# Only the server runs here, so it has a floor and no bound. systemd-oomd
+# must not be told to kill in it.
+current=$repo/ai-slices/linux-rg-herdr.slice
+load_unit "$current"
+must CPUAccounting yes
+must MemoryAccounting yes
+must IOAccounting yes
+must CPUWeight 100
+must IOWeight 100
+must MemoryMin 64M
+must MemoryLow 256M
+must ManagedOOMPreference omit
+absent CPUQuota
+absent MemoryHigh
+absent MemoryMax
+absent AllowedCPUs
+absent TasksMax
+absent ManagedOOMSwap
+absent ManagedOOMMemoryPressure
+
 current=$repo/ai-slices/linux-rg.slice
 load_unit "$current"
 must MemoryAccounting yes
-must MemoryMin 256M
-must MemoryLow 1536M
+must MemoryMin 320M
+must MemoryLow 1792M
 absent CPUQuota
 absent CPUWeight
 absent AllowedCPUs
@@ -205,8 +226,8 @@ absent MemoryHigh
 current=$repo/ai-slices/linux.slice/10-linux-rg.conf
 load_unit "$current"
 must MemoryAccounting yes
-must MemoryMin 256M
-must MemoryLow 1536M
+must MemoryMin 320M
+must MemoryLow 1792M
 absent CPUQuota
 absent CPUWeight
 absent AllowedCPUs
@@ -387,10 +408,10 @@ mem_bytes() {
 }
 
 # memory.min and memory.low are clamped by every ancestor. Both
-# linux-rg.slice and linux.slice must cover seat + inference, and
-# they must agree. The agent slice stays at 0.
+# linux-rg.slice and linux.slice must cover seat + inference + herdr,
+# and they must agree. The agent slice stays at 0.
 check_ancestors() {
-  local tier=$1 seat_min seat_low llm_min llm_low need_min need_low
+  local tier=$1 seat_min seat_low llm_min llm_low herdr_min herdr_low need_min need_low
   local anc got_min got_low file want_min= want_low=
   current="$tier seat"
   merge_tier "$tier" linux-rg-seat.slice
@@ -408,8 +429,12 @@ check_ancestors() {
   merge_tier "$tier" linux-rg-agent.slice
   [[ $(mem_bytes "${merged[MemoryMin]}") -eq 0 ]] || fail "$tier agent MemoryMin is not 0"
   [[ $(mem_bytes "${merged[MemoryLow]}") -eq 0 ]] || fail "$tier agent MemoryLow is not 0"
-  need_min=$((seat_min + llm_min))
-  need_low=$((seat_low + llm_low))
+  current="$tier herdr"
+  merge_tier "$tier" linux-rg-herdr.slice
+  herdr_min=$(mem_bytes "${merged[MemoryMin]}")
+  herdr_low=$(mem_bytes "${merged[MemoryLow]}")
+  need_min=$((seat_min + llm_min + herdr_min))
+  need_low=$((seat_low + llm_low + herdr_low))
   for anc in linux-rg.slice linux.slice; do
     current="$tier $anc"
     if [[ $anc == linux.slice ]]; then
@@ -429,10 +454,10 @@ check_ancestors() {
     got_min=$(mem_bytes "${merged[MemoryMin]}")
     got_low=$(mem_bytes "${merged[MemoryLow]}")
     if ((got_min < need_min)); then
-      fail "$current MemoryMin ${merged[MemoryMin]} is below the seat and inference sum"
+      fail "$current MemoryMin ${merged[MemoryMin]} is below the seat, inference and herdr sum"
     fi
     if ((got_low < need_low)); then
-      fail "$current MemoryLow ${merged[MemoryLow]} is below the seat and inference sum"
+      fail "$current MemoryLow ${merged[MemoryLow]} is below the seat, inference and herdr sum"
     fi
     if [[ -z $want_min ]]; then
       want_min=${merged[MemoryMin]}
@@ -452,6 +477,8 @@ check_ancestors 48g
 for tier in 16g 32g 48g; do
   [[ ! -d $repo/ai-slices/drop-in/$tier/linux-rg-seat.slice ]] \
     || fail "$tier has a seat drop-in"
+  [[ ! -d $repo/ai-slices/drop-in/$tier/linux-rg-herdr.slice ]] \
+    || fail "$tier has a herdr drop-in"
 done
 
 attr_has() {
@@ -483,6 +510,7 @@ if command -v systemd-analyze >/dev/null; then
     cp -a "$repo/ai-slices/linux-rg-seat.slice" \
       "$repo/ai-slices/linux-rg-llm.slice" \
       "$repo/ai-slices/linux-rg-agent.slice" \
+      "$repo/ai-slices/linux-rg-herdr.slice" \
       "$repo/ai-slices/linux-rg.slice" \
       "$root/usr/lib/systemd/system/"
     mkdir -p "$root/usr/lib/systemd/system/linux.slice.d"
@@ -501,7 +529,7 @@ if command -v systemd-analyze >/dev/null; then
       fi
     fi
     for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice \
-      linux-rg.slice linux.slice; do
+      linux-rg-herdr.slice linux-rg.slice linux.slice; do
       out=$(systemd-analyze verify --root="$root" "$unit" 2>&1) \
         || fail "systemd-analyze verify $tier $unit: ${out:-failed}"
       [[ -z $out ]] || fail "systemd-analyze verify $tier $unit: $out"
@@ -616,7 +644,8 @@ for config in "$repo"/*.config; do
   esac
   dest=$tmp/pkg-$profile
   install_pkg "$profile" "$dest"
-  for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice linux-rg.slice; do
+  for unit in linux-rg-seat.slice linux-rg-llm.slice linux-rg-agent.slice \
+    linux-rg-herdr.slice linux-rg.slice; do
     for tree in system user; do
       got=$dest/usr/lib/systemd/$tree/$unit
       cmp -s "$repo/ai-slices/$unit" "$got" || fail "$profile $tree $unit differs"
@@ -640,9 +669,9 @@ for config in "$repo"/*.config; do
       fail "$profile installs a per-machine drop-in or an attrs file"
     fi
     read_field "$dest/usr/lib/systemd/system/linux-rg.slice" MemoryLow
-    [[ $REPLY == 1536M ]] || fail "$profile parent MemoryLow is $REPLY"
+    [[ $REPLY == 1792M ]] || fail "$profile parent MemoryLow is $REPLY"
     read_field "$dest/usr/lib/systemd/system/linux.slice.d/10-linux-rg.conf" MemoryLow
-    [[ $REPLY == 1536M ]] || fail "$profile linux.slice MemoryLow is $REPLY"
+    [[ $REPLY == 1792M ]] || fail "$profile linux.slice MemoryLow is $REPLY"
     printf 'tier %s base-only ancestor-MemoryLow %s\n' "$profile" "$REPLY"
     continue
   fi
@@ -678,18 +707,18 @@ for config in "$repo"/*.config; do
   read_field "$dest/usr/lib/systemd/system/linux.slice.d/20-memory.conf" MemoryLow
   [[ $REPLY == "$parent_low" ]] || fail "$profile ancestor lows differ: $parent_low $REPLY"
   read_field "$dest/usr/lib/systemd/system/linux-rg.slice.d/20-memory.conf" MemoryMin
-  [[ $REPLY == 256M ]] || fail "$profile ancestor MemoryMin is $REPLY"
+  [[ $REPLY == 320M ]] || fail "$profile ancestor MemoryMin is $REPLY"
   case $tier in
     16g)
-      [[ $agent_high == 3G && $agent_quota == 400% && $llm_high == 4G && $parent_low == 1536M ]] \
+      [[ $agent_high == 3G && $agent_quota == 400% && $llm_high == 4G && $parent_low == 1792M ]] \
         || fail "$profile budget is $agent_high $agent_quota $llm_high $parent_low"
       ;;
     32g)
-      [[ $agent_high == 8G && $agent_quota == 400% && $llm_high == 10G && $parent_low == 2G ]] \
+      [[ $agent_high == 8G && $agent_quota == 400% && $llm_high == 10G && $parent_low == 2304M ]] \
         || fail "$profile budget is $agent_high $agent_quota $llm_high $parent_low"
       ;;
     48g)
-      [[ $agent_high == 12G && $agent_quota == 600% && $llm_high == 20G && $parent_low == 3G ]] \
+      [[ $agent_high == 12G && $agent_quota == 600% && $llm_high == 20G && $parent_low == 3328M ]] \
         || fail "$profile budget is $agent_high $agent_quota $llm_high $parent_low"
       read_field "$dest/usr/lib/systemd/system/linux-rg-agent.slice.d/20-ccd.conf" AllowedCPUs
       [[ $REPLY == 8-15,24-31 ]] || fail "$profile agent CPUs are $REPLY"

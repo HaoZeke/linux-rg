@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Attaches the memory policy in memcg.bpf.c to the cgroups of the seat, the
- * local inference and the coding agents, and keeps it there.
+ * local inference, the coding agents and the herdr server, and keeps it there.
  *
  *   linux-rg-memcg run [--seat CGROUP] [--llm CGROUP] [--agent CGROUP]
- *       [--idle SECONDS] [--cpu PERCENT] [--period MILLISECONDS]
- *       [--high PERCENT] [--low PERCENT] [--verbose]
+ *       [--herdr CGROUP] [--idle SECONDS] [--cpu PERCENT]
+ *       [--period MILLISECONDS] [--high PERCENT] [--low PERCENT] [--verbose]
  *
  * CGROUP is a path below /sys/fs/cgroup, or none. A cgroup that is not there is
  * picked up when it appears, so the order in which the slices start does not
- * matter. Nothing is pinned: when this process ends, memory.low and memory.max
- * work again as they do without it.
+ * matter, and one that never starts is no error. Nothing is pinned: when this
+ * process ends, memory.low and memory.max work again as they do without it.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -59,14 +59,17 @@ static bool verbose;
 
 static const char usage_text[] =
 	"usage: linux-rg-memcg run [--seat CGROUP] [--llm CGROUP] [--agent CGROUP]\n"
-	"           [--idle SECONDS] [--cpu PERCENT] [--period MILLISECONDS]\n"
-	"           [--high PERCENT] [--low PERCENT] [--verbose]\n"
+	"           [--herdr CGROUP] [--idle SECONDS] [--cpu PERCENT]\n"
+	"           [--period MILLISECONDS] [--high PERCENT] [--low PERCENT]\n"
+	"           [--verbose]\n"
 	"\n"
 	"CGROUP is a path below /sys/fs/cgroup, or none. The defaults are\n"
-	"linux-rg-seat.slice, linux-rg-llm.slice and linux-rg-agent.slice below\n"
-	"linux.slice/linux-rg.slice.\n"
+	"linux-rg-seat.slice, linux-rg-llm.slice, linux-rg-agent.slice and\n"
+	"linux-rg-herdr.slice below linux.slice/linux-rg.slice. The herdr server\n"
+	"keeps memory.low for as long as a process runs in its cgroup.\n"
 	"\n"
-	"  --idle     the seat and the inference lose memory.low after this time (30)\n"
+	"  --idle     the seat and the inference lose memory.low after this time (30),\n"
+	"             and the herdr cgroup when no process was in it for this time\n"
 	"  --cpu      with less than this much of one CPU they are idle (1)\n"
 	"  --period   how often to look at them (1000)\n"
 	"  --high     reclaim from the agents above this much of their limit (85)\n"
@@ -199,6 +202,18 @@ static int read_cpu(int dir, unsigned long long *usec)
 	return 0;
 }
 
+/* Whether a process runs in the cgroup or below it. */
+static int read_populated(int dir, bool *populated)
+{
+	char text[256];
+	int err = read_file(dir, "cgroup.events", text, sizeof(text));
+
+	if (err)
+		return err;
+	*populated = strstr(text, "populated 1");
+	return 0;
+}
+
 static void complain(struct role *role, int err, const char *what)
 {
 	if (role->last_error == err)
@@ -214,6 +229,7 @@ static void detach(struct role *role)
 	role->state->cgroup_id = 0;
 	role->state->limit = 0;
 	role->state->sampled_ns = 0;
+	role->state->held = 0;
 	bpf_link__destroy(role->link);
 	role->link = NULL;
 	close(role->dir);
@@ -285,6 +301,21 @@ static int sample_limit(struct role *role)
 	return 0;
 }
 
+/* The server is up as long as a process runs in its cgroup. */
+static int sample_held(struct role *role)
+{
+	bool populated;
+	int err = read_populated(role->dir, &populated);
+
+	if (err)
+		return err;
+	/* The idle time starts when the server ends. */
+	if (populated || role->state->held)
+		role->state->active_ns = now_ns();
+	role->state->held = populated;
+	return 0;
+}
+
 static int sample_use(struct role *role, unsigned long long busy_usec,
 		      unsigned long long idle_ns)
 {
@@ -330,11 +361,12 @@ static void parse(int argc, char **argv, struct role *roles, unsigned long *idle
 		  unsigned long *cpu, unsigned long *period, unsigned long *high,
 		  unsigned long *low)
 {
-	enum { SEAT = 1, LLM, AGENT, IDLE, CPU, PERIOD, HIGH, LOW, VERBOSE, HELP };
+	enum { SEAT = 1, LLM, AGENT, HERDR, IDLE, CPU, PERIOD, HIGH, LOW, VERBOSE, HELP };
 	static const struct option options[] = {
 		{ "seat", required_argument, NULL, SEAT },
 		{ "llm", required_argument, NULL, LLM },
 		{ "agent", required_argument, NULL, AGENT },
+		{ "herdr", required_argument, NULL, HERDR },
 		{ "idle", required_argument, NULL, IDLE },
 		{ "cpu", required_argument, NULL, CPU },
 		{ "period", required_argument, NULL, PERIOD },
@@ -356,6 +388,9 @@ static void parse(int argc, char **argv, struct role *roles, unsigned long *idle
 			break;
 		case AGENT:
 			roles[ROLE_AGENT].path = cgroup_path("agent", optarg);
+			break;
+		case HERDR:
+			roles[ROLE_HERDR].path = cgroup_path("herdr", optarg);
 			break;
 		case IDLE:
 			*idle = number("idle", optarg, 1, 86400);
@@ -398,6 +433,7 @@ int main(int argc, char **argv)
 		[ROLE_SEAT] = { .name = "seat", .path = SLICES "linux-rg-seat.slice" },
 		[ROLE_LLM] = { .name = "llm", .path = SLICES "linux-rg-llm.slice" },
 		[ROLE_AGENT] = { .name = "agent", .path = SLICES "linux-rg-agent.slice" },
+		[ROLE_HERDR] = { .name = "herdr", .path = SLICES "linux-rg-herdr.slice" },
 	};
 	const struct sigaction action = { .sa_handler = on_signal };
 	LIBBPF_OPTS(bpf_test_run_opts, prepare);
@@ -432,6 +468,7 @@ int main(int argc, char **argv)
 	roles[ROLE_SEAT].ops = skel->maps.seat_ops;
 	roles[ROLE_LLM].ops = skel->maps.llm_ops;
 	roles[ROLE_AGENT].ops = skel->maps.agent_ops;
+	roles[ROLE_HERDR].ops = skel->maps.herdr_ops;
 	for (i = 0; i < ROLE_COUNT; i++) {
 		roles[i].state = &skel->bss->roles[i];
 		roles[i].dir = -1;
@@ -454,8 +491,10 @@ int main(int argc, char **argv)
 				attach(role);
 			if (!role->link)
 				continue;
+			err = i == ROLE_HERDR ? sample_held(role) : 0;
 			/* percent of a CPU, and a period in ms: 10 us each */
-			err = i == ROLE_AGENT ? sample_limit(role) :
+			if (!err)
+				err = i == ROLE_AGENT ? sample_limit(role) :
 						sample_use(role, cpu * period * 10,
 							   idle * NSEC_PER_SEC);
 			if (err && is_current(role))

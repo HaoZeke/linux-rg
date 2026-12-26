@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Memory policy for the seat, the local inference and the coding agents, on the
- * struct memcg_bpf_ops of 0087.
+ * Memory policy for the seat, the local inference, the coding agents and the
+ * herdr server, on the struct memcg_bpf_ops of 0087.
  *
  * The seat and the inference lose their memory.low while nobody uses them, so
  * the cache of an idle desktop or model does not hold back the others. They get
  * it back with the first batch of pages that they charge, or as soon as the
  * loader sees them on a CPU. memory.min always holds.
  *
+ * The herdr server keeps its memory.low for as long as it runs. It waits for
+ * input most of the time, and the agents wait for it. The loader sets held.
+ *
  * The agents have a limit. When they come near it, a bpf_wq reclaims from them
- * down to the low mark, so that they do not stop in reclaim of their own.
+ * down to the low mark, so that they do not stop in reclaim of their own. It
+ * never reclaims from another role.
  */
 #define BPF_NO_KFUNC_PROTOTYPES
 #include "vmlinux.h"
@@ -117,6 +121,26 @@ SEC("struct_ops/llm_online")
 void BPF_PROG(llm_online, struct mem_cgroup *memcg)
 {
 	in_use(&roles[ROLE_LLM]);
+}
+
+SEC("struct_ops/herdr_below_low")
+int BPF_PROG(herdr_below_low, struct mem_cgroup *memcg, unsigned long elow,
+	     unsigned long usage)
+{
+	return protection(&roles[ROLE_HERDR]);
+}
+
+SEC("struct_ops/herdr_charged")
+unsigned int BPF_PROG(herdr_charged, struct mem_cgroup *memcg, unsigned int nr_pages)
+{
+	in_use(&roles[ROLE_HERDR]);
+	return 0;
+}
+
+SEC("struct_ops/herdr_online")
+void BPF_PROG(herdr_online, struct mem_cgroup *memcg)
+{
+	in_use(&roles[ROLE_HERDR]);
 }
 
 /*
@@ -263,4 +287,11 @@ struct memcg_bpf_ops llm_ops = {
 SEC(".struct_ops.link")
 struct memcg_bpf_ops agent_ops = {
 	.memcg_charged = (void *)agent_charged,
+};
+
+SEC(".struct_ops.link")
+struct memcg_bpf_ops herdr_ops = {
+	.below_low = (void *)herdr_below_low,
+	.memcg_charged = (void *)herdr_charged,
+	.handle_cgroup_online = (void *)herdr_online,
 };

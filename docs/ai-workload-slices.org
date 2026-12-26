@@ -2,14 +2,15 @@
 #+DATE: [2026-12-25 Fri]
 
 Three cgroup v2 slices keep an interactive seat, local inference, and a
-coding-agent swarm from sharing one CPU and memory budget. The units are
+coding-agent swarm from sharing one CPU and memory budget. A fourth is for
+the herdr server, which holds the terminals of the agents. The units are
 installed for the system manager and the user manager, so =systemd-run
 --system= and =systemd-run --user= both load them. =generic= and
 =warp-guest= install the base units only. The four fleet profiles add a
 drop-in.
 
 BORE scores tasks inside a cgroup. =0002= keeps that score from crossing
-a cgroup boundary, so the weights below are what separates the three
+a cgroup boundary, so the weights below are what separates the
 workloads. A sched_ext scheduler that ignores =cpu.weight= and =cpu.max=
 undoes the split. =docs/scheduler-userspace.org= is why =asa-router= stays
 off.
@@ -20,6 +21,7 @@ off.
 | =linux-rg-seat.slice= | 200 | 200 | MemoryMin 256M, MemoryLow 1G | compositor floor |
 | =linux-rg-llm.slice= | 150 | 150 | MemoryLow 512M | no CPU quota |
 | =linux-rg-agent.slice= | 50 | 50 | MemoryHigh 3G, MemoryMax 4G | CPUQuota 400% / 100 ms, TasksMax 512 |
+| =linux-rg-herdr.slice= | 100 | 100 | MemoryMin 64M, MemoryLow 256M | none, server only |
 
 The agent quota is =cpu.max=. It charges every thread in the slice,
 including =PF_USER_WORKER= threads that =0050= does not score under BORE.
@@ -37,7 +39,35 @@ descendant cgroups. The helper also passes =OOMPolicy=kill= on the
 transient service.
 
 The seat and the inference slice set =ManagedOOMPreference=omit= so that
-watch does not pick the compositor or the model.
+watch does not pick the compositor or the model. The herdr slice sets it
+too. It is not inherited: systemd-oomd reads it from the cgroup that it is
+about to kill, which is that of a service or a scope inside the slice. As
+long as only the agent slice is watched, nothing outside it is a candidate.
+Where an ancestor is watched as well, for example =user@.service=, set
+=ManagedOOMPreference=omit= on the unit itself. The policy of =docs/oomd.org=
+differs: there, =omit= on a slice of the system manager covers all in it.
+
+* The herdr server
+
+Only the =herdr= server process belongs in =linux-rg-herdr.slice=. Pane
+commands and agents stay in =linux-rg-agent.slice=. The server holds the
+terminal of each pane, so when systemd-oomd kills it together with one
+agent, all the others lose their terminal. An agent in the herdr slice
+would have no CPU quota, no =MemoryMax= and no systemd-oomd watching it.
+
+herdr starts each pane as its own child, and a child starts in the cgroup
+of its parent. herdr does not move it. So do not add a drop-in with
+=Slice=linux-rg-herdr.slice= to a =herdr.service= that also starts the
+agents: it would take all of them along. The package ships no such drop-in.
+The slice is installed and stays idle until something places the server
+alone. systemd mounts the hierarchy with =memory_recursiveprot=, so until
+then the slices that use memory, the agents too, share the floor that the
+ancestors carry for it.
+
+=MemoryLow= is best effort. When the whole machine runs short, the
+multi-gen LRU passes over such a slice once and then reclaims from it as
+well. In a guest with 4 GiB, a server that slept with 200 MiB was swapped
+out down to its =MemoryMin= of 64 MiB while other programs read files.
 
 * Ancestor floors
 
@@ -48,24 +78,24 @@ allows, and an ancestor left at 0 clamps the child to 0. =linux-rg.slice=
 is a packaged unit. =linux.slice= stays the implicit slice created by
 that dash; the package adds =linux.slice.d/10-linux-rg.conf= rather than
 replacing a unit named =linux.slice=. Both ancestors set the same floor:
-=MemoryMin=256M= (the seat minimum; inference sets none) and =MemoryLow=
-equal to the seat low plus the inference low.
+=MemoryMin=320M= (the seat and the herdr minimum; inference sets none) and
+=MemoryLow= equal to the seat low plus the inference low plus the herdr low.
 
 | Tier | MemoryMin | MemoryLow | Sum |
-| base, 16 GiB | 256M | 1536M | 256M + 0, and 1G + 512M |
-| 32 GiB | 256M | 2G | 256M + 0, and 1G + 1G |
-| 48 GiB | 256M | 3G | 256M + 0, and 1G + 2G |
+| base, 16 GiB | 320M | 1792M | 256M + 0 + 64M, and 1G + 512M + 256M |
+| 32 GiB | 320M | 2304M | 256M + 0 + 64M, and 1G + 1G + 256M |
+| 48 GiB | 320M | 3328M | 256M + 0 + 64M, and 1G + 2G + 256M |
 
 =linux-rg-agent.slice= sets =MemoryMin=0= and =MemoryLow=0=, so it does
 not take from that reservation. The 32 GiB and 48 GiB packages raise
-both ancestors with =20-memory.conf=. The 16 GiB package restates 1536M.
+both ancestors with =20-memory.conf=. The 16 GiB package restates 1792M.
 =generic= and =warp-guest= install the base unit and the base drop-in,
 which are already the 16 GiB sum.
 
 A user-manager slice has further ancestors the package does not own:
 =user.slice=, =user-<uid>.slice=, and =user@<uid>.service=. Those are
-system units. If their =MemoryMin= or =MemoryLow= is 0, a =--user= seat
-or inference floor is still clamped to 0. Raising them is a system-unit
+system units. If their =MemoryMin= or =MemoryLow= is 0, a =--user= seat,
+inference or herdr floor is still clamped to 0. Raising them is a system-unit
 change, not something =systemd-run --user= can do.
 
 * Per-machine drop-ins
@@ -124,21 +154,25 @@ BPF program on =0087= that changes that while it runs:
   they charge, or the first second in which they use a CPU, brings
   =MemoryLow= back. What was reclaimed in between has to be read again.
   =MemoryMin= always holds.
+- The herdr slice keeps =MemoryLow= for as long as a process runs in it. The
+  server waits for input most of the time, and that does not count as idle.
+  After it has ended, the slice loses =MemoryLow= like an idle seat.
 - The agent slice is reclaimed in the background from 85% of its limit
   down to 75%. The limit is the lower of =MemoryHigh= and =MemoryMax=.
   Without the program an agent that reaches the limit reclaims itself and
   waits for it. An agent that allocates faster than the reclaim frees is
   delayed by up to 20 ms for each batch of pages, from the middle between
-  85% and the limit.
+  85% and the limit. This reclaim takes nothing from the other slices.
 
 : systemctl enable --now linux-rg-memcg.service
 : linux-rg-memcg run --idle 60 --high 90 --low 80 --verbose
 
 The unit is installed and not enabled. It reads options from
 =MEMCG_OPTIONS= in =/etc/linux-rg/memcg.conf=. The program follows the
-three slices of the system manager; =--seat=, =--llm= and =--agent= name
-other cgroups below =/sys/fs/cgroup=, or =none=. A slice that starts later
-is picked up within a second. Nothing is pinned, so the slices are back to
+four slices of the system manager; =--seat=, =--llm=, =--agent= and
+=--herdr= name other cgroups below =/sys/fs/cgroup=, or =none=. A slice that
+starts later is picked up within a second, and one that never starts is no
+error. Nothing is pinned, so the slices are back to
 their fixed limits when the program ends. On a kernel without =0087= it
 exits with status 3.
 

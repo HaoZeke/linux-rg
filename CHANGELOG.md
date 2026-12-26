@@ -82,6 +82,18 @@ reason for each patch.
   Park.
   - `ci/erofs-dontcache` compares it in a KVM guest with the kernel without it.
 
+### Tools
+
+- Every package installs `linux-rg-herdr.slice` for the system and the user
+  manager. It is for the herdr server alone, which holds the terminals of the
+  agents: outside `linux-rg-agent.slice`, systemd-oomd does not kill it with
+  them. It has `MemoryMin=64M`, `MemoryLow=256M` and no limit. The floors of
+  `linux-rg.slice` and `linux.slice` grow by the same amounts. Nothing puts
+  the server there yet; `docs/ai-workload-slices.org` says why.
+- `linux-rg-memcg` has a role for that slice (`--herdr`). It keeps
+  `memory.low` for as long as a process runs in it, also when the server only
+  waits, and the reclaim from the agents leaves it alone.
+
 ### Packaging
 
 - `50-linux-rg-grokos.conf` sets `fs.pipe-user-pages-soft` to 262144

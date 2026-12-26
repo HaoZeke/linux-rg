@@ -1,6 +1,7 @@
 #!/bin/sh
 # The first process of the guest that run.sh starts. The kernel command line
-# names the parts to run in memcg.parts: hooks, protection and reclaim, or all.
+# names the parts to run in memcg.parts: hooks, protection, server and reclaim,
+# or all.
 export PATH=/bin
 failed=0
 root=/sys/fs/cgroup
@@ -116,6 +117,63 @@ if wanted protection; then
 	echo 1 >$root/desk/cgroup.kill
 	sleep 1
 	rmdir $root/desk/hi $root/desk/lo $root/desk
+fi
+
+# The server sleeps for longer than --idle. The agent first fills the parent of
+# both, so that the kernel asks whether the server is protected. With a limit
+# that it reaches before that, the policy reclaims from it.
+if wanted server; then
+	title 'a sleeping server with memory.low=1G and an agent, both in 1200 MiB'
+	# The part before this one leaves its files in the page cache. A read that
+	# finds them there charges nothing to the server.
+	rm -f /tmp/held
+	put 3 /proc/sys/vm/drop_caches
+	mkdir $root/desk
+	put '+memory' $root/desk/cgroup.subtree_control
+	mkdir $root/desk/server $root/desk/agent
+	put 1200M $root/desk/memory.max
+	put 1G $root/desk/server/memory.low
+	within desk/server memcg-load hold /data/hi >/tmp/held &
+	until grep -q held /tmp/held; do sleep 1; done
+	before=$(mib $root/desk/server/memory.current)
+	check "the server loaded its cache ($before MiB)" "$before" -gt 800
+
+	# The seat and the inference have the default paths, which are not there.
+	start_policy --herdr desk/server --agent desk/agent --idle 3
+	sleep 5
+	within desk/agent memcg-load stream /data/lo 10 >/dev/null
+	put 200M $root/desk/agent/memory.max
+	sleep 2
+	within desk/agent memcg-load stream /data/lo 10 >/dev/null
+	put max $root/desk/agent/memory.max
+	server=$(mib $root/desk/server/memory.current)
+	running=0
+	kill -0 $policy 2>/dev/null && running=1
+	stop_policy
+	echo "RESULT server: it has $server MiB of $before MiB"
+	if [ $running = 1 ]; then
+		withdrawn=$(sed -n 's/^herdr: memory.low was withdrawn in \([0-9]*\) checks$/\1/p' /tmp/policy)
+		pages=$(sed -n 's/^agent: [0-9]* reclaim runs, \([0-9]*\) pages.*/\1/p' /tmp/policy)
+		check "memory.low of the server was never withdrawn (${withdrawn:-none})" "$withdrawn" = 0
+		check "the server kept its cache ($server MiB)" "$server" -ge $((before - 32))
+		check "the policy reclaimed from the agent (${pages:-no} pages)" "${pages:-0}" -gt 0
+		check 'roles without a cgroup are no error' "$policy_status" -eq 0
+
+		title 'the server has ended'
+		echo 1 >$root/desk/server/cgroup.kill
+		until grep -q '^populated 0$' $root/desk/server/cgroup.events; do sleep 1; done
+		start_policy --herdr desk/server --agent none --idle 3
+		sleep 5
+		within desk/agent memcg-load stream /data/lo 10 >/dev/null
+		stop_policy
+		server=$(mib $root/desk/server/memory.current)
+		withdrawn=$(sed -n 's/^herdr: memory.low was withdrawn in \([0-9]*\) checks$/\1/p' /tmp/policy)
+		check "memory.low of the empty cgroup is withdrawn (${withdrawn:-none})" "${withdrawn:-0}" -gt 0
+		check "its cache goes to the agent ($server MiB left)" "$server" -lt $((before - 32))
+	fi
+	echo 1 >$root/desk/cgroup.kill
+	sleep 1
+	rmdir $root/desk/server $root/desk/agent $root/desk
 fi
 
 # spill HOW writes 64 MiB in a cgroup with memory.max=32M.
