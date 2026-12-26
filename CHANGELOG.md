@@ -7,6 +7,16 @@ reason for each patch.
 
 ### Kernel
 
+- `0088` lets a BPF program that is attached to a cgroup decide what dies when
+  memory runs out (`bpf_oom_ops`, from version 6 of "mm: BPF OOM"). Without
+  one, or when it returns 0, the kernel selects a task as before.
+  - `linux-rg-oomd load` attaches a policy that kills the cgroup with the
+    highest priority. `user.oomd_omit`, `user.oomd_avoid` and
+    `user.oomd_priority` on a cgroup set it.
+  - `--psi PERCENT` also acts on memory pressure before an allocation fails.
+  - `linux-rg-oomd.service` is installed and not enabled. `docs/oomd.org` has
+    the rules.
+
 - `0090` adds `drm.weight` to cgroup v2 (`CONFIG_CGROUP_DRM`), from 1 to 10000
   and 100 by default. It divides the time of a GPU among the clients of
   different cgroups. It takes `+drm` in `cgroup.subtree_control`.

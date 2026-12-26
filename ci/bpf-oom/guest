@@ -1,0 +1,378 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. A seat holds 300 MiB in
+# one process, and four workers of an agent leak until the guest has nothing
+# left. rounds= on the command line repeats that, 10 times by default. With
+# policy=none nothing is loaded, and the kernel is expected to kill the seat.
+# With policy=oomd the agent has to die each time, and the checks after the
+# rounds cover the rest of what linux-rg-oomd documents.
+export PATH=/bin HOME=/tmp
+cg=/sys/fs/cgroup
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+argument() {
+	for word in $(cat /proc/cmdline); do
+		case $word in "$1="*) echo "${word#*=}" ;; esac
+	done
+}
+
+# group NAME [ATTRIBUTE=VALUE]...: a cgroup with user.oomd_ATTRIBUTE
+group() {
+	mkdir "$cg/$1"
+	at=$cg/$1
+	shift
+	for pair in "$@"; do
+		setfattr -n "user.oomd_${pair%%=*}" -v "${pair#*=}" "$at"
+	done
+}
+
+# hold GROUP MIB: a process that keeps MIB resident
+hold() {
+	ready=/tmp/ready
+	rm -f $ready
+	(echo 0 >"$cg/$1/cgroup.procs" && exec seat-app hold "$2" $ready) &
+	until [ -e $ready ]; do usleep 100000; done
+}
+
+# leak GROUP COUNT
+leak() {
+	n=0
+	rm -f /tmp/entered.*
+	while [ $n -lt "$2" ]; do
+		(echo 0 >"$cg/$1/cgroup.procs" && : >/tmp/entered.$n && exec agent-worker leak) &
+		n=$((n + 1))
+	done
+	# first_dead counts tasks, so all of them have to be in the cgroup. One
+	# can be dead by now, and its file stays.
+	while [ $n -gt 0 ]; do
+		n=$((n - 1))
+		until [ -e /tmp/entered.$n ]; do usleep 10000; done
+	done
+}
+
+alive() { wc -l <"$cg/$1/cgroup.procs"; }
+
+# first_dead COUNT-OF-A A COUNT-OF-B B: waits until one of the two lost a task.
+# B is the one that leaks. It is frozen then, or else what is left of it would
+# fill the memory again and cause the next OOM before the tasks are counted.
+first_dead() {
+	n=0
+	while [ "$(alive "$2")" = "$1" ] && [ "$(alive "$4")" = "$3" ]; do
+		n=$((n + 1))
+		if [ $n -gt 6000 ]; then
+			echo 'FAIL  nothing was killed in 120 seconds or more'
+			failed=$((failed + 1))
+			return
+		fi
+		usleep 20000
+	done
+	echo 1 >"$cg/$4/cgroup.freeze"
+	# The other tasks of the cgroup that was hit exit too.
+	sleep 1
+}
+
+drop() {
+	for name in "$@"; do
+		echo 1 >"$cg/$name/cgroup.kill"
+		while grep -q 'populated 1' "$cg/$name/cgroup.events"; do usleep 100000; done
+		rmdir "$cg/$name"
+	done
+	wait
+}
+
+rss() { awk '/^VmRSS/ { print int($2 / 1024) " MiB" }' "/proc/$1/status"; }
+
+kills() { dmesg | grep -c 'Killed process'; }
+
+# kill_after COUNT: who made the next kill in the kernel log, and of what
+kill_after() {
+	dmesg | grep 'Killed process' |
+		sed -n "$(($1 + 1))s/.*\] \(.*\): Killed process [0-9]* (\([^)]*\)).*/\1, \2/p"
+}
+
+# pressure FILE: "full avg10" without its fraction
+pressure() { sed -n 's/^full avg10=\([0-9]*\).*/\1/p' "$1"; }
+
+# under_pressure FILE...: waits until each has reached 5%, for 2 minutes or more
+under_pressure() {
+	for file in "$@"; do
+		n=0
+		while full=$(pressure "$file") && [ "$full" -lt 5 ] && [ $n -lt 600 ]; do
+			usleep 200000
+			n=$((n + 1))
+		done
+		[ "$full" -ge 5 ]
+		check 0 $? "full avg10 reached 5% in $file"
+	done
+}
+
+counter() { linux-rg-oomd status | sed -n "s/^$1 //p"; }
+
+one_round() {
+	group seat omit=1
+	group agent priority=100
+	hold seat 300
+	echo "seat: $(rss "$(cat $cg/seat/cgroup.procs)") resident, user.oomd_omit=$(getfattr -n user.oomd_omit --only-values $cg/seat 2>/dev/null)"
+	leak agent 4
+	first_dead 1 seat 4 agent
+	seat=$(alive seat) agent=$(alive agent)
+	echo "round $1: seat $seat of 1 alive, agent $agent of 4 alive"
+	ran=$((ran + 1))
+	[ "$seat" = 1 ] && seat_lived=$((seat_lived + 1))
+	[ "$agent" = 0 ] && agent_died=$((agent_died + 1))
+	drop agent seat
+}
+
+more_checks() {
+	title 'the counters after the rounds'
+	linux-rg-oomd status
+	check "$rounds" "$(counter handled)" 'kills of a cgroup'
+	check 0 "$(counter fallback)" 'events left to the kernel'
+
+	title 'avoid: a small unmarked cgroup dies before a large one'
+	group large avoid=1
+	group small
+	hold large 300
+	leak small 2
+	first_dead 1 large 2 small
+	check '1 0' "$(alive large) $(alive small)" 'alive in large and in small'
+	drop large small
+
+	title 'without a mark the cgroup that uses more dies'
+	group large
+	group small
+	hold small 100
+	leak large 2
+	first_dead 1 small 2 large
+	check '1 0' "$(alive small) $(alive large)" 'alive in small and in large'
+	drop large small
+
+	title 'a mark holds for the cgroups below it, and a lower one of their own wins'
+	group top priority=100
+	echo +memory >$cg/top/cgroup.subtree_control
+	group top/saved priority=-200
+	group top/lost
+	group other
+	hold top/saved 100
+	hold other 300
+	leak top/lost 2
+	first_dead 1 other 2 top/lost
+	check '1 1 0' "$(alive other) $(alive top/saved) $(alive top/lost)" 'alive in other, top/saved and top/lost'
+	drop top/lost top/saved top other
+
+	title 'a user cannot exempt a cgroup of his own'
+	group owned omit=1
+	group root-owned
+	chown 1000 $cg/owned
+	hold root-owned 100
+	leak owned 2
+	first_dead 1 root-owned 2 owned
+	check '1 0' "$(alive root-owned) $(alive owned)" 'alive in root-owned and in owned'
+	drop owned root-owned
+
+	title 'memory.oom.group: the group dies as one'
+	group unit priority=50
+	echo +memory >$cg/unit/cgroup.subtree_control
+	echo 1 >$cg/unit/memory.oom.group
+	group unit/helper
+	group unit/leak
+	group other
+	hold unit/helper 20
+	hold other 300
+	leak unit/leak 1
+	first_dead 1 other 1 unit/leak
+	check '1 0 0' "$(alive other) $(alive unit/helper) $(alive unit/leak)" 'alive in other, unit/helper and unit/leak'
+	drop unit/helper unit/leak unit other
+
+	title 'memory.max: only the cgroup over its limit is searched'
+	before=$(counter handled)
+	group outside priority=1000
+	group limited
+	echo +memory >$cg/limited/cgroup.subtree_control
+	echo 128M >$cg/limited/memory.max
+	group limited/keep
+	group limited/job priority=10
+	hold outside 50
+	hold limited/keep 80
+	leak limited/job 1
+	first_dead 1 limited/keep 1 limited/job
+	check '1 1 0' "$(alive outside) $(alive limited/keep) $(alive limited/job)" 'alive in outside, limited/keep and limited/job'
+	check $((before + 1)) "$(counter handled)" 'kills of a cgroup'
+	drop limited/keep limited/job limited outside
+
+	title 'everything is omitted: the kernel selects a task'
+	before=$(kills)
+	group seat omit=1
+	group agent omit=1
+	hold seat 300
+	leak agent 4
+	first_dead 1 seat 4 agent
+	check 0 "$(alive seat)" 'alive in seat'
+	check 'Out of memory, seat-app' "$(kill_after "$before")" 'is the first kill, and the kernel made it'
+	[ "$(counter fallback)" -gt 0 ]
+	check 0 $? 'the policy counts the event as one for the kernel'
+	drop agent seat
+
+	title 'memory pressure: the agent dies before an allocation fails'
+	linux-rg-oomd load --psi 5 --psi-cooldown 0
+	group seat omit=1
+	group plain
+	group agent priority=100
+	echo 32M >$cg/agent/memory.high
+	hold seat 100
+	hold plain 50
+	leak agent 2
+	first_dead 1 plain 2 agent
+	# One status for both counters: the trigger can fire again between two.
+	linux-rg-oomd status | tee /tmp/status
+	check '1 1 0' "$(alive seat) $(alive plain) $(alive agent)" 'alive in seat, plain and agent'
+	check "$(sed -n 's/^events //p' /tmp/status)" "$(sed -n 's/^declared //p' /tmp/status)" 'events, all of them declared'
+	awk '/^MemAvailable/ { print int($2 / 1024) " MiB available"; exit $2 < 300000 }' /proc/meminfo
+	check 0 $? 'memory was left'
+	drop agent plain seat
+
+	title 'the same pressure without a positive priority: nothing dies'
+	group agent
+	echo 32M >$cg/agent/memory.high
+	leak agent 2
+	n=0
+	while [ "$(counter declared)" -lt 3 ] && [ $n -lt 60 ]; do
+		sleep 1
+		n=$((n + 1))
+	done
+	[ "$(counter declared)" -ge 3 ]
+	check 0 $? 'the trigger declared three more events'
+	check 2 "$(alive agent)" 'alive in agent'
+
+	title 'unload while events are declared: none of them reaches the kernel'
+	before=$(kills)
+	n=0 failures=0
+	while [ $n -lt 10 ]; do
+		m=0
+		while [ "$(counter declared)" = 0 ] && [ $m -lt 1200 ]; do
+			usleep 50000
+			m=$((m + 1))
+		done
+		[ $m -lt 1200 ] && linux-rg-oomd unload || failures=$((failures + 1))
+		linux-rg-oomd load --psi 5 --psi-cooldown 0 >/tmp/load || failures=$((failures + 1))
+		n=$((n + 1))
+	done
+	check '10 0' "$n $failures" 'times unloaded and loaded, failures'
+	check "$before" "$(kills)" 'kills in the kernel log, as before'
+	check 2 "$(alive agent)" 'alive in agent'
+	drop agent
+
+	title 'a policy for one cgroup: pressure outside it is none of its business'
+	group inside
+	echo +memory >$cg/inside/cgroup.subtree_control
+	linux-rg-oomd load --cgroup $cg/inside --psi 5 --psi-cooldown 120
+	group seat omit=1
+	group outside omit=1
+	echo 32M >$cg/outside/memory.high
+	before=$(kills)
+	hold seat 100
+	leak outside 2
+	under_pressure $cg/outside/memory.pressure /proc/pressure/memory
+	# The kernel looks at the averages every 2 seconds.
+	sleep 12
+	check "$before" "$(kills)" 'kills in the kernel log, as before'
+	check '1 2' "$(alive seat) $(alive outside)" 'alive in seat and in outside'
+	check 0 "$(counter declared)" 'events declared'
+
+	title 'pressure in that cgroup: one kill, and the next has to wait'
+	group inside/first priority=100
+	group inside/second priority=50
+	echo 32M >$cg/inside/first/memory.high
+	echo 32M >$cg/inside/second/memory.high
+	leak inside/first 1
+	n=0
+	while [ "$(alive inside/first)" = 1 ] && [ $n -lt 600 ]; do
+		usleep 200000
+		n=$((n + 1))
+	done
+	leak inside/second 1
+	under_pressure $cg/inside/second/memory.pressure
+	sleep 12
+	check '0 1' "$(alive inside/first) $(alive inside/second)" 'alive in inside/first and in inside/second'
+	check '1 2' "$(alive seat) $(alive outside)" 'alive in seat and in outside'
+	check 'Out of memory (linux-rg-oomd), agent-worker' "$(kill_after "$before")" 'is the next kill'
+	check $((before + 1)) "$(kills)" 'kills in the kernel log, one more than before'
+	drop inside/first inside/second outside seat
+
+	title 'a load that fails leaves the policy that is there'
+	linux-rg-oomd load --cgroup /tmp
+	check 1 $? 'linux-rg-oomd load --cgroup /tmp'
+	linux-rg-oomd status >/tmp/status
+	check 0 $? 'linux-rg-oomd status'
+
+	title 'the root cgroup, which has this script, is no candidate'
+	check 0 "$(dmesg | grep 'linux-rg-oomd): Killed' | grep -cvE '[(](seat-app|agent-worker)[)]')" 'kills of a task in the root cgroup'
+
+	title 'the verifier refuses calls that are not safe under oom_lock'
+	refused /refused.bpf.o || failed=$((failed + $?))
+
+	title 'unloaded: the kernel selects the largest process again'
+	linux-rg-oomd unload
+	check 0 $? 'linux-rg-oomd unload'
+	linux-rg-oomd status 2>/dev/null
+	check 1 $? 'linux-rg-oomd status'
+	linux-rg-oomd load --cgroup /tmp 2>/dev/null
+	check 1 $? 'linux-rg-oomd load --cgroup /tmp'
+	[ -e /sys/fs/bpf/linux-rg-oomd ]
+	check 1 $? 'and it leaves no directory behind'
+	ran=0 seat_lived=0 agent_died=0
+	one_round again
+	check '1 0 0' "$ran $seat_lived $agent_died" 'rounds, the seat lived, the agent died'
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t cgroup2 cgroup2 $cg
+mount -t bpf bpf /sys/fs/bpf
+echo +memory >$cg/cgroup.subtree_control
+uname -r
+awk '/^(MemTotal|SwapTotal)/' /proc/meminfo
+policy=$(argument policy)
+rounds=$(argument rounds)
+rounds=${rounds:-10}
+if [ "$policy" = oomd ]; then
+	echo 'root $ linux-rg-oomd load'
+	linux-rg-oomd load || failed=$((failed + 1))
+fi
+
+title "seat omit=1 with 300 MiB, agent priority=100 with four leaks, policy=$policy"
+ran=0 seat_lived=0 agent_died=0
+while [ $ran -lt "$rounds" ]; do
+	one_round $((ran + 1))
+done
+echo
+echo "seat survived $seat_lived of $rounds rounds"
+echo "agent was terminated in $agent_died of $rounds rounds"
+if [ "$policy" = oomd ]; then
+	check "$rounds $rounds $rounds" "$ran $seat_lived $agent_died" 'rounds, the seat lived, the agent died'
+	more_checks
+else
+	check "$rounds 0 0" "$ran $seat_lived $agent_died" 'rounds, the seat lived, the agent died'
+fi
+
+# The report of an OOM has a call trace of its own.
+title 'faults in the kernel log'
+dmesg | grep -E '\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|possible circular'
+check 0 "$(dmesg | grep -cE '\] WARNING:|BUG:|KASAN:|UBSAN:|Oops|INFO: (task|rcu)|possible circular')" 'reports'
+echo
+echo "bpf-oom test: $failed checks failed"
+poweroff -f

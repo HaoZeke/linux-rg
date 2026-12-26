@@ -147,6 +147,7 @@ block does not match.
 | 0084 | net: add opt-in owner-only visibility for inet_diag and /proc/net | linux-rg <linux-rg@local>: Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact lookups, IPv4 and IPv6) and /proc/net/{tcp,tcp6,udp,udp6,raw,raw6} to sockets owned by the reader's effective UID unless the reader holds CAP_NET_ADMIN in the target network namespace. |
 | 0086 | zram: separate read and write streams and a cursor for writeback | Sergey Senozhatsky <senozhatsky@chromium.org>: Backport of 19 zram commits that mainline merged for Linux 7.5. commit 93069ce4a264 |
 | 0087 | mm: memcg: BPF struct_ops for protection and async reclaim | linux-rg <linux-rg@local>: memory.low is a number that stays the same when nobody uses the cgroup, so an idle desktop keeps its cache while a compiler next to it runs out of memory. |
+| 0088 | mm: let a BPF policy handle an OOM event | linux-rg <linux-rg@local>: Based on "mm: BPF OOM" by Roman Gushchin and Ben Gardon, version 6, posted 2026-12-17 for bpf-next (https://lwn.net/Articles/1114809/). |
 | 0090 | cgroup: add drm.weight and the size of dmem regions as a limit | linux-rg <linux-rg@local>: Port "DRM scheduling cgroup controller" by Tvrtko Ursulin to the fair policy of drm_sched in 7.4, and limit the regions of dmem to their size. |
 | 0091 | cpufreq: amd-pstate: clamp resume perf and enforce policy limits | Mario Limonciello <mario.limonciello@amd.com>: Backport of tag amd-pstate-v7.5-2026-12-04, tip 320d3b0a3b950c87c555333965895bb368b0bc06, which Linux 7.4 does not contain. commit 320d3b0a3b95 |
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
@@ -419,6 +420,7 @@ has the commands. `config.x86_64` sets `CONFIG_NET_SCH_BPF`,
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
 - `docs/agent-taint.org` -- cgroup latch after a marked file is opened
 - `docs/sandbox.org` -- sensor fence, io_uring sandbox, Landlock through ABI 12, and `mseal`
+- `docs/oomd.org` -- BPF policy that selects what dies when memory runs out
 - `docs/tailscale.org` -- policy rules beside the egress fence
 - `docs/warp.org` -- `warpctl`, the session plane, and secret taint
 - `docs/warp-vm.org` -- the virtio-only guest
@@ -439,6 +441,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/boot.yml` -- the series in a virtual machine, plain and with KASAN
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
 - `.github/workflows/bpf-fault.yml` -- BPF programs and userfaultfd that handle page faults, in a virtual machine
+- `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an OOM policy and with one, in a virtual machine
 - `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
