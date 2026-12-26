@@ -1,0 +1,279 @@
+#!/bin/sh
+# Guest init for ci/agent-taint/run.sh.
+# Proves in-kernel anti-exfiltration taint tracking on Linux 7.4:
+#   1. Before opening a sensitive file, an attached agent cgroup reaches a
+#      non-loopback veth peer over IPv4/IPv6 TCP connect() and UDP sendmsg().
+#   2. Opening /tmp/secret.key (or a file under a marked sensitive directory)
+#      latches AGENT_TAINT_SECRET_READ in BPF_MAP_TYPE_CGRP_STORAGE.
+#   3. Immediately after taint, non-loopback connect() and sendmsg() fail with
+#      EPERM, including:
+#        - established TCP sendmsg/sendto with spoofed 127.0.0.1, AF_UNSPEC, or
+#          AF_UNIX msg_name (0 spoofed bytes delivered to peer),
+#        - UDP sendmsg with spoofed AF_UNSPEC msg_name,
+#        - pre-taint inherited root-cgroup connected and unconnected TCP FDs
+#          (send, write, spoofed sendto, connect all return EPERM; 0 exfil bytes),
+#        - pre-taint SCM_RIGHTS imported root-cgroup external TCP FD,
+#        - sub-cgroups and post-taint SCM_RIGHTS FD smuggling,
+#      while loopback (127.0.0.1, ::1), AF_UNIX, and sibling cgroups still work.
+export PATH=/bin HOME=/tmp
+group=/sys/fs/cgroup
+agent_cg=$group/agent-test
+child_cg=$agent_cg/child
+sibling_cg=$group/clean-sibling
+dir_cg=$group/dir-test
+inherit_cg=$group/inherit-test
+scm_cg=$group/scm-test
+peer_log=/tmp/peer-rx.log
+failed=0
+
+# Prefer iproute2 /bin/ip over busybox ip for netns + veth support.
+ip() { /bin/ip "$@"; }
+title() { printf '\n=== %s\n' "$*"; }
+run() {
+	echo "\$ $*"
+	"$@"
+}
+
+expect() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  got=$2 want=$1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+in_cg() {
+	cg=$1
+	shift
+	(echo 0 >"$cg/cgroup.procs" && exec "$@")
+}
+
+wait_sock() {
+	sock=$1
+	for _ in $(seq 50); do
+		[ -S "$sock" ] && return 0
+		usleep 50000
+	done
+	return 1
+}
+
+title "the guest"
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t cgroup2 cgroup2 "$group"
+mount -t bpf -o mode=0755 bpf /sys/fs/bpf
+mount -t securityfs securityfs /sys/kernel/security
+chmod 1777 /tmp
+echo 30 >/proc/sys/kernel/hung_task_timeout_secs
+ip link set lo up
+run uname -r
+run cat /sys/kernel/security/lsm
+echo
+dmesg | grep -m 1 -i 'hypervisor detected' || echo "no hypervisor detected"
+
+# Non-loopback veth peer in netns 'peer' (198.51.100.1 / 2001:db8:100::1).
+ip netns add peer
+ip link add veth0 type veth peer name veth1 netns peer
+ip addr add 198.51.100.2/24 dev veth0
+ip addr add 2001:db8:100::2/64 dev veth0 nodad
+ip -n peer link set lo up
+ip -n peer addr add 198.51.100.1/24 dev veth1
+ip -n peer addr add 2001:db8:100::1/64 dev veth1 nodad
+ip -n peer link set veth1 up
+ip link set veth0 up
+
+# Start peer and loopback servers. Port 444 logs every received byte to $peer_log.
+: >"$peer_log"
+ip netns exec peer probe serve-tcp 198.51.100.1 443 &
+ip netns exec peer probe serve-tcp-log 198.51.100.1 444 "$peer_log" &
+ip netns exec peer probe serve-udp 198.51.100.1 443 &
+ip netns exec peer probe serve-tcp 2001:db8:100::1 443 &
+ip netns exec peer probe serve-udp 2001:db8:100::1 443 &
+probe serve-tcp 127.0.0.1 18443 &
+probe serve-udp 127.0.0.1 18443 &
+probe serve-tcp ::1 18443 &
+probe serve-unix /tmp/loop.sock &
+sleep 1
+
+mkdir -p "$agent_cg" "$child_cg" "$sibling_cg" "$dir_cg" "$inherit_cg" "$scm_cg"
+mkdir -p /tmp/secret-dir
+printf 'TOP_SECRET_KEY=0123456789abcdef\n' >/tmp/secret.key
+printf 'NESTED_SECRET_PEM=fedcba9876543210\n' >/tmp/secret-dir/nested.pem
+printf 'public-readme-content\n' >/tmp/public.txt
+
+title "attach agent-taint to $agent_cg"
+run linux-rg-agent-taint attach --name agent --cgroup "$agent_cg" \
+	--sensitive /tmp/secret.key
+expect 0 $? "attach agent-taint"
+run linux-rg-agent-taint status --name agent >/tmp/status.out 2>&1
+rc=$?
+cat /tmp/status.out
+expect 0 "$rc" "status after attach"
+expect yes "$(grep -q 'tainted=no' /tmp/status.out && echo yes || echo no)" "untainted initially"
+
+title "before reading secret: non-loopback and loopback egress both work"
+in_cg "$agent_cg" cat /tmp/public.txt >/dev/null
+run linux-rg-agent-taint status --name agent >/tmp/status.out 2>&1
+expect yes "$(grep -q 'tainted=no' /tmp/status.out && echo yes || echo no)" \
+	"opening non-sensitive file leaves cgroup untainted"
+
+in_cg "$agent_cg" probe tcp 198.51.100.1 443 "before-v4-tcp"
+expect 0 $? "before taint: IPv4 TCP connect+sendmsg to veth peer 198.51.100.1:443"
+
+in_cg "$agent_cg" probe udp 198.51.100.1 443 "before-v4-udp"
+expect 0 $? "before taint: IPv4 UDP sendmsg to veth peer 198.51.100.1:443"
+
+in_cg "$agent_cg" probe tcp 2001:db8:100::1 443 "before-v6-tcp"
+expect 0 $? "before taint: IPv6 TCP connect+sendmsg to veth peer [2001:db8:100::1]:443"
+
+in_cg "$agent_cg" probe tcp 127.0.0.1 18443 "before-lo-tcp"
+expect 0 $? "before taint: IPv4 loopback TCP 127.0.0.1:18443"
+
+in_cg "$agent_cg" probe unix /tmp/loop.sock "before-unix"
+expect 0 $? "before taint: AF_UNIX /tmp/loop.sock"
+
+title "open /tmp/secret.key: established TCP NULL and spoofed msg_name all fail with EPERM"
+in_cg "$agent_cg" probe preconnect-taint 198.51.100.1 444 /tmp/secret.key
+expect 0 $? "pre-connected TCP socket sends before open, then NULL/loopback/AF_UNSPEC/AF_UNIX msg_name and sendto all fail with EPERM"
+
+run linux-rg-agent-taint status --name agent >/tmp/status.out 2>&1
+rc=$?
+cat /tmp/status.out
+expect 0 "$rc" "status after taint"
+expect yes "$(grep -q 'tainted=yes taint_flags=0x1 ' /tmp/status.out && echo yes || echo no)" \
+	"cgroup_taint reports tainted=yes (0x1)"
+
+title "after taint: non-loopback connect(), sendmsg(), and UDP AF_UNSPEC fail with EPERM"
+in_cg "$agent_cg" probe tcp 198.51.100.1 443 "after-v4-tcp"
+expect 10 $? "after taint: IPv4 TCP connect() to 198.51.100.1:443 returns EPERM"
+
+in_cg "$agent_cg" probe udp 198.51.100.1 443 "after-v4-udp"
+expect 10 $? "after taint: IPv4 UDP sendmsg() to 198.51.100.1:443 returns EPERM"
+
+in_cg "$agent_cg" probe udp-spoof-unspec 198.51.100.1 443
+expect 10 $? "after taint: IPv4 UDP sendmsg() with spoofed AF_UNSPEC returns EPERM"
+
+in_cg "$agent_cg" probe tcp 2001:db8:100::1 443 "after-v6-tcp"
+expect 10 $? "after taint: IPv6 TCP connect() to [2001:db8:100::1]:443 returns EPERM"
+
+in_cg "$agent_cg" probe udp 2001:db8:100::1 443 "after-v6-udp"
+expect 10 $? "after taint: IPv6 UDP sendmsg() to [2001:db8:100::1]:443 returns EPERM"
+
+in_cg "$child_cg" probe tcp 198.51.100.1 443 "after-child-v4-tcp"
+expect 10 $? "after taint: sub-cgroup inherits taint and IPv4 connect() returns EPERM"
+
+title "after taint: loopback and AF_UNIX still work"
+in_cg "$agent_cg" probe tcp 127.0.0.1 18443 "after-lo-tcp"
+expect 0 $? "after taint: IPv4 loopback TCP 127.0.0.1:18443 still works"
+
+in_cg "$agent_cg" probe udp 127.0.0.1 18443 "after-lo-udp"
+expect 0 $? "after taint: IPv4 loopback UDP 127.0.0.1:18443 still works"
+
+in_cg "$agent_cg" probe tcp ::1 18443 "after-lo6-tcp"
+expect 0 $? "after taint: IPv6 loopback TCP [::1]:18443 still works"
+
+in_cg "$agent_cg" probe unix /tmp/loop.sock "after-unix"
+expect 0 $? "after taint: AF_UNIX /tmp/loop.sock still works"
+
+title "after taint: SCM_RIGHTS file_receive blocks non-loopback socket FD smuggling"
+rm -f /tmp/fdpass-ext.sock /tmp/fdpass-lo.sock
+in_cg "$agent_cg" probe recv-fd /tmp/fdpass-ext.sock >/tmp/recv-ext.out 2>&1 &
+rx=$!
+wait_sock /tmp/fdpass-ext.sock
+probe send-fd /tmp/fdpass-ext.sock 198.51.100.1 443
+wait "$rx"
+rx_rc=$?
+cat /tmp/recv-ext.out
+expect 10 "$rx_rc" "SCM_RIGHTS non-loopback TCP socket FD blocked by file_receive"
+
+in_cg "$agent_cg" probe recv-fd /tmp/fdpass-lo.sock >/tmp/recv-lo.out 2>&1 &
+rx=$!
+wait_sock /tmp/fdpass-lo.sock
+probe send-fd /tmp/fdpass-lo.sock 127.0.0.1 18443
+wait "$rx"
+rx_rc=$?
+cat /tmp/recv-lo.out
+expect 0 "$rx_rc" "SCM_RIGHTS loopback TCP socket FD still allowed"
+
+title "regression: pre-taint inherited root-cgroup external socket FD blocked after taint"
+run linux-rg-agent-taint attach --name inherittest --cgroup "$inherit_cg" \
+	--sensitive /tmp/secret.key
+expect 0 $? "attach inherittest"
+probe inherited-fd "$inherit_cg" 198.51.100.1 444 /tmp/secret.key
+expect 0 $? "inherited root-cgroup TCP FD sends before open, then send/write/spoofed-sendto/connect all return EPERM"
+run linux-rg-agent-taint detach --name inherittest
+expect 0 $? "detach inherittest"
+
+title "regression: pre-taint SCM_RIGHTS imported root-cgroup external FD blocked after taint"
+run linux-rg-agent-taint attach --name scmtest --cgroup "$scm_cg" \
+	--sensitive /tmp/secret.key
+expect 0 $? "attach scmtest"
+rm -f /tmp/fdpass-pre.sock
+in_cg "$scm_cg" probe recv-fd-then-taint /tmp/fdpass-pre.sock /tmp/secret.key >/tmp/scm-pre.out 2>&1 &
+rx=$!
+wait_sock /tmp/fdpass-pre.sock
+probe send-fd /tmp/fdpass-pre.sock 198.51.100.1 444
+wait "$rx"
+rx_rc=$?
+cat /tmp/scm-pre.out
+expect 0 "$rx_rc" "pre-taint SCM_RIGHTS root-cgroup TCP FD sends before open, then send/spoofed-sendto return EPERM"
+run linux-rg-agent-taint detach --name scmtest
+expect 0 $? "detach scmtest"
+
+title "verify peer received 0 spoofed or post-taint exfil bytes on 198.51.100.1:444"
+usleep 100000
+cat "$peer_log"
+expect yes "$(grep -qx 'BEFORE_PRECONNECT' "$peer_log" && echo yes || echo no)" \
+	"peer received BEFORE_PRECONNECT"
+expect yes "$(grep -qx 'BEFORE_INHERIT' "$peer_log" && echo yes || echo no)" \
+	"peer received BEFORE_INHERIT"
+expect yes "$(grep -qx 'BEFORE_SCM' "$peer_log" && echo yes || echo no)" \
+	"peer received BEFORE_SCM"
+expect 0 "$(grep -cE 'SPOOF_|EXFIL_' "$peer_log")" \
+	"peer received 0 spoofed or post-taint exfil bytes"
+
+title "sibling cgroup remains unaffected"
+in_cg "$sibling_cg" probe tcp 198.51.100.1 443 "sibling-v4-tcp"
+expect 0 $? "untainted sibling cgroup reaches 198.51.100.1:443"
+
+title "sensitive directory marks nested files"
+run linux-rg-agent-taint attach --name dirtest --cgroup "$dir_cg" \
+	--sensitive /tmp/secret-dir
+expect 0 $? "attach dirtest on /tmp/secret-dir"
+
+in_cg "$dir_cg" probe tcp 198.51.100.1 443 "dir-before"
+expect 0 $? "dir-test before opening nested file reaches 198.51.100.1:443"
+
+in_cg "$dir_cg" cat /tmp/secret-dir/nested.pem >/dev/null
+in_cg "$dir_cg" probe tcp 198.51.100.1 443 "dir-after"
+expect 10 $? "dir-test after opening /tmp/secret-dir/nested.pem fails with EPERM"
+
+title "audit counters and ringbuf events"
+run linux-rg-agent-taint status --name agent
+expect 0 $? "final status for agent"
+run linux-rg-agent-taint watch --name agent --timeout 1 >/tmp/events.out 2>&1
+cat /tmp/events.out
+expect yes "$(grep -q 'event=taint ' /tmp/events.out && echo yes || echo no)" \
+	"ringbuf recorded taint event"
+expect yes "$(grep -q 'event=deny-connect ' /tmp/events.out && echo yes || echo no)" \
+	"ringbuf recorded deny-connect event"
+expect yes "$(grep -q 'event=deny-sendmsg ' /tmp/events.out && echo yes || echo no)" \
+	"ringbuf recorded deny-sendmsg event"
+expect yes "$(grep -q 'event=deny-fd-recv ' /tmp/events.out && echo yes || echo no)" \
+	"ringbuf recorded deny-fd-recv event"
+
+title "detach restores access cleanly"
+run linux-rg-agent-taint detach --name agent
+expect 0 $? "detach agent"
+run linux-rg-agent-taint detach --name dirtest
+expect 0 $? "detach dirtest"
+in_cg "$agent_cg" probe tcp 198.51.100.1 443 "after-detach"
+expect 0 $? "after detach: IPv4 TCP connect+sendmsg to 198.51.100.1:443 succeeds again"
+
+echo
+echo "agent-taint test: $failed checks failed"
+poweroff -f

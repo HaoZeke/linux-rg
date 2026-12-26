@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Selftest for net-fence/agent-taint: ABI layout, dev encoding, hook
+# invariants, and compilation of the KVM probe. No root and no kernel build.
+set -euo pipefail
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/selftest" "$here/agent-taint-selftest.c"
+"$tmp/selftest"
+
+gcc -O2 -Wall -Wextra -Werror -o "$tmp/probe" "$repo/ci/agent-taint/probe.c"
+
+bpf=$here/agent-taint.bpf.c
+ctl=$here/linux-rg-agent-taint.c
+
+# Non-sleepable hooks only (BPF_F_SLEEPABLE is rejected on BPF_LSM_CGROUP).
+! grep -q 'lsm_cgroup\.s/' "$bpf" || fail "sleepable lsm_cgroup hook is invalid on Linux 7.4"
+! grep -q 'lsm\.s/' "$bpf" || fail "unexpected sleepable lsm hook"
+for hook in file_open file_receive; do
+  grep -q "SEC(\"lsm_cgroup/$hook\")" "$bpf" || fail "missing lsm_cgroup/$hook"
+done
+for hook in socket_connect socket_sendmsg; do
+  grep -q "SEC(\"lsm/$hook\")" "$bpf" || fail "missing global lsm/$hook"
+done
+
+grep -q 'BPF_MAP_TYPE_CGRP_STORAGE' "$bpf" || fail "missing cgroup_taint CGRP_STORAGE map"
+grep -q 'BPF_MAP_TYPE_RINGBUF' "$bpf" || fail "missing events RINGBUF map"
+grep -q 'AGENT_TAINT_SECRET_READ' "$bpf" || fail "missing AGENT_TAINT_SECRET_READ flag"
+grep -q 'sensitive_inodes' "$bpf" || fail "missing sensitive_inodes map"
+grep -q 'target_cgroup_id' "$bpf" || fail "missing target_cgroup_id check"
+grep -q 'SOCK_DGRAM_VAL' "$bpf" || fail "missing socket type split in sendmsg"
+grep -q 'bpf_map_freeze' "$ctl" || fail "controller does not freeze sensitive_inodes map"
+grep -q 'mountinfo' "$ctl" || fail "controller does not resolve Btrfs superblock via mountinfo"
+
+echo 'net-fence agent-taint selftest: pass'

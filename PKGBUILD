@@ -242,6 +242,7 @@ build() {
   # The loaders take BTF from the vmlinux this function just built, and
   # bpftool and libbpf from this tree. clang compiles the BPF programs.
   "$startdir/net-fence/build" "$srcdir/fence-out" "$PWD" "$PWD/vmlinux"
+  "$startdir/net-fence/build-agent-taint" "$srcdir/agent-taint-out" "$PWD" "$PWD/vmlinux"
   "$startdir/sandbox/build" "$srcdir/sandbox-out" "$PWD" "$PWD/vmlinux"
   "$startdir/net-qdisc/build" "$srcdir/qdisc-out" "$PWD" "$PWD/vmlinux"
   "$startdir/tools/uring-loop-build" "$srcdir/uring-out" "$PWD" "$PWD/vmlinux"
@@ -397,6 +398,7 @@ _package() {
   install -Dm755 "$startdir/linux-rg-tailscale-gro-up" \
     "$pkgdir/usr/lib/NetworkManager/dispatcher.d/50-linux-rg-tailscale-gro"
   install -Dm755 "$srcdir/fence-out/linux-rg-fence" "$pkgdir/usr/bin/linux-rg-fence"
+  install -Dm755 "$srcdir/agent-taint-out/linux-rg-agent-taint" "$pkgdir/usr/bin/linux-rg-agent-taint"
   install -Dm755 "$srcdir/sandbox-out/linux-rg-sandbox" "$pkgdir/usr/bin/linux-rg-sandbox"
   install -Dm755 "$srcdir/qdisc-out/linux-rg-slice-fq" "$pkgdir/usr/bin/linux-rg-slice-fq"
   install -Dm755 "$srcdir/uring-out/linux-rg-uring-loop" "$pkgdir/usr/bin/linux-rg-uring-loop"
