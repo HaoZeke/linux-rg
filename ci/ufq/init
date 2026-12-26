@@ -1,0 +1,949 @@
+#!/bin/sh
+# Guest PID 1 for the UFQ + PFQ QEMU regression suite, multi-run benchmark,
+# and live attach/detach stress test.
+set -eu
+PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export PATH
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/shm /tmp /sys/fs/bpf /sys/fs/cgroup
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /dev/shm
+mount -t bpf bpf /sys/fs/bpf
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+
+finish() {
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		echo "ufq test: exited early with rc=$rc"
+	fi
+	sync
+	sleep 1
+	poweroff -f
+}
+trap finish EXIT
+
+BENCH_SEC=12
+FG_SEC=10
+ITERATIONS=3
+CYCLES=10
+for word in $(cat /proc/cmdline); do
+	case "$word" in
+		ufq.bench_sec=*) BENCH_SEC=${word#ufq.bench_sec=} ;;
+		ufq.fg_sec=*) FG_SEC=${word#ufq.fg_sec=} ;;
+		ufq.iterations=*) ITERATIONS=${word#ufq.iterations=} ;;
+		ufq.cycles=*) CYCLES=${word#ufq.cycles=} ;;
+	esac
+done
+
+failed=0
+check() {
+	desc=$1
+	shift
+	if "$@"; then
+		printf 'PASS: %s\n' "$desc"
+	else
+		printf 'FAIL: %s\n' "$desc"
+		failed=$((failed + 1))
+	fi
+}
+
+echo "=== the guest ==="
+uname -a
+
+dev=/dev/vda
+sched=/sys/block/vda/queue/scheduler
+iosched=/sys/block/vda/queue/iosched
+[ -b "$dev" ] || { echo "FAIL: $dev is missing"; exit 1; }
+
+# Prepare cgroup v2 hierarchy:
+#   /sys/fs/cgroup/seat/app.scope (nested child with +io enabled on seat)
+#   /sys/fs/cgroup/seat_leaf      (direct leaf cgroup)
+#   /sys/fs/cgroup/agent          (background bulk-write cgroup)
+#   /sys/fs/cgroup/unlisted       (unlisted cgroup for O_SYNC write test)
+echo "+io" >/sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true
+mkdir -p /sys/fs/cgroup/seat /sys/fs/cgroup/seat_leaf /sys/fs/cgroup/agent /sys/fs/cgroup/agent_tree /sys/fs/cgroup/unlisted
+echo "+io" >/sys/fs/cgroup/seat/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/seat/app.scope
+echo "+io" >/sys/fs/cgroup/agent_tree/cgroup.subtree_control
+mkdir -p /sys/fs/cgroup/agent_tree/a /sys/fs/cgroup/agent_tree/b
+
+default_sched=$(cat "$sched")
+echo "initial scheduler: $default_sched"
+check "default elevator is not ufq before module load" sh -c "! grep -q '\[ufq\]' '$sched'"
+
+insmod /lib/modules/ufq-iosched.ko
+after_insmod=$(cat "$sched")
+echo "after insmod scheduler: $after_insmod"
+check "ufq module BTF present" test -r /sys/kernel/btf/ufq_iosched
+check "ufq appears in available schedulers" grep -qw ufq "$sched"
+check "default elevator stays unchanged after insmod" sh -c "! grep -q '\[ufq\]' '$sched'"
+
+# Verify sysfs queue/async_depth remains writable under ufq.
+echo ufq >"$sched"
+echo 8 >/sys/block/vda/queue/async_depth
+check "queue/async_depth is writable under ufq" \
+	test "$(cat /sys/block/vda/queue/async_depth)" -eq 8
+
+# Helper: extract clat_ns percentile (in microseconds) from fio JSON read section.
+fio_read_pct_us() {
+	file=$1
+	pct=$2
+	awk -v pct="\"$pct\"" '
+		/"read"[[:space:]]*:/ { in_read = 1 }
+		in_read && /"clat_ns"[[:space:]]*:/ { in_clat = 1 }
+		in_clat && /"percentile"[[:space:]]*:/ { in_pct = 1 }
+		in_pct && index($0, pct) > 0 {
+			val = $0
+			sub(/^[^:]*:[[:space:]]*/, "", val)
+			sub(/[,[:space:]].*$/, "", val)
+			printf "%.0f\n", (val + 0) / 1000.0
+			exit
+		}
+		in_pct && /\}/ { in_pct = 0; in_clat = 0 }
+		in_read && /"write"[[:space:]]*:/ { in_read = 0 }
+	' "$file"
+}
+
+fio_job_iops() {
+	file=$1
+	section=$2
+	awk -v sec="\"$section\"" '
+		$0 ~ "^[[:space:]]*" sec "[[:space:]]*:[[:space:]]*\\{" { in_sec = 1; next }
+		in_sec && /"iops"[[:space:]]*:/ {
+			val = $0
+			sub(/^[^:]*:[[:space:]]*/, "", val)
+			sub(/[,[:space:]].*$/, "", val)
+			printf "%.1f\n", val + 0
+			exit
+		}
+	' "$file"
+}
+
+fio_job_err() {
+	file=$1
+	awk '
+		/"error"[[:space:]]*:/ {
+			val = $0
+			sub(/^[^:]*:[[:space:]]*/, "", val)
+			sub(/[,[:space:]].*$/, "", val)
+			printf "%d\n", val + 0
+			exit
+		}
+	' "$file"
+}
+
+fio_write_max_ms() {
+	file=$1
+	awk '
+		/"write"[[:space:]]*:/ { in_wr = 1 }
+		in_wr && /"clat_ns"[[:space:]]*:/ { in_clat = 1 }
+		in_clat && /"max"[[:space:]]*:/ {
+			val = $0
+			sub(/^[^:]*:[[:space:]]*/, "", val)
+			sub(/[,[:space:]].*$/, "", val)
+			printf "%.0f\n", (val + 0) / 1000000.0
+			exit
+		}
+	' "$file"
+}
+
+stat_field() {
+	file=$1
+	key=$2
+	awk -v k="$key" '
+		{
+			for (i = 1; i <= NF; i++) {
+				if (index($i, k "=") == 1) {
+					sub(/^[^=]*=/, "", $i)
+					print $i
+					exit
+				}
+			}
+		}
+	' "$file"
+}
+
+wait_stat_gt() {
+	file=$1
+	key=$2
+	min_val=$3
+	max_ticks=$4
+	t=0
+	while [ "$t" -lt "$max_ticks" ]; do
+		v=$(stat_field "$file" "$key")
+		if [ "${v:-0}" -gt "$min_val" ]; then
+			return 0
+		fi
+		sleep 0.2
+		t=$((t + 1))
+	done
+	return 1
+}
+
+now_ms() {
+	awk '{ printf "%.0f\n", $1 * 1000 }' /proc/uptime
+}
+
+# ---------------------------------------------------------------------------
+# Regression 1 (B1): Multi-queue scsi_debug (4 queues, depth 2, 6+ concurrent
+# reads across CPUs 1-3 while CPU 0 floods depth=32) under plain ufq fallback.
+# ---------------------------------------------------------------------------
+echo "--- regression B1: multi-queue scsi_debug fallback (4 queues, depth 2) ---"
+[ -r /lib/modules/crc-t10dif.ko ] && insmod /lib/modules/crc-t10dif.ko
+insmod /lib/modules/scsi_debug.ko submit_queues=4 max_queue=64 dev_size_mb=64 ndelay=20000000
+sleep 1
+sd_name=""
+for d in /sys/block/sd*; do
+	[ -e "$d/device/model" ] || continue
+	if grep -q "scsi_debug" "$d/device/model" 2>/dev/null; then
+		sd_name=${d##*/}
+		break
+	fi
+done
+check "scsi_debug block device appeared" test -n "$sd_name"
+if [ -n "$sd_name" ]; then
+	sd_dev="/dev/$sd_name"
+	echo 2 >"/sys/block/$sd_name/device/queue_depth"
+	echo ufq >"/sys/block/$sd_name/queue/scheduler"
+	echo "scsi_debug=$sd_dev queues=$(ls -d /sys/block/$sd_name/mq/* | wc -l) depth=$(cat /sys/block/$sd_name/device/queue_depth) sched=$(cat /sys/block/$sd_name/queue/scheduler)"
+
+	taskset -c 0 fio --eta=never --output=/tmp/b1-flood.txt \
+		--name=flood --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --ioengine=libaio --iodepth=32 \
+		--time_based=1 --runtime=4 >/dev/null 2>&1 &
+	flood_pid=$!
+	sleep 1
+
+	b1_pids=""
+	for idx in 1 2 3 4 5 6; do
+		cpu=$(( (idx % 3) + 1 ))
+		off=$((idx * 4096))
+		taskset -c "$cpu" timeout 10 dd if="$sd_dev" of=/dev/null \
+			bs=4k count=1 iflag=direct skip="$idx" >/dev/null 2>&1 &
+		b1_pids="$b1_pids $!"
+	done
+
+	b1_done=0
+	for p in $b1_pids; do
+		if wait "$p"; then
+			b1_done=$((b1_done + 1))
+		fi
+	done
+	wait "$flood_pid" || true
+	b1_stats=$(cat "/sys/block/$sd_name/queue/iosched/stats")
+	echo "B1 scsi_debug completed=$b1_done/6 stats: $b1_stats"
+	check "B1 multi-queue scsi_debug 6/6 reads completed without hang" test "$b1_done" -eq 6
+	check "B1 scsi_debug fallback queue drained to 0" sh -c "echo '$b1_stats' | grep -q 'queued_fallback=0'"
+	check "B1 scsi_debug inflight drained to 0" sh -c "echo '$b1_stats' | grep -q 'inflight_total=0'"
+
+	echo none >"/sys/block/$sd_name/queue/scheduler"
+	rmmod scsi_debug
+fi
+
+# ---------------------------------------------------------------------------
+# Saturated-disk regressions (R2-1..R4-2) on depth-4 scsi_debug:
+#   R2-1: live detach drains residual BPF writes ahead of ongoing fallback I/O (< 1s)
+#   R2-2: capped vtime lead + oldest-request floor prevents veteran-writer
+#         starvation behind newcomer (< 1s) and veteran-read starvation (< 1s)
+#   R2-3: idle & starvation watchdogs drain oldest stuck request under faulty
+#         BPF policies (never-dispatch < 1s; far-future vtime ~5s)
+#   R3-1: starvation watchdog drains oldest stuck request across head_list/fifo_list
+#   R4-1: starvation watchdog fires ahead of fallback_list on a saturated disk
+#   R4-2: starvation watchdog selects globally oldest request across all qids
+#   R5-1: starvation watchdog fires with queue/iostats=0 (fresh scheduler tags)
+# ---------------------------------------------------------------------------
+echo "--- regressions R2-1..R5-1: saturated depth-4 scsi_debug ---"
+insmod /lib/modules/scsi_debug.ko submit_queues=4 max_queue=64 dev_size_mb=64 ndelay=5000000
+sleep 1
+sd_name=""
+for d in /sys/block/sd*; do
+	[ -e "$d/device/model" ] || continue
+	if grep -q "scsi_debug" "$d/device/model" 2>/dev/null; then
+		sd_name=${d##*/}
+		break
+	fi
+done
+check "saturated scsi_debug block device appeared" test -n "$sd_name"
+if [ -n "$sd_name" ]; then
+	sd_dev="/dev/$sd_name"
+	sd_sched="/sys/block/$sd_name/queue/scheduler"
+	sd_stats="/sys/block/$sd_name/queue/iosched/stats"
+	echo 4 >"/sys/block/$sd_name/device/queue_depth"
+	echo ufq >"$sd_sched"
+	echo "saturated scsi_debug=$sd_dev queues=$(ls -d /sys/block/$sd_name/mq/* | wc -l) depth=$(cat /sys/block/$sd_name/device/queue_depth)"
+
+	# R2-1: detach drains queued agent writes promptly under active depth-16 reads.
+	echo "--- R2-1: detach drain under saturated depth-4 reads ---"
+	linux-rg-ufq attach \
+		--seat-cgroup /sys/fs/cgroup/seat \
+		--agent-cgroup /sys/fs/cgroup/agent >/dev/null
+	r21_b0=$(stat_field "$sd_stats" bpf_inserts)
+	sh -c 'echo $$ >/sys/fs/cgroup/seat/app.scope/cgroup.procs && exec "$@"' _ \
+		fio --eta=never --output=/tmp/r21-rd.txt \
+		--name=r21_rd --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=16 --size=30m \
+		--time_based=1 --runtime=14 >/dev/null 2>&1 &
+	r21_rd=$!
+	wait_stat_gt "$sd_stats" bpf_inserts $((r21_b0 + 100)) 50 || true
+	r21_pids=""
+	for k in 1 2 3 4 5 6; do
+		sh -c 'echo $$ >/sys/fs/cgroup/agent/cgroup.procs && exec "$@"' _ \
+			timeout 10 dd if=/dev/zero of="$sd_dev" bs=4k count=1 \
+			seek=$((9000 + k * 50)) oflag=direct >/dev/null 2>&1 &
+		r21_pids="$r21_pids $!"
+	done
+	sleep 0.2
+	r21_q_before=$(stat_field "$sd_stats" queued_bpf)
+	r21_f0=$(stat_field "$sd_stats" fallback_inserts)
+	r21_t0=$(now_ms)
+	linux-rg-ufq detach >/dev/null
+	r21_done=0
+	for p in $r21_pids; do
+		if wait "$p"; then
+			r21_done=$((r21_done + 1))
+		fi
+	done
+	r21_t1=$(now_ms)
+	r21_ms=$((r21_t1 - r21_t0))
+	wait "$r21_rd" || true
+	r21_end_stats=$(cat "$sd_stats")
+	r21_b1=$(stat_field "$sd_stats" bpf_inserts)
+	r21_f1=$(stat_field "$sd_stats" fallback_inserts)
+	echo "R2-1 detach drain: completed=$r21_done/6 elapsed_ms=$r21_ms queued_at_detach=$r21_q_before bpf_delta=$((r21_b1 - r21_b0)) fallback_delta=$((r21_f1 - r21_f0)) stats: $r21_end_stats"
+	check "R2-1 saturated read flood active before detach (bpf_delta >= 100)" test $((r21_b1 - r21_b0)) -ge 100
+	check "R2-1 saturated read flood continued after detach (fallback_delta >= 100)" test $((r21_f1 - r21_f0)) -ge 100
+	check "R2-1 detach drained 6/6 queued writes under active reads" test "$r21_done" -eq 6
+	check "R2-1 detach drained queued writes in < 1000 ms (got ${r21_ms}ms)" test "$r21_ms" -lt 1000
+
+	# R2-2: veteran writer vs newcomer writer + veteran read under O_SYNC writes.
+	echo "--- R2-2: veteran writer vs newcomer writer (capped vtime lead) ---"
+	linux-rg-ufq attach \
+		--seat-cgroup /sys/fs/cgroup/seat \
+		--agent-cgroup /sys/fs/cgroup/agent_tree >/dev/null
+	sh -c 'echo $$ >/sys/fs/cgroup/agent_tree/a/cgroup.procs && exec "$@"' _ \
+		fio --eta=never --output=/tmp/r22-solo.txt \
+		--name=r22_solo --filename="$sd_dev" --rw=write --bs=128k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=16 --offset=32m --size=30m \
+		--time_based=1 --runtime=10 >/dev/null 2>&1
+
+	sh -c 'echo $$ >/sys/fs/cgroup/agent_tree/a/cgroup.procs && exec "$@"' _ \
+		fio --eta=never --output-format=json --output=/tmp/r22-a.json \
+		--name=r22_a --filename="$sd_dev" --rw=write --bs=128k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=16 --offset=32m --size=30m \
+		--time_based=1 --runtime=8 >/dev/null 2>&1 &
+	r22_a=$!
+	sh -c 'echo $$ >/sys/fs/cgroup/agent_tree/b/cgroup.procs && exec "$@"' _ \
+		fio --eta=never --output-format=json --output=/tmp/r22-b.json \
+		--name=r22_b --filename="$sd_dev" --rw=write --bs=128k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=16 --offset=32m --size=30m \
+		--time_based=1 --runtime=8 >/dev/null 2>&1 &
+	r22_b=$!
+	wait "$r22_a" || true
+	wait "$r22_b" || true
+	r22_a_iops=$(fio_job_iops /tmp/r22-a.json "write")
+	r22_b_iops=$(fio_job_iops /tmp/r22-b.json "write")
+	r22_a_max_ms=$(fio_write_max_ms /tmp/r22-a.json)
+	echo "R2-2 veteran-vs-newcomer: a_iops=$r22_a_iops a_max_ms=$r22_a_max_ms b_iops=$r22_b_iops"
+	check "R2-2 veteran writer max latency < 1000 ms (got ${r22_a_max_ms:-99999}ms)" \
+		test "${r22_a_max_ms:-99999}" -lt 1000
+	check "R2-2 veteran and newcomer both sustain > 10 write IOPS" \
+		awk -v a="${r22_a_iops:-0}" -v b="${r22_b_iops:-0}" 'BEGIN { exit !(a + 0 > 10 && b + 0 > 10) }'
+
+	# Veteran writer's 4 KiB read under another cgroup's depth-16 O_SYNC writes.
+	r22_b0=$(stat_field "$sd_stats" bpf_inserts)
+	sh -c 'echo $$ >/sys/fs/cgroup/unlisted/cgroup.procs && exec "$@"' _ \
+		fio --eta=never --output=/tmp/r22-osync-flood.txt \
+		--name=r22_osync --filename="$sd_dev" --rw=write --bs=4k --sync=1 \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=16 --offset=32m --size=30m \
+		--time_based=1 --runtime=8 >/dev/null 2>&1 &
+	r22_fl=$!
+	wait_stat_gt "$sd_stats" bpf_inserts $((r22_b0 + 50)) 50 || true
+	r22_rd_t0=$(now_ms)
+	r22_rd_rc=0
+	sh -c 'echo $$ >/sys/fs/cgroup/agent_tree/a/cgroup.procs && exec "$@"' _ \
+		timeout 10 dd if="$sd_dev" of=/dev/null bs=4k count=1 \
+		skip=100 iflag=direct >/dev/null 2>&1 || r22_rd_rc=$?
+	r22_rd_t1=$(now_ms)
+	r22_rd_ms=$((r22_rd_t1 - r22_rd_t0))
+	wait "$r22_fl" || true
+	echo "R2-2 veteran read under O_SYNC flood: rc=$r22_rd_rc elapsed_ms=$r22_rd_ms"
+	check "R2-2 veteran 4KiB read succeeded under O_SYNC flood" test "$r22_rd_rc" -eq 0
+	check "R2-2 veteran 4KiB read < 1000 ms (got ${r22_rd_ms}ms)" test "$r22_rd_ms" -lt 1000
+	linux-rg-ufq detach >/dev/null
+
+	# R2-3a: faulty policy that never dispatches (reads q0, writes q3).
+	echo "--- R2-3a: faulty never-dispatch policy watchdog (oldest request) ---"
+	r23a_g0=$(stat_field "$sd_stats" attach_gen)
+	r23a_s0=$(stat_field "$sd_stats" safety_dispatches)
+	ufq-faulty-attach /lib/ufq/faulty-never-dispatch.bpf.o 20 >/dev/null &
+	r23a_pol=$!
+	wait_stat_gt "$sd_stats" attach_gen "$r23a_g0" 50 || true
+	fio --eta=never --output=/tmp/r23a-rd.txt \
+		--name=r23a_rd --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=32 --size=30m \
+		--time_based=1 --runtime=12 >/dev/null 2>&1 &
+	r23a_rd=$!
+	wait_stat_gt "$sd_stats" safety_dispatches $((r23a_s0 + 50)) 50 || true
+	r23a_t0=$(now_ms)
+	r23a_rc=0
+	timeout 10 dd if=/dev/zero of="$sd_dev" bs=4k count=1 \
+		seek=9000 oflag=direct >/dev/null 2>&1 || r23a_rc=$?
+	r23a_t1=$(now_ms)
+	r23a_ms=$((r23a_t1 - r23a_t0))
+	r23a_s1=$(stat_field "$sd_stats" safety_dispatches)
+	kill "$r23a_pol" 2>/dev/null || true
+	wait "$r23a_rd" || true
+	wait "$r23a_pol" || true
+	echo "R2-3a never-dispatch write: rc=$r23a_rc elapsed_ms=$r23a_ms safety_delta=$((r23a_s1 - r23a_s0))"
+	check "R2-3a faulty never-dispatch write succeeded" test "$r23a_rc" -eq 0
+	check "R2-3a faulty never-dispatch write < 2000 ms (got ${r23a_ms}ms)" test "$r23a_ms" -lt 2000
+	check "R2-3a watchdog safety_dispatches rose >= 50 under read flood" test $((r23a_s1 - r23a_s0)) -ge 50
+
+	# R2-3b: faulty policy assigning far-future vtime to writes (5 s watchdog).
+	echo "--- R2-3b: faulty far-future-vtime policy watchdog (5s limit) ---"
+	r23b_g0=$(stat_field "$sd_stats" attach_gen)
+	ufq-faulty-attach /lib/ufq/faulty-far-vtime.bpf.o 25 >/dev/null &
+	r23b_pol=$!
+	wait_stat_gt "$sd_stats" attach_gen "$r23b_g0" 50 || true
+	r23b_d0=$(stat_field "$sd_stats" bpf_dispatches)
+	fio --eta=never --output=/tmp/r23b-rd.txt \
+		--name=r23b_rd --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=32 --size=30m \
+		--time_based=1 --runtime=16 >/dev/null 2>&1 &
+	r23b_rd=$!
+	wait_stat_gt "$sd_stats" bpf_dispatches $((r23b_d0 + 100)) 50 || true
+	r23b_s0=$(stat_field "$sd_stats" safety_dispatches)
+	r23b_t0=$(now_ms)
+	r23b_rc=0
+	timeout 12 dd if=/dev/zero of="$sd_dev" bs=4k count=1 \
+		seek=9100 oflag=direct >/dev/null 2>&1 || r23b_rc=$?
+	r23b_t1=$(now_ms)
+	r23b_ms=$((r23b_t1 - r23b_t0))
+	r23b_s1=$(stat_field "$sd_stats" safety_dispatches)
+	r23b_stats=$(cat "$sd_stats")
+	kill "$r23b_pol" 2>/dev/null || true
+	wait "$r23b_rd" || true
+	wait "$r23b_pol" || true
+	echo "R2-3b far-future-vtime write: rc=$r23b_rc elapsed_ms=$r23b_ms safety_delta=$((r23b_s1 - r23b_s0)) stats: $r23b_stats"
+	check "R2-3b faulty far-future-vtime write succeeded" test "$r23b_rc" -eq 0
+	check "R2-3b starvation watchdog fired (safety_delta > 0)" test $((r23b_s1 - r23b_s0)) -gt 0
+	check "R2-3b faulty far-future-vtime write bounded (3500..8000 ms, got ${r23b_ms}ms)" \
+		sh -c "test '$r23b_ms' -ge 3500 && test '$r23b_ms' -lt 8000"
+
+	# R3-1: faulty policy enqueuing reads with UFQ_ENQ_HEAD and writes at tail.
+	echo "--- R3-1: faulty UFQ_ENQ_HEAD policy watchdog (oldest across head/tail) ---"
+	r31_g0=$(stat_field "$sd_stats" attach_gen)
+	ufq-faulty-attach /lib/ufq/faulty-head-starve.bpf.o 35 >/dev/null &
+	r31_pol=$!
+	wait_stat_gt "$sd_stats" attach_gen "$r31_g0" 50 || true
+	r31_d0=$(stat_field "$sd_stats" bpf_dispatches)
+	fio --eta=never --output=/tmp/r31-rd.txt \
+		--name=r31_rd --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=32 --size=30m \
+		--time_based=1 --runtime=24 >/dev/null 2>&1 &
+	r31_rd=$!
+	wait_stat_gt "$sd_stats" bpf_dispatches $((r31_d0 + 100)) 50 || true
+	r31_s0=$(stat_field "$sd_stats" safety_dispatches)
+	r31_t0=$(now_ms)
+	r31_rc=0
+	timeout 20 dd if=/dev/zero of="$sd_dev" bs=4k count=1 \
+		seek=9200 oflag=direct >/dev/null 2>&1 || r31_rc=$?
+	r31_t1=$(now_ms)
+	r31_ms=$((r31_t1 - r31_t0))
+	r31_s1=$(stat_field "$sd_stats" safety_dispatches)
+	r31_stats=$(cat "$sd_stats")
+	kill "$r31_pol" 2>/dev/null || true
+	wait "$r31_rd" || true
+	wait "$r31_pol" || true
+	echo "R3-1 head-starve write: rc=$r31_rc elapsed_ms=$r31_ms safety_delta=$((r31_s1 - r31_s0)) stats: $r31_stats"
+	check "R3-1 faulty UFQ_ENQ_HEAD write succeeded" test "$r31_rc" -eq 0
+	check "R3-1 starvation watchdog fired (safety_delta > 0)" test $((r31_s1 - r31_s0)) -gt 0
+	check "R3-1 faulty UFQ_ENQ_HEAD write bounded (3500..15000 ms, got ${r31_ms}ms)" \
+		sh -c "test '$r31_ms' -ge 3500 && test '$r31_ms' -lt 15000"
+
+	# R4-1 (fbstarve): faulty policy declining reads to fallback_list while
+	# queuing writes in BPF q0; periodic starvation watchdog must fire ahead
+	# of fallback_list on a saturated disk.
+	echo "--- R4-1: faulty fallback-starve policy watchdog (ahead of fallback_list) ---"
+	r41_g0=$(stat_field "$sd_stats" attach_gen)
+	ufq-faulty-attach /lib/ufq/faulty-fb-starve.bpf.o 35 >/dev/null &
+	r41_pol=$!
+	wait_stat_gt "$sd_stats" attach_gen "$r41_g0" 50 || true
+	r41_f0=$(stat_field "$sd_stats" fallback_inserts)
+	fio --eta=never --output=/tmp/r41-rd.txt \
+		--name=r41_rd --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=32 --size=30m \
+		--time_based=1 --runtime=20 >/dev/null 2>&1 &
+	r41_rd=$!
+	wait_stat_gt "$sd_stats" fallback_inserts $((r41_f0 + 100)) 50 || true
+	r41_s0=$(stat_field "$sd_stats" safety_dispatches)
+	r41_t0=$(now_ms)
+	r41_rc=0
+	timeout 15 dd if=/dev/zero of="$sd_dev" bs=4k count=1 \
+		seek=9300 oflag=direct >/dev/null 2>&1 || r41_rc=$?
+	r41_t1=$(now_ms)
+	r41_ms=$((r41_t1 - r41_t0))
+	r41_alive=0
+	if kill -0 "$r41_rd" 2>/dev/null; then
+		r41_alive=1
+	fi
+	r41_s1=$(stat_field "$sd_stats" safety_dispatches)
+	r41_stats=$(cat "$sd_stats")
+	kill "$r41_pol" 2>/dev/null || true
+	wait "$r41_rd" || true
+	wait "$r41_pol" || true
+	echo "R4-1 fbstarve write: rc=$r41_rc elapsed_ms=$r41_ms flood_alive=$r41_alive safety_delta=$((r41_s1 - r41_s0)) stats: $r41_stats"
+	check "R4-1 faulty fallback-starve write succeeded" test "$r41_rc" -eq 0
+	check "R4-1 starvation watchdog fired ahead of fallback flood (safety_delta > 0)" test $((r41_s1 - r41_s0)) -gt 0
+	check "R4-1 write rescued while fallback read flood still active" test "$r41_alive" -eq 1
+	check "R4-1 faulty fallback-starve write bounded (3500..12000 ms, got ${r41_ms}ms)" \
+		sh -c "test '$r41_ms' -ge 3500 && test '$r41_ms' -lt 12000"
+
+	# R4-2 (qidstarve): faulty policy serving only q1 reads while starving
+	# high-sector writes on q0 and a low-sector write on q5; watchdog must
+	# pop the globally oldest starved request across all qids, not q0 first.
+	echo "--- R4-2: faulty qid-starve policy watchdog (globally oldest across qids) ---"
+	r42_g0=$(stat_field "$sd_stats" attach_gen)
+	ufq-faulty-attach /lib/ufq/faulty-qid-starve.bpf.o 40 >/dev/null &
+	r42_pol=$!
+	wait_stat_gt "$sd_stats" attach_gen "$r42_g0" 50 || true
+	r42_d0=$(stat_field "$sd_stats" bpf_dispatches)
+	fio --eta=never --output=/tmp/r42-wr.txt \
+		--name=r42_wr --filename="$sd_dev" --rw=randwrite --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=32 --offset=33m --size=30m \
+		--time_based=1 --runtime=28 >/dev/null 2>&1 &
+	r42_wr=$!
+	fio --eta=never --output=/tmp/r42-rd.txt \
+		--name=r42_rd --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=16 --size=30m \
+		--time_based=1 --runtime=28 >/dev/null 2>&1 &
+	r42_rd=$!
+	wait_stat_gt "$sd_stats" bpf_dispatches $((r42_d0 + 100)) 50 || true
+	wait_stat_gt "$sd_stats" queued_bpf 0 50 || true
+	r42_s0=$(stat_field "$sd_stats" safety_dispatches)
+	r42_t0=$(now_ms)
+	r42_rc=0
+	timeout 22 dd if=/dev/zero of="$sd_dev" bs=4k count=1 \
+		seek=4000 oflag=direct >/dev/null 2>&1 || r42_rc=$?
+	r42_t1=$(now_ms)
+	r42_ms=$((r42_t1 - r42_t0))
+	r42_alive=0
+	if kill -0 "$r42_wr" 2>/dev/null && kill -0 "$r42_rd" 2>/dev/null; then
+		r42_alive=1
+	fi
+	r42_s1=$(stat_field "$sd_stats" safety_dispatches)
+	r42_stats=$(cat "$sd_stats")
+	kill "$r42_pol" 2>/dev/null || true
+	wait "$r42_wr" || true
+	wait "$r42_rd" || true
+	wait "$r42_pol" || true
+	echo "R4-2 qidstarve q5 write: rc=$r42_rc elapsed_ms=$r42_ms floods_alive=$r42_alive safety_delta=$((r42_s1 - r42_s0)) stats: $r42_stats"
+	check "R4-2 faulty qid-starve q5 write succeeded" test "$r42_rc" -eq 0
+	check "R4-2 starvation watchdog fired across q0/q5 (safety_delta > 0)" test $((r42_s1 - r42_s0)) -gt 0
+	check "R4-2 q5 write rescued while q0+q1 floods still active" test "$r42_alive" -eq 1
+	check "R4-2 faulty qid-starve q5 write bounded (3500..20000 ms, got ${r42_ms}ms)" \
+		sh -c "test '$r42_ms' -ge 3500 && test '$r42_ms' -lt 20000"
+
+	# R5-1 (iostats=0): switch through none -> iostats=0 -> ufq so fresh
+	# scheduler requests have start_time_ns=0 from blk-mq unless
+	# ufq_prepare_request() stamps it; 5 s watchdog must still fire.
+	echo "--- R5-1: starvation watchdog with queue/iostats=0 ---"
+	echo none >"$sd_sched"
+	echo 0 >"/sys/block/$sd_name/queue/iostats"
+	echo ufq >"$sd_sched"
+	r51_ios=$(cat "/sys/block/$sd_name/queue/iostats")
+	check "R5-1 queue/iostats is 0 before ufq watchdog test" test "$r51_ios" -eq 0
+	r51_g0=$(stat_field "$sd_stats" attach_gen)
+	ufq-faulty-attach /lib/ufq/faulty-far-vtime.bpf.o 35 >/dev/null &
+	r51_pol=$!
+	wait_stat_gt "$sd_stats" attach_gen "$r51_g0" 50 || true
+	r51_d0=$(stat_field "$sd_stats" bpf_dispatches)
+	fio --eta=never --output=/tmp/r51-rd.txt \
+		--name=r51_rd --filename="$sd_dev" --rw=randread --bs=4k \
+		--direct=1 --norandommap --invalidate=0 \
+		--ioengine=libaio --iodepth=32 --size=30m \
+		--time_based=1 --runtime=20 >/dev/null 2>&1 &
+	r51_rd=$!
+	wait_stat_gt "$sd_stats" bpf_dispatches $((r51_d0 + 100)) 50 || true
+	r51_s0=$(stat_field "$sd_stats" safety_dispatches)
+	r51_t0=$(now_ms)
+	r51_rc=0
+	timeout 15 dd if=/dev/zero of="$sd_dev" bs=4k count=1 \
+		seek=9400 oflag=direct >/dev/null 2>&1 || r51_rc=$?
+	r51_t1=$(now_ms)
+	r51_ms=$((r51_t1 - r51_t0))
+	r51_alive=0
+	if kill -0 "$r51_rd" 2>/dev/null; then
+		r51_alive=1
+	fi
+	r51_s1=$(stat_field "$sd_stats" safety_dispatches)
+	r51_stats=$(cat "$sd_stats")
+	kill "$r51_pol" 2>/dev/null || true
+	wait "$r51_rd" || true
+	wait "$r51_pol" || true
+	echo "R5-1 iostats=0 far-vtime write: iostats=$r51_ios rc=$r51_rc elapsed_ms=$r51_ms flood_alive=$r51_alive safety_delta=$((r51_s1 - r51_s0)) stats: $r51_stats"
+	check "R5-1 iostats=0 far-vtime write succeeded" test "$r51_rc" -eq 0
+	check "R5-1 iostats=0 starvation watchdog fired (safety_delta > 0)" test $((r51_s1 - r51_s0)) -gt 0
+	check "R5-1 iostats=0 write rescued while read flood still active" test "$r51_alive" -eq 1
+	check "R5-1 iostats=0 far-vtime write bounded (3500..12000 ms, got ${r51_ms}ms)" \
+		sh -c "test '$r51_ms' -ge 3500 && test '$r51_ms' -lt 12000"
+
+	echo none >"$sd_sched"
+	rmmod scsi_debug
+fi
+
+# ---------------------------------------------------------------------------
+# Regression 2 (B3): Failed linux-rg-ufq attach leaves active policy intact.
+# ---------------------------------------------------------------------------
+echo "--- regression B3: failed attach preserves live policy ---"
+echo ufq >"$sched"
+linux-rg-ufq attach \
+	--seat-cgroup /sys/fs/cgroup/seat \
+	--agent-cgroup /sys/fs/cgroup/agent
+check "B3 initial policy is pfq" test "$(cat "$iosched/policy")" = "pfq"
+
+b3_rc1=0
+linux-rg-ufq attach --seat-cgroup /nonexistent >/dev/null 2>&1 || b3_rc1=$?
+check "B3 attach with missing cgroup fails" test "$b3_rc1" -ne 0
+check "B3 policy still pfq after missing cgroup" test "$(cat "$iosched/policy")" = "pfq"
+check "B3 status still attached after missing cgroup" sh -c "linux-rg-ufq status | grep -q '^state=attached '"
+
+b3_rc2=0
+linux-rg-ufq attach --seat-cgroup /proc >/dev/null 2>&1 || b3_rc2=$?
+check "B3 attach with non-cgroup2 /proc fails" test "$b3_rc2" -ne 0
+check "B3 policy still pfq after non-cgroup2" test "$(cat "$iosched/policy")" = "pfq"
+
+b3_rc3=0
+linux-rg-ufq attach --seat-cgroup /sys/fs/cgroup/seat >/dev/null 2>&1 || b3_rc3=$?
+check "B3 duplicate attach to same pin dir fails" test "$b3_rc3" -ne 0
+check "B3 policy still pfq after duplicate attach" test "$(cat "$iosched/policy")" = "pfq"
+
+b3_rc4=0
+linux-rg-ufq attach --pin /sys/fs/bpf/ufq_other --seat-cgroup /sys/fs/cgroup/seat >/dev/null 2>&1 || b3_rc4=$?
+check "B3 duplicate attach to alternate pin dir fails" test "$b3_rc4" -ne 0
+check "B3 policy still pfq after alternate pin attach" test "$(cat "$iosched/policy")" = "pfq"
+check "B3 status still attached after all failed attaches" sh -c "linux-rg-ufq status | grep -q '^state=attached '"
+
+linux-rg-ufq detach >/dev/null
+
+# ---------------------------------------------------------------------------
+# Regression 3 (B4): Nested child cgroup seat/app.scope with +io enabled
+# inherits PFQ_CLASS_SEAT (64 KiB reads -> queue=seat, 64 KiB writes -> queue=sync,
+# 0 writes in queue=bg).
+# ---------------------------------------------------------------------------
+echo "--- regression B4: nested seat/app.scope cgroup inheritance ---"
+linux-rg-ufq attach \
+	--seat-cgroup /sys/fs/cgroup/seat \
+	--agent-cgroup /sys/fs/cgroup/agent >/dev/null
+
+sh -c 'echo $$ >/sys/fs/cgroup/seat/app.scope/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output=/tmp/b4-read.txt \
+	--name=nested_read --filename="$dev" --rw=randread --bs=64k \
+	--ioengine=psync --iodepth=1 --direct=1 --offset=0 --size=32m \
+	--number_ios=20 >/dev/null
+
+sh -c 'echo $$ >/sys/fs/cgroup/seat/app.scope/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output=/tmp/b4-write.txt \
+	--name=nested_write --filename="$dev" --rw=randwrite --bs=64k \
+	--ioengine=psync --iodepth=1 --direct=1 --offset=32m --size=32m \
+	--number_ios=20 >/dev/null
+
+b4_status=$(linux-rg-ufq status)
+echo "$b4_status"
+b4_seat_ins=$(echo "$b4_status" | awk '/^queue=seat / { for(i=1;i<=NF;i++) if($i~/^inserted=/) { sub(/^inserted=/,"",$i); print $i } }')
+b4_sync_ins=$(echo "$b4_status" | awk '/^queue=sync / { for(i=1;i<=NF;i++) if($i~/^inserted=/) { sub(/^inserted=/,"",$i); print $i } }')
+b4_bg_ins=$(echo "$b4_status" | awk '/^queue=bg / { for(i=1;i<=NF;i++) if($i~/^inserted=/) { sub(/^inserted=/,"",$i); print $i } }')
+check "B4 nested seat/app.scope 64KiB reads classified to seat (>=20)" test "${b4_seat_ins:-0}" -ge 20
+check "B4 nested seat/app.scope 64KiB writes classified to sync (>=20)" test "${b4_sync_ins:-0}" -ge 20
+check "B4 nested seat/app.scope 64KiB writes NOT classified to bg (0)" test "${b4_bg_ins:-1}" -eq 0
+linux-rg-ufq detach >/dev/null
+
+# ---------------------------------------------------------------------------
+# Regression 4 (B2): Overlapping seat readers never starve unlisted O_SYNC
+# writes (< 1000 ms) or agent background writes (> 0 IOPS under iodepth=4).
+# ---------------------------------------------------------------------------
+echo "--- regression B2: anti-starvation under overlapping seat reads ---"
+linux-rg-ufq attach \
+	--seat-cgroup /sys/fs/cgroup/seat \
+	--seat-cgroup /sys/fs/cgroup/seat_leaf \
+	--agent-cgroup /sys/fs/cgroup/agent >/dev/null
+
+sh -c 'echo $$ >/sys/fs/cgroup/seat/app.scope/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output=/tmp/b2-r1.txt \
+	--name=r1 --filename="$dev" --rw=randread --bs=4k \
+	--ioengine=psync --iodepth=1 --direct=1 --offset=0 --size=64m \
+	--time_based=1 --runtime=12 >/dev/null 2>&1 &
+b2_r1=$!
+
+sh -c 'echo $$ >/sys/fs/cgroup/seat/app.scope/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output=/tmp/b2-r2.txt \
+	--name=r2 --filename="$dev" --rw=randread --bs=4k \
+	--ioengine=psync --iodepth=1 --direct=1 --offset=0 --size=64m \
+	--time_based=1 --runtime=12 >/dev/null 2>&1 &
+b2_r2=$!
+
+sleep 1
+b2_wr_rc=0
+sh -c 'echo $$ >/sys/fs/cgroup/unlisted/cgroup.procs && exec "$@"' _ \
+	timeout 10 fio --eta=never --output-format=json --output=/tmp/b2-osync.json \
+	--name=osync_wr --filename="$dev" --rw=write --bs=4k \
+	--ioengine=psync --iodepth=1 --direct=1 --sync=1 --invalidate=0 --norandommap \
+	--offset=64m --size=64m --number_ios=1 >/dev/null 2>&1 || b2_wr_rc=$?
+b2_osync_ms=$(fio_write_max_ms /tmp/b2-osync.json)
+
+b2_ag_wr_rc=0
+sh -c 'echo $$ >/sys/fs/cgroup/agent/cgroup.procs && exec "$@"' _ \
+	timeout 10 fio --eta=never --output-format=json --output=/tmp/b2-ag-osync.json \
+	--name=ag_osync_wr --filename="$dev" --rw=write --bs=4k \
+	--ioengine=psync --iodepth=1 --direct=1 --sync=1 --invalidate=0 --norandommap \
+	--offset=64m --size=64m --number_ios=1 >/dev/null 2>&1 || b2_ag_wr_rc=$?
+b2_ag_osync_ms=$(fio_write_max_ms /tmp/b2-ag-osync.json)
+
+wait "$b2_r1" || true
+wait "$b2_r2" || true
+echo "B2 unlisted O_SYNC write rc=$b2_wr_rc clat_max_ms=${b2_osync_ms:-99999}"
+echo "B2 agent O_SYNC write rc=$b2_ag_wr_rc clat_max_ms=${b2_ag_osync_ms:-99999}"
+check "B2 unlisted O_SYNC write succeeded under 2 overlapping seat readers" test "$b2_wr_rc" -eq 0
+check "B2 unlisted O_SYNC write clat < 1000 ms (got ${b2_osync_ms:-99999}ms)" test "${b2_osync_ms:-99999}" -lt 1000
+check "B2 agent O_SYNC write succeeded under 2 overlapping seat readers" test "$b2_ag_wr_rc" -eq 0
+check "B2 agent O_SYNC write clat < 1000 ms (got ${b2_ag_osync_ms:-99999}ms)" test "${b2_ag_osync_ms:-99999}" -lt 1000
+
+# Also test seat iodepth=4 reads + agent write flood -> agent must not starve.
+sh -c 'echo $$ >/sys/fs/cgroup/agent/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output-format=json --output=/tmp/b2-agent.json \
+	--name=b2_agent --filename="$dev" --rw=write --bs=128k \
+	--ioengine=libaio --iodepth=16 --direct=1 --offset=64m --size=64m \
+	--time_based=1 --runtime=4 >/dev/null 2>&1 &
+b2_ag=$!
+
+sh -c 'echo $$ >/sys/fs/cgroup/seat/app.scope/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output-format=json --output=/tmp/b2-seat4.json \
+	--name=b2_seat4 --filename="$dev" --rw=randread --bs=4k \
+	--ioengine=libaio --iodepth=4 --direct=1 --offset=0 --size=64m \
+	--time_based=1 --runtime=4 >/dev/null 2>&1 || true
+
+wait "$b2_ag" || true
+b2_ag_iops=$(fio_job_iops /tmp/b2-agent.json "write")
+b2_status=$(linux-rg-ufq status)
+b2_boosts=$(echo "$b2_status" | awk '/^bg_throttled=/ { for(i=1;i<=NF;i++) if($i~/^bg_starve_boost=/) { sub(/^bg_starve_boost=/,"",$i); print $i } }')
+echo "B2 seat(iodepth=4)+agent: agent_wr_iops=$b2_ag_iops bg_starve_boost=${b2_boosts:-0}"
+check "B2 agent writes make progress (>0 IOPS) under seat iodepth=4" \
+	awk -v v="${b2_ag_iops:-0}" 'BEGIN { exit !(v + 0 > 0) }'
+check "B2 anti-starvation boost fired (>0)" test "${b2_boosts:-0}" -gt 0
+linux-rg-ufq detach >/dev/null
+
+# ---------------------------------------------------------------------------
+# Multi-iteration honest benchmark (B6): none vs mq-deadline vs ufq+PFQ.
+# ---------------------------------------------------------------------------
+BENCH_CSV=/tmp/bench.csv
+: >"$BENCH_CSV"
+
+run_arm() {
+	iter=$1
+	arm=$2
+	sched_name=$3
+	attach_pfq=$4
+	fg_json=/tmp/fg-${arm}-${iter}.json
+	bg_json=/tmp/bg-${arm}-${iter}.json
+
+	echo "--- iter=$iter arm=$arm (scheduler=$sched_name pfq=$attach_pfq) ---"
+	echo "$sched_name" >"$sched"
+
+	if [ "$attach_pfq" = "yes" ]; then
+		linux-rg-ufq attach \
+			--seat-cgroup /sys/fs/cgroup/seat \
+			--seat-cgroup /sys/fs/cgroup/seat_leaf \
+			--agent-cgroup /sys/fs/cgroup/agent >/dev/null
+	fi
+
+	# Background 128 KiB sequential write flood (iodepth=64) in agent cgroup.
+	sh -c 'echo $$ >/sys/fs/cgroup/agent/cgroup.procs && exec "$@"' _ \
+		fio --eta=never --output-format=json --output="$bg_json" \
+		--name=agent_write --filename="$dev" \
+		--rw=write --bs=128k --ioengine=libaio --iodepth=64 \
+		--direct=1 --offset=64m --size=64m \
+		--time_based=1 --runtime="$BENCH_SEC" &
+	bg_pid=$!
+
+	sleep 1
+
+	# Alternate between direct leaf seat_leaf (odd iters) and nested
+	# seat/app.scope (even iters) so both direct and nested inheritance
+	# are benchmarked under load.
+	seat_cg=/sys/fs/cgroup/seat_leaf
+	if [ "$((iter % 2))" -eq 0 ]; then
+		seat_cg=/sys/fs/cgroup/seat/app.scope
+	fi
+	fg_rc=0
+	sh -c "echo \$\$ >\"$seat_cg/cgroup.procs\" && exec \"\$@\"" _ \
+		fio --eta=never --output-format=json --output="$fg_json" \
+		--name=seat_read --filename="$dev" \
+		--rw=randread --bs=4k --ioengine=psync --iodepth=1 \
+		--direct=1 --offset=0 --size=64m \
+		--time_based=1 --runtime="$FG_SEC" \
+		--percentile_list=50:95:99:99.9 || fg_rc=$?
+
+	bg_rc=0
+	wait "$bg_pid" || bg_rc=$?
+
+	check "iter $iter arm $arm foreground fio rc=0" test "$fg_rc" -eq 0
+	check "iter $iter arm $arm background fio rc=0" test "$bg_rc" -eq 0
+
+	fg_err=$(fio_job_err "$fg_json")
+	bg_err=$(fio_job_err "$bg_json")
+	check "iter $iter arm $arm zero foreground I/O errors" test "${fg_err:-1}" -eq 0
+	check "iter $iter arm $arm zero background I/O errors" test "${bg_err:-1}" -eq 0
+
+	p50=$(fio_read_pct_us "$fg_json" "50.000000")
+	p95=$(fio_read_pct_us "$fg_json" "95.000000")
+	p99=$(fio_read_pct_us "$fg_json" "99.000000")
+	p999=$(fio_read_pct_us "$fg_json" "99.900000")
+	rd_iops=$(fio_job_iops "$fg_json" "read")
+	wr_iops=$(fio_job_iops "$bg_json" "write")
+
+	printf 'RESULT iter=%s arm=%s cgroup=%s seat_p50_us=%s seat_p95_us=%s seat_p99_us=%s seat_p999_us=%s seat_iops=%s agent_wr_iops=%s\n' \
+		"$iter" "$arm" "${seat_cg#/sys/fs/cgroup/}" "$p50" "$p95" "$p99" "$p999" "$rd_iops" "$wr_iops"
+	printf '%s %s %s %s %s %s\n' "$arm" "$p50" "$p99" "$p999" "$rd_iops" "$wr_iops" >>"$BENCH_CSV"
+
+	if [ "$attach_pfq" = "yes" ]; then
+		if [ "$iter" -eq "$ITERATIONS" ]; then
+			echo "iosched stats: $(cat "$iosched/stats")"
+			linux-rg-ufq status
+		fi
+		linux-rg-ufq detach >/dev/null
+	fi
+}
+
+it=1
+while [ "$it" -le "$ITERATIONS" ]; do
+	run_arm "$it" none none no
+	run_arm "$it" mq_deadline mq-deadline no
+	run_arm "$it" ufq_pfq ufq yes
+	it=$((it + 1))
+done
+
+echo "--- multi-run benchmark summary ($ITERATIONS iterations) ---"
+median_col() {
+	arm=$1
+	col=$2
+	awk -v a="$arm" -v c="$col" '$1 == a { print $c }' "$BENCH_CSV" | sort -n | awk '
+		{ v[NR] = $1 }
+		END {
+			if (NR == 0) { print 0; exit }
+			if (NR % 2 == 1) printf "%.1f\n", v[(NR + 1) / 2]
+			else printf "%.1f\n", (v[NR / 2] + v[NR / 2 + 1]) / 2.0
+		}
+	'
+}
+
+range_col() {
+	arm=$1
+	col=$2
+	awk -v a="$arm" -v c="$col" '$1 == a { print $c }' "$BENCH_CSV" | sort -n | awk '
+		NR == 1 { lo = $1 }
+		{ hi = $1 }
+		END { printf "%s..%s\n", lo, hi }
+	'
+}
+
+for arm in none mq_deadline ufq_pfq; do
+	mp50=$(median_col "$arm" 2)
+	rp50=$(range_col "$arm" 2)
+	mp99=$(median_col "$arm" 3)
+	rp99=$(range_col "$arm" 3)
+	mrdiops=$(median_col "$arm" 5)
+	rrdiops=$(range_col "$arm" 5)
+	mwriops=$(median_col "$arm" 6)
+	rwriops=$(range_col "$arm" 6)
+	printf 'SUMMARY arm=%s p50_us_med=%s(%s) p99_us_med=%s(%s) seat_iops_med=%s(%s) agent_wr_iops_med=%s(%s)\n' \
+		"$arm" "$mp50" "$rp50" "$mp99" "$rp99" "$mrdiops" "$rrdiops" "$mwriops" "$rwriops"
+	eval "MED_${arm}_P50=$mp50"
+	eval "MED_${arm}_RDIOPS=$mrdiops"
+	eval "MED_${arm}_WRIOPS=$mwriops"
+done
+
+check "ufq+PFQ cuts median foreground 4KiB randread p50 by >50% vs mq-deadline" \
+	awk -v u="$MED_ufq_pfq_P50" -v m="$MED_mq_deadline_P50" 'BEGIN { exit !(u * 2 < m) }'
+check "ufq+PFQ cuts median foreground 4KiB randread p50 by >50% vs none" \
+	awk -v u="$MED_ufq_pfq_P50" -v n="$MED_none_P50" 'BEGIN { exit !(u * 2 < n) }'
+check "ufq+PFQ raises median foreground read IOPS by >2x vs mq-deadline" \
+	awk -v u="$MED_ufq_pfq_RDIOPS" -v m="$MED_mq_deadline_RDIOPS" 'BEGIN { exit !(u > m * 2) }'
+check "ufq+PFQ keeps background agent writes moving (median > 0 IOPS)" \
+	awk -v w="$MED_ufq_pfq_WRIOPS" 'BEGIN { exit !(w > 0) }'
+
+# ---------------------------------------------------------------------------
+# Live BPF attach/detach stress under active iodepth=64 I/O.
+# ---------------------------------------------------------------------------
+echo "--- live BPF attach/detach stress under active iodepth=64 I/O ---"
+echo ufq >"$sched"
+stress_sec=$((CYCLES + 6))
+
+sh -c 'echo $$ >/sys/fs/cgroup/agent/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output-format=json --output=/tmp/stress-bg.json \
+	--name=stress_bg --filename="$dev" \
+	--rw=write --bs=128k --ioengine=libaio --iodepth=64 \
+	--direct=1 --offset=64m --size=64m \
+	--time_based=1 --runtime="$stress_sec" &
+sbg_pid=$!
+
+sh -c 'echo $$ >/sys/fs/cgroup/seat/app.scope/cgroup.procs && exec "$@"' _ \
+	fio --eta=never --output-format=json --output=/tmp/stress-fg.json \
+	--name=stress_fg --filename="$dev" \
+	--rw=randread --bs=4k --ioengine=psync --iodepth=1 \
+	--direct=1 --offset=0 --size=64m \
+	--time_based=1 --runtime="$stress_sec" &
+sfg_pid=$!
+
+i=1
+while [ "$i" -le "$CYCLES" ]; do
+	linux-rg-ufq attach \
+		--seat-cgroup /sys/fs/cgroup/seat \
+		--agent-cgroup /sys/fs/cgroup/agent >/dev/null
+	pol_on=$(cat "$iosched/policy")
+	if [ "$pol_on" != "pfq" ]; then
+		echo "FAIL: cycle $i expected policy=pfq got $pol_on"
+		failed=$((failed + 1))
+	fi
+	sleep 1
+	linux-rg-ufq detach >/dev/null
+	pol_off=$(cat "$iosched/policy")
+	if [ "$pol_off" != "fallback" ]; then
+		echo "FAIL: cycle $i expected policy=fallback got $pol_off"
+		failed=$((failed + 1))
+	fi
+	i=$((i + 1))
+done
+echo "completed $CYCLES live attach/detach cycles"
+
+sbg_rc=0
+sfg_rc=0
+wait "$sbg_pid" || sbg_rc=$?
+wait "$sfg_pid" || sfg_rc=$?
+check "live attach/detach background fio finished cleanly" test "$sbg_rc" -eq 0
+check "live attach/detach foreground fio finished cleanly" test "$sfg_rc" -eq 0
+check "live attach/detach zero background I/O errors" \
+	test "$(fio_job_err /tmp/stress-bg.json)" -eq 0
+check "live attach/detach zero foreground I/O errors" \
+	test "$(fio_job_err /tmp/stress-fg.json)" -eq 0
+echo "stress stats: $(cat "$iosched/stats")"
+
+# Switch back to mq-deadline and verify clean module unload.
+echo mq-deadline >"$sched"
+check "rmmod ufq_iosched succeeds cleanly" rmmod ufq_iosched
+
+echo "ufq test: $failed checks failed"
+[ "$failed" -eq 0 ]

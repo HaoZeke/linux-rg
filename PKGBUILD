@@ -109,6 +109,7 @@ _patches=(
   0089-softirq-sched-ext-idle-tick-accounting.patch
   0090-drm-cgroup-weight-and-dmem-cap.patch
   0091-cpufreq-amd-pstate-75-resume-policy-fixes.patch
+  0092-block-ufq-bpf-iosched.patch
   0093-misc-rust-rg-shmring-ipc.patch
   0094-mm-process-madvise-same-uid-willneed.patch
   0095-sched-intel-pstate-hybrid-eas-idle-pref.patch
@@ -260,6 +261,7 @@ build() {
   "$startdir/tools/snapbpf/build" "$srcdir/snapbpf-out" "$PWD" "$PWD/vmlinux"
   "$startdir/memcg-ops/build" "$srcdir/memcg-out" "$PWD" "$PWD/vmlinux"
   "$startdir/oomd/build" "$srcdir/oomd-out" "$PWD" "$PWD/vmlinux"
+  "$startdir/ufq/build" "$srcdir/ufq-out" "$PWD" "$PWD/vmlinux"
 }
 
 # Workload slices for the seat, local inference, coding-agent swarms, and
@@ -420,6 +422,7 @@ _package() {
   install -Dm755 "$srcdir/snapbpf-out/snapbpf" "$pkgdir/usr/bin/snapbpf"
   install -Dm755 "$srcdir/memcg-out/linux-rg-memcg" "$pkgdir/usr/bin/linux-rg-memcg"
   install -Dm755 "$srcdir/oomd-out/linux-rg-oomd" "$pkgdir/usr/bin/linux-rg-oomd"
+  install -Dm755 "$srcdir/ufq-out/linux-rg-ufq" "$pkgdir/usr/bin/linux-rg-ufq"
   # The units are installed and not enabled. Options come from
   # /etc/linux-rg/*.conf, which the units read only when the files exist.
   install -Dm644 "$startdir/net-fence/linux-rg-fence.service" \

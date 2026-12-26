@@ -1,0 +1,1741 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] block: add UFQ BPF-extensible blk-mq I/O scheduler
+
+Inspired by Kaitao Cheng's UFQ RFC v3 (October 2026), add UFQ
+(User-programmable Flexible Queueing), a blk-mq I/O scheduler that
+delegates scheduling policy to a BPF struct_ops program while keeping
+request ownership, locking, and safe fallback queues inside the kernel.
+
+UFQ registers the "ufq" blk-mq elevator without changing the default
+elevator until explicitly selected via /sys/block/<dev>/queue/scheduler.
+When CONFIG_BPF_SYSCALL is enabled, a BPF struct_ops policy ("ufq_ops")
+can implement init, exit, insert, dispatch, finish, and merge callbacks
+using kernel-managed priority FIFO and virtual-time rb-tree queues
+accessed through kfuncs (bpf_ufq_enqueue, bpf_ufq_enqueue_vtime,
+bpf_ufq_dispatch, bpf_ufq_bio_merge, and queue/cgroup inspection helpers).
+
+Safety invariants:
+- Requests remain owned by kernel-locked queues at all times; BPF only
+  selects queue IDs and virtual timestamps.
+- If no BPF policy is attached, on live BPF detach, or if a BPF insert
+  callback fails or declines to enqueue a request, UFQ transparently
+  routes and drains requests through a built-in queue-wide FIFO fallback
+  queue with zero hung I/O.
+- If a BPF dispatch callback stalls an idle device with queued work
+  beyond the safety watchdog timeout (or starves any BPF queue beyond the
+  starvation watchdog), UFQ force-drains queued requests
+  so a buggy policy cannot wedge the block queue.
+- Scheduler tags are reserved for synchronous reads via limit_depth so
+  background async write floods cannot starve interactive read allocation.
+- Read-only sysfs attributes (/sys/block/<dev>/queue/iosched/{policy,stats})
+  expose the active policy name and live BPF/fallback/safety counters.
+
+---
+ block/Kconfig.iosched |   11 +
+ block/Makefile        |    1 +
+ block/ufq-iosched.c   | 1663 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 1675 insertions(+)
+ create mode 100644 block/ufq-iosched.c
+
+diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
+--- a/block/Kconfig.iosched
++++ b/block/Kconfig.iosched
+@@ -44,4 +44,14 @@
+ 	Enable some debugging help. Currently it exports additional stat
+ 	files in a cgroup which can be useful for debugging.
+ 
++config MQ_IOSCHED_UFQ
++	tristate "UFQ BPF-extensible blk-mq I/O scheduler"
++	default n
++	help
++	  UFQ (User-programmable Flexible Queueing) is a blk-mq I/O scheduler
++	  that exposes elevator callbacks (init, exit, insert, dispatch,
++	  finish, merge) via BPF struct_ops backed by kernel-owned priority
++	  and virtual-time queues. When no BPF policy is attached or on live
++	  detach, requests fall back to a built-in queue-wide FIFO queue.
++
+ endmenu
+diff --git a/block/Makefile b/block/Makefile
+--- a/block/Makefile
++++ b/block/Makefile
+@@ -25,6 +25,7 @@
+ obj-$(CONFIG_BLK_CGROUP_IOCOST)	+= blk-iocost.o
+ obj-$(CONFIG_MQ_IOSCHED_DEADLINE)	+= mq-deadline.o
+ obj-$(CONFIG_MQ_IOSCHED_KYBER)	+= kyber-iosched.o
++obj-$(CONFIG_MQ_IOSCHED_UFQ)	+= ufq-iosched.o
+ bfq-y				:= bfq-iosched.o bfq-wf2q.o bfq-cgroup.o
+ obj-$(CONFIG_IOSCHED_BFQ)	+= bfq.o
+ 
+diff --git a/block/ufq-iosched.c b/block/ufq-iosched.c
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/block/ufq-iosched.c
+@@ -0,0 +1,1663 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * UFQ (User-programmable Flexible Queueing) - BPF-extensible blk-mq I/O
++ * scheduler with a built-in FIFO fallback queue.
++ *
++ * Exposes blk-mq elevator callbacks (init, exit, insert, dispatch, finish,
++ * merge) via BPF struct_ops backed by kernel-owned priority/vtime dispatch
++ * queues. When no BPF policy is attached, on live detach, or whenever the
++ * BPF insert callback declines or fails to enqueue a request, UFQ routes
++ * requests through its built-in queue-wide FIFO fallback list and drains any
++ * pending BPF-queued requests so I/O never stalls or hangs.
++ */
++
++#include <linux/atomic.h>
++#include <linux/bio.h>
++#include <linux/blk-cgroup.h>
++#include <linux/blk-mq.h>
++#include <linux/blkdev.h>
++#include <linux/cgroup.h>
++#include <linux/compiler.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/percpu.h>
++#include <linux/rbtree.h>
++#include <linux/rcupdate.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/sysfs.h>
++
++#include <trace/events/block.h>
++
++#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_BPF_JIT)
++#include <linux/bpf.h>
++#include <linux/bpf_verifier.h>
++#include <linux/btf.h>
++#include <linux/btf_ids.h>
++#include <linux/filter.h>
++#endif
++
++#include "elevator.h"
++#include "blk.h"
++#include "blk-mq.h"
++#include "blk-mq-sched.h"
++
++#define UFQ_NAME_MAX		32
++#define UFQ_MAX_QUEUES		16
++#define UFQ_MAX_CGROUP_DEPTH	16U
++#define UFQ_DEFAULT_ASYNC_PCT	75
++#define UFQ_PACE_DELAY_MS	2U
++#define UFQ_SAFETY_TIMEOUT_NS	(500ULL * NSEC_PER_MSEC)
++#define UFQ_STARVE_WATCHDOG_NS	(5ULL * NSEC_PER_SEC)
++#define UFQ_STARVE_CHECK_NS	(250ULL * NSEC_PER_MSEC)
++
++/* Flags accepted by bpf_ufq_enqueue(). */
++#define UFQ_ENQ_TAIL		0U
++#define UFQ_ENQ_HEAD		BIT(0)
++
++/* Flags accepted in struct ufq_ops.flags. */
++#define UFQ_OPS_F_MERGE		BIT(0)
++#define UFQ_OPS_F_ALL		(UFQ_OPS_F_MERGE)
++
++/*
++ * Per-request state encoded in rq->elv.priv[0].
++ * bits 0..3 : enum ufq_rq_state
++ * bits 4..7 : qid (0..UFQ_MAX_QUEUES - 1)
++ * bit  8    : 1 if queued in vtime_tree, 0 if queued in head_list/fifo_list
++ */
++enum ufq_rq_state {
++	UFQ_RQ_NONE = 0,
++	UFQ_RQ_QUEUED_BPF,
++	UFQ_RQ_QUEUED_FALLBACK,
++	UFQ_RQ_DISPATCHED_BPF,
++	UFQ_RQ_DISPATCHED_FB,
++};
++
++#define UFQ_STATE_MASK		0x0fUL
++#define UFQ_QID_SHIFT		4
++#define UFQ_QID_MASK		0x0fUL
++#define UFQ_VTIME_BIT		BIT(8)
++
++struct ufq_ops {
++	int (*init)(struct request_queue *q);
++	void (*exit)(struct request_queue *q);
++	int (*insert)(struct request *rq, struct blk_mq_hw_ctx *hctx, u32 flags);
++	int (*dispatch)(struct blk_mq_hw_ctx *hctx);
++	void (*finish)(struct request *rq);
++	int (*merge)(struct request_queue *q, struct bio *bio,
++		     unsigned int nr_segs);
++	u64 flags;
++	char name[UFQ_NAME_MAX];
++};
++
++struct ufq_queue {
++	spinlock_t lock;
++	struct list_head head_list;	/* UFQ_ENQ_HEAD, newest first */
++	struct list_head fifo_list;
++	struct rb_root_cached vtime_tree;
++	struct list_head vtime_lru;
++	u32 nr_queued;
++	atomic_t inflight;
++} ____cacheline_aligned_in_smp;
++
++struct ufq_queue_data {
++	struct request_queue *q;
++	struct list_head list;
++	u64 id;
++	bool bpf_active;
++	bool watchdog_draining;
++
++	struct ufq_queue queues[UFQ_MAX_QUEUES];
++
++	spinlock_t fallback_lock;
++	struct list_head fallback_list;
++
++	atomic_t bpf_queued;
++	atomic_t fallback_queued;
++	atomic_t total_inflight;
++	atomic_t attach_gen;
++	atomic64_t idle_stall_ns;
++	atomic64_t last_starve_check_ns;
++
++	atomic64_t bpf_inserts;
++	atomic64_t bpf_dispatches;
++	atomic64_t fallback_inserts;
++	atomic64_t fallback_dispatches;
++	atomic64_t safety_dispatches;
++	atomic64_t merges;
++};
++
++static DEFINE_MUTEX(ufq_ops_mutex);
++static LIST_HEAD(ufq_queues_list);
++static struct ufq_ops __rcu *ufq_active_ops;
++static atomic64_t ufq_next_queue_id = ATOMIC64_INIT(0);
++
++static inline uintptr_t ufq_pack_meta(enum ufq_rq_state state, u32 qid,
++				      bool is_vtime)
++{
++	uintptr_t val = (uintptr_t)(state & UFQ_STATE_MASK);
++
++	val |= ((uintptr_t)(qid & UFQ_QID_MASK)) << UFQ_QID_SHIFT;
++	if (is_vtime)
++		val |= UFQ_VTIME_BIT;
++	return val;
++}
++
++static inline enum ufq_rq_state ufq_rq_state(const struct request *rq)
++{
++	return (enum ufq_rq_state)((uintptr_t)rq->elv.priv[0] & UFQ_STATE_MASK);
++}
++
++static inline u32 ufq_rq_qid_raw(const struct request *rq)
++{
++	return (u32)(((uintptr_t)rq->elv.priv[0] >> UFQ_QID_SHIFT) &
++		     UFQ_QID_MASK);
++}
++
++static inline bool ufq_rq_is_vtime(const struct request *rq)
++{
++	return !!((uintptr_t)rq->elv.priv[0] & UFQ_VTIME_BIT);
++}
++
++static inline void ufq_rq_set_meta(struct request *rq, enum ufq_rq_state state,
++				   u32 qid, bool is_vtime)
++{
++	rq->elv.priv[0] = (void *)ufq_pack_meta(state, qid, is_vtime);
++}
++
++static u64 ufq_bio_cgroup_id_of(struct bio *bio)
++{
++#ifdef CONFIG_BLK_CGROUP
++	struct cgroup_subsys_state *css;
++
++	if (!bio)
++		return 0;
++	css = bio_blkcg_css(bio);
++	if (!css || !css->cgroup)
++		return 0;
++	return cgroup_id(css->cgroup);
++#else
++	return 0;
++#endif
++}
++
++#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_BPF_JIT)
++static u64 ufq_bio_cgroup_ancestor_id_of(struct bio *bio, u32 depth)
++{
++#ifdef CONFIG_BLK_CGROUP
++	struct cgroup_subsys_state *css;
++	struct cgroup *cgrp;
++	int target;
++
++	if (!bio || depth > UFQ_MAX_CGROUP_DEPTH)
++		return 0;
++	css = bio_blkcg_css(bio);
++	if (!css || !css->cgroup)
++		return 0;
++	cgrp = css->cgroup;
++	target = cgrp->level - (int)depth;
++	if (target < 0)
++		return 0;
++	cgrp = cgroup_ancestor(cgrp, target);
++	return cgrp ? cgroup_id(cgrp) : 0;
++#else
++	return 0;
++#endif
++}
++
++static struct ufq_queue_data *ufq_data_from_queue(struct request_queue *q)
++{
++	struct elevator_queue *eq;
++
++	if (!q)
++		return NULL;
++	eq = READ_ONCE(q->elevator);
++	if (!eq)
++		return NULL;
++	return eq->elevator_data;
++}
++#endif
++
++#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_BPF_JIT)
++/*
++ * Pop the next request from a kernel-owned UFQ queue. FIFO entries take
++ * precedence over vtime entries so UFQ_ENQ_HEAD insertions jump ahead.
++ */
++static struct request *ufq_queue_pop(struct ufq_queue_data *uqd, u32 qid)
++{
++	struct ufq_queue *uq = &uqd->queues[qid];
++	struct request *rq = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&uq->lock, flags);
++	if (!list_empty(&uq->head_list)) {
++		rq = list_first_entry(&uq->head_list, struct request, queuelist);
++		list_del_init(&rq->queuelist);
++	} else if (!list_empty(&uq->fifo_list)) {
++		rq = list_first_entry(&uq->fifo_list, struct request, queuelist);
++		list_del_init(&rq->queuelist);
++	} else {
++		struct rb_node *node = rb_first_cached(&uq->vtime_tree);
++
++		if (node) {
++			rq = rb_entry(node, struct request, rb_node);
++			rb_erase_cached(node, &uq->vtime_tree);
++			RB_CLEAR_NODE(&rq->rb_node);
++			list_del_init(&rq->queuelist);
++		}
++	}
++
++	if (rq) {
++		uq->nr_queued--;
++		atomic_dec(&uqd->bpf_queued);
++		atomic_inc(&uq->inflight);
++		atomic_inc(&uqd->total_inflight);
++		ufq_rq_set_meta(rq, UFQ_RQ_DISPATCHED_BPF, qid, false);
++	}
++	spin_unlock_irqrestore(&uq->lock, flags);
++
++	return rq;
++}
++#endif
++
++static struct request *ufq_queue_oldest(struct ufq_queue *uq)
++{
++	struct request *f = list_first_entry_or_null(&uq->fifo_list,
++						     struct request, queuelist);
++	struct request *v = list_first_entry_or_null(&uq->vtime_lru,
++						     struct request, queuelist);
++	struct request *oldest = f;
++
++	if (v && (!oldest || v->start_time_ns < oldest->start_time_ns))
++		oldest = v;
++	/* Head insertions stack up, so the oldest one is at the tail. */
++	if (!list_empty(&uq->head_list)) {
++		struct request *h = list_last_entry(&uq->head_list,
++						    struct request, queuelist);
++
++		if (!oldest || h->start_time_ns < oldest->start_time_ns)
++			oldest = h;
++	}
++	return oldest;
++}
++
++static struct request *ufq_queue_pop_oldest(struct ufq_queue_data *uqd, u32 qid)
++{
++	struct ufq_queue *uq = &uqd->queues[qid];
++	struct request *rq;
++	unsigned long flags;
++
++	spin_lock_irqsave(&uq->lock, flags);
++	rq = ufq_queue_oldest(uq);
++	if (rq) {
++		if (ufq_rq_is_vtime(rq)) {
++			rb_erase_cached(&rq->rb_node, &uq->vtime_tree);
++			RB_CLEAR_NODE(&rq->rb_node);
++		}
++		list_del_init(&rq->queuelist);
++		uq->nr_queued--;
++		atomic_dec(&uqd->bpf_queued);
++		atomic_inc(&uq->inflight);
++		atomic_inc(&uqd->total_inflight);
++		ufq_rq_set_meta(rq, UFQ_RQ_DISPATCHED_BPF, qid, false);
++	}
++	spin_unlock_irqrestore(&uq->lock, flags);
++
++	return rq;
++}
++
++static u32 ufq_oldest_bpf_qid(struct ufq_queue_data *uqd, u64 *start_ns)
++{
++	u32 qid, best = UFQ_MAX_QUEUES;
++	u64 oldest = U64_MAX;
++
++	for (qid = 0; qid < UFQ_MAX_QUEUES; qid++) {
++		struct ufq_queue *uq = &uqd->queues[qid];
++		struct request *rq;
++		unsigned long flags;
++
++		if (!READ_ONCE(uq->nr_queued))
++			continue;
++		spin_lock_irqsave(&uq->lock, flags);
++		rq = ufq_queue_oldest(uq);
++		if (rq && rq->start_time_ns < oldest) {
++			oldest = rq->start_time_ns;
++			best = qid;
++		}
++		spin_unlock_irqrestore(&uq->lock, flags);
++	}
++	*start_ns = oldest;
++	return best;
++}
++
++static struct request *ufq_drain_any_bpf_queue(struct ufq_queue_data *uqd)
++{
++	u64 oldest;
++	u32 qid = ufq_oldest_bpf_qid(uqd, &oldest);
++
++	return qid < UFQ_MAX_QUEUES ? ufq_queue_pop_oldest(uqd, qid) : NULL;
++}
++
++/* Pop the oldest request of all BPF queues once it is past the starvation limit. */
++static struct request *ufq_drain_starved_bpf_queue(struct ufq_queue_data *uqd,
++						   u64 now)
++{
++	u64 oldest;
++	u32 qid = ufq_oldest_bpf_qid(uqd, &oldest);
++
++	if (qid >= UFQ_MAX_QUEUES || !oldest || now <= oldest ||
++	    (now - oldest) < UFQ_STARVE_WATCHDOG_NS)
++		return NULL;
++	return ufq_queue_pop_oldest(uqd, qid);
++}
++
++static void ufq_fallback_insert(struct ufq_queue_data *uqd,
++				struct request *rq, blk_insert_t flags)
++{
++	unsigned long irqflags;
++
++	spin_lock_irqsave(&uqd->fallback_lock, irqflags);
++	if (flags & BLK_MQ_INSERT_AT_HEAD)
++		list_add(&rq->queuelist, &uqd->fallback_list);
++	else
++		list_add_tail(&rq->queuelist, &uqd->fallback_list);
++	ufq_rq_set_meta(rq, UFQ_RQ_QUEUED_FALLBACK, 0, false);
++	atomic_inc(&uqd->fallback_queued);
++	atomic64_inc(&uqd->fallback_inserts);
++	spin_unlock_irqrestore(&uqd->fallback_lock, irqflags);
++}
++
++static struct request *ufq_fallback_dispatch(struct ufq_queue_data *uqd)
++{
++	struct request *rq = NULL;
++	unsigned long irqflags;
++
++	if (list_empty_careful(&uqd->fallback_list))
++		return NULL;
++
++	spin_lock_irqsave(&uqd->fallback_lock, irqflags);
++	if (!list_empty(&uqd->fallback_list)) {
++		rq = list_first_entry(&uqd->fallback_list, struct request,
++				      queuelist);
++		list_del_init(&rq->queuelist);
++		atomic_dec(&uqd->fallback_queued);
++		atomic_inc(&uqd->total_inflight);
++		atomic64_inc(&uqd->fallback_dispatches);
++		ufq_rq_set_meta(rq, UFQ_RQ_DISPATCHED_FB, 0, false);
++	}
++	spin_unlock_irqrestore(&uqd->fallback_lock, irqflags);
++
++	return rq;
++}
++
++static void ufq_unaccount_dispatched(struct ufq_queue_data *uqd,
++				     struct request *rq)
++{
++	enum ufq_rq_state state = ufq_rq_state(rq);
++	u32 qid = ufq_rq_qid_raw(rq);
++
++	if (state == UFQ_RQ_DISPATCHED_BPF) {
++		if (qid < UFQ_MAX_QUEUES)
++			atomic_dec(&uqd->queues[qid].inflight);
++		atomic_dec(&uqd->total_inflight);
++		ufq_rq_set_meta(rq, UFQ_RQ_NONE, 0, false);
++	} else if (state == UFQ_RQ_DISPATCHED_FB) {
++		atomic_dec(&uqd->total_inflight);
++		ufq_rq_set_meta(rq, UFQ_RQ_NONE, 0, false);
++	}
++}
++
++#if defined(CONFIG_BPF_SYSCALL) && defined(CONFIG_BPF_JIT)
++
++/*
++ * Per-CPU nested callback frames. Each callback runs with preemption
++ * disabled while the pointer push/pop is IRQ-safe, so softirq/hardirq
++ * re-entry nests cleanly without cross-CPU spinlock contention.
++ */
++struct ufq_insert_slot {
++	struct ufq_insert_slot *prev;
++	struct ufq_queue_data *uqd;
++	struct request *rq;
++	bool enqueued;
++};
++
++struct ufq_dispatch_slot {
++	struct ufq_dispatch_slot *prev;
++	struct ufq_queue_data *uqd;
++	struct blk_mq_hw_ctx *hctx;
++	struct request *rq;
++};
++
++struct ufq_merge_slot {
++	struct ufq_merge_slot *prev;
++	struct ufq_queue_data *uqd;
++	struct request_queue *q;
++	struct bio *bio;
++};
++
++static DEFINE_PER_CPU(struct ufq_insert_slot *, ufq_insert_cur);
++static DEFINE_PER_CPU(struct ufq_dispatch_slot *, ufq_dispatch_cur);
++static DEFINE_PER_CPU(struct ufq_merge_slot *, ufq_merge_cur);
++
++static struct bpf_struct_ops bpf_ufq_ops;
++
++static int ufq_enqueue_common(struct request *rq, u32 qid, u32 flags,
++			      bool use_vtime, u64 vtime)
++{
++	struct ufq_insert_slot *slot;
++	struct ufq_queue_data *uqd;
++	struct ufq_queue *uq;
++	unsigned long irqflags;
++
++	if (!rq || qid >= UFQ_MAX_QUEUES)
++		return -EINVAL;
++	if (!use_vtime && (flags & ~UFQ_ENQ_HEAD))
++		return -EINVAL;
++
++	slot = this_cpu_read(ufq_insert_cur);
++	if (!slot || slot->rq != rq)
++		return -EINVAL;
++	if (slot->enqueued)
++		return -EALREADY;
++
++	if (ufq_rq_state(rq) != UFQ_RQ_NONE)
++		return -EBUSY;
++
++	uqd = slot->uqd;
++	uq = &uqd->queues[qid];
++
++	spin_lock_irqsave(&uq->lock, irqflags);
++	if (use_vtime) {
++		struct rb_node **link = &uq->vtime_tree.rb_root.rb_node;
++		struct rb_node *parent = NULL;
++		bool leftmost = true;
++
++		rq->fifo_time = vtime;
++		while (*link) {
++			struct request *cur = rb_entry(*link, struct request,
++						       rb_node);
++
++			parent = *link;
++			if ((s64)(vtime - cur->fifo_time) < 0) {
++				link = &(*link)->rb_left;
++			} else {
++				link = &(*link)->rb_right;
++				leftmost = false;
++			}
++		}
++		rb_link_node(&rq->rb_node, parent, link);
++		rb_insert_color_cached(&rq->rb_node, &uq->vtime_tree, leftmost);
++		list_add_tail(&rq->queuelist, &uq->vtime_lru);
++		ufq_rq_set_meta(rq, UFQ_RQ_QUEUED_BPF, qid, true);
++	} else {
++		if (flags & UFQ_ENQ_HEAD)
++			list_add(&rq->queuelist, &uq->head_list);
++		else
++			list_add_tail(&rq->queuelist, &uq->fifo_list);
++		ufq_rq_set_meta(rq, UFQ_RQ_QUEUED_BPF, qid, false);
++	}
++	uq->nr_queued++;
++	atomic_inc(&uqd->bpf_queued);
++	atomic64_inc(&uqd->bpf_inserts);
++	slot->enqueued = true;
++	spin_unlock_irqrestore(&uq->lock, irqflags);
++
++	return 0;
++}
++
++__bpf_kfunc_start_defs();
++
++__bpf_kfunc int bpf_ufq_enqueue(struct request *rq, u32 qid, u32 flags)
++{
++	return ufq_enqueue_common(rq, qid, flags, false, 0);
++}
++
++__bpf_kfunc int bpf_ufq_enqueue_vtime(struct request *rq, u32 qid, u64 vtime)
++{
++	return ufq_enqueue_common(rq, qid, 0, true, vtime);
++}
++
++__bpf_kfunc int bpf_ufq_dispatch(struct blk_mq_hw_ctx *hctx, u32 qid)
++{
++	struct ufq_dispatch_slot *slot;
++	struct request *rq;
++
++	if (!hctx || qid >= UFQ_MAX_QUEUES)
++		return -EINVAL;
++
++	slot = this_cpu_read(ufq_dispatch_cur);
++	if (!slot || slot->hctx != hctx)
++		return -EINVAL;
++	if (slot->rq)
++		return -EALREADY;
++
++	rq = ufq_queue_pop(slot->uqd, qid);
++	if (!rq)
++		return 0;
++
++	slot->rq = rq;
++	return 1;
++}
++
++__bpf_kfunc int bpf_ufq_dispatch_oldest(struct blk_mq_hw_ctx *hctx, u32 qid)
++{
++	struct ufq_dispatch_slot *slot;
++	struct request *rq;
++
++	if (!hctx || qid >= UFQ_MAX_QUEUES)
++		return -EINVAL;
++
++	slot = this_cpu_read(ufq_dispatch_cur);
++	if (!slot || slot->hctx != hctx)
++		return -EINVAL;
++	if (slot->rq)
++		return -EALREADY;
++
++	rq = ufq_queue_pop_oldest(slot->uqd, qid);
++	if (!rq)
++		return 0;
++
++	slot->rq = rq;
++	return 1;
++}
++
++__bpf_kfunc u32 bpf_ufq_queue_nr_queued(struct blk_mq_hw_ctx *hctx, u32 qid)
++{
++	struct ufq_queue_data *uqd;
++
++	if (!hctx || qid >= UFQ_MAX_QUEUES)
++		return 0;
++	uqd = ufq_data_from_queue(hctx->queue);
++	if (!uqd)
++		return 0;
++	return READ_ONCE(uqd->queues[qid].nr_queued);
++}
++
++__bpf_kfunc u32 bpf_ufq_queue_inflight(struct blk_mq_hw_ctx *hctx, u32 qid)
++{
++	struct ufq_queue_data *uqd;
++
++	if (!hctx || qid >= UFQ_MAX_QUEUES)
++		return 0;
++	uqd = ufq_data_from_queue(hctx->queue);
++	if (!uqd)
++		return 0;
++	return (u32)atomic_read(&uqd->queues[qid].inflight);
++}
++
++__bpf_kfunc u32 bpf_ufq_total_inflight(struct blk_mq_hw_ctx *hctx)
++{
++	struct ufq_queue_data *uqd;
++
++	if (!hctx)
++		return 0;
++	uqd = ufq_data_from_queue(hctx->queue);
++	if (!uqd)
++		return 0;
++	return (u32)atomic_read(&uqd->total_inflight);
++}
++
++__bpf_kfunc u64 bpf_ufq_queue_peek_vtime(struct blk_mq_hw_ctx *hctx, u32 qid)
++{
++	struct ufq_queue_data *uqd;
++	struct ufq_queue *uq;
++	unsigned long irqflags;
++	u64 vtime = 0;
++
++	if (!hctx || qid >= UFQ_MAX_QUEUES)
++		return 0;
++	uqd = ufq_data_from_queue(hctx->queue);
++	if (!uqd)
++		return 0;
++	uq = &uqd->queues[qid];
++
++	spin_lock_irqsave(&uq->lock, irqflags);
++	if (!list_empty(&uq->head_list)) {
++		vtime = list_first_entry(&uq->head_list, struct request,
++					 queuelist)->fifo_time;
++	} else if (!list_empty(&uq->fifo_list)) {
++		struct request *rq = list_first_entry(&uq->fifo_list,
++						      struct request,
++						      queuelist);
++		vtime = rq->fifo_time;
++	} else {
++		struct rb_node *node = rb_first_cached(&uq->vtime_tree);
++
++		if (node)
++			vtime = rb_entry(node, struct request, rb_node)->fifo_time;
++	}
++	spin_unlock_irqrestore(&uq->lock, irqflags);
++
++	return vtime;
++}
++
++__bpf_kfunc u64 bpf_ufq_queue_peek_age_ns(struct blk_mq_hw_ctx *hctx, u32 qid)
++{
++	struct ufq_queue_data *uqd;
++	struct ufq_queue *uq;
++	struct request *rq = NULL;
++	unsigned long irqflags;
++	u64 now, age = 0;
++
++	if (!hctx || qid >= UFQ_MAX_QUEUES)
++		return 0;
++	uqd = ufq_data_from_queue(hctx->queue);
++	if (!uqd)
++		return 0;
++	uq = &uqd->queues[qid];
++
++	spin_lock_irqsave(&uq->lock, irqflags);
++	rq = ufq_queue_oldest(uq);
++	if (rq) {
++		now = ktime_get_ns();
++		if (now > rq->start_time_ns)
++			age = now - rq->start_time_ns;
++	}
++	spin_unlock_irqrestore(&uq->lock, irqflags);
++
++	return age;
++}
++
++__bpf_kfunc u64 bpf_ufq_rq_cgroup_id(struct request *rq)
++{
++	struct ufq_insert_slot *slot;
++	u64 id;
++
++	if (!rq)
++		return 0;
++	slot = this_cpu_read(ufq_insert_cur);
++	if (slot && slot->rq == rq && slot->enqueued)
++		return 0;
++	id = ufq_bio_cgroup_id_of(rq->bio);
++	if (id)
++		return id;
++	return (u64)(uintptr_t)rq->elv.priv[1];
++}
++
++__bpf_kfunc u64 bpf_ufq_rq_cgroup_ancestor_id(struct request *rq, u32 depth)
++{
++	struct ufq_insert_slot *slot;
++	u64 id;
++
++	if (!rq || depth > UFQ_MAX_CGROUP_DEPTH)
++		return 0;
++	slot = this_cpu_read(ufq_insert_cur);
++	if (slot && slot->rq == rq && slot->enqueued)
++		return 0;
++	id = ufq_bio_cgroup_ancestor_id_of(rq->bio, depth);
++	if (id)
++		return id;
++	return depth == 0 ? (u64)(uintptr_t)rq->elv.priv[1] : 0;
++}
++
++__bpf_kfunc u64 bpf_ufq_bio_cgroup_id(struct bio *bio)
++{
++	return ufq_bio_cgroup_id_of(bio);
++}
++
++__bpf_kfunc u64 bpf_ufq_bio_cgroup_ancestor_id(struct bio *bio, u32 depth)
++{
++	return ufq_bio_cgroup_ancestor_id_of(bio, depth);
++}
++
++__bpf_kfunc u32 bpf_ufq_rq_qid(struct request *rq)
++{
++	enum ufq_rq_state state;
++
++	if (!rq)
++		return UFQ_MAX_QUEUES;
++	state = ufq_rq_state(rq);
++	if (state == UFQ_RQ_QUEUED_BPF || state == UFQ_RQ_DISPATCHED_BPF)
++		return ufq_rq_qid_raw(rq);
++	return UFQ_MAX_QUEUES;
++}
++
++__bpf_kfunc u64 bpf_ufq_rq_queue_id(struct request *rq)
++{
++	struct ufq_queue_data *uqd;
++
++	if (!rq)
++		return 0;
++	uqd = ufq_data_from_queue(rq->q);
++	return uqd ? uqd->id : 0;
++}
++
++__bpf_kfunc u64 bpf_ufq_hctx_queue_id(struct blk_mq_hw_ctx *hctx)
++{
++	struct ufq_queue_data *uqd;
++
++	if (!hctx)
++		return 0;
++	uqd = ufq_data_from_queue(hctx->queue);
++	return uqd ? uqd->id : 0;
++}
++
++__bpf_kfunc u64 bpf_ufq_queue_id(struct request_queue *q)
++{
++	struct ufq_queue_data *uqd;
++
++	uqd = ufq_data_from_queue(q);
++	return uqd ? uqd->id : 0;
++}
++
++__bpf_kfunc int bpf_ufq_bio_merge(struct request_queue *q, struct bio *bio,
++				  unsigned int nr_segs, u32 qid)
++{
++	struct ufq_merge_slot *slot;
++	struct ufq_queue_data *uqd;
++	struct ufq_queue *uq;
++	unsigned long irqflags;
++	bool merged = false;
++
++	if (!q || !bio || qid >= UFQ_MAX_QUEUES)
++		return 0;
++
++	slot = this_cpu_read(ufq_merge_cur);
++	if (!slot || slot->q != q || slot->bio != bio)
++		return 0;
++
++	uqd = slot->uqd;
++	uq = &uqd->queues[qid];
++
++	spin_lock_irqsave(&uq->lock, irqflags);
++	if (!list_empty(&uq->head_list))
++		merged = blk_bio_list_merge(q, &uq->head_list, bio, nr_segs);
++	if (!merged && !list_empty(&uq->fifo_list))
++		merged = blk_bio_list_merge(q, &uq->fifo_list, bio, nr_segs);
++	if (!merged && !list_empty(&uq->vtime_lru))
++		merged = blk_bio_list_merge(q, &uq->vtime_lru, bio, nr_segs);
++	spin_unlock_irqrestore(&uq->lock, irqflags);
++
++	if (merged) {
++		atomic64_inc(&uqd->merges);
++		return 1;
++	}
++	return 0;
++}
++
++__bpf_kfunc_end_defs();
++
++BTF_KFUNCS_START(ufq_kfunc_ids)
++BTF_ID_FLAGS(func, bpf_ufq_enqueue)
++BTF_ID_FLAGS(func, bpf_ufq_enqueue_vtime)
++BTF_ID_FLAGS(func, bpf_ufq_dispatch)
++BTF_ID_FLAGS(func, bpf_ufq_dispatch_oldest)
++BTF_ID_FLAGS(func, bpf_ufq_queue_nr_queued)
++BTF_ID_FLAGS(func, bpf_ufq_queue_inflight)
++BTF_ID_FLAGS(func, bpf_ufq_total_inflight)
++BTF_ID_FLAGS(func, bpf_ufq_queue_peek_vtime)
++BTF_ID_FLAGS(func, bpf_ufq_queue_peek_age_ns)
++BTF_ID_FLAGS(func, bpf_ufq_rq_cgroup_id)
++BTF_ID_FLAGS(func, bpf_ufq_rq_cgroup_ancestor_id)
++BTF_ID_FLAGS(func, bpf_ufq_bio_cgroup_id)
++BTF_ID_FLAGS(func, bpf_ufq_bio_cgroup_ancestor_id)
++BTF_ID_FLAGS(func, bpf_ufq_rq_qid)
++BTF_ID_FLAGS(func, bpf_ufq_rq_queue_id)
++BTF_ID_FLAGS(func, bpf_ufq_hctx_queue_id)
++BTF_ID_FLAGS(func, bpf_ufq_queue_id)
++BTF_ID_FLAGS(func, bpf_ufq_bio_merge)
++BTF_KFUNCS_END(ufq_kfunc_ids)
++
++BTF_SET_START(ufq_insert_kfunc_set)
++BTF_ID(func, bpf_ufq_enqueue)
++BTF_ID(func, bpf_ufq_enqueue_vtime)
++BTF_SET_END(ufq_insert_kfunc_set)
++
++BTF_SET_START(ufq_dispatch_kfunc_set)
++BTF_ID(func, bpf_ufq_dispatch)
++BTF_ID(func, bpf_ufq_dispatch_oldest)
++BTF_ID(func, bpf_ufq_queue_peek_vtime)
++BTF_ID(func, bpf_ufq_queue_peek_age_ns)
++BTF_SET_END(ufq_dispatch_kfunc_set)
++
++BTF_SET_START(ufq_merge_kfunc_set)
++BTF_ID(func, bpf_ufq_bio_merge)
++BTF_ID(func, bpf_ufq_bio_cgroup_id)
++BTF_ID(func, bpf_ufq_bio_cgroup_ancestor_id)
++BTF_SET_END(ufq_merge_kfunc_set)
++
++static int ufq_kfunc_filter(const struct bpf_prog *prog, u32 kfunc_id)
++{
++	u32 moff;
++
++	if (!btf_id_set8_contains(&ufq_kfunc_ids, kfunc_id))
++		return 0;
++	if (prog->type != BPF_PROG_TYPE_STRUCT_OPS)
++		return -EACCES;
++	/* ->st_ops is unset during the cfg pass; enforced once set. */
++	if (!prog->aux->st_ops)
++		return 0;
++	if (prog->aux->st_ops != &bpf_ufq_ops)
++		return -EACCES;
++
++	moff = prog->aux->attach_st_ops_member_off;
++	if (btf_id_set_contains(&ufq_insert_kfunc_set, kfunc_id))
++		return moff == offsetof(struct ufq_ops, insert) ? 0 : -EACCES;
++	if (btf_id_set_contains(&ufq_dispatch_kfunc_set, kfunc_id))
++		return moff == offsetof(struct ufq_ops, dispatch) ? 0 : -EACCES;
++	if (btf_id_set_contains(&ufq_merge_kfunc_set, kfunc_id))
++		return moff == offsetof(struct ufq_ops, merge) ? 0 : -EACCES;
++
++	return 0;
++}
++
++static const struct btf_kfunc_id_set ufq_kfunc_set = {
++	.owner	= THIS_MODULE,
++	.set	= &ufq_kfunc_ids,
++	.filter	= ufq_kfunc_filter,
++};
++
++static int ufq_ops_init(struct btf *btf)
++{
++	return 0;
++}
++
++static bool ufq_ops_is_valid_access(int off, int size,
++				    enum bpf_access_type type,
++				    const struct bpf_prog *prog,
++				    struct bpf_insn_access_aux *info)
++{
++	return bpf_tracing_btf_ctx_access(off, size, type, prog, info);
++}
++
++static int ufq_ops_btf_struct_access(struct bpf_verifier_log *log,
++				     const struct bpf_reg_state *reg,
++				     int off, int size)
++{
++	bpf_log(log, "write access to kernel block structs is not allowed\n");
++	return -EACCES;
++}
++
++static const struct bpf_verifier_ops ufq_verifier_ops = {
++	.get_func_proto		= bpf_base_func_proto,
++	.is_valid_access	= ufq_ops_is_valid_access,
++	.btf_struct_access	= ufq_ops_btf_struct_access,
++};
++
++static int ufq_ops_check_member(const struct btf_type *t,
++				const struct btf_member *member,
++				const struct bpf_prog *prog)
++{
++	if (prog->sleepable)
++		return -EINVAL;
++	return 0;
++}
++
++static int ufq_ops_init_member(const struct btf_type *t,
++			       const struct btf_member *member,
++			       void *kdata, const void *udata)
++{
++	const struct ufq_ops *uops = udata;
++	struct ufq_ops *kops = kdata;
++	u32 moff = __btf_member_bit_offset(t, member) / 8;
++
++	switch (moff) {
++	case offsetof(struct ufq_ops, name):
++		if (bpf_obj_name_cpy(kops->name, uops->name,
++				     sizeof(kops->name)) <= 0)
++			return -EINVAL;
++		return 1;
++	case offsetof(struct ufq_ops, flags):
++		if (uops->flags & ~UFQ_OPS_F_ALL)
++			return -EINVAL;
++		kops->flags = uops->flags;
++		return 1;
++	}
++	return 0;
++}
++
++static int ufq_ops_validate(void *kdata)
++{
++	struct ufq_ops *ops = kdata;
++
++	if (!ops->insert || !ops->dispatch || !ops->name[0])
++		return -EINVAL;
++	return 0;
++}
++
++static int ufq_ops_reg(void *kdata, struct bpf_link *link)
++{
++	struct ufq_ops *ops = kdata;
++	struct ufq_queue_data *uqd, *failed = NULL;
++	int err = 0;
++
++	mutex_lock(&ufq_ops_mutex);
++	if (rcu_dereference_protected(ufq_active_ops,
++				      lockdep_is_held(&ufq_ops_mutex))) {
++		mutex_unlock(&ufq_ops_mutex);
++		return -EBUSY;
++	}
++
++	list_for_each_entry(uqd, &ufq_queues_list, list) {
++		if (ops->init) {
++			err = ops->init(uqd->q);
++			if (err) {
++				failed = uqd;
++				break;
++			}
++		}
++		WRITE_ONCE(uqd->watchdog_draining, false);
++		atomic64_set(&uqd->idle_stall_ns, 0);
++		WRITE_ONCE(uqd->bpf_active, true);
++		atomic_inc(&uqd->attach_gen);
++	}
++
++	if (err) {
++		list_for_each_entry(uqd, &ufq_queues_list, list) {
++			if (uqd == failed)
++				break;
++			WRITE_ONCE(uqd->bpf_active, false);
++			if (ops->exit)
++				ops->exit(uqd->q);
++		}
++		mutex_unlock(&ufq_ops_mutex);
++		return err;
++	}
++
++	rcu_assign_pointer(ufq_active_ops, ops);
++	list_for_each_entry(uqd, &ufq_queues_list, list)
++		blk_mq_run_hw_queues(uqd->q, true);
++	mutex_unlock(&ufq_ops_mutex);
++
++	return 0;
++}
++
++static void ufq_ops_unreg(void *kdata, struct bpf_link *link)
++{
++	struct ufq_ops *ops = kdata;
++	struct ufq_queue_data *uqd;
++
++	mutex_lock(&ufq_ops_mutex);
++	if (rcu_dereference_protected(ufq_active_ops,
++				      lockdep_is_held(&ufq_ops_mutex)) != ops) {
++		mutex_unlock(&ufq_ops_mutex);
++		return;
++	}
++
++	RCU_INIT_POINTER(ufq_active_ops, NULL);
++	/* Wait for every in-flight callback to finish before exit/free. */
++	synchronize_rcu();
++
++	list_for_each_entry(uqd, &ufq_queues_list, list) {
++		WRITE_ONCE(uqd->watchdog_draining, false);
++		if (READ_ONCE(uqd->bpf_active)) {
++			WRITE_ONCE(uqd->bpf_active, false);
++			if (ops->exit)
++				ops->exit(uqd->q);
++		}
++		/* Kick hw queues so any BPF-queued requests drain via fallback. */
++		blk_mq_run_hw_queues(uqd->q, true);
++	}
++	mutex_unlock(&ufq_ops_mutex);
++}
++
++static int ufq_ops__init(struct request_queue *q)
++{
++	return 0;
++}
++
++static void ufq_ops__exit(struct request_queue *q)
++{
++}
++
++static int ufq_ops__insert(struct request *rq, struct blk_mq_hw_ctx *hctx,
++			   u32 flags)
++{
++	return -EOPNOTSUPP;
++}
++
++static int ufq_ops__dispatch(struct blk_mq_hw_ctx *hctx)
++{
++	return 0;
++}
++
++static void ufq_ops__finish(struct request *rq)
++{
++}
++
++static int ufq_ops__merge(struct request_queue *q, struct bio *bio,
++			  unsigned int nr_segs)
++{
++	return 0;
++}
++
++static struct ufq_ops __bpf_ufq_ops_stubs = {
++	.init		= ufq_ops__init,
++	.exit		= ufq_ops__exit,
++	.insert		= ufq_ops__insert,
++	.dispatch	= ufq_ops__dispatch,
++	.finish		= ufq_ops__finish,
++	.merge		= ufq_ops__merge,
++};
++
++static struct bpf_struct_ops bpf_ufq_ops = {
++	.verifier_ops	= &ufq_verifier_ops,
++	.init		= ufq_ops_init,
++	.check_member	= ufq_ops_check_member,
++	.init_member	= ufq_ops_init_member,
++	.validate	= ufq_ops_validate,
++	.reg		= ufq_ops_reg,
++	.unreg		= ufq_ops_unreg,
++	.cfi_stubs	= &__bpf_ufq_ops_stubs,
++	.name		= "ufq_ops",
++	.owner		= THIS_MODULE,
++};
++
++static int ufq_bpf_register(void)
++{
++	int ret;
++
++	ret = register_btf_kfunc_id_set(BPF_PROG_TYPE_STRUCT_OPS,
++					&ufq_kfunc_set);
++	if (ret)
++		return ret;
++
++	return register_bpf_struct_ops(&bpf_ufq_ops, ufq_ops);
++}
++
++static bool ufq_bpf_try_insert(struct ufq_queue_data *uqd,
++			       struct blk_mq_hw_ctx *hctx,
++			       struct request *rq, blk_insert_t flags)
++{
++	struct ufq_ops *ops;
++	struct ufq_insert_slot slot;
++	unsigned long irqflags;
++	int ret;
++	bool enqueued = false;
++
++	rcu_read_lock();
++	ops = rcu_dereference(ufq_active_ops);
++	if (ops && READ_ONCE(uqd->bpf_active)) {
++		slot.uqd = uqd;
++		slot.rq = rq;
++		slot.enqueued = false;
++
++		preempt_disable();
++		local_irq_save(irqflags);
++		slot.prev = __this_cpu_read(ufq_insert_cur);
++		__this_cpu_write(ufq_insert_cur, &slot);
++		local_irq_restore(irqflags);
++
++		ret = ops->insert(rq, hctx, (u32)flags);
++		(void)ret;
++
++		local_irq_save(irqflags);
++		__this_cpu_write(ufq_insert_cur, slot.prev);
++		local_irq_restore(irqflags);
++		preempt_enable();
++
++		/*
++		 * Do not dereference rq after bpf_ufq_enqueue*(): another CPU
++		 * may already have dispatched and completed it.
++		 */
++		enqueued = slot.enqueued;
++	}
++	rcu_read_unlock();
++
++	return enqueued;
++}
++
++static struct request *ufq_bpf_try_dispatch(struct ufq_queue_data *uqd,
++					    struct blk_mq_hw_ctx *hctx,
++					    bool *bpf_handled)
++{
++	struct ufq_ops *ops;
++	struct ufq_dispatch_slot slot;
++	unsigned long irqflags;
++
++	*bpf_handled = false;
++	slot.rq = NULL;
++
++	rcu_read_lock();
++	ops = rcu_dereference(ufq_active_ops);
++	if (ops && READ_ONCE(uqd->bpf_active)) {
++		*bpf_handled = true;
++		slot.uqd = uqd;
++		slot.hctx = hctx;
++
++		preempt_disable();
++		local_irq_save(irqflags);
++		slot.prev = __this_cpu_read(ufq_dispatch_cur);
++		__this_cpu_write(ufq_dispatch_cur, &slot);
++		local_irq_restore(irqflags);
++
++		ops->dispatch(hctx);
++
++		local_irq_save(irqflags);
++		__this_cpu_write(ufq_dispatch_cur, slot.prev);
++		local_irq_restore(irqflags);
++		preempt_enable();
++	}
++	rcu_read_unlock();
++
++	return slot.rq;
++}
++
++static void ufq_bpf_finish(struct ufq_queue_data *uqd, struct request *rq)
++{
++	struct ufq_ops *ops;
++
++	rcu_read_lock();
++	ops = rcu_dereference(ufq_active_ops);
++	if (ops && ops->finish && READ_ONCE(uqd->bpf_active))
++		ops->finish(rq);
++	rcu_read_unlock();
++}
++
++static bool ufq_bpf_try_merge(struct ufq_queue_data *uqd,
++			      struct request_queue *q, struct bio *bio,
++			      unsigned int nr_segs, bool *handled)
++{
++	struct ufq_ops *ops;
++	struct ufq_merge_slot slot;
++	unsigned long irqflags;
++	int ret = 0;
++
++	*handled = false;
++
++	rcu_read_lock();
++	ops = rcu_dereference(ufq_active_ops);
++	if (ops && ops->merge && (ops->flags & UFQ_OPS_F_MERGE) &&
++	    READ_ONCE(uqd->bpf_active)) {
++		*handled = true;
++		slot.uqd = uqd;
++		slot.q = q;
++		slot.bio = bio;
++
++		preempt_disable();
++		local_irq_save(irqflags);
++		slot.prev = __this_cpu_read(ufq_merge_cur);
++		__this_cpu_write(ufq_merge_cur, &slot);
++		local_irq_restore(irqflags);
++
++		ret = ops->merge(q, bio, nr_segs);
++
++		local_irq_save(irqflags);
++		__this_cpu_write(ufq_merge_cur, slot.prev);
++		local_irq_restore(irqflags);
++		preempt_enable();
++	}
++	rcu_read_unlock();
++
++	return ret > 0;
++}
++
++#else /* !(CONFIG_BPF_SYSCALL && CONFIG_BPF_JIT) */
++
++static inline int ufq_bpf_register(void)
++{
++	return 0;
++}
++
++static inline bool ufq_bpf_try_insert(struct ufq_queue_data *uqd,
++				      struct blk_mq_hw_ctx *hctx,
++				      struct request *rq, blk_insert_t flags)
++{
++	return false;
++}
++
++static inline struct request *ufq_bpf_try_dispatch(struct ufq_queue_data *uqd,
++						   struct blk_mq_hw_ctx *hctx,
++						   bool *bpf_handled)
++{
++	*bpf_handled = false;
++	return NULL;
++}
++
++static inline void ufq_bpf_finish(struct ufq_queue_data *uqd,
++				  struct request *rq)
++{
++}
++
++static inline bool ufq_bpf_try_merge(struct ufq_queue_data *uqd,
++				     struct request_queue *q, struct bio *bio,
++				     unsigned int nr_segs, bool *handled)
++{
++	*handled = false;
++	return false;
++}
++
++#endif /* CONFIG_BPF_SYSCALL && CONFIG_BPF_JIT */
++
++/* Elevator callbacks */
++
++static void *ufq_alloc_sched_data(struct request_queue *q)
++{
++	struct ufq_queue_data *uqd;
++	u32 i;
++
++	uqd = kzalloc_node(sizeof(*uqd), GFP_KERNEL, q->node);
++	if (!uqd)
++		return NULL;
++
++	uqd->q = q;
++	uqd->id = (u64)atomic64_inc_return(&ufq_next_queue_id);
++	INIT_LIST_HEAD(&uqd->list);
++	spin_lock_init(&uqd->fallback_lock);
++	INIT_LIST_HEAD(&uqd->fallback_list);
++
++	for (i = 0; i < UFQ_MAX_QUEUES; i++) {
++		spin_lock_init(&uqd->queues[i].lock);
++		INIT_LIST_HEAD(&uqd->queues[i].head_list);
++		INIT_LIST_HEAD(&uqd->queues[i].fifo_list);
++		uqd->queues[i].vtime_tree = RB_ROOT_CACHED;
++		INIT_LIST_HEAD(&uqd->queues[i].vtime_lru);
++		uqd->queues[i].nr_queued = 0;
++		atomic_set(&uqd->queues[i].inflight, 0);
++	}
++
++	return uqd;
++}
++
++static void ufq_free_sched_data(void *elv_data)
++{
++	kfree(elv_data);
++}
++
++static void ufq_depth_updated(struct request_queue *q)
++{
++	blk_mq_set_min_shallow_depth(q, q->async_depth);
++}
++
++static int ufq_init_sched(struct request_queue *q, struct elevator_queue *eq)
++{
++	struct ufq_queue_data *uqd = eq->elevator_data;
++	struct ufq_ops *ops;
++
++	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
++	q->elevator = eq;
++	q->async_depth = max_t(unsigned int, 1,
++			       q->nr_requests * UFQ_DEFAULT_ASYNC_PCT / 100);
++	ufq_depth_updated(q);
++
++	mutex_lock(&ufq_ops_mutex);
++	list_add_tail(&uqd->list, &ufq_queues_list);
++	ops = rcu_dereference_protected(ufq_active_ops,
++					lockdep_is_held(&ufq_ops_mutex));
++	if (ops) {
++		int err = ops->init ? ops->init(q) : 0;
++
++		if (!err) {
++			WRITE_ONCE(uqd->bpf_active, true);
++			atomic_inc(&uqd->attach_gen);
++		}
++	}
++	mutex_unlock(&ufq_ops_mutex);
++
++	return 0;
++}
++
++static void ufq_exit_sched(struct elevator_queue *eq)
++{
++	struct ufq_queue_data *uqd = eq->elevator_data;
++	struct ufq_ops *ops;
++
++	mutex_lock(&ufq_ops_mutex);
++	ops = rcu_dereference_protected(ufq_active_ops,
++					lockdep_is_held(&ufq_ops_mutex));
++	if (ops && READ_ONCE(uqd->bpf_active)) {
++		WRITE_ONCE(uqd->bpf_active, false);
++		if (ops->exit)
++			ops->exit(uqd->q);
++	}
++	list_del_init(&uqd->list);
++	mutex_unlock(&ufq_ops_mutex);
++}
++
++static void ufq_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data)
++{
++	/* Reserve scheduler tags for synchronous reads under write floods. */
++	if (!blk_mq_is_sync_read(opf))
++		data->shallow_depth = data->q->async_depth;
++}
++
++static void ufq_prepare_request(struct request *rq)
++{
++	rq->elv.priv[0] = (void *)UFQ_RQ_NONE;
++	rq->elv.priv[1] = NULL;
++	RB_CLEAR_NODE(&rq->rb_node);
++	/*
++	 * blk_account_io_start() stamps this only when queue/iostats is on, and
++	 * the watchdogs and the age kfuncs need it either way.
++	 */
++	rq->start_time_ns = ktime_get_ns();
++}
++
++static void ufq_insert_requests(struct blk_mq_hw_ctx *hctx,
++				struct list_head *rq_list, blk_insert_t flags)
++{
++	struct ufq_queue_data *uqd = hctx->queue->elevator->elevator_data;
++	struct request *rq, *next;
++
++	list_for_each_entry_safe(rq, next, rq_list, queuelist) {
++		u64 cgrp_id;
++
++		list_del_init(&rq->queuelist);
++		trace_block_rq_insert(rq);
++
++		/* Handle re-insertion after driver busy or requeue. */
++		ufq_unaccount_dispatched(uqd, rq);
++
++		cgrp_id = ufq_bio_cgroup_id_of(rq->bio);
++		if (cgrp_id)
++			rq->elv.priv[1] = (void *)(uintptr_t)cgrp_id;
++
++		if (!ufq_bpf_try_insert(uqd, hctx, rq, flags))
++			ufq_fallback_insert(uqd, rq, flags);
++	}
++}
++
++static struct request *ufq_dispatch_request(struct blk_mq_hw_ctx *hctx)
++{
++	struct ufq_queue_data *uqd = hctx->queue->elevator->elevator_data;
++	struct request *rq;
++	bool bpf_handled = false;
++
++	/*
++	 * After a live BPF detach, drain residual requests left in the BPF
++	 * queues before new fallback I/O so they cannot starve on a full disk.
++	 */
++	if (unlikely(!READ_ONCE(uqd->bpf_active) &&
++		     atomic_read(&uqd->bpf_queued) > 0)) {
++		rq = ufq_drain_any_bpf_queue(uqd);
++		if (rq) {
++			atomic64_set(&uqd->idle_stall_ns, 0);
++			atomic64_inc(&uqd->fallback_dispatches);
++			return rq;
++		}
++	}
++
++	/*
++	 * Periodic busy-disk starvation watchdog: if any request sits in a
++	 * BPF queue past UFQ_STARVE_WATCHDOG_NS, force-dispatch the oldest.
++	 * This runs before the fallback list, which never empties on a full
++	 * disk when a policy leaves part of the I/O to it.
++	 */
++	if (atomic_read(&uqd->bpf_queued) > 0 && READ_ONCE(uqd->bpf_active)) {
++		u64 now = ktime_get_ns();
++		u64 prev = (u64)atomic64_read(&uqd->last_starve_check_ns);
++
++		if (now >= prev + UFQ_STARVE_CHECK_NS &&
++		    atomic64_cmpxchg(&uqd->last_starve_check_ns, (s64)prev,
++				     (s64)now) == (s64)prev) {
++			rq = ufq_drain_starved_bpf_queue(uqd, now);
++			if (rq) {
++				atomic64_inc(&uqd->safety_dispatches);
++				return rq;
++			}
++		}
++	}
++
++	/* Drain fallback-queued requests next so they are never starved. */
++	if (unlikely(atomic_read(&uqd->fallback_queued) > 0)) {
++		rq = ufq_fallback_dispatch(uqd);
++		if (rq) {
++			atomic64_set(&uqd->idle_stall_ns, 0);
++			return rq;
++		}
++	}
++
++	/*
++	 * If the idle watchdog tripped on a wedged BPF policy, drain queued
++	 * requests promptly without sleeping 500 ms per request.
++	 */
++	if (unlikely(READ_ONCE(uqd->watchdog_draining))) {
++		if (atomic_read(&uqd->bpf_queued) > 0) {
++			rq = ufq_drain_any_bpf_queue(uqd);
++			if (rq) {
++				atomic64_inc(&uqd->safety_dispatches);
++				return rq;
++			}
++		}
++		WRITE_ONCE(uqd->watchdog_draining, false);
++		atomic64_set(&uqd->idle_stall_ns, 0);
++	}
++
++	rq = ufq_bpf_try_dispatch(uqd, hctx, &bpf_handled);
++	if (rq) {
++		atomic64_set(&uqd->idle_stall_ns, 0);
++		atomic64_inc(&uqd->bpf_dispatches);
++		return rq;
++	}
++
++	if (bpf_handled) {
++		if (atomic_read(&uqd->bpf_queued) > 0) {
++			/*
++			 * Arm restart before checking total_inflight so a
++			 * concurrent completion cannot miss the wakeup.
++			 * When total_inflight is zero, allow brief policy
++			 * pacing/anticipation via a delayed queue run, but
++			 * trip watchdog_draining past UFQ_SAFETY_TIMEOUT_NS
++			 * so a buggy BPF policy drains promptly.
++			 */
++			blk_mq_sched_mark_restart_hctx(hctx);
++			smp_mb();
++			if (atomic_read(&uqd->total_inflight) == 0) {
++				u64 now = ktime_get_ns();
++				u64 since = (u64)atomic64_cmpxchg(
++					&uqd->idle_stall_ns, 0, (s64)now);
++
++				if (since != 0 && now >= since &&
++				    (now - since) >= UFQ_SAFETY_TIMEOUT_NS) {
++					WRITE_ONCE(uqd->watchdog_draining, true);
++					rq = ufq_drain_any_bpf_queue(uqd);
++					if (rq) {
++						atomic64_set(&uqd->idle_stall_ns, 0);
++						atomic64_inc(&uqd->safety_dispatches);
++						return rq;
++					}
++				} else {
++					blk_mq_delay_run_hw_queue(
++						hctx, UFQ_PACE_DELAY_MS);
++				}
++			} else {
++				atomic64_set(&uqd->idle_stall_ns, 0);
++			}
++		} else {
++			atomic64_set(&uqd->idle_stall_ns, 0);
++		}
++		return NULL;
++	}
++
++	/* Fallback mode: drain any requests left in BPF queues on detach. */
++	if (unlikely(atomic_read(&uqd->bpf_queued) > 0)) {
++		rq = ufq_drain_any_bpf_queue(uqd);
++		if (rq) {
++			atomic64_inc(&uqd->fallback_dispatches);
++			return rq;
++		}
++	}
++
++	return ufq_fallback_dispatch(uqd);
++}
++
++static bool ufq_has_work(struct blk_mq_hw_ctx *hctx)
++{
++	struct ufq_queue_data *uqd = hctx->queue->elevator->elevator_data;
++
++	return atomic_read(&uqd->bpf_queued) > 0 ||
++	       atomic_read(&uqd->fallback_queued) > 0;
++}
++
++static bool ufq_bio_merge(struct request_queue *q, struct bio *bio,
++			  unsigned int nr_segs)
++{
++	struct ufq_queue_data *uqd = q->elevator->elevator_data;
++	unsigned long irqflags;
++	bool handled = false;
++	bool merged;
++
++	merged = ufq_bpf_try_merge(uqd, q, bio, nr_segs, &handled);
++	if (merged)
++		return true;
++
++	if (list_empty_careful(&uqd->fallback_list))
++		return false;
++
++	spin_lock_irqsave(&uqd->fallback_lock, irqflags);
++	merged = blk_bio_list_merge(q, &uqd->fallback_list, bio, nr_segs);
++	spin_unlock_irqrestore(&uqd->fallback_lock, irqflags);
++
++	if (merged)
++		atomic64_inc(&uqd->merges);
++	return merged;
++}
++
++static void ufq_requeue_request(struct request *rq)
++{
++	struct ufq_queue_data *uqd = rq->q->elevator->elevator_data;
++
++	ufq_unaccount_dispatched(uqd, rq);
++}
++
++static void ufq_finish_request(struct request *rq)
++{
++	struct ufq_queue_data *uqd = rq->q->elevator->elevator_data;
++	enum ufq_rq_state state = ufq_rq_state(rq);
++	u32 qid = ufq_rq_qid_raw(rq);
++
++	if (state == UFQ_RQ_DISPATCHED_BPF) {
++		if (qid < UFQ_MAX_QUEUES)
++			atomic_dec(&uqd->queues[qid].inflight);
++		atomic_dec(&uqd->total_inflight);
++	} else if (state == UFQ_RQ_DISPATCHED_FB) {
++		atomic_dec(&uqd->total_inflight);
++	} else if (state == UFQ_RQ_QUEUED_BPF && qid < UFQ_MAX_QUEUES) {
++		struct ufq_queue *uq = &uqd->queues[qid];
++		unsigned long irqflags;
++
++		spin_lock_irqsave(&uq->lock, irqflags);
++		if (ufq_rq_is_vtime(rq) && !RB_EMPTY_NODE(&rq->rb_node)) {
++			rb_erase_cached(&rq->rb_node, &uq->vtime_tree);
++			RB_CLEAR_NODE(&rq->rb_node);
++		}
++		if (!list_empty(&rq->queuelist))
++			list_del_init(&rq->queuelist);
++		if (uq->nr_queued > 0)
++			uq->nr_queued--;
++		atomic_dec(&uqd->bpf_queued);
++		spin_unlock_irqrestore(&uq->lock, irqflags);
++	} else if (state == UFQ_RQ_QUEUED_FALLBACK) {
++		unsigned long irqflags;
++
++		spin_lock_irqsave(&uqd->fallback_lock, irqflags);
++		if (!list_empty(&rq->queuelist)) {
++			list_del_init(&rq->queuelist);
++			atomic_dec(&uqd->fallback_queued);
++		}
++		spin_unlock_irqrestore(&uqd->fallback_lock, irqflags);
++	}
++
++	/* Keep qid readable via bpf_ufq_rq_qid() during the finish hook. */
++	ufq_bpf_finish(uqd, rq);
++
++	rq->elv.priv[0] = (void *)UFQ_RQ_NONE;
++	rq->elv.priv[1] = NULL;
++
++	if (atomic_read(&uqd->bpf_queued) > 0 ||
++	    atomic_read(&uqd->fallback_queued) > 0) {
++		if (rq->mq_hctx)
++			blk_mq_sched_mark_restart_hctx(rq->mq_hctx);
++		if (rq->q->nr_hw_queues > 1)
++			blk_mq_run_hw_queues(rq->q, true);
++	}
++}
++
++/* Sysfs attributes under /sys/block/<dev>/queue/iosched/ */
++
++static ssize_t ufq_policy_show(struct elevator_queue *e, char *page)
++{
++	struct ufq_queue_data *uqd = e->elevator_data;
++	struct ufq_ops *ops;
++	char name[UFQ_NAME_MAX] = "fallback";
++
++	rcu_read_lock();
++	ops = rcu_dereference(ufq_active_ops);
++	if (ops && READ_ONCE(uqd->bpf_active))
++		strscpy(name, ops->name, sizeof(name));
++	rcu_read_unlock();
++
++	return sysfs_emit(page, "%s\n", name);
++}
++
++static ssize_t ufq_stats_show(struct elevator_queue *e, char *page)
++{
++	struct ufq_queue_data *uqd = e->elevator_data;
++	u32 inflight_bpf = 0, i;
++
++	for (i = 0; i < UFQ_MAX_QUEUES; i++)
++		inflight_bpf += (u32)atomic_read(&uqd->queues[i].inflight);
++
++	return sysfs_emit(page,
++			  "bpf_inserts=%lld bpf_dispatches=%lld "
++			  "fallback_inserts=%lld fallback_dispatches=%lld "
++			  "safety_dispatches=%lld merges=%lld "
++			  "queued_bpf=%d queued_fallback=%d "
++			  "inflight_bpf=%u inflight_total=%d attach_gen=%d\n",
++			  (long long)atomic64_read(&uqd->bpf_inserts),
++			  (long long)atomic64_read(&uqd->bpf_dispatches),
++			  (long long)atomic64_read(&uqd->fallback_inserts),
++			  (long long)atomic64_read(&uqd->fallback_dispatches),
++			  (long long)atomic64_read(&uqd->safety_dispatches),
++			  (long long)atomic64_read(&uqd->merges),
++			  atomic_read(&uqd->bpf_queued),
++			  atomic_read(&uqd->fallback_queued),
++			  inflight_bpf,
++			  atomic_read(&uqd->total_inflight),
++			  atomic_read(&uqd->attach_gen));
++}
++
++static const struct elv_fs_entry ufq_attrs[] = {
++	__ATTR(policy, 0444, ufq_policy_show, NULL),
++	__ATTR(stats, 0444, ufq_stats_show, NULL),
++	__ATTR_NULL
++};
++
++static struct elevator_type ufq_iosched = {
++	.ops = {
++		.alloc_sched_data	= ufq_alloc_sched_data,
++		.free_sched_data	= ufq_free_sched_data,
++		.init_sched		= ufq_init_sched,
++		.exit_sched		= ufq_exit_sched,
++		.depth_updated		= ufq_depth_updated,
++		.limit_depth		= ufq_limit_depth,
++		.prepare_request	= ufq_prepare_request,
++		.finish_request		= ufq_finish_request,
++		.requeue_request	= ufq_requeue_request,
++		.insert_requests	= ufq_insert_requests,
++		.dispatch_request	= ufq_dispatch_request,
++		.has_work		= ufq_has_work,
++		.bio_merge		= ufq_bio_merge,
++	},
++	.elevator_attrs	= ufq_attrs,
++	.elevator_name	= "ufq",
++	.elevator_owner	= THIS_MODULE,
++};
++MODULE_ALIAS("ufq-iosched");
++
++static int __init ufq_module_init(void)
++{
++	int ret;
++
++	ret = ufq_bpf_register();
++	if (ret)
++		return ret;
++
++	return elv_register(&ufq_iosched);
++}
++
++static void __exit ufq_module_exit(void)
++{
++	elv_unregister(&ufq_iosched);
++}
++
++module_init(ufq_module_init);
++module_exit(ufq_module_exit);
++
++MODULE_AUTHOR("Rohit Goswami <rgoswami@ieee.org>");
++MODULE_DESCRIPTION("UFQ BPF-extensible blk-mq I/O scheduler");
++MODULE_LICENSE("GPL");
+-- 
+2.49.0
