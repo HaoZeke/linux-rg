@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Host checks for the io_uring BPF loop. No root and no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	exit 1
+}
+
+src=$repo/tools/rg_uring_loop.bpf.c
+for text in \
+	'bpf_io_uring_get_region' \
+	'bpf_io_uring_submit_sqes' \
+	'struct_ops.s/loop_step' \
+	'RG_IOU_CONTINUE' \
+	'struct io_uring_bpf_ops rg_uring_loop'
+do
+	grep -qF -- "$text" "$src" || fail "missing $text"
+done
+grep -qF 'CONFIG_IO_URING_BPF=y' "$repo/config.x86_64" || fail "config lacks IO_URING_BPF"
+grep -qF 'CONFIG_IO_URING_BPF_OPS=y' "$repo/config.x86_64" || fail "config lacks IO_URING_BPF_OPS"
+
+clang -Wall -Wextra -Werror -O2 -I"$repo/tools" \
+	-o "$tmp/uring-unit" "$repo/tools/uring-unit.c"
+"$tmp/uring-unit" | grep -q 'uring-unit: ok'
+printf 'uring-loop-selftest: ok\n'
