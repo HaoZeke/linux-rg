@@ -90,6 +90,7 @@ _patches=(
   0078-hardening-aslr-brk-stack-ro-after-init.patch
   0079-input-block-evdev-rcu-detach-no-part-scan.patch
   0082-yama-relational-ptrace-mode-read.patch
+  0094-mm-process-madvise-same-uid-willneed.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
@@ -227,6 +228,7 @@ build() {
   # bpftool and libbpf from this tree. clang compiles the BPF programs.
   "$startdir/net-fence/build" "$srcdir/fence-out" "$PWD" "$PWD/vmlinux"
   "$startdir/sandbox/build" "$srcdir/sandbox-out" "$PWD" "$PWD/vmlinux"
+  "$startdir/tools/snapbpf/build" "$srcdir/snapbpf-out" "$PWD" "$PWD/vmlinux"
 }
 
 # Workload slices for the seat, local inference, and coding-agent swarms.
@@ -379,6 +381,7 @@ _package() {
     "$pkgdir/usr/lib/NetworkManager/dispatcher.d/50-linux-rg-tailscale-gro"
   install -Dm755 "$srcdir/fence-out/linux-rg-fence" "$pkgdir/usr/bin/linux-rg-fence"
   install -Dm755 "$srcdir/sandbox-out/linux-rg-sandbox" "$pkgdir/usr/bin/linux-rg-sandbox"
+  install -Dm755 "$srcdir/snapbpf-out/snapbpf" "$pkgdir/usr/bin/snapbpf"
   # The units are installed and not enabled. Options come from
   # /etc/linux-rg/*.conf, which the units read only when the files exist.
   install -Dm644 "$startdir/net-fence/linux-rg-fence.service" \

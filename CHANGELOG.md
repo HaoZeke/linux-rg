@@ -7,6 +7,13 @@ reason for each patch.
 
 ### Kernel
 
+- `0094` lets a program without `CAP_SYS_NICE` use `MADV_WILLNEED` of
+  `process_madvise` on a process of the same user and group, when it could
+  already read that process (`PTRACE_MODE_READ_FSCREDS`). The hint may not
+  be larger than `RLIMIT_AS` or the target cgroup's `memory.max`.
+  `MADV_COLD` and `MADV_PAGEOUT` are unchanged. `MADV_COLLAPSE` still needs
+  the capability. `vm.process_madvise_same_uid=0` restores Linux 7.4.
+
 - `0059` adds `kernel.irq_restrict`, default 1. For a user that is neither
   root nor has `CAP_SYS_ADMIN`, `/proc/interrupts`, `/proc/irq/IRQ/spurious`,
   `/proc/schedstat` and `/sys/kernel/irq/IRQ/per_cpu_count` return `EACCES`,
@@ -115,6 +122,11 @@ reason for each patch.
   command line when the root file system is on a partition.
 
 ### Tools
+
+- `snapbpf` records the file pages a command pulls into the cache
+  (`filemap_add_folio`) and, on the next launch, prefetches that working
+  set with `posix_fadvise` and `process_madvise(MADV_WILLNEED)`. The pages
+  stay in the shared page cache. `ci/snapbpf` checks this in a guest.
 
 - `/usr/share/linux-rg/examples/50-linux-rg-privacy-perf.conf` sets
   `kernel.perf_event_paranoid` to 3 for a machine that copies it to
