@@ -98,6 +98,7 @@ _patches=(
   0080-mm-slub-slab-canary-rcu-numa-fixes.patch
   0081-mm-mdwe-close-memfd-hole-and-priv-wx-sysctl.patch
   0082-yama-relational-ptrace-mode-read.patch
+  0083-mm-madv-wipeonrelease.patch
   0084-net-owner-only-sock-diag-and-proc-net.patch
 )
 

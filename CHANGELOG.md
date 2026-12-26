@@ -207,6 +207,14 @@ reason for each patch.
   automatically for root, initial-userns capabilities, setuid, setgid, and
   file-capability binaries while keeping unprivileged seat JITs clear.
 
+- `0083` adds `madvise(MADV_WIPEONRELEASE)`, number 26, for private anonymous
+  memory on 64-bit kernels. The kernel zeroes the pages of the range when it
+  frees them, after `munmap()`, exit, a fatal signal or `MADV_DONTNEED`, also
+  with `init_on_free=0`. `MADV_KEEPONRELEASE`, 27, takes the advice back.
+  `smaps` shows `wl` in `VmFlags`, and `pgwipeonrelease` in `/proc/vmstat`
+  counts the pages. Swap is not covered, so a program with keys also needs
+  `mlock()`. Mainline may give both numbers to something else.
+
 - `0084` adds an opt-in per-netns sysctl `net.ipv4.diag_owner_only`
   (default `0`) for owner-only socket visibility across `inet_diag`
   (TCP, UDP, RAW, MPTCP dumps and exact lookups, IPv4 and IPv6) and

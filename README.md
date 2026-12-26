@@ -134,6 +134,7 @@ block does not match.
 | 0080 | mm/slub: check a random canary behind every slab object | linux-rg <linux-rg@local>: Put a word behind every slab object with CONFIG_SLAB_CANARY, which is off by default, and stop with a BUG when it changed. |
 | 0081 | mm: mdwe: require F_SEAL_WRITE on memfd RX and add privileged W^X sysctl | linux-rg <linux-rg@local>: Close the writable-memfd bypass of PR_SET_MDWE (kernel bug 219227) via shmem and hugetlbfs sealing, and add an opt-in sysctl kernel.yama.mdwe_privileged (default 0) that enables MMF_HAS_MDWE automatically on execve(2) of privileged binaries. |
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
+| 0083 | mm: add MADV_WIPEONRELEASE to zero private pages when freed | linux-rg <linux-rg@local>: After the series that Matthew Garrett posted in April 2019 (v4, "mm: add MADV_WIPEONRELEASE"), written again for folios: https://lists.openwall.net/linux-kernel/2019/04/29/927 |
 | 0084 | net: add opt-in owner-only visibility for inet_diag and /proc/net | linux-rg <linux-rg@local>: Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact lookups, IPv4 and IPv6) and /proc/net/{tcp,tcp6,udp,udp6,raw,raw6} to sockets owned by the reader's effective UID unless the reader holds CAP_NET_ADMIN in the target network namespace. |
 <!-- linux-rg-patch-table:end -->
 
