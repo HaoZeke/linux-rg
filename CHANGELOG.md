@@ -37,6 +37,14 @@ reason for each patch.
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
 
+- `0061` adds `net.ipv4.icmp_timestamp_ignore_all`, per network namespace and
+  0 by default. While it is 1 an ICMP Timestamp request gets no reply, so it
+  does not tell the wall clock of the host. An IP timestamp option is still
+  answered.
+- `0061` also gives each network namespace its own key for TCP sequence
+  numbers, TCP timestamp offsets and the ephemeral port search. Two namespaces
+  with the same addresses and ports had the same timestamp offset.
+
 - `0062` adds `kvm.hide_host_steal_time`, off by default. A VM that is
   created while it is on does not learn how long its vCPUs waited for a CPU
   of the host: `KVM_FEATURE_STEAL_TIME` is left out of CPUID, and
@@ -169,6 +177,14 @@ reason for each patch.
   socket lookup to avoid an existence oracle, and `CAP_NET_ADMIN`
   continues to see all sockets. With the default `0`, `ss(8)` and
   `/proc/net` behave unchanged.
+
+### Machines
+
+- The files `51-linux-rg-net-*.conf` set `net.ipv4.icmp_timestamp_ignore_all`
+  to 1 and `net.ipv4.ip_local_port_step_width` to 100. The kernel default of
+  both is 0. The step is random, up to that width, and applies when the search
+  for an ephemeral port passes a port in use. `net.ipv4.tcp_timestamps` stays
+  1. `generic` has no such file and keeps the defaults.
 
 ### Tools
 

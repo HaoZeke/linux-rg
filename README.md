@@ -113,6 +113,7 @@ block does not match.
 | 0057 | net: hold sockets to the device or the VRF they are bound to | linux-rg <linux-rg@local>: A program without privilege can leave the device or the VRF that its socket is bound to in four ways. |
 | 0058 | privacy: restrict hardware serial numbers and power readings to root | linux-rg <linux-rg@local>: A program without privilege can recognize a machine from the serial numbers of its parts, and can follow what the CPU does from its power draw. |
 | 0059 | genirq, perf: hide interrupt counts and add perf_event_paranoid 3 | linux-rg <linux-rg@local>: The count of the keyboard or touchpad interrupt goes up with every key press. |
+| 0061 | net: add icmp_timestamp_ignore_all and give each netns its own net_secret | linux-rg <linux-rg@local>: Add a switch that stops ICMP Timestamp replies, and stop sharing one TCP secret between all network namespaces. |
 | 0062 | KVM: x86: add a switch that hides steal time from guests | linux-rg <linux-rg@local>: Add kvm.hide_host_steal_time, which stops KVM from telling a guest how long its vCPUs waited for a CPU of the host. |
 | 0063 | mm/madvise: allow remote cold and pageout hints to a ptrace-capable caller | linux-rg <linux-rg@local>: process_madvise() on another process needs CAP_SYS_NICE for every hint. |
 | 0064 | sched/bore: scale the burst penalty per cgroup | linux-rg <linux-rg@local>: BORE gives a penalty to each thread that computes without a pause. |
@@ -376,6 +377,7 @@ drop-ins.
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
+- `.github/workflows/net-secret.yml` -- ICMP Timestamp replies and the TCP secret of a network namespace in a virtual machine, with `0061` and without it
 - `.github/workflows/net-fence.yml` -- the fences against each attack in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence and the io_uring sandbox in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
