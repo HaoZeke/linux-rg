@@ -24,7 +24,7 @@ sed -i 's/^pkgrel=.*/pkgrel=99/' "$tmpdir/PKGBUILD"
 if "$check" "$tmpdir" >"$tmpdir/out" 2>&1; then
   fail "a pkgrel bump without .SRCINFO should fail"
 fi
-grep -q '^-pkgrel = 99' "$tmpdir/out" || fail "diff should show pkgrel"
+grep -q 'pkgrel = 99' "$tmpdir/out" || fail "diff should show pkgrel"
 
 fresh
 sed -i '0,/^\tsource = /{/^\tsource = /d}' "$tmpdir/.SRCINFO"
@@ -39,5 +39,42 @@ if "$check" "$tmpdir" >"$tmpdir/out" 2>&1; then
   fail "a file of the checkout in source=() should fail"
 fi
 grep -q 'not as source = asa-router$' "$tmpdir/out" || fail "should name the file"
+
+fresh
+if awk '
+  $0 == "pkgname = linux-rg-headers" { p = 1; next }
+  /^pkgname = / { p = 0 }
+  p && $1 == "depends" && ($3 == "clang" || $3 == "lld" || $3 == "llvm") { found = 1 }
+  END { exit !found }
+' "$repo/.SRCINFO"; then
+  fail "GCC headers publish a Clang toolchain dependency"
+fi
+
+fresh
+sed -i '/pkgname = linux-rg-headers/,/^$/{/^\tdepends = pahole$/d;}' "$tmpdir/.SRCINFO"
+if "$check" "$tmpdir" >/dev/null 2>&1; then
+  fail "a dropped headers dependency should fail"
+fi
+
+fresh
+sed -i 's/^  provides=(LINUX-HEADERS)$/&\n  depends+=(clang lld llvm)/' "$tmpdir/PKGBUILD"
+if "$check" "$tmpdir" >"$tmpdir/out" 2>&1; then
+  fail "a Clang dependency inside the headers function should fail"
+fi
+grep -q 'publish clang, lld, or llvm' "$tmpdir/out" || fail "should name the Clang dependency"
+
+(
+  # shellcheck disable=SC1091
+  source "$repo/PKGBUILD"
+  depends=(binutils)
+  _linux_rg_llvm_header_depends
+  [[ ${depends[*]} == binutils ]] || fail "GCC headers gained a toolchain"
+  LINUX_RG_LLVM=1
+  _linux_rg_llvm_header_depends
+  [[ ${depends[*]} == 'binutils clang lld llvm' ]] || fail "LLVM headers lack the toolchain"
+  if declare -f package_linux-rg-headers | grep -q 'depends+=(clang lld llvm)'; then
+    fail "makepkg can see the Clang dependency"
+  fi
+)
 
 printf 'ok\n'

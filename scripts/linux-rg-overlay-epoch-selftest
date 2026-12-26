@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# With SOURCE_DATE_EPOCH, makepkg gives the tree one mtime after configure.
+# include/config/auto.conf has to match .config already. localmodconfig
+# writes auto.conf before the overlay; syncconfig writes it again after.
+# The laptop pins for nft log and the ingress qdisc survive that merge.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+configure=$repo/scripts/linux-rg-configure
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+export SOURCE_DATE_EPOCH=1700000000
+
+mkdir -p "$work/bin" "$work/tree/include/config"
+printf 'config DUMMY\n\tbool\n' >"$work/tree/Kconfig"
+cat >"$work/bin/make" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+goal=${*: -1}
+case $goal in
+  localmodconfig)
+    # A short module list drops every module. auto.conf records that,
+    # which is the file kbuild has at the end of this target.
+    grep -v '=m$' .config >.config.trim || true
+    mv .config.trim .config
+    mkdir -p include/config
+    grep -E '^(# )?CONFIG_' .config >include/config/auto.conf || true
+    ;;
+  olddefconfig) ;;
+  syncconfig)
+    mkdir -p include/config
+    grep -E '^(# )?CONFIG_' .config >include/config/auto.conf || true
+    ;;
+  *)
+    printf 'unexpected make goal: %s\n' "$*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$work/bin/make"
+
+PATH=$work/bin:$PATH "$configure" "$work/tree" rgx1gen11 >/dev/null
+find "$work/tree" -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
+
+cfg_mtime=$(stat -c %Y "$work/tree/.config")
+auto_mtime=$(stat -c %Y "$work/tree/include/config/auto.conf")
+[[ $cfg_mtime == "$SOURCE_DATE_EPOCH" && $auto_mtime == "$SOURCE_DATE_EPOCH" ]] \
+  || fail "SOURCE_DATE_EPOCH did not flatten .config and auto.conf"
+
+if ! diff -q \
+  <(grep -E '^(# )?CONFIG_' "$work/tree/.config" | sort) \
+  <(grep -E '^(# )?CONFIG_' "$work/tree/include/config/auto.conf" | sort) \
+  >/dev/null; then
+  fail "auto.conf and .config differ after SOURCE_DATE_EPOCH"
+fi
+
+for line in \
+  CONFIG_TCP_CONG_BBR3=y \
+  CONFIG_SCHED_ASA=y \
+  CONFIG_SECURITY_WARP=y \
+  CONFIG_NF_LOG_SYSLOG=m \
+  CONFIG_NETFILTER_NETLINK_LOG=m \
+  CONFIG_NET_SCH_INGRESS=m
+do
+  grep -qxF -- "$line" "$work/tree/.config" || fail ".config lost $line"
+  grep -qxF -- "$line" "$work/tree/include/config/auto.conf" || fail "auto.conf lost $line"
+done
+
+pins=(
+  CONFIG_NF_LOG_SYSLOG=m
+  CONFIG_NETFILTER_NETLINK_LOG=m
+  CONFIG_NET_SCH_INGRESS=m
+)
+for line in "${pins[@]}"; do
+  grep -qxF -- "$line" "$repo/generic.config" || fail "generic.config lost $line"
+done
+for profile in rglat5340 rgSURFLat rgx1gen11; do
+  text=$("$configure" --print "$profile")
+  for line in "${pins[@]}"; do
+    grep -qxF -- "$line" <<<"$text" || fail "$profile lost $line"
+  done
+done
+
+printf 'ok\n'

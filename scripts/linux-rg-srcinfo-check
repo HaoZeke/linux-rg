@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Check that the committed .SRCINFO matches PKGBUILD without makepkg:
-# pkgver, pkgrel, and the source, sha256sums and b2sums arrays in order.
-# source=() holds only what is downloaded.
+# Check that the committed .SRCINFO matches what makepkg --printsrcinfo
+# writes. makepkg reads package functions as text, so an assignment inside
+# an if is still published. source=() holds only what is downloaded.
 #
 #   scripts/linux-rg-srcinfo-check [REPO]
 set -euo pipefail
@@ -12,28 +12,184 @@ cd -- "$repo"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# PKGBUILD only assigns variables at top level; functions are not called.
-(
-  # shellcheck disable=SC1091
-  source ./PKGBUILD
-  printf 'pkgver = %s\n' "$pkgver"
-  printf 'pkgrel = %s\n' "$pkgrel"
-  printf 'source = %s\n' "${source[@]}"
-  printf 'sha256sums = %s\n' "${sha256sums[@]}"
-  printf 'b2sums = %s\n' "${b2sums[@]}"
-) >"$tmp/pkgbuild"
+# shellcheck disable=SC1091
+source ./PKGBUILD
 
-for key in pkgver pkgrel source sha256sums b2sums; do
-  sed -n "/^pkgbase = /,/^pkgname = /s/^\t$key = /$key = /p" .SRCINFO
-done >"$tmp/srcinfo"
+known_hash_algos=(ck md5 sha1 sha224 sha256 sha384 sha512 b2)
 
-if ! diff -u --label PKGBUILD --label .SRCINFO "$tmp/pkgbuild" "$tmp/srcinfo"; then
+grep_function() {
+  { declare -f "$1" || declare -f package; } 2>/dev/null | grep -E "$2" || true
+}
+
+# 0 when the variable exists and has a value.
+extract_global_variable() {
+  local attr=$1 isarray=$2 outputvar=$3
+  if ((isarray)); then
+    declare -p "$attr" &>/dev/null || return 1
+    local -n _src=$attr
+    if ((${#_src[@]} == 0)); then
+      return 1
+    fi
+    local -n _dst=$outputvar
+    _dst=("${_src[@]}")
+    return 0
+  fi
+  if [[ -z ${!attr-} ]]; then
+    return 1
+  fi
+  printf -v "$outputvar" %s "${!attr}"
+  return 0
+}
+
+# 0 when the function assigns the attribute. Each matching line is applied,
+# including lines that sit inside an if. That is makepkg's scan.
+extract_function_variable() {
+  local funcname=$1 attr=$2 isarray=$3 outputvar=$4
+  local attr_regex decl line found=1 shellopts
+  if ((isarray)); then
+    printf -v attr_regex '^[[:space:]]*%s\+?=\(' "$attr"
+  else
+    printf -v attr_regex '^[[:space:]]*%s\+?=[^(]' "$attr"
+  fi
+  shellopts=$(shopt -p extglob || true)
+  shopt -s extglob
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    decl=${line##*([[:space:]])}
+    # shellcheck disable=SC2294
+    eval "${decl/#$attr/$outputvar}"
+    found=0
+  done < <(grep_function "$funcname" "$attr_regex")
+  eval "$shellopts"
+  return "$found"
+}
+
+# 0 when this section should publish the attribute. A package publishes an
+# attribute only when its function assigns it. The value starts from the
+# global one: '=' replaces it and '+=' extends it.
+get_pkgbuild_attribute() {
+  local pkgname=$1 attrname=$2 isarray=$3 outputvar=$4
+  if ((isarray)); then
+    eval "$outputvar=()"
+  else
+    printf -v "$outputvar" %s ''
+  fi
+  if [[ -n $pkgname ]]; then
+    extract_global_variable "$attrname" "$isarray" "$outputvar" || true
+    extract_function_variable "package_$pkgname" "$attrname" "$isarray" "$outputvar"
+    return
+  fi
+  extract_global_variable "$attrname" "$isarray" "$outputvar"
+}
+
+srcinfo_write_attr() {
+  local attrname=$1
+  shift
+  local attrvalues=("$@") shellopts value
+  shellopts=$(shopt -p extglob || true)
+  shopt -s extglob
+  attrvalues=("${attrvalues[@]//+([[:space:]])/ }")
+  attrvalues=("${attrvalues[@]#[[:space:]]}")
+  attrvalues=("${attrvalues[@]%[[:space:]]}")
+  eval "$shellopts"
+  for value in "${attrvalues[@]}"; do
+    printf '\t%s = %s\n' "$attrname" "$value"
+  done
+}
+
+pkgbuild_extract_to_srcinfo() {
+  local pkgname=$1 attrname=$2 isarray=$3
+  if ((isarray)); then
+    local -a outvalue=()
+    get_pkgbuild_attribute "$pkgname" "$attrname" 1 outvalue || return 0
+    ((${#outvalue[@]})) || return 0
+    srcinfo_write_attr "$attrname" "${outvalue[@]}"
+  else
+    local scalar=
+    get_pkgbuild_attribute "$pkgname" "$attrname" 0 scalar || return 0
+    [[ -n $scalar ]] || return 0
+    srcinfo_write_attr "$attrname" "$scalar"
+  fi
+}
+
+srcinfo_write_section_details() {
+  local pkgname=$1 attr a algo
+  local -a package_arch=()
+  local -a singlevalued=("${single[@]}")
+  local -a multivalued=("${multi[@]}")
+  local -a multivalued_arch_attrs=(
+    source provides conflicts depends replaces
+    optdepends makedepends checkdepends
+  )
+  for algo in "${known_hash_algos[@]}"; do
+    multivalued_arch_attrs+=("${algo}sums")
+  done
+  for attr in "${singlevalued[@]}"; do
+    pkgbuild_extract_to_srcinfo "$pkgname" "$attr" 0
+  done
+  for attr in "${multivalued[@]}"; do
+    pkgbuild_extract_to_srcinfo "$pkgname" "$attr" 1
+  done
+  # A package that does not assign arch keeps the global list. The function
+  # scan returns 1 in that case; the copied value is what makepkg uses.
+  get_pkgbuild_attribute "$pkgname" arch 1 package_arch || true
+  for a in "${package_arch[@]}"; do
+    [[ $a == any ]] && continue
+    for attr in "${multivalued_arch_attrs[@]}"; do
+      pkgbuild_extract_to_srcinfo "$pkgname" "${attr}_$a" 1
+    done
+  done
+}
+
+# Names of depends = lines in one package section.
+section_depends() {
+  local pkg=$1
+  awk -v pkg="$pkg" '
+    $0 == "pkgname = " pkg { p = 1; next }
+    /^pkgname = / { p = 0 }
+    p && $1 == "depends" && $2 == "=" { print $3 }
+  ' "$2"
+}
+
+single=(pkgdesc pkgver pkgrel epoch url install changelog)
+multi=(
+  arch groups license checkdepends makedepends
+  depends optdepends provides conflicts replaces
+  noextract options backup
+  source validpgpkeys
+)
+for algo in "${known_hash_algos[@]}"; do
+  multi+=("${algo}sums")
+done
+{
+  printf 'pkgbase = %s\n' "${pkgbase:-$pkgname}"
+  srcinfo_write_section_details ''
+  single=(pkgdesc url install changelog)
+  multi=(arch groups license checkdepends depends optdepends provides conflicts replaces options backup)
+  for pkg in "${pkgname[@]}"; do
+    printf '\n'
+    printf 'pkgname = %s\n' "$pkg"
+    srcinfo_write_section_details "$pkg"
+  done
+} >"$tmp/generated"
+
+if section_depends linux-rg-headers "$tmp/generated" | grep -Eq '^(clang|lld|llvm)$'; then
+  printf 'fail: makepkg would publish clang, lld, or llvm as a headers dependency\n' >&2
+  exit 1
+fi
+
+if ! diff -u --label PKGBUILD --label .SRCINFO "$tmp/generated" .SRCINFO; then
   printf 'fail: .SRCINFO is stale; run makepkg --printsrcinfo > .SRCINFO\n' >&2
   exit 1
 fi
 
-if own=$(grep '^source = ' "$tmp/pkgbuild" | grep -v '://'); then
+if section_depends linux-rg-headers .SRCINFO | grep -Eq '^(clang|lld|llvm)$'; then
+  printf 'fail: GCC headers publish a Clang toolchain dependency\n' >&2
+  exit 1
+fi
+
+if own=$(printf 'source = %s\n' "${source[@]}" | grep -v '://'); then
   printf 'fail: PKGBUILD reads files of this checkout from $startdir, not as %s\n' "$own" >&2
   exit 1
 fi
-printf 'ok: .SRCINFO matches PKGBUILD (%s sources)\n' "$(grep -c '^source = ' "$tmp/pkgbuild")"
+printf 'ok: .SRCINFO matches PKGBUILD (%s sources)\n' "${#source[@]}"

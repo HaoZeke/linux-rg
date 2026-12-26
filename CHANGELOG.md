@@ -325,6 +325,21 @@ reason for each patch.
   uploads the report. When a newer `7.4.y` tarball is published, it dry-runs
   the bump so a collision in the series shows up before the package moves.
 
+### Packaging
+
+- `linux-rg-configure` runs `syncconfig` after `olddefconfig`.
+  `localmodconfig` leaves `include/config/auto.conf` at the options from
+  before the overlay. With `SOURCE_DATE_EPOCH`, the build gives every
+  source file one mtime, so the image keeps `cubic`, `fq_codel`, and no
+  WARP, while `/proc/config.gz` still reports the overlay.
+- `generic.config` builds `CONFIG_NF_LOG_SYSLOG`,
+  `CONFIG_NETFILTER_NETLINK_LOG`, and `CONFIG_NET_SCH_INGRESS` as
+  modules. A module list drops them, and then `nft log` and the
+  `ingress` and `clsact` qdiscs are missing.
+- Headers depend on clang, lld, and llvm when `LINUX_RG_LLVM=1`.
+  `.SRCINFO` is the GCC build. `linux-rg-srcinfo-check` compares it
+  with the file `makepkg --printsrcinfo` writes.
+
 ## 7.4-7 - 2026-12-25
 
 ### Kernel
