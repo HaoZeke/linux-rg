@@ -1,0 +1,2012 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Sat, 26 Dec 2026 00:00:00 +0000
+Subject: [PATCH] cgroup: add drm.weight and the size of dmem regions as a limit
+
+Port "DRM scheduling cgroup controller" by Tvrtko Ursulin to the fair policy
+of drm_sched in 7.4, and limit the regions of dmem to their size. The base is
+his branch of 12 November 2026, of a series that dri-devel has as an RFC
+since 2025. The dmem part is modeled on the dmem controller for xsched by
+Alexander Pavlenko and Liu Kai in openEuler.
+
+drm.weight, from 1 to 10000 and 100 by default, divides the time of a GPU
+among cgroups. The controller turns the weights of the tree into one weight
+for each DRM client and gives it to the driver. The heaviest client has
+1 << DRM_CGROUP_WEIGHT_SHIFT, and the virtual time of a lighter one grows
+faster in proportion. Entities without a client, such as those of the
+kernel, count as heaviest. amdgpu passes the weight on to drm_sched. xe has
+its own queues for each context in the GuC, so it maps the weights to the
+three priorities of the firmware.
+
+Only the fair policy knows weights. It is experimental in 7.4, so FIFO stays
+the default, and amdgpu follows drm.weight with gpu_sched.sched_policy=2.
+
+This differs from the series in these ways:
+
+ - The virtual time grows with 1/weight. The series multiplies by 1024 - weight.
+ - The weights of parents count, and a cgroup with a client competes with
+   its children.
+ - An entity that is created after the last change gets the weight.
+ - A client with a lower weight is charged also when its queue is empty
+   after each job. It would always join at the top otherwise.
+ - A client that has an empty queue after each frame keeps up to 100 ms of GPU
+   time that lighter clients had before it. It would wait for a job of each
+   of them in each frame otherwise, however low their weights are.
+ - A new weight also holds for the distance of an entity to the head of its
+   queue, so a short time with a low weight does not block it for long after.
+ - Moving threads of more than one cgroup in one write works, and a removed
+   cgroup that still has a client does not rearm the work without an end.
+ - The work of xe holds a runtime PM reference, and stops with the device.
+
+The fair policy of 7.4 itself changes in these ways:
+
+ - A client that never has a second job in its queue runs free of charge. That
+   time is dropped now. It was charged at once when the client had a second
+   job, and the client then waited for as long as it had run before.
+ - A job that finishes before the job before it, on a scheduler that runs more
+   than one at a time, keeps its start and does not get a negative duration.
+ - A job is not charged for the time that the hardware was idle before it.
+
+On a slow machine, the KUnit tests of drm_sched could use the fence of a
+job that was done already. Their mock GPU could wait for its own timer
+callback for ever, when that dropped the last reference to a job.
+
+In 7.4 nothing limits the root cgroup of dmem, so cgroups without a limit
+can have more than a region has. The size of a region is now the limit of
+the root, which has it in a read-only dmem.max. A charge above that or above
+the dmem.max of a cgroup returns -ENOMEM. TTM needs -EAGAIN to evict, and
+charges before it makes room, so the regions of amdgpu, nouveau and xe set
+dmem_cgroup_init.evictable and behave as before. The root has max for them.
+
+---
+diff --git a/Documentation/admin-guide/cgroup-v2.rst b/Documentation/admin-guide/cgroup-v2.rst
+index f517507c7..e9c854892 100644
+--- a/Documentation/admin-guide/cgroup-v2.rst
++++ b/Documentation/admin-guide/cgroup-v2.rst
+@@ -73,11 +73,13 @@ v1 is available under :ref:`Documentation/admin-guide/cgroup-v1/index.rst <cgrou
+        5-8-1. DMEM Interface Files
+      5-9. HugeTLB
+        5.9-1. HugeTLB Interface Files
+-     5-10. Misc
+-       5.10-1 Misc Interface Files
+-       5.10-2 Migration and Ownership
+-     5-11. Others
+-       5-11-1. perf_event
++     5-10. DRM
++       5.10-1. DRM Interface Files
++     5-11. Misc
++       5.11-1 Misc Interface Files
++       5.11-2 Migration and Ownership
++     5-12. Others
++       5-12-1. perf_event
+      5-N. Non-normative information
+        5-N-1. CPU controller root cgroup process behaviour
+        5-N-2. IO controller root cgroup process behaviour
+@@ -3010,6 +3012,15 @@ DMEM Interface Files
+ 	The semantics are the same as for the memory cgroup controller, and are
+ 	calculated in the same way.
+ 
++	The root cgroup has dmem.max as a read-only file. It shows the size
++	of each region, because the cgroups cannot have more than that
++	together. An allocation that exceeds this or the dmem.max of a cgroup
++	fails with ENOMEM. The regions of GPU drivers that use TTM, such as
++	amdgpu, nouveau and xe, are an exception, and the root cgroup has max
++	for them: the driver evicts other buffers to make room, and
++	dmem.current of the root cgroup can exceed the size of the region
++	while it does.
++
+   dmem.peak
+ 	A read-only nested-keyed file that exists on non-root cgroups.
+ 
+@@ -3069,6 +3080,47 @@ HugeTLB Interface Files
+         hugetlb pages of <hugepagesize> in this cgroup.  Only active in
+         use hugetlb pages are included.  The per-node values are in bytes.
+ 
++DRM
++---
++
++The "drm" controller divides the time of a GPU among cgroups, by weights that
++are relative to those of the siblings.
++
++This needs the support of the driver. amdgpu has it, for the rings that the GPU
++scheduler of the kernel feeds, and only with gpu_sched.sched_policy=2 on the
++kernel command line. That is the fair policy, which is experimental. With the
++default one, FIFO, drm.weight can be written and has no effect there. The fair
++policy has one queue for all priorities, so the jobs of the kernel get a larger
++share of the GPU and do not always go first, as they do with FIFO.
++
++xe has it in a coarse way, with each policy: the clients with the largest weight
++get the high priority of the GPU firmware, those with the smallest weight get
++the low one, and the rest the normal one. Other drivers ignore the weights.
++
++A process that opens a device node of a GPU is a client. The weight of a cgroup
++is what each busy client in it gets, so a cgroup with two of them gets twice the
++time. A cgroup counts as active while it or a descendant has a client, also when
++that client is idle. The time that idle clients leave goes to the busy ones. The
++clients of a cgroup that has active children compete with these children as if
++they were in one more child with the default weight.
++
++A job that runs on the GPU is not preempted, so a client can wait for the rest
++of a job of another client in spite of its weight. After a job, a client waits
++until the others had their share: with the weights 1 and 10000 and a job of 2 ms
++that is 20 s of GPU time. A new weight also holds for the rest of that wait.
++
++The controller does not know which GPU a client uses. With more than one GPU, the
++clients of one also have an effect on the shares of the clients of another one.
++
++DRM Interface Files
++~~~~~~~~~~~~~~~~~~~
++
++  drm.weight
++	A read-write single value file which exists on non-root cgroups. The
++	default is "100".
++
++	The weight in the range [1, 10000].
++
+ Misc
+ ----
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
+index 9974f6d9e..a3c0fd904 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
+@@ -264,6 +264,8 @@ static int amdgpu_ctx_init_entity(struct amdgpu_ctx *ctx, u32 hw_ip,
+ 	if (cmpxchg(&ctx->entities[hw_ip][ring], NULL, entity))
+ 		goto cleanup_entity;
+ 
++	drm_sched_cgroup_track_sched_entity(ctx->filp, &entity->entity);
++
+ 	return 0;
+ 
+ cleanup_entity:
+@@ -276,7 +278,8 @@ static int amdgpu_ctx_init_entity(struct amdgpu_ctx *ctx, u32 hw_ip,
+ }
+ 
+ static ktime_t amdgpu_ctx_fini_entity(struct amdgpu_device *adev,
+-				  struct amdgpu_ctx_entity *entity)
++				      struct amdgpu_ctx *ctx,
++				      struct amdgpu_ctx_entity *entity)
+ {
+ 	ktime_t res = ns_to_ktime(0);
+ 	int i;
+@@ -284,6 +287,7 @@ static ktime_t amdgpu_ctx_fini_entity(struct amdgpu_device *adev,
+ 	if (!entity)
+ 		return res;
+ 
++	drm_sched_cgroup_untrack_sched_entity(ctx->filp, &entity->entity);
+ 	drm_sched_entity_destroy(&entity->entity);
+ 
+ 	for (i = 0; i < amdgpu_sched_jobs; ++i) {
+@@ -326,6 +330,7 @@ static int amdgpu_ctx_init(struct amdgpu_ctx_mgr *mgr, int32_t priority,
+ 	memset(ctx, 0, sizeof(*ctx));
+ 
+ 	kref_init(&ctx->refcount);
++	ctx->filp = filp;
+ 	ctx->mgr = mgr;
+ 	spin_lock_init(&ctx->ring_lock);
+ 
+@@ -421,7 +426,8 @@ void amdgpu_ctx_fini(struct kref *ref)
+ 		for (j = 0; j < AMDGPU_MAX_ENTITY_NUM; ++j) {
+ 			ktime_t spend;
+ 
+-			spend = amdgpu_ctx_fini_entity(adev, ctx->entities[i][j]);
++			spend = amdgpu_ctx_fini_entity(adev, ctx,
++						       ctx->entities[i][j]);
+ 			atomic64_add(ktime_to_ns(spend), &mgr->time_spend[i]);
+ 		}
+ 	}
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
+index a4b89eca4..9622852d0 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
+@@ -55,6 +55,7 @@ struct amdgpu_ctx {
+ 	uint64_t			generation;
+ 	unsigned long			ras_counter_ce;
+ 	unsigned long			ras_counter_ue;
++	struct drm_file			*filp;
+ 	struct amdgpu_ctx_mgr		*mgr;
+ 	struct amdgpu_ctx_entity	*entities[AMDGPU_HW_IP_NUM][AMDGPU_MAX_ENTITY_NUM];
+ };
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 5bd34ee27..15172091f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -3153,6 +3153,12 @@ const struct drm_ioctl_desc amdgpu_ioctls_kms[] = {
+ 	DRM_IOCTL_DEF_DRV(AMDGPU_UALINK_HANDLE, amdgpu_gem_ualink_handle_ioctl, DRM_AUTH|DRM_RENDER_ALLOW)
+ };
+ 
++#ifdef CONFIG_CGROUP_DRM
++static const struct drm_cgroup_ops amdgpu_drm_cgroup_ops = {
++	.notify_weight = drm_sched_cgroup_notify_weight,
++};
++#endif
++
+ static const struct drm_driver amdgpu_kms_driver = {
+ 	.driver_features =
+ 	    DRIVER_ATOMIC |
+@@ -3171,6 +3177,9 @@ static const struct drm_driver amdgpu_kms_driver = {
+ #ifdef CONFIG_PROC_FS
+ 	.show_fdinfo = amdgpu_show_fdinfo,
+ #endif
++#ifdef CONFIG_CGROUP_DRM
++	.cg_ops = &amdgpu_drm_cgroup_ops,
++#endif
+ 
+ 	.gem_prime_import = amdgpu_gem_prime_import,
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
+index 249f07f30..021e8672b 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vram_mgr.c
+@@ -971,6 +971,7 @@ int amdgpu_vram_mgr_init(struct amdgpu_device *adev)
+ 						.size = adev->gmc.real_vram_size,
+ 						.ops = &amdgpu_vram_mgr_dmem_ops,
+ 						.reclaim_priv = man,
++						.evictable = true,
+ 					 },
+ 					 "drm/%s/vram", adev_to_drm(adev)->unique);
+ 	if (IS_ERR(cg)) {
+diff --git a/drivers/gpu/drm/drm_file.c b/drivers/gpu/drm/drm_file.c
+index ec820686b..9485fcb0c 100644
+--- a/drivers/gpu/drm/drm_file.c
++++ b/drivers/gpu/drm/drm_file.c
+@@ -32,6 +32,7 @@
+  */
+ 
+ #include <linux/anon_inodes.h>
++#include <linux/cgroup_drm.h>
+ #include <linux/dma-fence.h>
+ #include <linux/export.h>
+ #include <linux/file.h>
+@@ -47,6 +48,7 @@
+ #include <drm/drm_gem.h>
+ #include <drm/drm_print.h>
+ #include <drm/drm_debugfs.h>
++#include <drm/gpu_scheduler.h>
+ 
+ #include "drm_crtc_internal.h"
+ #include "drm_internal.h"
+@@ -161,6 +163,8 @@ struct drm_file *drm_file_alloc(struct drm_minor *minor)
+ 	mutex_init(&file->event_read_lock);
+ 	mutex_init(&file->client_name_lock);
+ 
++	drm_sched_cgroup_init_drm_file(file);
++
+ 	if (drm_core_check_feature(dev, DRIVER_GEM))
+ 		drm_gem_open(dev, file);
+ 
+@@ -287,6 +291,8 @@ static void drm_close_helper(struct file *filp)
+ 	list_del(&file_priv->lhead);
+ 	mutex_unlock(&dev->filelist_mutex);
+ 
++	drmcgroup_client_close(file_priv);
++
+ 	drm_file_free(file_priv);
+ }
+ 
+@@ -351,6 +357,8 @@ int drm_open_helper(struct file *filp, struct drm_minor *minor)
+ 	list_add(&priv->lhead, &dev->filelist);
+ 	mutex_unlock(&dev->filelist_mutex);
+ 
++	drmcgroup_client_open(priv);
++
+ 	return 0;
+ }
+ 
+@@ -477,6 +485,9 @@ void drm_file_update_pid(struct drm_file *filp)
+ 	old = rcu_replace_pointer(filp->pid, pid, 1);
+ 	mutex_unlock(&dev->filelist_mutex);
+ 
++	if (pid != old)
++		drmcgroup_client_migrate(filp);
++
+ 	synchronize_rcu();
+ 	put_pid(old);
+ }
+diff --git a/drivers/gpu/drm/nouveau/nouveau_ttm.c b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+index cfc0868e2..f083c6974 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_ttm.c
++++ b/drivers/gpu/drm/nouveau/nouveau_ttm.c
+@@ -191,7 +191,8 @@ nouveau_ttm_init_vram(struct nouveau_drm *drm)
+ 
+ 		man->cg = drmm_cgroup_register_region(drm->dev, "vram",
+ 						      &(struct dmem_cgroup_init){
+-							      .size = drm->gem.vram_available
++							      .size = drm->gem.vram_available,
++							      .evictable = true,
+ 						      });
+ 		if (IS_ERR(man->cg))
+ 			return PTR_ERR(man->cg);
+diff --git a/drivers/gpu/drm/scheduler/sched_entity.c b/drivers/gpu/drm/scheduler/sched_entity.c
+index 03e68b410..0b09bced1 100644
+--- a/drivers/gpu/drm/scheduler/sched_entity.c
++++ b/drivers/gpu/drm/scheduler/sched_entity.c
+@@ -80,7 +80,8 @@ ktime_t drm_sched_entity_stats_job_add_gpu_time(struct drm_sched_job *job)
+ 
+ 	start = dma_fence_timestamp(&s_fence->scheduled);
+ 	end = dma_fence_timestamp(&s_fence->finished);
+-	duration = ktime_sub(end, start);
++	/* The time that an entity spent on the GPU never goes back. */
++	duration = max(ktime_sub(end, start), 0);
+ 
+ 	spin_lock(&stats->lock);
+ 	stats->runtime = ktime_add(stats->runtime, duration);
+@@ -172,6 +173,11 @@ int drm_sched_entity_init(struct drm_sched_entity *entity,
+ 	atomic_set(&entity->fence_seq, 0);
+ 	entity->fence_context = dma_fence_context_alloc(2);
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++	entity->cgroup_weight = 1 << DRM_CGROUP_WEIGHT_SHIFT;
++	INIT_LIST_HEAD(&entity->drm_file_link);
++#endif
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL(drm_sched_entity_init);
+@@ -657,3 +663,72 @@ void drm_sched_entity_push_job(struct drm_sched_job *sched_job)
+ 	spin_unlock(&entity->lock);
+ }
+ EXPORT_SYMBOL(drm_sched_entity_push_job);
++
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++static void drm_sched_entity_set_cgroup_weight(struct drm_sched_entity *entity,
++					       unsigned int weight)
++{
++	spin_lock(&entity->lock);
++	if (entity->cgroup_weight != weight)
++		drm_sched_rq_reweight_entity(entity, weight);
++	spin_unlock(&entity->lock);
++}
++
++/**
++ * drm_sched_cgroup_track_sched_entity - Give an entity the weight of a client
++ * @file_priv: the client
++ * @entity: scheduler entity of the client
++ *
++ * The entity gets the present weight of @file_priv, and each new one until
++ * drm_sched_cgroup_untrack_sched_entity(). Drivers call this after
++ * drm_sched_entity_init().
++ */
++void drm_sched_cgroup_track_sched_entity(struct drm_file *file_priv,
++					 struct drm_sched_entity *entity)
++{
++	spin_lock(&file_priv->sched_entities.lock);
++	drm_sched_entity_set_cgroup_weight(entity,
++					   file_priv->sched_entities.weight);
++	list_add_tail(&entity->drm_file_link, &file_priv->sched_entities.list);
++	spin_unlock(&file_priv->sched_entities.lock);
++}
++EXPORT_SYMBOL(drm_sched_cgroup_track_sched_entity);
++
++/**
++ * drm_sched_cgroup_untrack_sched_entity - Undo the tracking of an entity
++ * @file_priv: the client
++ * @entity: scheduler entity of the client
++ *
++ * Drivers call this before they free the entity.
++ */
++void drm_sched_cgroup_untrack_sched_entity(struct drm_file *file_priv,
++					   struct drm_sched_entity *entity)
++{
++	spin_lock(&file_priv->sched_entities.lock);
++	list_del_init(&entity->drm_file_link);
++	spin_unlock(&file_priv->sched_entities.lock);
++}
++EXPORT_SYMBOL(drm_sched_cgroup_untrack_sched_entity);
++
++/**
++ * drm_sched_cgroup_notify_weight - Set the weight of all entities of a client
++ * @file_priv: the client
++ * @weight: its weight, from 1 to 1 << DRM_CGROUP_WEIGHT_SHIFT
++ *
++ * This is what a driver that uses the scheduler to share its GPU has for
++ * &drm_cgroup_ops.notify_weight. Only DRM_SCHED_POLICY_FAIR uses the weight.
++ */
++void drm_sched_cgroup_notify_weight(struct drm_file *file_priv,
++				    unsigned int weight)
++{
++	struct drm_sched_entity *entity;
++
++	spin_lock(&file_priv->sched_entities.lock);
++	file_priv->sched_entities.weight = weight;
++	list_for_each_entry(entity, &file_priv->sched_entities.list,
++			    drm_file_link)
++		drm_sched_entity_set_cgroup_weight(entity, weight);
++	spin_unlock(&file_priv->sched_entities.lock);
++}
++EXPORT_SYMBOL(drm_sched_cgroup_notify_weight);
++#endif
+diff --git a/drivers/gpu/drm/scheduler/sched_internal.h b/drivers/gpu/drm/scheduler/sched_internal.h
+index 32d3ddb82..450e66df8 100644
+--- a/drivers/gpu/drm/scheduler/sched_internal.h
++++ b/drivers/gpu/drm/scheduler/sched_internal.h
+@@ -50,6 +50,8 @@ drm_sched_rq_add_entity(struct drm_sched_entity *entity, ktime_t ts);
+ void drm_sched_rq_remove_entity(struct drm_sched_rq *rq,
+ 				struct drm_sched_entity *entity);
+ void drm_sched_rq_pop_entity(struct drm_sched_entity *entity);
++void drm_sched_rq_reweight_entity(struct drm_sched_entity *entity,
++				  unsigned int weight);
+ 
+ struct drm_sched_entity *
+ drm_sched_rq_select_entity(struct drm_gpu_scheduler *sched,
+diff --git a/drivers/gpu/drm/scheduler/sched_main.c b/drivers/gpu/drm/scheduler/sched_main.c
+index 1a40a3549..bcc2974c0 100644
+--- a/drivers/gpu/drm/scheduler/sched_main.c
++++ b/drivers/gpu/drm/scheduler/sched_main.c
+@@ -898,6 +898,50 @@ drm_sched_select_entity(struct drm_gpu_scheduler *sched)
+ 	return IS_ERR(entity) ? NULL : entity;
+ }
+ 
++/*
++ * Make the scheduled timestamp more accurate: a job that was scheduled while
++ * @job was still running starts when that one finishes. A job that was scheduled
++ * after that keeps its timestamp, or its entity would be charged for the time
++ * that the hardware was idle.
++ *
++ * A job that has an error can finish before @job. It keeps its timestamp too, or
++ * it would start after its end, and the next job in the list starts after @job.
++ *
++ * TODO:
++ * Stop overwriting a fence's timestamp.
++ */
++static void drm_sched_adjust_next_start(struct drm_gpu_scheduler *sched,
++					struct drm_sched_job *job)
++{
++	ktime_t finished = dma_fence_timestamp(&job->s_fence->finished);
++	struct drm_sched_job *next;
++
++	lockdep_assert_held(&sched->job_list_lock);
++
++	list_for_each_entry(next, &sched->pending_list, list) {
++		struct drm_sched_fence *s_fence = next->s_fence;
++
++		if (dma_fence_is_signaled(&s_fence->finished) &&
++		    ktime_before(dma_fence_timestamp(&s_fence->finished),
++				 finished))
++			continue;
++
++		/*
++		 * test_bit_acquire() ensures ordering so that only timestamps
++		 * that are actually present already get overwritten (timestamp
++		 * is a union).
++		 *
++		 * The counter-part of the barrier is located in
++		 * dma_fence_signal_timestamp_locked().
++		 */
++		if (test_bit_acquire(DMA_FENCE_FLAG_TIMESTAMP_BIT,
++				     &s_fence->scheduled.flags) &&
++		    ktime_after(finished, s_fence->scheduled.timestamp))
++			s_fence->scheduled.timestamp = finished;
++		break;
++	}
++}
++
+ /**
+  * drm_sched_get_finished_job - fetch the next finished job to be destroyed
+  *
+@@ -928,22 +972,7 @@ drm_sched_get_finished_job(struct drm_gpu_scheduler *sched)
+ 		next = list_first_entry_or_null(&sched->pending_list,
+ 						typeof(*next), list);
+ 		if (next) {
+-			/* Make the scheduled timestamp more accurate.
+-			 *
+-			 * TODO:
+-			 * Stop overwriting a fence's timestamp.
+-			 *
+-			 * test_bit_acquire() ensures ordering so that only
+-			 * timestamps that are actually present already get
+-			 * overwritten (timestamp is a union).
+-			 *
+-			 * The counter-part of the barrier is located in
+-			 * dma_fence_signal_timestamp_locked().
+-			 */
+-			if (test_bit_acquire(DMA_FENCE_FLAG_TIMESTAMP_BIT,
+-				     &next->s_fence->scheduled.flags))
+-				next->s_fence->scheduled.timestamp =
+-					dma_fence_timestamp(&job->s_fence->finished);
++			drm_sched_adjust_next_start(sched, job);
+ 
+ 			/* start TO timer for next job */
+ 			drm_sched_start_timeout(sched);
+diff --git a/drivers/gpu/drm/scheduler/sched_rq.c b/drivers/gpu/drm/scheduler/sched_rq.c
+index 6f67a146d..7eb8df102 100644
+--- a/drivers/gpu/drm/scheduler/sched_rq.c
++++ b/drivers/gpu/drm/scheduler/sched_rq.c
+@@ -142,16 +142,89 @@ drm_sched_rq_get_min_vruntime(struct drm_sched_rq *rq)
+ 	return vruntime;
+ }
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++/*
++ * The virtual time of an entity stops here. It is so large that no entity gets
++ * to it in less than months, unless its weight is a small part of the largest
++ * one, and the sum of two still is a ktime_t.
++ */
++#define VRUNTIME_MAX	(KTIME_MAX / 2)
++
++static bool drm_sched_entity_is_weighted(struct drm_sched_entity *entity)
++{
++	return entity->cgroup_weight != 1 << DRM_CGROUP_WEIGHT_SHIFT;
++}
++
++/* Is the entity at the head of the queue one with a lower weight? */
++static bool drm_sched_rq_head_is_lighter(struct drm_sched_rq *rq,
++					 struct drm_sched_entity *entity)
++{
++	struct rb_node *rb = rb_first_cached(&rq->rb_tree_root);
++
++	lockdep_assert_held(&rq->lock);
++
++	/* As in drm_sched_rq_update_prio(), the head is not locked. */
++	return rb && READ_ONCE(rb_entry(rb, struct drm_sched_entity,
++					rb_tree_node)->cgroup_weight) <
++		     entity->cgroup_weight;
++}
++
++/*
++ * The time of a client with half the weight grows twice as fast, on top of what
++ * the priority does.
++ */
++static ktime_t
++drm_sched_entity_add_weighted(struct drm_sched_entity *entity,
++			      ktime_t vruntime, u64 runtime_ns)
++{
++	if (drm_sched_entity_is_weighted(entity))
++		runtime_ns = mul_u64_u32_div(runtime_ns,
++					     1 << DRM_CGROUP_WEIGHT_SHIFT,
++					     entity->cgroup_weight);
++
++	/* The time of an entity that joined at the top can be negative. */
++	if (vruntime > VRUNTIME_MAX ||
++	    runtime_ns > (u64)(VRUNTIME_MAX - vruntime))
++		return VRUNTIME_MAX;
++
++	return ktime_add_ns(vruntime, runtime_ns);
++}
++#else
++static bool drm_sched_entity_is_weighted(struct drm_sched_entity *entity)
++{
++	return false;
++}
++
++static bool drm_sched_rq_head_is_lighter(struct drm_sched_rq *rq,
++					 struct drm_sched_entity *entity)
++{
++	return false;
++}
++
++static ktime_t
++drm_sched_entity_add_weighted(struct drm_sched_entity *entity,
++			      ktime_t vruntime, u64 runtime_ns)
++{
++	return ktime_add_ns(vruntime, runtime_ns);
++}
++#endif
++
++/*
++ * How much GPU time an entity can keep that it has not had yet, when its queue
++ * is empty and those before it have a lower weight.
++ */
++#define VRUNTIME_CREDIT_NS	(100 * NSEC_PER_MSEC)
++
+ static void
+ drm_sched_entity_save_vruntime(struct drm_sched_entity *entity,
+-			       ktime_t min_vruntime)
++			       ktime_t min_vruntime, bool keep_credit)
+ {
+ 	struct drm_sched_entity_stats *stats = entity->stats;
+ 	ktime_t vruntime;
+ 
+ 	spin_lock(&stats->lock);
+ 	vruntime = stats->vruntime;
+-	if (min_vruntime && vruntime > min_vruntime)
++	if (min_vruntime && (vruntime > min_vruntime || keep_credit))
+ 		vruntime = ktime_sub(vruntime, min_vruntime);
+ 	else
+ 		vruntime = 0;
+@@ -162,13 +235,14 @@ drm_sched_entity_save_vruntime(struct drm_sched_entity *entity,
+ static ktime_t
+ drm_sched_entity_restore_vruntime(struct drm_sched_entity *entity,
+ 				  ktime_t min_vruntime,
+-				  enum drm_sched_priority rq_prio)
++				  enum drm_sched_priority rq_prio,
++				  bool use_credit)
+ {
+ 	struct drm_sched_entity_stats *stats = entity->stats;
+ 	struct drm_gpu_scheduler *sched = entity->rq->sched;
+ 	enum drm_sched_priority prio = entity->priority;
+ 	unsigned long avg_us, sched_avg_us;
+-	ktime_t vruntime;
++	ktime_t vruntime, credit;
+ 
+ 	BUILD_BUG_ON(DRM_SCHED_PRIORITY_NORMAL < DRM_SCHED_PRIORITY_HIGH);
+ 
+@@ -181,6 +255,19 @@ drm_sched_entity_restore_vruntime(struct drm_sched_entity *entity,
+ 	 */
+ 	sched_avg_us = ewma_drm_sched_avgtime_read(&sched->avg_job_us);
+ 
++	/*
++	 * A client with frames has an empty queue after each of them. When it
++	 * joined level with the head each time, each frame would wait for a job
++	 * of each other client, no matter how low their weights are. Against
++	 * the same or a higher weight there is no credit.
++	 */
++	if (vruntime < 0) {
++		credit = drm_sched_entity_add_weighted(entity, 0,
++						       (u64)VRUNTIME_CREDIT_NS <<
++						       vruntime_shift[prio]);
++		vruntime = use_credit ? max(vruntime, -credit) : 0;
++	}
++
+ 	/*
+ 	 * Special handling for entities which were picked from the top of the
+ 	 * queue and are now re-joining the top with another one already there.
+@@ -225,20 +312,48 @@ static ktime_t drm_sched_entity_update_vruntime(struct drm_sched_entity *entity)
+ {
+ 	struct drm_sched_entity_stats *stats = entity->stats;
+ 	ktime_t runtime, prev;
++	u64 runtime_ns;
+ 
+ 	spin_lock(&stats->lock);
+ 	prev = stats->prev_runtime;
+ 	runtime = stats->runtime;
+ 	stats->prev_runtime = runtime;
+-	runtime = ktime_add_ns(stats->vruntime,
+-			       ktime_to_ns(ktime_sub(runtime, prev)) <<
+-			       vruntime_shift[entity->priority]);
++	/* A negative time would become a very large one in the shift. */
++	runtime_ns = max(ktime_to_ns(ktime_sub(runtime, prev)), 0) <<
++		     vruntime_shift[entity->priority];
++	runtime = drm_sched_entity_add_weighted(entity, stats->vruntime,
++						runtime_ns);
+ 	stats->vruntime = runtime;
+ 	spin_unlock(&stats->lock);
+ 
+ 	return runtime;
+ }
+ 
++/*
++ * An entity that never has a second job in its queue joins at the top each time
++ * and is not charged for its jobs. That favours interactive clients. Weights have
++ * to hold for all clients, so the entity is charged when it has a lower one, or
++ * with @charge when the others have.
++ *
++ * The time that is not charged is dropped here. Otherwise the entity would get
++ * all of it at once, and wait for as long as it has run before, when its weight
++ * changes or when it has a second job for the first time.
++ */
++static void drm_sched_entity_settle_runtime(struct drm_sched_entity *entity,
++					    bool charge)
++{
++	struct drm_sched_entity_stats *stats = entity->stats;
++
++	if (charge || drm_sched_entity_is_weighted(entity)) {
++		drm_sched_entity_update_vruntime(entity);
++		return;
++	}
++
++	spin_lock(&stats->lock);
++	stats->prev_runtime = stats->runtime;
++	spin_unlock(&stats->lock);
++}
++
+ static ktime_t drm_sched_entity_get_job_ts(struct drm_sched_entity *entity)
+ {
+ 	return drm_sched_entity_update_vruntime(entity);
+@@ -279,7 +394,8 @@ drm_sched_rq_add_entity(struct drm_sched_entity *entity, ktime_t ts)
+ 	if (drm_sched_policy == DRM_SCHED_POLICY_FAIR) {
+ 		ts = drm_sched_rq_get_min_vruntime(rq);
+ 		ts = drm_sched_entity_restore_vruntime(entity, ts,
+-						       rq->head_prio);
++						       rq->head_prio,
++						       drm_sched_rq_head_is_lighter(rq, entity));
+ 	} else if (drm_sched_policy == DRM_SCHED_POLICY_RR) {
+ 		ts = entity->rr_ts;
+ 	}
+@@ -374,16 +490,93 @@ void drm_sched_rq_pop_entity(struct drm_sched_entity *entity)
+ 		drm_sched_rq_remove_fifo_locked(entity, rq);
+ 
+ 		if (drm_sched_policy == DRM_SCHED_POLICY_FAIR) {
++			bool lighter = drm_sched_rq_head_is_lighter(rq, entity);
+ 			ktime_t min_vruntime;
+ 
++			drm_sched_entity_settle_runtime(entity, lighter);
++
+ 			min_vruntime = drm_sched_rq_get_min_vruntime(rq);
+-			drm_sched_entity_save_vruntime(entity, min_vruntime);
++			drm_sched_entity_save_vruntime(entity, min_vruntime,
++						       lighter);
+ 		}
+ 	}
+ 
+ 	spin_unlock(&rq->lock);
+ }
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++/*
++ * The largest distance to the head of the queue that a new weight scales. The
++ * result does not exceed VRUNTIME_MAX for any two weights.
++ */
++#define VRUNTIME_LAG_MAX	(VRUNTIME_MAX >> DRM_CGROUP_WEIGHT_SHIFT)
++
++/*
++ * Keep the GPU time that the entity is behind @min_vruntime, which is more or
++ * less virtual time with another weight.
++ */
++static ktime_t drm_sched_entity_scale_lag(struct drm_sched_entity *entity,
++					  ktime_t min_vruntime,
++					  unsigned int weight)
++{
++	struct drm_sched_entity_stats *stats = entity->stats;
++	ktime_t vruntime, lag;
++
++	spin_lock(&stats->lock);
++	vruntime = stats->vruntime;
++	lag = ktime_sub(vruntime, min_vruntime);
++	if (lag > 0) {
++		lag = mul_u64_u32_div(min(lag, VRUNTIME_LAG_MAX),
++				      entity->cgroup_weight, weight);
++		vruntime = ktime_add(min_vruntime, lag);
++		stats->vruntime = vruntime;
++	}
++	spin_unlock(&stats->lock);
++
++	return vruntime;
++}
++
++/**
++ * drm_sched_rq_reweight_entity - gives an entity another weight
++ * @entity: scheduler entity
++ * @weight: the weight, from 1 to 1 << DRM_CGROUP_WEIGHT_SHIFT
++ *
++ * What the entity has run so far counts with the weight that it had. A job that
++ * ran with a very low weight puts the entity far behind the others, and with a
++ * higher weight it does not have to wait for all of that.
++ */
++void drm_sched_rq_reweight_entity(struct drm_sched_entity *entity,
++				  unsigned int weight)
++{
++	struct drm_sched_rq *rq = entity->rq;
++	ktime_t min_vruntime, ts;
++
++	lockdep_assert_held(&entity->lock);
++
++	if (drm_sched_policy != DRM_SCHED_POLICY_FAIR) {
++		entity->cgroup_weight = weight;
++		return;
++	}
++
++	/* An entity with no job in the queue has its distance to the head. */
++	if (RB_EMPTY_NODE(&entity->rb_tree_node)) {
++		drm_sched_entity_settle_runtime(entity, false);
++		drm_sched_entity_scale_lag(entity, 0, weight);
++		entity->cgroup_weight = weight;
++		return;
++	}
++
++	spin_lock(&rq->lock);
++	/* This comes first because the entity can be the head itself. */
++	min_vruntime = drm_sched_rq_get_min_vruntime(rq);
++	drm_sched_entity_update_vruntime(entity);
++	ts = drm_sched_entity_scale_lag(entity, min_vruntime, weight);
++	entity->cgroup_weight = weight;
++	drm_sched_rq_update_fifo_locked(entity, rq, ts);
++	spin_unlock(&rq->lock);
++}
++#endif
++
+ /**
+  * drm_sched_rq_select_entity - Select an entity which provides a job to run
+  * @sched: the gpu scheduler
+diff --git a/drivers/gpu/drm/scheduler/tests/mock_scheduler.c b/drivers/gpu/drm/scheduler/tests/mock_scheduler.c
+index 2dfa3efef..055d0b91f 100644
+--- a/drivers/gpu/drm/scheduler/tests/mock_scheduler.c
++++ b/drivers/gpu/drm/scheduler/tests/mock_scheduler.c
+@@ -152,7 +152,11 @@ static void drm_mock_sched_hw_fence_release(struct dma_fence *fence)
+ 	struct drm_mock_sched_job *job =
+ 		container_of(fence, typeof(*job), hw_fence);
+ 
+-	hrtimer_cancel(&job->timer);
++	/*
++	 * The callback of the timer can drop the last reference, and hrtimer_cancel()
++	 * would wait for that callback without an end.
++	 */
++	hrtimer_try_to_cancel(&job->timer);
+ 
+ 	/* Containing job is freed by the kunit framework */
+ }
+diff --git a/drivers/gpu/drm/scheduler/tests/tests_basic.c b/drivers/gpu/drm/scheduler/tests/tests_basic.c
+index 34bbb2c27..82b8da959 100644
+--- a/drivers/gpu/drm/scheduler/tests/tests_basic.c
++++ b/drivers/gpu/drm/scheduler/tests/tests_basic.c
+@@ -123,7 +123,8 @@ static void drm_sched_basic_test(struct kunit *test)
+ {
+ 	const struct drm_sched_basic_params *params = test->param_value;
+ 	struct drm_mock_scheduler *sched = test->priv;
+-	struct drm_mock_sched_job *job, *prev = NULL;
++	struct drm_mock_sched_job *job;
++	struct dma_fence *prev = NULL;
+ 	struct drm_mock_sched_entity **entity;
+ 	unsigned int i, cur_ent = 0;
+ 	bool done;
+@@ -142,11 +143,14 @@ static void drm_sched_basic_test(struct kunit *test)
+ 		cur_ent %= params->num_entities;
+ 		drm_mock_sched_job_set_duration_us(job, params->job_us);
+ 		if (params->dep_chain && prev)
+-			drm_sched_job_add_dependency(&job->base,
+-						     dma_fence_get(&prev->base.s_fence->finished));
+-		drm_mock_sched_job_submit(job);
+-		prev = job;
++			drm_sched_job_add_dependency(&job->base, prev);
++		/* The job can be done, and without its fence, before the next one. */
++		drm_sched_job_arm(&job->base);
++		if (params->dep_chain)
++			prev = dma_fence_get(&job->base.s_fence->finished);
++		drm_sched_entity_push_job(&job->base);
+ 	}
++	dma_fence_put(prev);
+ 
+ 	done = drm_mock_sched_job_wait_finished(job, HZ);
+ 	KUNIT_ASSERT_TRUE(test, done);
+@@ -157,7 +161,8 @@ static void drm_sched_basic_test(struct kunit *test)
+ 
+ static void drm_sched_basic_entity_cleanup(struct kunit *test)
+ {
+-	struct drm_mock_sched_job *job, *mid, *prev = NULL;
++	struct drm_mock_sched_job *job, *mid;
++	struct dma_fence *prev = NULL;
+ 	struct drm_mock_scheduler *sched = test->priv;
+ 	struct drm_mock_sched_entity *entity[4];
+ 	const unsigned int qd = 100;
+@@ -180,13 +185,15 @@ static void drm_sched_basic_entity_cleanup(struct kunit *test)
+ 		cur_ent %= ARRAY_SIZE(entity);
+ 		drm_mock_sched_job_set_duration_us(job, 1000);
+ 		if (prev)
+-			drm_sched_job_add_dependency(&job->base,
+-						     dma_fence_get(&prev->base.s_fence->finished));
+-		drm_mock_sched_job_submit(job);
++			drm_sched_job_add_dependency(&job->base, prev);
++		/* The job can be done, and without its fence, before the next one. */
++		drm_sched_job_arm(&job->base);
++		prev = dma_fence_get(&job->base.s_fence->finished);
++		drm_sched_entity_push_job(&job->base);
+ 		if (i == qd / 2)
+ 			mid = job;
+-		prev = job;
+ 	}
++	dma_fence_put(prev);
+ 
+ 	done = drm_mock_sched_job_wait_finished(mid, HZ);
+ 	KUNIT_ASSERT_TRUE(test, done);
+diff --git a/drivers/gpu/drm/xe/xe_device.c b/drivers/gpu/drm/xe/xe_device.c
+index 7f655f824..60b367849 100644
+--- a/drivers/gpu/drm/xe/xe_device.c
++++ b/drivers/gpu/drm/xe/xe_device.c
+@@ -125,6 +125,12 @@ static int xe_file_open(struct drm_device *dev, struct drm_file *file)
+ 		put_task_struct(task);
+ 	}
+ 
++#ifdef CONFIG_CGROUP_DRM
++	/* The first call of xe_drm_cgroup_notify_weight() updates both. */
++	atomic_set(&xef->cg.weight, 1 << DRM_CGROUP_WEIGHT_SHIFT);
++	xef->cg.prio = XE_EXEC_QUEUE_PRIORITY_NORMAL;
++#endif
++
+ 	return 0;
+ }
+ 
+@@ -312,6 +318,12 @@ bool xe_is_xe_file(const struct file *file)
+ 	return file->f_op == &xe_driver_fops;
+ }
+ 
++#ifdef CONFIG_CGROUP_DRM
++static const struct drm_cgroup_ops xe_drm_cgroup_ops = {
++	.notify_weight = xe_drm_cgroup_notify_weight,
++};
++#endif
++
+ static const struct drm_driver regular_driver = {
+ 	.driver_features =
+ 	    XE_DISPLAY_DRIVER_FEATURES |
+@@ -328,6 +340,10 @@ static const struct drm_driver regular_driver = {
+ #ifdef CONFIG_PROC_FS
+ 	.show_fdinfo = xe_drm_client_fdinfo,
+ #endif
++
++#ifdef CONFIG_CGROUP_DRM
++	.cg_ops = &xe_drm_cgroup_ops,
++#endif
+ 	.ioctls = xe_ioctls,
+ 	.num_ioctls = ARRAY_SIZE(xe_ioctls),
+ 	.fops = &xe_driver_fops,
+@@ -377,6 +393,10 @@ static void xe_device_destroy(struct drm_device *dev, void *dummy)
+ {
+ 	struct xe_device *xe = to_xe_device(dev);
+ 
++#ifdef CONFIG_CGROUP_DRM
++	cancel_delayed_work_sync(&xe->cg.work);
++#endif
++
+ 	xe_bo_dev_fini(&xe->bo_device);
+ 
+ 	if (xe->preempt_fence_wq)
+@@ -462,6 +482,10 @@ int xe_device_init_early(struct xe_device *xe)
+ 		return err;
+ 
+ 	xe_bo_dev_init(&xe->bo_device);
++#ifdef CONFIG_CGROUP_DRM
++	INIT_DELAYED_WORK(&xe->cg.work, xe_drm_cgroup_work);
++#endif
++
+ 	err = drmm_add_action_or_reset(&xe->drm, xe_device_destroy, NULL);
+ 	if (err)
+ 		return err;
+diff --git a/drivers/gpu/drm/xe/xe_device_types.h b/drivers/gpu/drm/xe/xe_device_types.h
+index 48be9f665..6cf795043 100644
+--- a/drivers/gpu/drm/xe/xe_device_types.h
++++ b/drivers/gpu/drm/xe/xe_device_types.h
+@@ -14,6 +14,7 @@
+ 
+ #include "xe_devcoredump_types.h"
+ #include "xe_drm_ras_types.h"
++#include "xe_exec_queue_types.h"
+ #include "xe_heci_gsc.h"
+ #include "xe_late_bind_fw_types.h"
+ #include "xe_oa_types.h"
+@@ -636,6 +637,14 @@ struct xe_device {
+ 	atomic_t g2g_test_count;
+ #endif
+ 
++#ifdef CONFIG_CGROUP_DRM
++	/** @cg: DRM cgroup controller */
++	struct {
++		/** @cg.work: runs xe_drm_cgroup_work() */
++		struct delayed_work work;
++	} cg;
++#endif
++
+ 	/* private: */
+ 
+ #if IS_ENABLED(CONFIG_DRM_XE_DISPLAY)
+@@ -723,6 +732,16 @@ struct xe_file {
+ 		/** @mmio_gem.pci_barrier: MMIO GEM object for PCI barrier mmap. */
+ 		struct xe_mmio_gem *pci_barrier;
+ 	} mmio_gem;
++
++#ifdef CONFIG_CGROUP_DRM
++	/** @cg: DRM cgroup controller */
++	struct {
++		/** @cg.weight: the last weight from the controller */
++		atomic_t weight;
++		/** @cg.prio: what queues with the normal priority have instead */
++		enum xe_exec_queue_priority prio;
++	} cg;
++#endif
+ };
+ 
+ #endif
+diff --git a/drivers/gpu/drm/xe/xe_exec_queue.h b/drivers/gpu/drm/xe/xe_exec_queue.h
+index e8963f85c..15b02fb3d 100644
+--- a/drivers/gpu/drm/xe/xe_exec_queue.h
++++ b/drivers/gpu/drm/xe/xe_exec_queue.h
+@@ -162,4 +162,8 @@ int xe_exec_queue_contexts_hwsp_rebase(struct xe_exec_queue *q, void *scratch);
+ struct xe_lrc *xe_exec_queue_lrc(struct xe_exec_queue *q);
+ struct xe_lrc *xe_exec_queue_get_lrc(struct xe_exec_queue *q, u16 idx);
+ 
++void xe_drm_cgroup_notify_weight(struct drm_file *file_priv,
++				 unsigned int weight);
++void xe_drm_cgroup_work(struct work_struct *work);
++
+ #endif
+diff --git a/drivers/gpu/drm/xe/xe_gpu_scheduler_types.h b/drivers/gpu/drm/xe/xe_gpu_scheduler_types.h
+index 78ef2e8de..cc03a02db 100644
+--- a/drivers/gpu/drm/xe/xe_gpu_scheduler_types.h
++++ b/drivers/gpu/drm/xe/xe_gpu_scheduler_types.h
+@@ -23,6 +23,8 @@ struct xe_sched_msg {
+ 	void				*private_data;
+ 	/** @opcode: opcode of message (backend defined) */
+ 	unsigned int			opcode;
++	/** @value: value for the message (backend defined) */
++	unsigned int			value;
+ };
+ 
+ /**
+diff --git a/drivers/gpu/drm/xe/xe_guc_submit.c b/drivers/gpu/drm/xe/xe_guc_submit.c
+index d4d5700cf..1dc127793 100644
+--- a/drivers/gpu/drm/xe/xe_guc_submit.c
++++ b/drivers/gpu/drm/xe/xe_guc_submit.c
+@@ -513,7 +513,7 @@ static const int xe_exec_queue_prio_to_guc[] = {
+ static void init_policies(struct xe_guc *guc, struct xe_exec_queue *q)
+ {
+ 	struct exec_queue_policy policy;
+-	enum xe_exec_queue_priority prio = q->sched_props.priority;
++	enum xe_exec_queue_priority prio;
+ 	u32 timeslice_us = q->sched_props.timeslice_us;
+ 	u32 slpc_exec_queue_freq_req = 0;
+ 	u32 preempt_timeout_us = q->sched_props.preempt_timeout_us;
+@@ -521,6 +521,12 @@ static void init_policies(struct xe_guc *guc, struct xe_exec_queue *q)
+ 	xe_gt_assert(guc_to_gt(guc), exec_queue_registered(q) &&
+ 		     !xe_exec_queue_is_multi_queue_secondary(q));
+ 
++	prio = q->sched_props.priority;
++#ifdef CONFIG_CGROUP_DRM
++	if (prio == XE_EXEC_QUEUE_PRIORITY_NORMAL && q->xef)
++		prio = READ_ONCE(q->xef->cg.prio);
++#endif
++
+ 	if (q->flags & EXEC_QUEUE_FLAG_LOW_LATENCY)
+ 		slpc_exec_queue_freq_req |= SLPC_CTX_FREQ_REQ_IS_COMPUTE;
+ 
+@@ -535,6 +541,22 @@ static void init_policies(struct xe_guc *guc, struct xe_exec_queue *q)
+ 		       __guc_exec_queue_policy_action_size(&policy), 0, 0);
+ }
+ 
++static void init_prio(struct xe_guc *guc, struct xe_exec_queue *q,
++		      enum xe_exec_queue_priority prio)
++{
++	struct exec_queue_policy policy;
++
++	xe_gt_assert(guc_to_gt(guc), exec_queue_registered(q) &&
++		     !xe_exec_queue_is_multi_queue_secondary(q));
++
++	__guc_exec_queue_policy_start_klv(&policy, q->guc->id);
++	__guc_exec_queue_policy_add_priority(&policy,
++					     xe_exec_queue_prio_to_guc[prio]);
++
++	xe_guc_ct_send(&guc->ct, (u32 *)&policy.h2g,
++		       __guc_exec_queue_policy_action_size(&policy), 0, 0);
++}
++
+ static void set_min_preemption_timeout(struct xe_guc *guc, struct xe_exec_queue *q)
+ {
+ 	struct exec_queue_policy policy;
+@@ -1946,6 +1968,17 @@ static void __guc_exec_queue_process_msg_set_sched_props(struct xe_sched_msg *ms
+ 	kfree(msg);
+ }
+ 
++static void __guc_exec_queue_process_msg_set_sched_prio(struct xe_sched_msg *msg,
++							bool bound)
++{
++	struct xe_exec_queue *q = msg->private_data;
++	struct xe_guc *guc = exec_queue_to_guc(q);
++
++	if (guc_exec_queue_allowed_to_change_state(q) && bound)
++		init_prio(guc, q, msg->value);
++	kfree(msg);
++}
++
+ static void suspend_wait_wake(struct xe_exec_queue *q)
+ {
+ 	struct xe_guc *guc = exec_queue_to_guc(q);
+@@ -2062,6 +2095,7 @@ static void __guc_exec_queue_process_msg_cgp_sync(struct xe_sched_msg *msg,
+ #define RESUME				4
+ #define SET_MULTI_QUEUE_PRIORITY	5
+ #define CGP_SYNC_MSG			6
++#define SET_SCHED_PRIO			7
+ #define OPCODE_MASK	0xf
+ #define MSG_LOCKED	BIT(8)
+ #define MSG_HEAD	BIT(9)
+@@ -2083,6 +2117,9 @@ static void guc_exec_queue_process_msg(struct xe_sched_msg *msg)
+ 	case SET_SCHED_PROPS:
+ 		__guc_exec_queue_process_msg_set_sched_props(msg, bound);
+ 		break;
++	case SET_SCHED_PRIO:
++		__guc_exec_queue_process_msg_set_sched_prio(msg, bound);
++		break;
+ 	case SUSPEND:
+ 		__guc_exec_queue_process_msg_suspend(msg, bound);
+ 		break;
+@@ -2305,16 +2342,16 @@ static int guc_exec_queue_set_priority(struct xe_exec_queue *q,
+ {
+ 	struct xe_sched_msg *msg;
+ 
+-	if (q->sched_props.priority == priority ||
+-	    exec_queue_killed_or_banned_or_wedged(q))
++	if (exec_queue_killed_or_banned_or_wedged(q))
+ 		return 0;
+ 
+ 	msg = kmalloc_obj(*msg);
+ 	if (!msg)
+ 		return -ENOMEM;
+ 
+-	q->sched_props.priority = priority;
+-	guc_exec_queue_add_msg(q, msg, SET_SCHED_PROPS);
++	msg->value = priority;
++
++	guc_exec_queue_add_msg(q, msg, SET_SCHED_PRIO);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/xe/xe_ttm_vram_mgr.c b/drivers/gpu/drm/xe/xe_ttm_vram_mgr.c
+index f28550b29..286659232 100644
+--- a/drivers/gpu/drm/xe/xe_ttm_vram_mgr.c
++++ b/drivers/gpu/drm/xe/xe_ttm_vram_mgr.c
+@@ -473,6 +473,7 @@ int __xe_ttm_vram_mgr_init(struct xe_device *xe, struct xe_ttm_vram_mgr *mgr,
+ 						.size = size,
+ 						.ops = &xe_ttm_vram_mgr_dmem_ops,
+ 						.reclaim_priv = man,
++						.evictable = true,
+ 					 });
+ 	if (IS_ERR(cg))
+ 		return PTR_ERR(cg);
+diff --git a/include/drm/drm_drv.h b/include/drm/drm_drv.h
+index b23830494..344bf88a1 100644
+--- a/include/drm/drm_drv.h
++++ b/include/drm/drm_drv.h
+@@ -164,6 +164,26 @@ enum drm_driver_feature {
+ 	DRIVER_HAVE_IRQ			= BIT(30),
+ };
+ 
++/**
++ * struct drm_cgroup_ops - Callbacks for the DRM cgroup controller
++ *
++ * This structure contains callbacks that drivers can provide if they are able
++ * to support what the DRM cgroup controller does.
++ */
++struct drm_cgroup_ops {
++	/**
++	 * @notify_weight:
++	 *
++	 * Optional callback that tells the driver the scheduling weight of a
++	 * client. The clients with the largest part of the GPU get
++	 * 1 << DRM_CGROUP_WEIGHT_SHIFT, and the other ones less in proportion.
++	 * It is not called for a file before &drm_driver.open or after
++	 * &drm_driver.postclose has started. It runs under a mutex of the
++	 * controller that nests inside of cgroup_mutex.
++	 */
++	void (*notify_weight)(struct drm_file *file_priv, unsigned int weight);
++};
++
+ /**
+  * struct drm_driver - DRM driver structure
+  *
+@@ -426,6 +446,14 @@ struct drm_driver {
+ 	 * some examples.
+ 	 */
+ 	const struct file_operations *fops;
++
++	/**
++	 * @cg_ops:
++	 *
++	 * Optional pointer to driver callbacks facilitating integration with
++	 * the DRM cgroup controller. Unused without CONFIG_CGROUP_DRM.
++	 */
++	const struct drm_cgroup_ops *cg_ops;
+ };
+ 
+ void *__devm_drm_dev_alloc(struct device *parent,
+diff --git a/include/drm/drm_file.h b/include/drm/drm_file.h
+index 6ee70ad65..324c2d301 100644
+--- a/include/drm/drm_file.h
++++ b/include/drm/drm_file.h
+@@ -39,6 +39,7 @@
+ 
+ #include <drm/drm_prime.h>
+ 
++struct cgroup_subsys_state;
+ struct dma_fence;
+ struct drm_file;
+ struct drm_device;
+@@ -303,6 +304,29 @@ struct drm_file {
+ 	/** @minor: &struct drm_minor for this file. */
+ 	struct drm_minor *minor;
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++	/**
++	 * @__css: The state of the DRM cgroup controller that this file belongs
++	 * to, with a reference, or NULL. Private to the controller.
++	 */
++	struct cgroup_subsys_state *__css;
++
++	/** @clink: Link in the list of clients of the DRM cgroup controller. */
++	struct list_head clink;
++
++	/** @sched_entities: What drm_sched_cgroup_notify_weight() updates. */
++	struct {
++		/** @sched_entities.lock: Protects the other members. */
++		spinlock_t		lock;
++
++		/** @sched_entities.list: The scheduler entities of the file. */
++		struct list_head	list;
++
++		/** @sched_entities.weight: What a new entity starts with. */
++		unsigned int		weight;
++	} sched_entities;
++#endif
++
+ 	/**
+ 	 * @object_idr:
+ 	 *
+diff --git a/include/drm/gpu_scheduler.h b/include/drm/gpu_scheduler.h
+index 3b0978fa8..4117da189 100644
+--- a/include/drm/gpu_scheduler.h
++++ b/include/drm/gpu_scheduler.h
+@@ -24,12 +24,14 @@
+ #ifndef _DRM_GPU_SCHEDULER_H_
+ #define _DRM_GPU_SCHEDULER_H_
+ 
++#include <drm/drm_file.h>
+ #include <drm/spsc_queue.h>
+ #include <linux/average.h>
+ #include <linux/dma-fence.h>
+ #include <linux/completion.h>
+ #include <linux/xarray.h>
+ #include <linux/workqueue.h>
++#include <linux/cgroup_drm.h>
+ 
+ DECLARE_EWMA(drm_sched_avgtime, 6, 4);
+ 
+@@ -154,6 +156,17 @@ struct drm_sched_entity {
+ 	 */
+ 	enum drm_sched_priority         priority;
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++	/**
++	 * @cgroup_weight:
++	 *
++	 * What &drm_cgroup_ops.notify_weight said of the client. It is
++	 * 1 << DRM_CGROUP_WEIGHT_SHIFT, which changes nothing, for an entity
++	 * that no client is known for. Protected by @lock.
++	 */
++	unsigned int			cgroup_weight;
++#endif
++
+ 	/**
+ 	 * @rq_priority: Run-queue priority
+ 	 */
+@@ -254,6 +267,14 @@ struct drm_sched_entity {
+ 	 */
+ 	struct rb_node			rb_tree_node;
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++	/**
++	 * @drm_file_link:
++	 *
++	 * Link in &drm_file.sched_entities. Protected by the lock there.
++	 */
++	struct list_head		drm_file_link;
++#endif
+ };
+ 
+ /**
+@@ -784,4 +805,37 @@ class_drm_sched_pending_job_iter_lock_ptr(class_drm_sched_pending_job_iter_t *_T
+ 		list_for_each_entry((__job), &(__sched)->pending_list, list)	\
+ 			for_each_if(!(__entity) || (__job)->entity == (__entity))
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++/* This is inline because drm.ko does not depend on gpu-sched.ko. */
++static inline void drm_sched_cgroup_init_drm_file(struct drm_file *file_priv)
++{
++	spin_lock_init(&file_priv->sched_entities.lock);
++	INIT_LIST_HEAD(&file_priv->sched_entities.list);
++	file_priv->sched_entities.weight = 1 << DRM_CGROUP_WEIGHT_SHIFT;
++}
++
++void drm_sched_cgroup_track_sched_entity(struct drm_file *file_priv,
++					 struct drm_sched_entity *entity);
++void drm_sched_cgroup_untrack_sched_entity(struct drm_file *file_priv,
++					   struct drm_sched_entity *entity);
++void drm_sched_cgroup_notify_weight(struct drm_file *file_priv,
++				    unsigned int weight);
++#else
++static inline void drm_sched_cgroup_init_drm_file(struct drm_file *file_priv)
++{
++}
++
++static inline void
++drm_sched_cgroup_track_sched_entity(struct drm_file *file_priv,
++				    struct drm_sched_entity *entity)
++{
++}
++
++static inline void
++drm_sched_cgroup_untrack_sched_entity(struct drm_file *file_priv,
++				      struct drm_sched_entity *entity)
++{
++}
++#endif
++
+ #endif
+diff --git a/include/linux/cgroup_dmem.h b/include/linux/cgroup_dmem.h
+index c6cad9501..0e3781ac8 100644
+--- a/include/linux/cgroup_dmem.h
++++ b/include/linux/cgroup_dmem.h
+@@ -37,11 +37,16 @@ struct dmem_cgroup_ops {
+  * @size: Size of the region in bytes.
+  * @ops: Optional operations for this region. May be NULL.
+  * @reclaim_priv: Opaque pointer passed to @ops->reclaim. May be NULL.
++ * @evictable: The driver makes room for a charge after it has succeeded or has
++ *             returned -EAGAIN, such as TTM, and it does not hand out more than
++ *             @size by itself. Other regions refuse a charge for which there is
++ *             no room.
+  */
+ struct dmem_cgroup_init {
+ 	u64 size;
+ 	const struct dmem_cgroup_ops *ops;
+ 	void *reclaim_priv;
++	bool evictable;
+ };
+ 
+ #if IS_ENABLED(CONFIG_CGROUP_DMEM)
+diff --git a/include/linux/cgroup_drm.h b/include/linux/cgroup_drm.h
+new file mode 100644
+index 000000000..f72934bbe
+--- /dev/null
++++ b/include/linux/cgroup_drm.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* Copyright (c) 2025 Valve Corporation */
++
++#ifndef _CGROUP_DRM_H
++#define _CGROUP_DRM_H
++
++struct drm_file;
++
++/*
++ * A driver gets the weight of a client as a fraction of 1 << this. The clients
++ * with the largest part of the GPU get 1 << this, and the other ones less.
++ */
++#define DRM_CGROUP_WEIGHT_SHIFT 20
++
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++void drmcgroup_client_open(struct drm_file *file_priv);
++void drmcgroup_client_close(struct drm_file *file_priv);
++void drmcgroup_client_migrate(struct drm_file *file_priv);
++#else
++static inline void drmcgroup_client_open(struct drm_file *file_priv)
++{
++}
++
++static inline void drmcgroup_client_close(struct drm_file *file_priv)
++{
++}
++
++static inline void drmcgroup_client_migrate(struct drm_file *file_priv)
++{
++}
++#endif
++
++#endif	/* _CGROUP_DRM_H */
+diff --git a/include/linux/cgroup_subsys.h b/include/linux/cgroup_subsys.h
+index 3fd0bcbf3..2ad172c9f 100644
+--- a/include/linux/cgroup_subsys.h
++++ b/include/linux/cgroup_subsys.h
+@@ -69,6 +69,10 @@ SUBSYS(misc)
+ SUBSYS(dmem)
+ #endif
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DRM)
++SUBSYS(drm)
++#endif
++
+ /*
+  * The following subsystems are not supported on the default hierarchy.
+  */
+diff --git a/init/Kconfig b/init/Kconfig
+index 5439c1e01..e0e5ea675 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -1076,6 +1076,19 @@ config CGROUP_DMEM
+ 	  As an example, it allows you to restrict VRAM usage for applications
+ 	  in the DRM subsystem.
+ 
++config CGROUP_DRM
++	bool "DRM scheduling controller"
++	depends on DRM
++	help
++	  Provides the drm.weight file, which divides the time of a GPU among
++	  the clients of different cgroups. Unlike cpu.weight, it is what each
++	  client gets, so a cgroup with two of them gets twice the time.
++
++	  It has an effect for drivers that opt in: amdgpu, and in a coarse way
++	  xe. amdgpu also needs gpu_sched.sched_policy=2 on the command line,
++	  which is the experimental fair policy of the GPU scheduler. The
++	  default policy, FIFO, knows no weights.
++
+ config CGROUP_FREEZER
+ 	bool "Freezer controller"
+ 	help
+diff --git a/kernel/cgroup/Makefile b/kernel/cgroup/Makefile
+index ede31601a..c39799312 100644
+--- a/kernel/cgroup/Makefile
++++ b/kernel/cgroup/Makefile
+@@ -8,4 +8,5 @@ obj-$(CONFIG_CPUSETS) += cpuset.o
+ obj-$(CONFIG_CPUSETS_V1) += cpuset-v1.o
+ obj-$(CONFIG_CGROUP_MISC) += misc.o
+ obj-$(CONFIG_CGROUP_DMEM) += dmem.o
++obj-$(CONFIG_CGROUP_DRM) += drm.o
+ obj-$(CONFIG_CGROUP_DEBUG) += debug.o
+diff --git a/kernel/cgroup/dmem.c b/kernel/cgroup/dmem.c
+index d49ed5d4a..0ca226c2a 100644
+--- a/kernel/cgroup/dmem.c
++++ b/kernel/cgroup/dmem.c
+@@ -67,6 +67,12 @@ struct dmem_cgroup_region {
+ 
+ 	/** @reclaim_priv: Private data passed to @ops->reclaim. */
+ 	void *reclaim_priv;
++
++	/**
++	 * @evictable: Whether the driver makes room for charges, instead of
++	 * the root cgroup refusing those that exceed @size.
++	 */
++	bool evictable;
+ };
+ 
+ struct dmemcg_state {
+@@ -224,6 +230,15 @@ static u64 get_resource_max(struct dmem_cgroup_pool_state *pool)
+ 	return pool ? READ_ONCE(pool->cnt.max) : PAGE_COUNTER_MAX;
+ }
+ 
++/* What the root cgroup can have of @region. */
++static u64 get_region_max(struct dmem_cgroup_region *region)
++{
++	if (region->evictable)
++		return PAGE_COUNTER_MAX;
++
++	return min_t(u64, region->size, PAGE_COUNTER_MAX);
++}
++
+ static u64 get_resource_current(struct dmem_cgroup_pool_state *pool)
+ {
+ 	return pool ? page_counter_read(&pool->cnt) : 0;
+@@ -429,6 +444,8 @@ alloc_pool_single(struct dmemcg_state *dmemcs, struct dmem_cgroup_region *region
+ 	page_counter_init(&pool->cnt,
+ 			  ppool ? &ppool->cnt : NULL, true);
+ 	reset_all_resource_limits(pool);
++	if (!parent)
++		set_resource_max(pool, get_region_max(region), true);
+ 	refcount_set(&pool->ref, 1);
+ 	kref_get(&region->ref);
+ 	if (ppool && !pool->parent) {
+@@ -592,6 +609,7 @@ dmem_cgroup_register_region(const struct dmem_cgroup_init *init,
+ 	ret->size = init->size;
+ 	ret->ops = init->ops;
+ 	ret->reclaim_priv = init->reclaim_priv;
++	ret->evictable = init->evictable;
+ 	kref_init(&ret->ref);
+ 
+ 	spin_lock(&dmemcg_lock);
+@@ -709,7 +727,12 @@ EXPORT_SYMBOL_GPL(dmem_cgroup_uncharge);
+  * eviction as argument to dmem_cgroup_state_evict_valuable(). This reference
+  * must be freed with @dmem_cgroup_pool_state_put().
+  *
+- * Return: 0 on success, -EAGAIN on hitting a limit, or a negative errno on failure.
++ * Only a region with &dmem_cgroup_init.evictable set returns -EAGAIN. In the
++ * other ones there is nothing to evict, so hitting a limit is final. The size
++ * of the region is the limit of the root cgroup for these.
++ *
++ * Return: 0 on success, -EAGAIN on hitting a limit of an evictable region,
++ * -ENOMEM on hitting one of another region, or a negative errno on failure.
+  */
+ int dmem_cgroup_try_charge(struct dmem_cgroup_region *region, u64 size,
+ 			  struct dmem_cgroup_pool_state **ret_pool,
+@@ -724,6 +747,10 @@ int dmem_cgroup_try_charge(struct dmem_cgroup_region *region, u64 size,
+ 	if (ret_limit_pool)
+ 		*ret_limit_pool = NULL;
+ 
++	/* The counters would wrap for a size that is large enough. */
++	if (!region->evictable && size > get_region_max(region))
++		return -ENOMEM;
++
+ 	/*
+ 	 * hold on to css, as cgroup can be removed but resource
+ 	 * accounting happens on css.
+@@ -737,13 +764,13 @@ int dmem_cgroup_try_charge(struct dmem_cgroup_region *region, u64 size,
+ 	}
+ 
+ 	if (!page_counter_try_charge(&pool->cnt, size, &fail)) {
+-		if (ret_limit_pool) {
++		if (ret_limit_pool && region->evictable) {
+ 			*ret_limit_pool = container_of(fail, struct dmem_cgroup_pool_state, cnt);
+ 			css_get(&(*ret_limit_pool)->cs->css);
+ 			dmemcg_pool_get(*ret_limit_pool);
+ 		}
+ 		dmemcg_pool_put(pool);
+-		ret = -EAGAIN;
++		ret = region->evictable ? -EAGAIN : -ENOMEM;
+ 		goto err;
+ 	}
+ 
+@@ -874,6 +901,23 @@ static int dmem_cgroup_region_capacity_show(struct seq_file *sf, void *v)
+ 	return 0;
+ }
+ 
++static int dmem_cgroup_region_root_max_show(struct seq_file *sf, void *v)
++{
++	struct dmem_cgroup_region *region;
++
++	rcu_read_lock();
++	list_for_each_entry_rcu(region, &dmem_cgroup_regions, region_node) {
++		u64 max = get_region_max(region);
++
++		if (max < PAGE_COUNTER_MAX)
++			seq_printf(sf, "%s %llu\n", region->name, max);
++		else
++			seq_printf(sf, "%s max\n", region->name);
++	}
++	rcu_read_unlock();
++	return 0;
++}
++
+ static int dmemcg_parse_limit(char *options, u64 *new_limit)
+ {
+ 	char *end;
+@@ -1032,6 +1076,11 @@ static struct cftype files[] = {
+ 		.seq_show = dmem_cgroup_region_max_show,
+ 		.flags = CFTYPE_NOT_ON_ROOT,
+ 	},
++	{
++		.name = "max",
++		.seq_show = dmem_cgroup_region_root_max_show,
++		.flags = CFTYPE_ONLY_ON_ROOT,
++	},
+ 	{ } /* Zero entry terminates. */
+ };
+ 
+diff --git a/kernel/cgroup/drm.c b/kernel/cgroup/drm.c
+new file mode 100644
+index 000000000..f61cd4fde
+--- /dev/null
++++ b/kernel/cgroup/drm.c
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Copyright (c) 2025 Valve Corporation */
++
++/*
++ * The DRM scheduling controller. It turns the drm.weight files of the cgroup
++ * tree into one relative weight for each DRM client, and tells the driver of
++ * the client about it.
++ */
++
++#include <linux/cgroup.h>
++#include <linux/cgroup_drm.h>
++#include <linux/list.h>
++#include <linux/math64.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/workqueue.h>
++
++#include <drm/drm_device.h>
++#include <drm/drm_drv.h>
++#include <drm/drm_file.h>
++
++/*
++ * The part of the GPU that belongs to the root cgroup. 64 bits hold the product
++ * of a share and CGROUP_WEIGHT_MAX or 1 << DRM_CGROUP_WEIGHT_SHIFT.
++ */
++#define DRMCG_ROOT_SHARE	(1ULL << 40)
++
++/*
++ * The lowest weight that a driver gets. It is far enough from the highest one
++ * for siblings that have CGROUP_WEIGHT_MIN and CGROUP_WEIGHT_MAX.
++ */
++#define DRMCG_MIN_WEIGHT	(1U << (DRM_CGROUP_WEIGHT_SHIFT - 14))
++
++struct drm_cgroup_state {
++	struct cgroup_subsys_state css;
++
++	/* What drm.weight holds. */
++	unsigned int weight;
++
++	/* The DRM clients of the processes of this cgroup itself. */
++	unsigned int nr_clients;
++
++	/* The weights of all that competes in this cgroup, 0 with no client. */
++	u64 sum_weights;
++
++	/* The part of DRMCG_ROOT_SHARE that this cgroup and those below get. */
++	u64 share;
++};
++
++static struct drm_cgroup_state root_drmcs;
++
++/* All DRM clients that have a cgroup. */
++static LIST_HEAD(drmcg_clients);
++
++/*
++ * Protects the weights, the clients and all that notify_worker() calculates.
++ * It nests inside of cgroup_mutex.
++ */
++static DEFINE_MUTEX(drmcg_mutex);
++
++static void notify_worker(struct work_struct *work);
++static DECLARE_DELAYED_WORK(notify_work, notify_worker);
++
++static inline struct drm_cgroup_state *
++css_to_drmcs(struct cgroup_subsys_state *css)
++{
++	return container_of(css, struct drm_cgroup_state, css);
++}
++
++static void drmcg_update_weights(void)
++{
++	/*
++	 * One run for a burst of changes, such as a session that starts. An
++	 * update that waits is not postponed, so changes without an end do
++	 * not keep it from running.
++	 */
++	queue_delayed_work(system_percpu_wq, &notify_work,
++			   usecs_to_jiffies(500));
++}
++
++/*
++ * Clients that are in a cgroup which has children compete with these children,
++ * as if they were in one more child that has the default weight.
++ */
++static u64 drmcs_client_share(struct drm_cgroup_state *drmcs)
++{
++	return div64_u64(drmcs->share * CGROUP_WEIGHT_DFL, drmcs->sum_weights);
++}
++
++/* Returns the largest share of the cgroups that have a client. */
++static u64 drmcg_calculate_shares(void)
++{
++	struct cgroup_subsys_state *root = &root_drmcs.css;
++	struct cgroup_subsys_state *node;
++	u64 max_share = 1;
++
++	lockdep_assert_held(&drmcg_mutex);
++
++	guard(rcu)();
++
++	/*
++	 * A cgroup that was removed stays in the tree for as long as one of
++	 * its clients holds a reference, and it keeps its share until then.
++	 */
++	css_for_each_descendant_pre(node, root) {
++		struct drm_cgroup_state *drmcs = css_to_drmcs(node);
++
++		drmcs->sum_weights = drmcs->nr_clients ? CGROUP_WEIGHT_DFL : 0;
++	}
++
++	css_for_each_descendant_post(node, root) {
++		struct drm_cgroup_state *drmcs = css_to_drmcs(node);
++
++		if (node->parent && drmcs->sum_weights)
++			css_to_drmcs(node->parent)->sum_weights += drmcs->weight;
++	}
++
++	css_for_each_descendant_pre(node, root) {
++		struct drm_cgroup_state *drmcs = css_to_drmcs(node);
++
++		if (!drmcs->sum_weights)
++			continue;
++
++		drmcs->share = DRMCG_ROOT_SHARE;
++		if (node->parent) {
++			struct drm_cgroup_state *parent =
++				css_to_drmcs(node->parent);
++
++			drmcs->share = div64_u64(parent->share * drmcs->weight,
++						 parent->sum_weights);
++		}
++
++		if (drmcs->nr_clients)
++			max_share = max(max_share, drmcs_client_share(drmcs));
++	}
++
++	return max_share;
++}
++
++static void notify_worker(struct work_struct *work)
++{
++	struct drm_file *fpriv;
++	u64 max_share;
++
++	guard(mutex)(&drmcg_mutex);
++
++	max_share = drmcg_calculate_shares();
++
++	list_for_each_entry(fpriv, &drmcg_clients, clink) {
++		const struct drm_cgroup_ops *cg_ops =
++			fpriv->minor->dev->driver->cg_ops;
++		u64 weight = drmcs_client_share(css_to_drmcs(fpriv->__css));
++
++		if (!cg_ops->notify_weight)
++			continue;
++
++		weight = div64_u64(weight << DRM_CGROUP_WEIGHT_SHIFT, max_share);
++		cg_ops->notify_weight(fpriv, max(weight, DRMCG_MIN_WEIGHT));
++	}
++}
++
++static u64
++drmcs_read_weight(struct cgroup_subsys_state *css, struct cftype *cft)
++{
++	return READ_ONCE(css_to_drmcs(css)->weight);
++}
++
++static int
++drmcs_write_weight(struct cgroup_subsys_state *css, struct cftype *cftype,
++		   u64 weight)
++{
++	if (weight < CGROUP_WEIGHT_MIN || weight > CGROUP_WEIGHT_MAX)
++		return -ERANGE;
++
++	scoped_guard(mutex, &drmcg_mutex)
++		WRITE_ONCE(css_to_drmcs(css)->weight, weight);
++
++	drmcg_update_weights();
++
++	return 0;
++}
++
++static void drmcs_free(struct cgroup_subsys_state *css)
++{
++	if (css != &root_drmcs.css)
++		kfree(css_to_drmcs(css));
++}
++
++static struct cgroup_subsys_state *
++drmcs_alloc(struct cgroup_subsys_state *parent_css)
++{
++	struct drm_cgroup_state *drmcs = &root_drmcs;
++
++	if (parent_css) {
++		drmcs = kzalloc_obj(*drmcs);
++		if (!drmcs)
++			return ERR_PTR(-ENOMEM);
++	}
++
++	drmcs->weight = CGROUP_WEIGHT_DFL;
++
++	return &drmcs->css;
++}
++
++/* Moves @fpriv to @dst, and takes the reference that the caller has on @dst. */
++static void drmcg_move_client(struct drm_file *fpriv,
++			      struct cgroup_subsys_state *dst)
++{
++	struct cgroup_subsys_state *src = fpriv->__css;
++
++	lockdep_assert_held(&drmcg_mutex);
++
++	if (src != dst) {
++		fpriv->__css = dst;
++		css_to_drmcs(src)->nr_clients--;
++		css_to_drmcs(dst)->nr_clients++;
++		drmcg_update_weights();
++	}
++
++	css_put(src);
++}
++
++static void drmcs_attach(struct cgroup_taskset *tset)
++{
++	struct cgroup_subsys_state *css;
++	struct task_struct *task;
++	struct drm_file *fpriv;
++
++	guard(mutex)(&drmcg_mutex);
++
++	list_for_each_entry(fpriv, &drmcg_clients, clink) {
++		/*
++		 * This looks at each thread and not only at the leaders,
++		 * because a leader that has exited is not in the set.
++		 */
++		cgroup_taskset_for_each(task, css, tset) {
++			/* A client belongs to the last process that used it. */
++			if (rcu_access_pointer(fpriv->pid) != task_tgid(task))
++				continue;
++
++			css_get(css);
++			drmcg_move_client(fpriv, css);
++			break;
++		}
++	}
++}
++
++/**
++ * drmcgroup_client_open - Adds a new client to the cgroup of its process
++ * @file_priv: The client
++ *
++ * Does nothing for a driver that has no &drm_driver.cg_ops.
++ */
++void drmcgroup_client_open(struct drm_file *file_priv)
++{
++	struct cgroup_subsys_state *css;
++
++	if (!file_priv->minor->dev->driver->cg_ops)
++		return;
++
++	guard(mutex)(&drmcg_mutex);
++
++	/* Under the mutex, so that drmcs_attach() is before or after both. */
++	css = task_get_css(current, drm_cgrp_id);
++	css_to_drmcs(css)->nr_clients++;
++	file_priv->__css = css;
++	list_add_tail(&file_priv->clink, &drmcg_clients);
++	drmcg_update_weights();
++}
++EXPORT_SYMBOL_GPL(drmcgroup_client_open);
++
++/**
++ * drmcgroup_client_close - Removes a client from its cgroup
++ * @file_priv: The client
++ *
++ * The driver gets no &drm_cgroup_ops.notify_weight for @file_priv after this.
++ */
++void drmcgroup_client_close(struct drm_file *file_priv)
++{
++	struct cgroup_subsys_state *css;
++
++	/* No other user of the file is left, and not each one has an open. */
++	if (!file_priv->__css)
++		return;
++
++	scoped_guard(mutex, &drmcg_mutex) {
++		css = file_priv->__css;
++		css_to_drmcs(css)->nr_clients--;
++		list_del(&file_priv->clink);
++		file_priv->__css = NULL;
++		drmcg_update_weights();
++	}
++
++	css_put(css);
++}
++EXPORT_SYMBOL_GPL(drmcgroup_client_close);
++
++/**
++ * drmcgroup_client_migrate - Moves a client to the cgroup of the current task
++ * @file_priv: The client
++ *
++ * For a file that one process opens and another one uses.
++ */
++void drmcgroup_client_migrate(struct drm_file *file_priv)
++{
++	if (!file_priv->__css)
++		return;
++
++	guard(mutex)(&drmcg_mutex);
++	drmcg_move_client(file_priv, task_get_css(current, drm_cgrp_id));
++}
++EXPORT_SYMBOL_GPL(drmcgroup_client_migrate);
++
++static struct cftype files[] = {
++	{
++		.name = "weight",
++		.flags = CFTYPE_NOT_ON_ROOT,
++		.read_u64 = drmcs_read_weight,
++		.write_u64 = drmcs_write_weight,
++	},
++	{ } /* Zero entry terminates. */
++};
++
++struct cgroup_subsys drm_cgrp_subsys = {
++	.css_alloc	= drmcs_alloc,
++	.css_free	= drmcs_free,
++	.attach		= drmcs_attach,
++	.legacy_cftypes	= files,
++	.dfl_cftypes	= files,
++};
+diff --git a/rust/kernel/drm/device.rs b/rust/kernel/drm/device.rs
+index 6b88ade28..d29672830 100644
+--- a/rust/kernel/drm/device.rs
++++ b/rust/kernel/drm/device.rs
+@@ -193,6 +193,7 @@ const fn compute_features() -> u32 {
+         ioctls: T::IOCTLS.as_ptr(),
+         num_ioctls: T::IOCTLS.len() as i32,
+         fops: &Self::GEM_FOPS,
++        cg_ops: core::ptr::null(),
+     };
+ 
+     const GEM_FOPS: bindings::file_operations =
+diff --git a/drivers/gpu/drm/xe/xe_exec_queue.c b/drivers/gpu/drm/xe/xe_exec_queue.c
+index 7ade915c5..9c97e7722 100644
+--- a/drivers/gpu/drm/xe/xe_exec_queue.c
++++ b/drivers/gpu/drm/xe/xe_exec_queue.c
+@@ -1886,12 +1886,114 @@ int xe_exec_queue_contexts_hwsp_rebase(struct xe_exec_queue *q, void *scratch)
+ 			continue;
+ 
+ 		xe_lrc_update_memirq_regs_with_address(lrc, q->hwe, scratch);
+ 		xe_lrc_update_hwctx_regs_with_address(lrc);
+ 		err = xe_lrc_setup_wa_bb_with_scratch(lrc, q->hwe, scratch);
+ 		xe_lrc_put(lrc);
+ 		if (err)
+ 			break;
+ 	}
+ 
+ 	return err;
+ }
++
++#ifdef CONFIG_CGROUP_DRM
++static void xe_file_set_cgroup_prio(struct xe_file *xef,
++				    enum xe_exec_queue_priority prio)
++{
++	struct xe_exec_queue *q;
++	unsigned long i;
++
++	/* A queue that the GuC does not know yet gets this in init_policies(). */
++	WRITE_ONCE(xef->cg.prio, prio);
++
++	/* For the messages to the GuC. */
++	xe_pm_runtime_get(xef->xe);
++
++	mutex_lock(&xef->exec_queue.lock);
++	xa_for_each(&xef->exec_queue.xa, i, q) {
++		if (q->sched_props.priority != XE_EXEC_QUEUE_PRIORITY_NORMAL ||
++		    xe_exec_queue_is_multi_queue_secondary(q))
++			continue;
++
++		xe_exec_queue_get(q);
++		mutex_unlock(&xef->exec_queue.lock);
++
++		q->ops->set_priority(q, prio);
++		xe_exec_queue_put(q);
++
++		mutex_lock(&xef->exec_queue.lock);
++	}
++	mutex_unlock(&xef->exec_queue.lock);
++
++	xe_pm_runtime_put(xef->xe);
++}
++
++/**
++ * xe_drm_cgroup_work() - Turn the cgroup weights into GuC priorities
++ * @work: the work item of the &xe_device
++ *
++ * The GuC has three priorities for user queues and no weights. The clients
++ * with the largest weight get the high one, those with the smallest weight the
++ * low one, and all have the normal one while there is only one weight. Queues
++ * for which user space asked for another priority keep it.
++ */
++void xe_drm_cgroup_work(struct work_struct *work)
++{
++	struct xe_device *xe = container_of(work, typeof(*xe), cg.work.work);
++	unsigned int min_weight = UINT_MAX, max_weight = 0;
++	struct drm_device *dev = &xe->drm;
++	struct drm_file *file;
++	int idx;
++
++	if (!drm_dev_enter(dev, &idx))
++		return;
++
++	mutex_lock(&dev->filelist_mutex);
++
++	list_for_each_entry(file, &dev->filelist, lhead) {
++		unsigned int weight = atomic_read(&to_xe_file(file)->cg.weight);
++
++		min_weight = min(min_weight, weight);
++		max_weight = max(max_weight, weight);
++	}
++
++	list_for_each_entry(file, &dev->filelist, lhead) {
++		enum xe_exec_queue_priority prio = XE_EXEC_QUEUE_PRIORITY_NORMAL;
++		struct xe_file *xef = to_xe_file(file);
++		unsigned int weight = atomic_read(&xef->cg.weight);
++
++		if (min_weight != max_weight) {
++			if (weight >= max_weight)
++				prio = XE_EXEC_QUEUE_PRIORITY_HIGH;
++			else if (weight <= min_weight)
++				prio = XE_EXEC_QUEUE_PRIORITY_LOW;
++		}
++
++		if (prio != xef->cg.prio)
++			xe_file_set_cgroup_prio(xef, prio);
++	}
++
++	mutex_unlock(&dev->filelist_mutex);
++	drm_dev_exit(idx);
++}
++
++/**
++ * xe_drm_cgroup_notify_weight() - The weight of a client has changed
++ * @file_priv: the client
++ * @weight: its weight, see &drm_cgroup_ops.notify_weight
++ */
++void xe_drm_cgroup_notify_weight(struct drm_file *file_priv,
++				 unsigned int weight)
++{
++	struct xe_file *xef = to_xe_file(file_priv);
++
++	atomic_set(&xef->cg.weight, weight);
++
++	/*
++	 * This comes once for each client, so one run is for all of them. The
++	 * workqueue is freezable because the work wakes the GPU.
++	 */
++	queue_delayed_work(system_freezable_wq, &xef->xe->cg.work,
++			   msecs_to_jiffies(100));
++}
++#endif

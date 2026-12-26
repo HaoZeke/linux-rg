@@ -1,0 +1,376 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. It measures what drm.weight
+# does with clients of a mock GPU, and what the size of a dmem region limits.
+# Without gpu_sched.sched_policy=2 on the command line it only checks the default
+# policy, with which the weights have no effect. Each result that is not what it
+# has to be is a FAIL, so a kernel without the patch shows the same measurements
+# and fails.
+export PATH=/bin HOME=/tmp
+failed=0
+cg=/sys/fs/cgroup
+gpu=/dev/dri/renderD128
+seconds=8
+repeats=5
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check WANTED GOT TEXT
+check() {
+	if [ "$1" = "$2" ]; then
+		echo "ok    $2  $3"
+	else
+		echo "FAIL  $2, not $1  $3"
+		failed=$((failed + 1))
+	fi
+}
+
+# expect AWK-CONDITION TEXT
+expect() {
+	if awk "BEGIN { exit !($1) }"; then
+		echo "ok    $1  $2"
+	else
+		echo "FAIL  $1  $2"
+		failed=$((failed + 1))
+	fi
+}
+
+# put VALUE FILE: a write that is shown, with its error
+put() {
+	echo "# echo $1 > $2"
+	(echo "$1" >"$2") 2>&1
+}
+
+show() {
+	echo "# grep mock $1"
+	grep mock "$1" 2>&1 || true
+}
+
+# as CGROUP COMMAND: this shell joins the cgroup and becomes the command, so the
+# caller starts a subshell or a job for it
+as() {
+	echo 0 >"$cg/$1/cgroup.procs" && shift && exec "$@"
+}
+
+# field NAME FILE
+field() { sed -n "s/.*\b$1=\([0-9.]*\).*/\1/p" "$2"; }
+
+median() { sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
+ratio() { awk "BEGIN { printf \"%.2f\", $1 / ($2 ? $2 : 1) }"; }
+soon() { echo $(($(gpu-load now) + 2)); }
+
+# weights FG BG
+weights() {
+	put "$1" $cg/fg/drm.weight
+	put "$2" $cg/bg/drm.weight
+}
+
+# start_gpu PARAMETER...: insmod returns after stop_gpu
+start_gpu() {
+	insmod /modules/mock_gpu.ko "$@" &
+	insmod=$!
+	for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+		[ -e $gpu ] && break
+		sleep 1
+	done
+	check yes "$([ -e $gpu ] && echo yes)" "$gpu is there"
+}
+
+stop_gpu() {
+	gpu-load stop $gpu
+	wait $insmod
+	check 0 $? 'insmod of the mock GPU returns'
+	check 1 "$(dmesg | grep -c '\] ok [0-9]* mock_gpu$')" 'the KUnit suite of the mock GPU passes'
+	rmmod mock_gpu
+	dmesg -c >/dev/null
+}
+
+finish() {
+	echo
+	echo "drm-dmem-cgroup test, policy $policy: $failed checks failed"
+	poweroff -f
+}
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t cgroup2 cgroup2 $cg
+dmesg -n 4
+uname -r
+echo "# cat /proc/cmdline"
+cat /proc/cmdline
+policy=$(sed -n 's/.*gpu_sched.sched_policy=\([0-9]\).*/\1/p' /proc/cmdline)
+policy=${policy:-1}
+echo "# cat /sys/module/gpu_sched/parameters/sched_policy"
+check "$policy" "$(cat /sys/module/gpu_sched/parameters/sched_policy)" 'the policy, 1 is FIFO and 2 is fair'
+echo "cgroup.controllers: $(cat $cg/cgroup.controllers)"
+
+title 'the KUnit tests of drm_sched, from the boot'
+dmesg | sed 's/^\[[^]]*\] *//' | grep -E '^# drm_sched.*(pass|fail):|^(not )?ok [0-9]+ drm_sched' >/tmp/kunit
+grep '^# Totals\|ok ' /tmp/kunit
+expect "$(grep -c '^ok' /tmp/kunit) > 0" 'suites passed'
+check 0 "$(dmesg | grep -c 'not ok')" 'tests failed'
+
+title 'drm.weight: the file'
+put +drm $cg/cgroup.subtree_control
+put +dmem $cg/cgroup.subtree_control
+mkdir $cg/fg $cg/bg
+check 100 "$(cat $cg/fg/drm.weight 2>&1)" 'the default'
+for w in 0 10001 -1; do
+	put $w $cg/fg/drm.weight
+	check 100 "$(cat $cg/fg/drm.weight 2>&1)" "after a write of $w"
+done
+for w in 1 10000 100; do
+	put $w $cg/fg/drm.weight
+	check $w "$(cat $cg/fg/drm.weight 2>&1)" "after a write of $w"
+done
+
+modprobe drm_kunit_helpers
+start_gpu
+
+# Two clients that always have jobs, one in each cgroup. The queue of fg has
+# 64 ms of work, so it does not run empty when the guest is slow. A client with an
+# empty queue leaves the GPU to all others, whatever their weights are.
+share_run() {
+	weights "$1" "$2"
+	start=$(soon)
+	as fg gpu-load hog $gpu "$start" $seconds 2000 32 >/tmp/fg &
+	fg=$!
+	as bg gpu-load hog $gpu "$start" $seconds "${3:-10000}" "${4:-4}" >/tmp/bg &
+	wait $fg $!
+	f=$(field gpu_ms /tmp/fg)
+	b=$(field gpu_ms /tmp/bg)
+}
+
+if [ "$policy" = 1 ]; then
+	title 'FIFO, the default: the weights have no effect on the GPU share'
+	for w in 100:100 1000:10; do
+		share_run ${w%:*} ${w#*:}
+		r=$(ratio "$f" "$b")
+		echo "fg:bg $w  fg_gpu_ms=$f  bg_gpu_ms=$b  fg/bg=$r"
+		echo "$r" >/tmp/share.$w
+	done
+	r=$(ratio "$(cat /tmp/share.1000:10)" "$(cat /tmp/share.100:100)")
+	expect "$r > 0.6 && $r < 1.6" 'the share with 1000:10 is that with 100:100'
+	stop_gpu
+	finish
+fi
+
+title "GPU share: one client in fg and one in bg want all of the GPU for $seconds s"
+echo '# fg: gpu-load hog, 32 jobs of 2 ms in the queue; bg: the same with 4 jobs of 10 ms'
+for n in $(seq $repeats); do
+	for w in 100:100 1000:10; do
+		share_run ${w%:*} ${w#*:}
+		r=$(ratio "$f" "$b")
+		echo "run $n  fg:bg $w  fg_gpu_ms=$f  bg_gpu_ms=$b  fg/bg=$r"
+		echo "$r" >>/tmp/share.$w
+	done
+done
+even=$(median </tmp/share.100:100)
+heavy=$(median </tmp/share.1000:10)
+echo "median fg/bg: $even with 100:100, $heavy with 1000:10"
+expect "$even > 0.8 && $even < 1.25" 'equal weights give equal shares'
+expect "$heavy > 50 && $heavy < 200" '1000:10 is near 100:1'
+
+title "Latency: a client with frames in fg, 4 clients in bg that want all of the GPU"
+echo '# fg: gpu-load frames, 5 jobs of 2 ms every 16.667 ms; bg: 4 times gpu-load hog, 2 jobs of 10 ms in the queue'
+for n in $(seq $repeats); do
+	for w in 100:100 1000:10; do
+		weights ${w%:*} ${w#*:}
+		start=$(soon)
+		pids=
+		for i in 1 2 3 4; do
+			as bg gpu-load hog $gpu "$start" $seconds 10000 2 >/tmp/bg.$i &
+			pids="$pids $!"
+		done
+		as fg gpu-load frames $gpu "$start" $seconds 2000 5 16667 >/tmp/fg &
+		wait $pids $!
+		echo "run $n  fg:bg $w  fg: $(cat /tmp/fg)"
+		for k in wait_median_ms wait_p95_ms frame_median_ms frames; do
+			field $k /tmp/fg >>/tmp/$k.$w
+		done
+	done
+done
+for k in wait_median_ms wait_p95_ms frame_median_ms frames; do
+	echo "median of $k: $(median </tmp/$k.100:100) with 100:100, $(median </tmp/$k.1000:10) with 1000:10"
+done
+# How much shorter the waits are depends on how fast the guest is, because a
+# client that comes back waits for the job that runs.
+expect "$(median </tmp/wait_median_ms.1000:10) < 0.75 * $(median </tmp/wait_median_ms.100:100)" 'a job waits less'
+expect "$(median </tmp/frame_median_ms.1000:10) < 0.75 * $(median </tmp/frame_median_ms.100:100)" 'a frame takes less time'
+
+title 'a client in bg that never has a second job in the queue'
+share_run 1000 10 10000 1
+echo "fg_gpu_ms=$f  bg_gpu_ms=$b  fg/bg=$(ratio "$f" "$b")"
+expect "$(ratio "$f" "$b") > 50" 'it has no more than its share'
+
+title 'weights of parents: a has a/x and a/y, and competes with b'
+mkdir $cg/a $cg/b
+put +drm $cg/a/cgroup.subtree_control
+mkdir $cg/a/x $cg/a/y
+start=$(soon)
+as a/x gpu-load hog $gpu "$start" $seconds 2000 32 >/tmp/x &
+pids=$!
+as a/y gpu-load hog $gpu "$start" $seconds 2000 32 >/tmp/y &
+pids="$pids $!"
+as b gpu-load hog $gpu "$start" $seconds 2000 32 >/tmp/b &
+wait $pids $!
+x=$(field gpu_ms /tmp/x) y=$(field gpu_ms /tmp/y) b=$(field gpu_ms /tmp/b)
+echo "a/x gpu_ms=$x  a/y gpu_ms=$y  b gpu_ms=$b"
+expect "$(ratio $((x + y)) "$b") > 0.8 && $(ratio $((x + y)) "$b") < 1.25" 'a has as much as b'
+expect "$(ratio "$x" "$y") > 0.8 && $(ratio "$x" "$y") < 1.25" 'a/x has as much as a/y'
+
+title 'a client that moves from fg to bg, with 1000:10'
+weights 1000 10
+start=$(soon)
+as fg gpu-load hog $gpu "$start" $seconds 2000 32 >/tmp/stays &
+stays=$!
+as fg gpu-load hog $gpu "$start" $seconds 2000 32 >/tmp/moves &
+moves=$!
+sleep 1
+echo $moves >$cg/bg/cgroup.procs
+echo "the client that moves is in $(sed -n 's/^0:://p' /proc/$moves/cgroup)"
+wait $stays $moves
+r=$(ratio "$(field gpu_ms /tmp/stays)" "$(field gpu_ms /tmp/moves)")
+echo "stays: $(cat /tmp/stays)"
+echo "moves: $(cat /tmp/moves)"
+expect "$r > 50" 'it has the weight of bg'
+
+title 'a client whose cgroup is removed, and that another process uses'
+mkdir $cg/gone
+start=$(($(soon) + 4))
+sh -c "
+	echo 0 >$cg/gone/cgroup.procs
+	exec 3<>$gpu
+	(echo 0 >$cg/bg/cgroup.procs; sleep 3; exec gpu-load hog 3 $start $seconds 10000 4 >/tmp/bg) &
+	sleep 1
+"
+rmdir $cg/gone
+check 0 $? 'rmdir while the client is open'
+(as fg gpu-load hog $gpu $start $seconds 2000 32 >/tmp/fg)
+sleep 2
+echo "fg: $(cat /tmp/fg)"
+echo "bg: $(cat /tmp/bg)"
+expect "$(ratio "$(field gpu_ms /tmp/fg)" "$(field gpu_ms /tmp/bg)") > 50" 'it has the weight of bg'
+
+# late_run ALONE FG BG JOBS: a client in bg that has the GPU alone with one job of
+# 8 ms each frame for ALONE seconds, until a client in fg comes that wants all of
+# the GPU. One second later the weights change from 100:100 to FG:BG, and the
+# frames of the first one to JOBS jobs. The results are from then on.
+late_run() {
+	weights 100 100
+	start=$(($(soon) + $1 + 1))
+	as bg gpu-load frames $gpu "$start" $seconds 8000 "$4" 16667 $(($1 + 1)) >/tmp/bg &
+	bg=$!
+	gpu-load until $((start - 1))
+	as fg gpu-load hog $gpu "$start" $seconds 2000 32 1 >/tmp/fg &
+	fg=$!
+	gpu-load until "$start"
+	weights "$2" "$3"
+	wait $bg $fg
+	echo "alone for $1 s before  fg: $(cat /tmp/fg)"
+	echo "alone for $1 s before  bg: $(cat /tmp/bg)"
+}
+
+# late_test FG BG JOBS
+late_test() {
+	late_run 0 "$@"
+	without=$(field frames /tmp/bg)
+	late_run 8 "$@"
+	expect "$(field frames /tmp/bg) > 0.6 * $without" 'it does not wait for the time that it had alone'
+}
+
+title 'a client with one job in each frame has the GPU alone, then another one comes and gets 1000:100'
+late_test 1000 100 1
+title 'the same with equal weights, and with two jobs in each frame from then on'
+late_test 100 100 2
+
+title 'a client that had 1:10000 for 2 s, and has 100:100 since 1 s before the start'
+for depth in 32 1; do
+	weights 1 10000
+	start=$(($(soon) + 3))
+	as fg gpu-load hog $gpu "$start" $seconds 2000 $depth 3 >/tmp/fg &
+	fg=$!
+	as bg gpu-load hog $gpu "$start" $seconds 2000 32 3 >/tmp/bg &
+	bg=$!
+	gpu-load until $((start - 1))
+	weights 100 100
+	wait $fg $bg
+	r=$(ratio "$(field gpu_ms /tmp/fg)" "$(field gpu_ms /tmp/bg)")
+	echo "$depth jobs in the queue  fg: $(cat /tmp/fg)"
+	echo "$depth jobs in the queue  bg: $(cat /tmp/bg)"
+	# With one job, the queue is empty until the client has sent the next one.
+	[ $depth = 1 ] && least=0.4 || least=0.8
+	expect "$r > $least && $r < 1.25" 'it has its share again'
+done
+stop_gpu
+
+title 'a client with jobs that fail or have nothing to do, on a GPU that has two jobs at a time'
+start_gpu credits=2
+weights 100 100
+start=$(soon)
+as fg gpu-load broken $gpu "$start" $seconds 2000 64 >/tmp/fg &
+fg=$!
+as bg gpu-load hog $gpu "$start" $seconds 2000 32 >/tmp/bg &
+wait $fg $!
+echo "fg: $(cat /tmp/fg)"
+echo "bg: $(cat /tmp/bg)"
+r=$(ratio "$(field gpu_ms /tmp/fg)" "$(field gpu_ms /tmp/bg)")
+expect "$r > 0.67 && $r < 1.5" 'it has its share for the jobs that run'
+stop_gpu
+
+title 'dmem: a region of 256 MiB'
+insmod /modules/mock_dmem.ko
+dev=/dev/mock-dmem
+# alloc CGROUP TEXT WANTED
+alloc() {
+	echo "$1 # echo $2 > $dev"
+	got=$(as "$1" sh -c "echo '$2' >$dev" 2>&1)
+	check "$3" "${got:-ok}" 'the write'
+}
+full='sh: write error: Cannot allocate memory'
+again='sh: write error: Resource temporarily unavailable'
+root() { sed -n "s,^mock/$1 ,,p" "$cg/dmem.$2" 2>/dev/null; }
+
+show $cg/dmem.capacity
+show $cg/dmem.max
+check 268435456 "$(root vram max)" 'dmem.max of the root'
+check max "$(root ttm max)" 'dmem.max of the root for a region of a driver that evicts'
+(echo 'mock/vram 1G' >$cg/dmem.max) 2>/dev/null
+check 268435456 "$(root vram max)" 'dmem.max of the root after a write'
+
+title 'dmem: an allocation above the dmem.max of its cgroup'
+put 'mock/vram 64M' $cg/fg/dmem.max
+show $cg/fg/dmem.max
+alloc fg 'vram 128M' "$full"
+alloc fg 'vram 64M' ok
+show $cg/dmem.current
+echo free >$dev
+
+title 'dmem: allocations of two cgroups without a limit that exceed the region together'
+mkdir $cg/one $cg/two
+show $cg/one/dmem.max
+show $cg/two/dmem.max
+alloc one 'vram 192M' ok
+alloc two 'vram 192M' "$full"
+show $cg/dmem.current
+expect "$(root vram current) <= 268435456" 'the root has no more than the region'
+alloc two 'vram 64M' ok
+expect "$(root vram current) == 268435456" 'and all of it fits'
+echo free >$dev
+alloc one 'vram 1G' "$full"
+alloc one 'vram 16777215T' "$full"
+echo free >$dev
+show $cg/dmem.current
+check 0 "$(root vram current)" 'dmem.current of the root after all is free'
+
+title 'dmem: a region of a driver that evicts buffers keeps its behavior'
+put 'mock/ttm 64M' $cg/fg/dmem.max
+alloc fg 'ttm 128M' "$again"
+alloc one 'ttm 192M' ok
+alloc two 'ttm 192M' ok
+show $cg/dmem.current
+rmmod mock_dmem
+
+finish

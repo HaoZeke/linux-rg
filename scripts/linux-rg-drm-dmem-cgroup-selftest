@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Host selftest for patch 0090 (drm.weight and the size of dmem regions).
+# No root, no kernel build. ci/drm-dmem-cgroup/run.sh has the test in a guest.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+patch=0090-drm-cgroup-weight-and-dmem-cap.patch
+workflow=.github/workflows/drm-dmem-cgroup.yml
+guest_dir=ci/drm-dmem-cgroup
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qxF "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -qF "=$patch=" docs/patches.org || fail "$patch missing from docs/patches.org"
+grep -qx 'CONFIG_CGROUP_DRM=y' config.x86_64 || fail "config.x86_64 has no CONFIG_CGROUP_DRM=y"
+grep -qx 'CONFIG_CGROUP_DMEM=y' config.x86_64 || fail "config.x86_64 has no CONFIG_CGROUP_DMEM=y"
+scripts/linux-rg-patch-table --check >/dev/null || fail "README patch table out of sync"
+
+# Each region of a driver that evicts has to say so, or its driver gets ENOMEM
+# where it would have evicted.
+regions=$(grep -c '^+.*\.evictable = true' "$patch")
+[[ $regions == 3 ]] || fail "$patch marks $regions regions as evictable, not 3"
+
+# The fair policy is experimental, so it stays a choice on the command line.
+if grep -q '^[-+]int drm_sched_policy' "$patch"; then
+  fail "$patch changes the default policy of drm_sched"
+fi
+grep -qx 'boot default' "$guest_dir/run.sh" || fail "run.sh does not boot with the default policy"
+grep -qx 'boot fair gpu_sched.sched_policy=2' "$guest_dir/run.sh" ||
+  fail "run.sh does not boot with the fair policy"
+
+grep -q 'runs-on: ubuntu-24.04' "$workflow" || fail "workflow must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$workflow" || fail "workflow must trigger on branches: ['**']"
+# shellcheck disable=SC2016
+grep -q 'cancel-in-progress: \${{ github.ref != '\''refs/heads/main'\'' }}' "$workflow" ||
+  fail "workflow must auto-cancel non-main runs"
+
+bash -n "$guest_dir/run.sh"
+bash -n "$guest_dir/w1.sh"
+sh -n "$guest_dir/init"
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -S error "$guest_dir/run.sh" "$guest_dir/w1.sh" "$guest_dir/init"
+fi
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gcc -O2 -Wall -Wextra -Werror "$guest_dir/gpu-load.c" -o "$tmp/gpu-load"
+now=$("$tmp/gpu-load" now)
+[[ $now =~ ^[0-9]+$ ]] || fail "gpu-load now printed: $now"
+rc=0
+"$tmp/gpu-load" hog "$tmp/none" 0 1 2000 4 2>/dev/null || rc=$?
+[[ $rc == 1 ]] || fail "gpu-load accepts a device that is not there (rc=$rc)"
+
+printf 'ok: 0090 drm.weight and dmem selftest passed\n'
