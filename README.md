@@ -143,6 +143,7 @@ block does not match.
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
 | 0095 | sched, intel_pstate: opt-in EAS for hybrid CPUs with SMT and HWP | linux-rg <linux-rg@local>: Energy-aware scheduling never starts on a hybrid Intel processor with SMT, and without SMT it needs schedutil, so intel_pstate has to leave its active mode. |
+| 0096 | mm: handle page faults of a memory range in BPF programs | linux-rg <linux-rg@local>: userfaultfd puts the thread that faults to sleep and wakes up another thread, which answers with a system call. |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -412,3 +413,4 @@ drop-ins.
 - `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with their holder, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` enforcement and `kernel.yama.mdwe_privileged` in a virtual machine
+- `.github/workflows/bpf-fault.yml` -- BPF programs and userfaultfd that handle page faults, in a virtual machine

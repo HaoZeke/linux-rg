@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Check that the package applies patch 0096 and turns it on, that both copies of
+# the user interface in it agree, and that its guest test is wired up. The
+# programs themselves need the kernel, and ci/bpf-fault/run.sh runs them in it.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+name=0096-mm-bpf-fault-ebpf-page-fault.patch
+patch=$repo/$name
+[[ -f $patch ]] || fail "missing $name"
+grep -qx "  $name" "$repo/PKGBUILD" || fail "PKGBUILD does not apply $name"
+grep -q "^| =$name= |" "$repo/docs/patches.org" || fail "docs/patches.org has no row for $name"
+grep -qx 'CONFIG_BPF_FAULT=y' "$repo/config.x86_64" || fail "config.x86_64 leaves BPF_FAULT off"
+
+# added FILE: the lines that the patch adds to a file
+added() {
+  awk -v file="+++ b/$1" '
+    /^diff --git / { on = 0 }
+    $0 == file { on = 1; next }
+    on && /^\+/ { print substr($0, 2) }
+  ' "$patch"
+}
+
+added include/uapi/linux/bpf.h >"$tmp/kernel"
+added tools/include/uapi/linux/bpf.h >"$tmp/tools"
+[[ -s $tmp/kernel ]] || fail "the patch adds nothing to include/uapi/linux/bpf.h"
+cmp -s "$tmp/kernel" "$tmp/tools" ||
+  fail "include/uapi/linux/bpf.h and its copy in tools/ do not get the same lines"
+
+# Reclaim and swap belong to other patches of the series.
+if grep -E '^\+\+\+ b/mm/(swap|swapfile|swap_state|zswap|vmscan|page_io)\.c' "$patch"; then
+  fail "$name changes the swap path"
+fi
+added mm/Kconfig >"$tmp/kconfig"
+grep -q '^config BPF_FAULT$' "$tmp/kconfig" || fail "$name has no option BPF_FAULT"
+if grep -q 'default y' "$tmp/kconfig"; then
+  fail "BPF_FAULT is on without being asked for"
+fi
+
+grep -qx 'CONFIG_BPF_FAULT=y' "$repo/ci/bpf-fault/guest.config" ||
+  fail "the guest has no BPF_FAULT"
+for script in run.sh warnings.sh; do
+  bash -n "$repo/ci/bpf-fault/$script"
+  if "$repo/ci/bpf-fault/$script" >"$tmp/out" 2>&1; then
+    fail "$script runs without arguments"
+  fi
+  grep -q "usage: ci/bpf-fault/$script TREE WORKDIR" "$tmp/out" || fail "$script has no usage line"
+done
+sh -n "$repo/ci/bpf-fault/init"
+
+workflow=$repo/.github/workflows/bpf-fault.yml
+grep -q 'runs-on: ubuntu-24.04' "$workflow" || fail "the workflow does not run on ubuntu-24.04"
+grep -qF "branches: ['**']" "$workflow" || fail "the workflow does not run for every branch"
+grep -q 'cancel-in-progress:' "$workflow" || fail "the workflow does not cancel old runs"
+
+printf 'ok bpf-fault-selftest\n'

@@ -1,0 +1,82 @@
+name: bpf-fault
+
+# BPF programs that handle page faults, in a KVM guest with the patched kernel:
+# the checks, the checks once more on a kernel that reports wrong locking and
+# wrong use of memory, and the comparison with userfaultfd.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0096-mm-bpf-fault-ebpf-page-fault.patch
+      - 'ci/bpf-fault/**'
+      - .github/workflows/bpf-fault.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: plain
+            fragments: ''
+            bench: '5 200'
+          - name: debug
+            fragments: ci/bpf-fault/debug.config
+            bench: ''
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: bpf-fault-${{ matrix.name }}-${{ hashFiles('*.patch', 'ci/bpf-fault/*.config') }}
+          restore-keys: bpf-fault-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache clang llvm lld dwarves zlib1g-dev
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run the guest
+        env:
+          BENCH: ${{ matrix.bench }}
+        run: |
+          # shellcheck disable=SC2086 # none or one
+          PATH=/usr/lib/ccache:$PATH ci/bpf-fault/run.sh \
+            ~/replay/linux-* ~/bpf-fault-work ${{ matrix.fragments }}
+      - name: The touched objects have no warning with W=1
+        if: matrix.name == 'plain'
+        run: |
+          set -o pipefail
+          PATH=/usr/lib/ccache:$PATH ci/bpf-fault/warnings.sh \
+            ~/replay/linux-* ~/bpf-fault-w1 2>&1 | tee ~/w1.log
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bpf-fault-${{ matrix.name }}
+          path: |
+            ~/bpf-fault-work/serial.log
+            ~/w1.log

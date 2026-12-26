@@ -20,6 +20,20 @@ reason for each patch.
     in the background from 85% of their limit down to 75%.
     `linux-rg-memcg.service` starts it, and is installed but not enabled.
   - `ci/memcg-bpf-ops` checks both in a KVM guest.
+- `0096` lets a BPF program handle the page faults of a memory range
+  (`CONFIG_BPF_FAULT`, on in `config.x86_64`), in place of a thread that reads
+  from a userfaultfd. It fills a missing page, or reads a write-protected page
+  before the first write to it, while the thread is still in the fault.
+  - The programs are the struct_ops type `fault_ops`. `BPF_LINK_CREATE` with
+    `BPF_FAULT_OPS` attaches them to private anonymous memory, or for missing
+    pages to a private mapping of a regular file. `BPF_LINK_FAULT_OPS_CMD`
+    protects a range.
+  - A program can put each page into a BPF ring buffer before it is written. When
+    the buffer is full, it returns `-EAGAIN` and the write waits.
+  - `userfaultfd` works as before, and other memory has no program to run.
+  - `Documentation/admin-guide/mm/bpf_fault.rst` in the kernel tree has the
+    interface and its limits, and `ci/bpf-fault` compares it with userfaultfd
+    in a virtual machine.
 
 ### Tools
 
