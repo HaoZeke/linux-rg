@@ -81,6 +81,7 @@ _patches=(
   0062-kvm-pv-stealtime-shield.patch
   0063-mm-process-madvise-same-uid.patch
   0064-sched-bore-cgroup-burst-scale.patch
+  0065-security-warp-secret-taint.patch
   0066-rust-hid-report-guard.patch
   0067-rust-lsm-bindings-and-module.patch
   0068-kernel-keyed-siphash-futex-posix-timers.patch

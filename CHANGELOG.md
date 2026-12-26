@@ -53,6 +53,15 @@ reason for each patch.
   VMM enabled `KVM_CAP_ENFORCE_PV_FEATURE_CPUID` and the guest has no
   `KVM_FEATURE_PV_UNHALT`. It returned 0 to every guest before.
 
+- `0065` adds secret taint to the Warp LSM. A process arms it on itself with
+  `prctl(PR_WARP_SET_TAINT_ENFORCE, 1)` and needs no privilege for that. Once
+  it opens a file that has the `user.rg.secret` or `security.rg.secret` xattr,
+  it and its later children can connect and send only to loopback addresses,
+  Unix sockets and netlink. Everything else fails with `EPERM`, and nothing
+  clears that state. Label a file with
+  `setfattr -n user.rg.secret -v 1 FILE`. `docs/warp.org` has the limits. A
+  process that does not arm it is not affected.
+
 - `0067` lets a security module be written in Rust, and adds the module
   `rg_rust_lsm` (`CONFIG_SECURITY_RG_RUST_LSM`), last in `CONFIG_LSM`. It
   denies nothing until root writes to
