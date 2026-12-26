@@ -23,6 +23,8 @@ reason for each patch.
   `linux-rg-fence`, `sensor`, `status` and `unload` seal themselves
   the same way. The `warpctl` session supervisor seals before it
   forks, so the session pid namespace cannot hide `/proc/self/maps`.
+  It writes its sealed `VmFlags` line before the session seal,
+  which hides that `smaps` from the underlay.
 - `linux-rg-ctl sandbox run` forwards `--allow-userns`. `audit` still
   reports `landlock_abi`. Without perl or python it reads that number
   from `linux-rg-sandbox abi`. The sandbox guest starts that program

@@ -718,6 +718,19 @@ static void session_child(const struct boot_cfg *cfg, int rx, int tx,
 	 * while this /proc still names the supervisor.
 	 */
 	linux_rg_seal_warn("warpctl");
+	{
+		char flags[512];
+
+		/*
+		 * The session seal denies the underlay ptrace, which hides
+		 * this smaps. Record the line first.
+		 */
+		if (linux_rg_smaps_copy_sealed(flags, sizeof(flags)))
+			fprintf(stderr, "%s", flags);
+		else
+			fprintf(stderr, "warpctl: smaps open\n");
+		fflush(stderr);
+	}
 	pid = fork();
 	if (pid < 0)
 		die("fork pid namespace: %s", strerror(errno));

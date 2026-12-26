@@ -171,6 +171,21 @@ static int __attribute__((unused)) linux_rg_text_span(unsigned long *start, size
 	return 1;
 }
 
+static int __attribute__((unused)) linux_rg_line_sealed(const char *line)
+{
+	const char *flag;
+
+	if (strncmp(line, "VmFlags:", 8))
+		return 0;
+	flag = line;
+	while ((flag = strstr(flag, " sl")) != NULL) {
+		flag += 3;
+		if (*flag == '\0' || *flag == ' ' || *flag == '\n')
+			return 1;
+	}
+	return 0;
+}
+
 static int __attribute__((unused)) linux_rg_smaps_sealed(void)
 {
 	FILE *smaps;
@@ -181,20 +196,40 @@ static int __attribute__((unused)) linux_rg_smaps_sealed(void)
 	if (!smaps)
 		return 0;
 	while (fgets(line, (int)sizeof(line), smaps)) {
-		const char *flag;
-
-		if (strncmp(line, "VmFlags:", 8))
-			continue;
-		flag = line;
-		while ((flag = strstr(flag, " sl")) != NULL) {
-			flag += 3;
-			if (*flag == '\0' || *flag == ' ' || *flag == '\n') {
-				sealed = 1;
-				break;
-			}
+		if (linux_rg_line_sealed(line)) {
+			sealed = 1;
+			break;
 		}
 	}
 	fclose(smaps);
 	return sealed;
+}
+
+/* Copy one sealed VmFlags line. The newline is kept when it fits. */
+static int __attribute__((unused)) linux_rg_smaps_copy_sealed(char *buf, size_t len)
+{
+	FILE *smaps;
+	char line[512];
+
+	if (!buf || len == 0)
+		return 0;
+	buf[0] = '\0';
+	smaps = fopen("/proc/self/smaps", "re");
+	if (!smaps)
+		return 0;
+	while (fgets(line, (int)sizeof(line), smaps)) {
+		size_t n;
+
+		if (!strchr(line, '\n') || !linux_rg_line_sealed(line))
+			continue;
+		n = strlen(line);
+		if (n >= len)
+			break;
+		memcpy(buf, line, n + 1);
+		fclose(smaps);
+		return 1;
+	}
+	fclose(smaps);
+	return 0;
 }
 #endif
