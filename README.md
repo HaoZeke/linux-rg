@@ -138,6 +138,7 @@ block does not match.
 | 0082 | yama: let ptrace_scope cover PTRACE_MODE_READ | linux-rg <linux-rg@local>: A process can read /proc/PID/maps of every dumpable process of the same user, although Yama keeps it from attaching to them. |
 | 0083 | mm: add MADV_WIPEONRELEASE to zero private pages when freed | linux-rg <linux-rg@local>: After the series that Matthew Garrett posted in April 2019 (v4, "mm: add MADV_WIPEONRELEASE"), written again for folios: https://lists.openwall.net/linux-kernel/2019/04/29/927 |
 | 0084 | net: add opt-in owner-only visibility for inet_diag and /proc/net | linux-rg <linux-rg@local>: Add a per-netns sysctl net.ipv4.diag_owner_only (default 0) that restricts inet_diag socket queries (TCP, UDP, RAW, MPTCP, both dumps and exact lookups, IPv4 and IPv6) and /proc/net/{tcp,tcp6,udp,udp6,raw,raw6} to sockets owned by the reader's effective UID unless the reader holds CAP_NET_ADMIN in the target network namespace. |
+| 0087 | mm: memcg: BPF struct_ops for protection and async reclaim | linux-rg <linux-rg@local>: memory.low is a number that stays the same when nobody uses the cgroup, so an idle desktop keeps its cache while a compiler next to it runs out of memory. |
 | 0091 | cpufreq: amd-pstate: clamp resume perf and enforce policy limits | Mario Limonciello <mario.limonciello@amd.com>: Backport of tag amd-pstate-v7.5-2026-12-04, tip 320d3b0a3b950c87c555333965895bb368b0bc06, which Linux 7.4 does not contain. commit 320d3b0a3b95 |
 | 0093 | misc: rust: add rg_shmring safe zero-copy shared-memory ring-buffer IPC driver | Rohit Goswami <rgoswami@ieee.org>: Written for this package, with kernel::ringbuffer backported from Andreas Hindborg's RingBuffer v5 series (Dec 2026). |
 | 0094 | mm/madvise: allow same-uid read-only remote WILLNEED | linux-rg <linux-rg@local>: process_madvise() still refuses MADV_WILLNEED without CAP_SYS_NICE. |
@@ -396,6 +397,7 @@ drop-ins.
 - `.github/workflows/cpuidle.yml` -- the three idle governors in a virtual machine
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
+- `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# The decisions of the memory policy, and the unit that starts the loader. The
+# program itself needs the kernel of ci/memcg-bpf-ops.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+unit=$here/linux-rg-memcg.service
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -I"$here" -o "$tmp/policy" "$here/policy-selftest.c"
+"$tmp/policy" || fail "policy.h"
+
+# values KEY: what the unit sets KEY to
+values() { sed -n "s/^$1=//p" "$unit"; }
+
+# systemd-analyze wants the program to exist.
+sed 's|/usr/bin/linux-rg-memcg|/bin/true|' "$unit" >"$tmp/linux-rg-memcg.service"
+said=$(systemd-analyze verify --man=no "$tmp/linux-rg-memcg.service" 2>&1) || fail "$said"
+[[ $said != *linux-rg-memcg.service* ]] || fail "$said"
+
+[[ -z $(values RequiredBy) ]] || fail "another unit pulls the policy in"
+[[ $(values WantedBy) == multi-user.target ]] || fail "enable has no boot target"
+# shellcheck disable=SC2016
+[[ $(values ExecStart) == '/usr/bin/linux-rg-memcg run $MEMCG_OPTIONS' ]] ||
+  fail "the unit does not run the policy"
+[[ $(values EnvironmentFile) == '-/etc/linux-rg/memcg.conf' ]] ||
+  fail "options are not read from /etc/linux-rg/memcg.conf"
+# EXIT_USAGE and EXIT_KERNEL do not go away when the program starts again.
+grep -q 'EXIT_USAGE = 2, EXIT_KERNEL = 3' "$here/linux-rg-memcg.c" ||
+  fail "the exit statuses are others"
+[[ $(values RestartPreventExitStatus) == '2 3' ]] || fail "the unit restarts for nothing"
+
+# The cgroups that the loader takes by default are those of the slices.
+for slice in seat llm agent; do
+  [[ -f $here/../ai-slices/linux-rg-$slice.slice ]] || fail "no linux-rg-$slice.slice"
+  grep -q "SLICES \"linux-rg-$slice.slice\"" "$here/linux-rg-memcg.c" ||
+    fail "the loader does not know linux-rg-$slice.slice"
+done
+
+echo 'memcg unit selftest: pass'

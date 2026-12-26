@@ -112,6 +112,39 @@ cores. A kernel that does not export the uclamp files skips those writes.
 package does not, because a tool call would then wait until the seat and
 inference were idle.
 
+* linux-rg-memcg
+
+=MemoryLow= holds for as long as the slice exists, also when nobody has
+touched the desktop or asked the model for an hour. =linux-rg-memcg= is a
+BPF program on =0087= that changes that while it runs:
+
+- The seat and the inference slice lose =MemoryLow= after 30 seconds
+  without a new page and without 1% of a CPU. Then reclaim takes their
+  cache as it takes that of any other slice. The first batch of pages that
+  they charge, or the first second in which they use a CPU, brings
+  =MemoryLow= back. What was reclaimed in between has to be read again.
+  =MemoryMin= always holds.
+- The agent slice is reclaimed in the background from 85% of its limit
+  down to 75%. The limit is the lower of =MemoryHigh= and =MemoryMax=.
+  Without the program an agent that reaches the limit reclaims itself and
+  waits for it. An agent that allocates faster than the reclaim frees is
+  delayed by up to 20 ms for each batch of pages, from the middle between
+  85% and the limit.
+
+: systemctl enable --now linux-rg-memcg.service
+: linux-rg-memcg run --idle 60 --high 90 --low 80 --verbose
+
+The unit is installed and not enabled. It reads options from
+=MEMCG_OPTIONS= in =/etc/linux-rg/memcg.conf=. The program follows the
+three slices of the system manager; =--seat=, =--llm= and =--agent= name
+other cgroups below =/sys/fs/cgroup=, or =none=. A slice that starts later
+is picked up within a second. Nothing is pinned, so the slices are back to
+their fixed limits when the program ends. On a kernel without =0087= it
+exits with status 3.
+
+The effective =MemoryLow= of a slice is also bounded by its ancestors, see
+above. The program does not change that.
+
 * linux-rg-agent-run
 
 : linux-rg-agent-run -- cargo test

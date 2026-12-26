@@ -1,0 +1,149 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. The kernel command line
+# names the parts to run in memcg.parts: hooks, protection and reclaim, or all.
+export PATH=/bin
+failed=0
+root=/sys/fs/cgroup
+
+title() { printf '\n=== %s\n' "$*"; }
+
+# check TEXT CONDITION... prints one line, and counts what does not hold.
+check() {
+	text=$1
+	shift
+	if [ "$@" ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+put() {
+	echo "\$ echo $1 > $2"
+	echo "$1" >"$2" || failed=$((failed + 1))
+}
+
+# within CGROUP COMMAND... runs a command in a cgroup.
+within() {
+	procs=$root/$1/cgroup.procs
+	shift
+	sh -c 'echo 0 >"$0" && exec "$@"' "$procs" "$@"
+}
+
+# event CGROUP NAME prints a counter of memory.events.
+event() { sed -n "s/^$2 //p" "$root/$1/memory.events"; }
+
+# start_policy OPTION... returns when the policy is loaded, or has ended.
+start_policy() {
+	echo "\$ linux-rg-memcg run $* --verbose &"
+	linux-rg-memcg run "$@" --verbose >/tmp/policy 2>&1 &
+	policy=$!
+	until grep -q loaded /tmp/policy || ! kill -0 $policy 2>/dev/null; do sleep 1; done
+	sleep 1
+}
+
+stop_policy() {
+	kill $policy 2>/dev/null
+	wait $policy
+	policy_status=$?
+	sed 's/^/| /' /tmp/policy
+	echo "linux-rg-memcg ended with status $policy_status"
+}
+
+mib() { echo $(($(cat "$1") / 1048576)); }
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t cgroup2 none $root
+mount -t bpf bpf /sys/fs/bpf
+mount -t ext4 -o noatime /dev/vda /data
+parts=$(sed -n 's/.*memcg\.parts=\([^ ]*\).*/\1/p' /proc/cmdline)
+wanted() {
+	case ",$parts," in *",$1,"* | ,all,) return 0 ;; esac
+	return 1
+}
+uname -rv
+grep -q hypervisor /proc/cpuinfo && echo 'under a hypervisor'
+echo "lru_gen $(cat /sys/kernel/mm/lru_gen/enabled)"
+put '+memory' $root/cgroup.subtree_control
+
+if wanted hooks; then
+	title 'the callbacks and the kfunc'
+	hooks-test /data || failed=$((failed + 1))
+fi
+
+if wanted protection; then
+	title 'idle hi with memory.low=1G, active lo, both in 1200 MiB'
+	mkdir $root/desk
+	put '+memory' $root/desk/cgroup.subtree_control
+	mkdir $root/desk/hi $root/desk/lo
+	put 1200M $root/desk/memory.max
+	put 1G $root/desk/hi/memory.low
+	within desk/hi memcg-load hold /data/hi >/tmp/held &
+	until grep -q held /tmp/held; do sleep 1; done
+	echo "hi holds $(mib $root/desk/hi/memory.current) MiB and sleeps"
+
+	static=$(within desk/lo memcg-load stream /data/lo 10)
+	echo "no policy: lo reads $static MiB/s, hi has $(mib $root/desk/hi/memory.current) MiB, lo has $(mib $root/desk/lo/memory.current) MiB"
+
+	# On a kernel without 0087 the policy ends at once, and the loads still run.
+	start_policy --seat desk/hi --llm none --agent none --idle 3
+	sleep 4
+	dynamic=$(within desk/lo memcg-load stream /data/lo 10)
+	hi=$(mib $root/desk/hi/memory.current)
+	echo "RESULT protection: lo reads $dynamic MiB/s, hi has $hi MiB, lo has $(mib $root/desk/lo/memory.current) MiB"
+
+	if kill -0 $policy 2>/dev/null; then
+		check "lo is at least twice as fast ($static to $dynamic MiB/s)" "$dynamic" -gt $((static * 2))
+		check "hi gave memory back ($hi MiB)" "$hi" -lt 800
+
+		title 'hi is in use again'
+		within desk/hi memcg-load stream /data/hi 600 >/dev/null &
+		busy=$!
+		sleep 20
+		before=$(mib $root/desk/hi/memory.current)
+		within desk/lo memcg-load stream /data/lo 10 >/dev/null
+		hi=$(mib $root/desk/hi/memory.current)
+		echo "hi has $before MiB, and $hi MiB after 10 s of lo"
+		check 'memory.low holds again' "$hi" -ge $((before - 32))
+		check 'hi has its cache back' "$hi" -gt 800
+		kill $busy
+	fi
+	stop_policy
+	echo 1 >$root/desk/cgroup.kill
+	sleep 1
+	rmdir $root/desk/hi $root/desk/lo $root/desk
+fi
+
+# spill HOW writes 64 MiB in a cgroup with memory.max=32M.
+spill() {
+	within agent memcg-load "$1" /data/spill 64 >/tmp/took
+	took=$(cat /tmp/took)
+	max=$(event agent max)
+	echo "RESULT reclaim $1: memory.events max $max, $took s, peak $(mib $root/agent/memory.peak) MiB"
+	rm /data/spill
+}
+
+if wanted reclaim; then
+	title '64 MiB of writes in a cgroup with memory.max=32M'
+	for how in store write; do
+		mkdir $root/agent
+		put 32M $root/agent/memory.max
+		start_policy --seat none --llm none --agent agent --high 60 --low 40
+		spill "$how"
+		if kill -0 $policy 2>/dev/null; then
+			check "$how never reached memory.max" "$max" -eq 0
+			check "$how was not killed" "$(event agent oom_kill)" -eq 0
+		fi
+		stop_policy
+		rmdir $root/agent
+	done
+fi
+
+echo
+echo "memcg-bpf-ops test: $failed checks failed"
+sync
+poweroff -f
