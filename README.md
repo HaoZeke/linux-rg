@@ -373,6 +373,7 @@ drop-ins.
 - `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
 - `docs/sandbox.org` -- BPF fence for local sensors, and the io_uring sandbox
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, `replay`, `upstream`
+- `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, and a dry-run when a newer 7.4.y tarball is published
 - `.github/workflows/boot.yml` -- the series in a virtual machine
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
