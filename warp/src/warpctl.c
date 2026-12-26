@@ -1,5 +1,7 @@
 #include "warp.h"
 
+#include "../../sandbox/mseal.h"
+
 #include "../include/warp_uapi.h"
 
 #include <arpa/inet.h>
@@ -712,6 +714,23 @@ static void session_child(const struct boot_cfg *cfg, int rx, int tx,
 	configure_warp_net(cfg);
 	if (unshare(CLONE_NEWPID) < 0)
 		die("unshare pid: %s", strerror(errno));
+	/* The child overmounts /proc with its own pid namespace. Seal
+	 * while this /proc still names the supervisor.
+	 */
+	linux_rg_seal_warn("warpctl");
+	{
+		char flags[512];
+
+		/*
+		 * The session seal denies the underlay ptrace, which hides
+		 * this smaps. Record the line first.
+		 */
+		if (linux_rg_smaps_copy_sealed(flags, sizeof(flags)))
+			fprintf(stderr, "%s", flags);
+		else
+			fprintf(stderr, "warpctl: smaps open\n");
+		fflush(stderr);
+	}
 	pid = fork();
 	if (pid < 0)
 		die("fork pid namespace: %s", strerror(errno));
@@ -724,6 +743,7 @@ static void session_child(const struct boot_cfg *cfg, int rx, int tx,
 	if (rc < 0)
 		die("supervisor seal: %s", strerror(-rc));
 	lock_after_seal();
+	/* The supervisor stays until the session pid 1 exits. */
 	for (;;) {
 		if (waitpid(pid, &status, 0) < 0) {
 			if (errno == EINTR)

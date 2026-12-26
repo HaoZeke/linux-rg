@@ -47,6 +47,10 @@ cat >"$tmp/bin/linux-rg-sandbox" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$*" >> "${LINUX_RG_LOG:?}"
 case ${1:-} in
+  abi)
+    printf '12\n'
+    exit 0
+    ;;
   status)
     if [[ -f ${LINUX_RG_STATE:?}/sensor-status ]]; then
       cat "$LINUX_RG_STATE/sensor-status"
@@ -100,6 +104,7 @@ grep -q 'kvm halt-poll-cap' "$tmp/help" || fail "help skipped halt-poll-cap"
 grep -q 'audit \[--json\]' "$tmp/help" || fail "help skipped audit"
 grep -q -- '--allow-abstract-unix' "$tmp/help" || fail "help skipped abstract sockets"
 grep -q -- '--allow-signal-escape' "$tmp/help" || fail "help skipped signal escape"
+grep -q -- '--allow-userns' "$tmp/help" || fail "help skipped user namespaces"
 refuse "no command" "$ctl"
 refuse "json on apply" "$ctl" --json profile apply hardened
 refuse "bad profile" "$ctl" profile apply other
@@ -327,6 +332,10 @@ grep -q 'enter --allow-io-uring --uid 5 -- /bin/true' "$tmp/out" ||
 "$ctl" --dry-run sandbox run --allow-abstract-unix --allow-signal-escape -- /bin/true >"$tmp/out"
 grep -q 'enter --allow-abstract-unix --allow-signal-escape -- /bin/true' "$tmp/out" ||
   fail "sandbox run dropped an IPC opt-out"
+"$ctl" --dry-run sandbox run --allow-userns -- /bin/true >"$tmp/out"
+grep -q 'enter --allow-userns -- /bin/true' "$tmp/out" ||
+  fail "sandbox run dropped the user namespace opt-out"
+grep -q -- '--allow-abstract-unix' "$tmp/out" && fail "sandbox run invented an abstract opt-out" || true
 "$ctl" --dry-run sandbox run --allow-signal-escape --allow-io-uring -- /bin/true >"$tmp/out"
 grep -q -- '--allow-abstract-unix' "$tmp/out" && fail "sandbox run invented an abstract opt-out" || true
 grep -q 'enter --allow-io-uring --allow-signal-escape -- /bin/true' "$tmp/out" ||
@@ -553,6 +562,19 @@ import json, sys
 data = json.load(open(sys.argv[1]))
 assert data["bpf_lsm"] is None
 assert data["lsm"] is None
+PY
+
+mkdir -p "$tmp/nopy"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/nopy/perl"
+cp "$tmp/nopy/perl" "$tmp/nopy/python3"
+chmod 755 "$tmp/nopy/perl" "$tmp/nopy/python3"
+(
+  unset LINUX_RG_SYSROOT
+  PATH="$tmp/nopy:$PATH" "$ctl" audit --json >"$tmp/fallback-abi.json"
+)
+python3 - "$tmp/fallback-abi.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["landlock_abi"] == 12
 PY
 
 rm -f "$tmp/state/fence-status" "$tmp/state/sensor-status"

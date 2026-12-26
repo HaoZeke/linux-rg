@@ -104,7 +104,11 @@ Environment="SANDBOX_OPTIONS=--exempt-uid 1000"
 
 * The io_uring sandbox
 
-=linux-rg-sandbox enter [--allow-io-uring] [--allow-abstract-unix] [--allow-signal-escape] [--uid UID] [--] COMMAND...=
+=linux-rg-sandbox enter [--allow-io-uring] [--allow-abstract-unix] [--allow-signal-escape] [--allow-userns] [--uid UID] [--] COMMAND...=
+
+=linux-rg-sandbox abi= prints the kernel's Landlock ABI, or =absent= when
+Landlock is disabled. =linux-rg-sandbox resident= seals the file-backed
+read-only and executable mappings of this process and waits.
 
 Before it execs, =enter= closes every inherited descriptor at 3 or above.
 On Linux 7.4 it tries =close_range= with =CLOSE_RANGE_CLOEXEC_ONLY= and then
@@ -128,10 +132,31 @@ returns =EPERM=. A signal to a process outside it does too, including
 =kill(pid, 0)=. A socket the domain creates itself, and a signal to the
 task or to another task in the domain, still succeed. Pathname sockets
 are not scoped. =--allow-abstract-unix= and =--allow-signal-escape= each
-leave one of those open. The default is both. =linux-rg-ctl sandbox run=
-forwards the same flags. A kernel whose ABI is older than 6, or whose
-Landlock is disabled, prints a notice on the standard error and still
-execs the command. Any other Landlock error stops =enter=.
+leave one of those open. The default is both. On ABI 12 the same domain
+handles =LANDLOCK_PERMISSION_NAMESPACE_USE= and adds no namespace rule,
+so =unshare(CLONE_NEWUSER)= returns =EPERM=. =--allow-userns= adds a rule
+that allows =CLONE_NEWUSER= and no other namespace type.
+=linux-rg-ctl sandbox run= forwards the same flags. A kernel whose ABI is
+older than 6, or whose Landlock is disabled, prints a notice on the
+standard error and still execs the command. ABI 6 through 11 still scope
+IPC and print a notice that user namespaces stay open. Any other Landlock
+error stops =enter=.
+
+Device ioctl, UDP ports and pathname Unix sockets are not part of this
+domain. An ioctl right would refuse a terminal the command opens again.
+A UDP right with no port rule would refuse DNS. A pathname Unix right is
+a filesystem right, and any filesystem right denies cross-directory
+rename and link unless a path rule grants refer.
+
+=enter= then execs =COMMAND=. That replaces the address space, so a seal
+made before the exec does not cover the command. =resident= is the
+sandbox process that stays: it seals its own file-backed read-only and
+executable mappings and waits. =mprotect= of that text then returns
+=EPERM=, and =/proc/self/smaps= shows =sl=. A kernel without =mseal=
+prints =ENOSYS= and leaves the mappings open. =warp-portal= and the
+=warpctl= session supervisor seal themselves the same way, because they
+stay. =linux-rg-fence=, =sensor=, =status= and =unload= seal the loader
+for the time it runs. A kernel from before 6.10 ignores the seal.
 
 The allow list is the whole set of opcodes a ring of this task may submit:
 
@@ -197,7 +222,9 @@ nothing is loaded or the link is gone.
 - =enter= does not confine =read=, =write= or =open=. It confines
   =io_uring=, and, on Landlock ABI 6 or newer, abstract Unix sockets and
   signals. A pathname socket is not scoped. =--allow-abstract-unix= and
-  =--allow-signal-escape= leave those two open.
+  =--allow-signal-escape= leave those two open. On ABI 12 it also refuses
+  a new user namespace unless =--allow-userns= is set. Device ioctl, UDP
+  and pathname Unix sockets stay open.
 - The cost of the hook is not measured.
 
 * Test
@@ -229,10 +256,15 @@ The guest also listens on an abstract Unix socket outside the sandbox.
 =enter= then gets =EPERM= from =connect= to that socket and from
 =kill= of the listener. Each opt-out leaves only its own operation
 working. A socket created inside the domain still connects, and the task
-can still signal itself.
+can still signal itself. On the Linux 7.4 guest, =unshare(CLONE_NEWUSER)=
+succeeds outside =enter= and with =--allow-userns=, and returns =EPERM=
+inside the default domain. =resident= stays sealed: =mprotect= returns
+=EPERM= and the =sl= flag is in =smaps=. =linux-rg-ctl audit --json=
+reports =landlock_abi= 12.
 
 =.github/workflows/sandbox.yml= runs this on =ubuntu-24.04= with KVM, and
 again with KASAN. =sandbox/policy-selftest= checks the allow list and =enter=
 parsing without a kernel. =sandbox/ipc-selftest= checks the Landlock scope
 on a kernel whose ABI is 6 or newer, and the notice on an older one.
-=sandbox/unit-selftest= checks the unit.
+=sandbox/landlock-v12-selftest= checks the user-namespace opt-out and the
+seal. =sandbox/unit-selftest= checks the unit.

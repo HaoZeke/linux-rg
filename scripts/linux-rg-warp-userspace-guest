@@ -89,9 +89,27 @@ exec=/bin/warp-userspace-test
 EOF
 warpctl boot --conf /run/boot.conf --origin portal.example -- \
 	probe --tunnel 10.88.0.1 --port 9 --tag "$tag" \
-	--phys 198.51.100.2 --origin portal.example
+	--phys 198.51.100.2 --origin portal.example \
+	> /run/warpctl.out 2> /run/warpctl.err
 probe_rc=$?
 echo "probe_exit=$probe_rc"
+if [ -s /run/warpctl.out ]; then
+	cat /run/warpctl.out
+fi
+if [ -s /run/warpctl.err ]; then
+	cat /run/warpctl.err
+fi
+if grep -q 'cannot seal mappings' /run/warpctl.err 2>/dev/null; then
+	fail "warpctl cannot seal mappings"
+fi
+echo "warpctl_seal_errors=0"
+# The supervisor prints its own VmFlags. After the session seal the
+# underlay cannot open that smaps.
+if grep -E -q '^VmFlags:.* sl( |$)' /run/warpctl.err 2>/dev/null; then
+	echo "warpctl_smaps=sl"
+else
+	fail "warpctl smaps has no sl"
+fi
 
 if [ -s /run/sniff.pid ]; then
 	kill "$(cat /run/sniff.pid)" 2>/dev/null || true

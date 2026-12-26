@@ -136,6 +136,11 @@ hwmon_of() {
 echo '=== the guest'
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
+# bash process substitution opens /dev/fd/N. The initramfs has no udev.
+mkdir -p /dev
+if [ ! -e /dev/fd ]; then
+	ln -s /proc/self/fd /dev/fd
+fi
 mkdir -p /sys/fs/bpf /sys/kernel/security /tmp
 mount -t tmpfs tmpfs /tmp
 mount -t bpf bpf /sys/fs/bpf
@@ -415,6 +420,38 @@ run "$open_ipc" "ipc allow both" \
 kill "$lip" 2>/dev/null || true
 wait "$lip" 2>/dev/null || true
 
+title "landlock user namespace"
+run ok "userns outside" probe userns
+run EPERM "userns inside" linux-rg-sandbox enter -- probe userns
+run ok "userns allowed" linux-rg-sandbox enter --allow-userns -- probe userns
+
+title "mseal"
+rm -f /tmp/mseal.out /tmp/mseal.err
+linux-rg-sandbox resident >/tmp/mseal.out 2>/tmp/mseal.err &
+mpid=$!
+i=0
+while ! grep -q '^smaps=' /tmp/mseal.out 2>/dev/null; do
+	i=$((i + 1))
+	if [ "$i" -gt 100000 ]; then
+		break
+	fi
+done
+echo "resident $(cat /tmp/mseal.out 2>/dev/null)"
+if [ -s /tmp/mseal.err ]; then
+	echo "resident err $(cat /tmp/mseal.err)"
+fi
+got=$(sed -n 's/^mprotect=//p' /tmp/mseal.out | head -n 1)
+expect EPERM "$got" "mseal mprotect"
+got=$(sed -n 's/^smaps=//p' /tmp/mseal.out | head -n 1)
+expect sl "$got" "mseal smaps"
+if grep -E -q '^VmFlags:.* sl( |$)' "/proc/$mpid/smaps" 2>/dev/null; then
+	expect ok ok "mseal proc smaps"
+else
+	expect sl missing "mseal proc smaps"
+fi
+kill "$mpid" 2>/dev/null || true
+wait "$mpid" 2>/dev/null || true
+
 title "what stays closed on its own"
 if [ -f /proc/sys/kernel/perf_event_paranoid ]; then
 	n=$(cat /proc/sys/kernel/perf_event_paranoid)
@@ -500,6 +537,19 @@ else
 fi
 if [ -e "$iio" ]; then run ok "off again iio" probe as-user open "$iio"; fi
 if [ -e "$hwmon" ]; then run ok "off again hwmon" probe as-user open "$hwmon"; fi
+
+title "landlock abi"
+out=$(linux-rg-ctl audit --json 2>/tmp/audit.err) || true
+echo "$out"
+case $out in
+*'"landlock_abi":12'*)
+	expect ok ok "landlock_abi 12"
+	;;
+*)
+	echo "audit err $(cat /tmp/audit.err 2>/dev/null)"
+	expect '"landlock_abi":12' "$out" "landlock_abi"
+	;;
+esac
 
 echo
 echo "sandbox test: $failed checks failed"

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# ABI 12 refuses unshare(CLONE_NEWUSER) inside enter unless --allow-userns.
+# Older ABIs still enter and say that user namespaces stay open. resident
+# seals this process and waits; mprotect of its text then returns EPERM
+# and smaps shows the sl flag. A kernel without mseal prints ENOSYS.
+set -euo pipefail
+export LC_ALL=C
+
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd -- "$here/.." && pwd)
+tmp=$(mktemp -d)
+pid=0
+trap '[[ $pid -eq 0 ]] || kill "$pid" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+gcc -O2 -Wall -Wextra -Werror -Wconversion -DSANDBOX_POLICY_ONLY \
+  -I"$here" -o "$tmp/sandbox" "$here/linux-rg-sandbox.c"
+gcc -O2 -Wall -Wextra -Werror -I"$here" \
+  -o "$tmp/probe" "$repo/ci/sandbox/probe.c"
+
+help=$("$tmp/sandbox" --help)
+grep -q -- '--allow-userns' <<<"$help" || fail "help skipped --allow-userns"
+grep -q -- $'linux-rg-sandbox resident' <<<"$help" || fail "help skipped resident"
+grep -q -- $'linux-rg-sandbox abi' <<<"$help" || fail "help skipped abi"
+
+abi=$("$tmp/sandbox" abi)
+[[ $abi == absent || $abi =~ ^[0-9]+$ ]] || fail "abi printed $abi"
+
+outside=$("$tmp/probe" userns)
+inside=$("$tmp/sandbox" enter -- "$tmp/probe" userns)
+allowed=$("$tmp/sandbox" enter --allow-userns -- "$tmp/probe" userns)
+if [[ $abi =~ ^[0-9]+$ && $abi -ge 12 ]]; then
+  [[ $outside == ok ]] || fail "user namespace outside the sandbox: $outside"
+  [[ $inside == EPERM ]] || fail "ABI $abi did not refuse a user namespace: $inside"
+  [[ $allowed == ok ]] || fail "ABI $abi --allow-userns: $allowed"
+elif [[ $outside == ok ]]; then
+  [[ $inside == ok ]] || fail "ABI ${abi} blocked a user namespace: $inside"
+  [[ $allowed == ok ]] || fail "ABI ${abi} --allow-userns: $allowed"
+else
+  [[ $inside == "$outside" ]] || fail "sandbox changed userns from $outside to $inside"
+  [[ $allowed == "$outside" ]] || fail "--allow-userns changed userns from $outside to $allowed"
+fi
+
+"$tmp/sandbox" resident >"$tmp/out" 2>"$tmp/err" &
+pid=$!
+for _ in $(seq 1 100000); do
+  grep -q '^smaps=' "$tmp/out" 2>/dev/null && break
+done
+if [[ -s $tmp/err ]]; then
+  fail "resident: $(cat "$tmp/err")"
+fi
+mprotect=$(sed -n 's/^mprotect=//p' "$tmp/out" | head -n 1)
+smaps=$(sed -n 's/^smaps=//p' "$tmp/out" | head -n 1)
+if [[ $mprotect == ENOSYS ]]; then
+  [[ $smaps == open ]] || fail "ENOSYS still reported $smaps"
+else
+  [[ $mprotect == EPERM ]] || fail "mprotect was $mprotect"
+  [[ $smaps == sl ]] || fail "smaps was $smaps"
+  grep -E -q '^VmFlags:.* sl( |$)' "/proc/$pid/smaps" || fail "smaps of $pid has no sl flag"
+fi
+kill "$pid"
+wait "$pid" 2>/dev/null || true
+pid=0
+
+echo 'sandbox landlock v12 selftest: pass'
