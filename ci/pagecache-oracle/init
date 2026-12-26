@@ -1,0 +1,22 @@
+#!/bin/sh
+# First process of the guest: mount an ext4 disk and an overlayfs whose lower
+# layer is on it, then run the probe.
+export PATH=/bin
+trap 'poweroff -f' EXIT
+
+mount -t proc proc /proc
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+exec >/dev/console 2>&1
+
+echo "oracle: version $(cat /proc/version)"
+mount -t ext4 /dev/vda /disk || exit 1
+mkdir -p /disk/lower
+mount -t tmpfs tmpfs /scratch || exit 1
+mkdir -p /scratch/upper /scratch/work
+mount -t overlay overlay \
+	-o lowerdir=/disk/lower,upperdir=/scratch/upper,workdir=/scratch/work \
+	/merged || exit 1
+
+/bin/probe
+echo "oracle: probe_status $?"
+sleep 1

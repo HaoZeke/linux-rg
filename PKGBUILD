@@ -77,6 +77,7 @@ _patches=(
   0057-net-l3scope-vrf-parity.patch
   0058-privacy-hwid-powercap-boundary.patch
   0059-privacy-timing-pmu-boundary.patch
+  0060-mm-pagecache-sidechannel-restrict.patch
   0061-net-icmp-timestamp-and-netns-secret.patch
   0062-kvm-pv-stealtime-shield.patch
   0063-mm-process-madvise-same-uid.patch

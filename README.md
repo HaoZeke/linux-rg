@@ -113,6 +113,7 @@ block does not match.
 | 0057 | net: hold sockets to the device or the VRF they are bound to | linux-rg <linux-rg@local>: A program without privilege can leave the device or the VRF that its socket is bound to in four ways. |
 | 0058 | privacy: restrict hardware serial numbers and power readings to root | linux-rg <linux-rg@local>: A program without privilege can recognize a machine from the serial numbers of its parts, and can follow what the CPU does from its power draw. |
 | 0059 | genirq, perf: hide interrupt counts and add perf_event_paranoid 3 | linux-rg <linux-rg@local>: The count of the keyboard or touchpad interrupt goes up with every key press. |
+| 0060 | mm: restrict page cache eviction and probes to writable files | linux-rg <linux-rg@local>: Stop a task from evicting or probing the page cache of a file that it could not open for writing, while vm.pagecache_sidechannel_restrict is 1, the default. |
 | 0061 | net: add icmp_timestamp_ignore_all and give each netns its own net_secret | linux-rg <linux-rg@local>: Add a switch that stops ICMP Timestamp replies, and stop sharing one TCP secret between all network namespaces. |
 | 0062 | KVM: x86: add a switch that hides steal time from guests | linux-rg <linux-rg@local>: Add kvm.hide_host_steal_time, which stops KVM from telling a guest how long its vCPUs waited for a CPU of the host. |
 | 0063 | mm/madvise: allow remote cold and pageout hints to a ptrace-capable caller | linux-rg <linux-rg@local>: process_madvise() on another process needs CAP_SYS_NICE for every hint. |
@@ -393,6 +394,7 @@ drop-ins.
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then the 512 MiB pressure workload
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
+- `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of a sibling with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine

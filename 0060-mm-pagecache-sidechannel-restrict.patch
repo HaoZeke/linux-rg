@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: linux-rg <linux-rg@local>
+Date: Fri, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH] mm: restrict page cache eviction and probes to writable files
+
+Stop a task from evicting or probing the page cache of a file that it could
+not open for writing, while vm.pagecache_sidechannel_restrict is 1, the
+default.
+
+Which pages of a shared library are cached tells what other users do.
+mincore(2) and cachestat(2) hide that from a task that neither owns the
+file nor could write it, but two calls still give it away: a read with
+RWF_NOWAIT returns -EAGAIN for a page that is not cached, and
+POSIX_FADV_DONTNEED evicts the page for the next round. "Eviction Notice:
+Reviving and Advancing Page Cache Attacks" (NDSS 2026,
+doi:10.14722/ndss.2026.240006) builds its attacks on them.
+
+For such a file and task, on a regular file or a block device:
+
+- POSIX_FADV_DONTNEED and POSIX_FADV_RANDOM return 0 and do nothing. Many
+  programs give this advice on files of others and do not expect an error.
+  POSIX_FADV_NOREUSE stays, because it evicts nothing.
+- RWF_NOWAIT is dropped from a read, which then waits and returns the data.
+  -EOPNOTSUPP would hide the state as well, but it also takes the data away
+  from a program that has no other path, for a page that is cached too.
+
+The condition is can_do_cachestat(), moved and not changed. Both checks run
+where the caller enters the kernel. generic_fadvise() would see the lower
+file and the mounter of an overlayfs, so a container could still evict its
+image from the page cache. filemap_read() could not tell RWF_NOWAIT from
+the IOCB_NOWAIT that io_uring sets on every first attempt, and dropping
+that one would make io_uring_enter() wait for the disk. RWF_NOWAIT in an
+io_uring request is dropped as well, because it returns the same -EAGAIN.
+
+Not covered: the time that a read takes, also with RWF_DONTCACHE, and
+eviction by memory pressure.
+
+There is no upstream commit.
+
+---
+diff --git a/Documentation/admin-guide/sysctl/vm.rst b/Documentation/admin-guide/sysctl/vm.rst
+--- a/Documentation/admin-guide/sysctl/vm.rst
++++ b/Documentation/admin-guide/sysctl/vm.rst
+@@ -63,6 +63,7 @@ Currently, these files are in /proc/sys/
+ - overcommit_ratio
+ - page-cluster
+ - page_lock_unfairness
++- pagecache_sidechannel_restrict
+ - panic_on_oom
+ - panic_on_unrecoverable_memory_failure
+ - percpu_pagelist_high_fraction
+@@ -901,6 +902,26 @@ stolen from under a waiter. After the lo
+ specified in this file (default is 5), the "fair lock handoff" semantics
+ will apply, and the waiter will only be awakened if the lock can be taken.
+ 
++pagecache_sidechannel_restrict
++==============================
++
++Whether a process can evict or probe the page cache of a file that it could
++not open for writing. Shared libraries and programs are such files, and which
++of their pages are cached tells what other users do.
++
++= ====================================================================
++0 No restriction.
++1 For a regular file or a block device that the caller has not open for
++  writing, does not own, has no ``CAP_FOWNER`` for and could not write:
++  ``POSIX_FADV_DONTNEED`` and ``POSIX_FADV_RANDOM`` return 0 and do
++  nothing, and a read with ``RWF_NOWAIT`` waits for the data instead of
++  returning ``EAGAIN``.
++= ====================================================================
++
++The default is 1. ``mincore(2)`` and ``cachestat(2)`` have the same condition
++and no switch. The time that a read takes still tells whether the page was
++cached.
++
+ panic_on_oom
+ ============
+ 
+diff --git a/include/linux/fs.h b/include/linux/fs.h
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -3458,6 +3458,9 @@ static inline int iocb_flags(struct file
+ 	return res;
+ }
+ 
++/* mm/filemap.c */
++bool pagecache_sidechannel_restricted(struct file *file);
++
+ static inline int kiocb_set_rw_flags(struct kiocb *ki, rwf_t flags,
+ 				     int rw_type)
+ {
+@@ -3476,6 +3479,14 @@ static inline int kiocb_set_rw_flags(str
+ 	if (flags & RWF_NOWAIT) {
+ 		if (!(ki->ki_filp->f_mode & FMODE_NOWAIT))
+ 			return -EOPNOTSUPP;
++		/*
++		 * -EAGAIN would tell whether the page is cached. Read like
++		 * without the flag, which returns the data in both cases.
++		 * IOCB_NOWAIT that io_uring sets for itself is not touched.
++		 */
++		if (rw_type == READ &&
++		    pagecache_sidechannel_restricted(ki->ki_filp))
++			flags &= ~RWF_NOWAIT;
+ 	}
+ 	if (flags & RWF_ATOMIC) {
+ 		if (rw_type != WRITE)
+diff --git a/mm/fadvise.c b/mm/fadvise.c
+--- a/mm/fadvise.c
++++ b/mm/fadvise.c
+@@ -176,8 +176,31 @@ int generic_fadvise(struct file *file, l
+ }
+ EXPORT_SYMBOL(generic_fadvise);
+ 
++/*
++ * POSIX_FADV_DONTNEED evicts pages that other tasks use, and
++ * POSIX_FADV_RANDOM limits a later miss to the page that is probed.
++ * POSIX_FADV_NOREUSE only marks this open file and evicts nothing.
++ *
++ * This is decided here and not in generic_fadvise(), because overlayfs calls
++ * back with the lower file and the credentials of the mounter. Bad arguments
++ * go on to the filesystem, which has the error for them.
++ */
++static bool fadvise_ignored(struct file *file, loff_t offset, loff_t len,
++			    int advice)
++{
++	if (advice != POSIX_FADV_DONTNEED && advice != POSIX_FADV_RANDOM)
++		return false;
++	if (offset < 0 || len < 0)
++		return false;
++	return pagecache_sidechannel_restricted(file);
++}
++
+ int vfs_fadvise(struct file *file, loff_t offset, loff_t len, int advice)
+ {
++	/* It is advice: a program that gives it must not see an error. */
++	if (fadvise_ignored(file, offset, len, advice))
++		return 0;
++
+ 	if (file->f_op->fadvise)
+ 		return file->f_op->fadvise(file, offset, len, advice);
+ 
+diff --git a/mm/filemap.c b/mm/filemap.c
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1076,6 +1076,49 @@ static wait_queue_head_t *folio_waitqueu
+ 	return &folio_wait_table[hash_ptr(folio, PAGE_WAIT_TABLE_BITS)];
+ }
+ 
++/*
++ * See mincore: reveal pagecache information only for files
++ * that the calling process has write access to, or could (if
++ * tried) open for writing.
++ */
++static inline bool can_do_cachestat(struct file *f)
++{
++	if (f->f_mode & FMODE_WRITE)
++		return true;
++	if (file_owner_or_capable(f))
++		return true;
++	return file_permission(f, MAY_WRITE) == 0;
++}
++
++/* Keep page cache probes away from files the caller could not write? */
++static int sysctl_pagecache_sidechannel_restrict __read_mostly = 1;
++
++/**
++ * pagecache_sidechannel_restricted - is this page cache closed to the caller?
++ * @file: the file as the caller has it open
++ *
++ * mincore(2) and cachestat(2) hide the residency of a file from a task that
++ * could not open it for writing. RWF_NOWAIT tells the same with -EAGAIN, and
++ * POSIX_FADV_DONTNEED resets it. Call this with the credentials of the caller
++ * and the file it named, before a stacked filesystem replaces them.
++ *
++ * Pipes, sockets and character devices have no page cache to protect, and
++ * for them a lost RWF_NOWAIT could block for ever.
++ *
++ * Return: true if the caller must not observe or evict the page cache.
++ */
++bool pagecache_sidechannel_restricted(struct file *file)
++{
++	umode_t mode = file_inode(file)->i_mode;
++
++	if (!READ_ONCE(sysctl_pagecache_sidechannel_restrict))
++		return false;
++	if (!S_ISREG(mode) && !S_ISBLK(mode))
++		return false;
++	return !can_do_cachestat(file);
++}
++EXPORT_SYMBOL_GPL(pagecache_sidechannel_restricted);
++
+ /* How many times do we accept lock stealing from under a waiter? */
+ static int sysctl_page_lock_unfairness = 5;
+ static const struct ctl_table filemap_sysctl_table[] = {
+@@ -1086,7 +1129,16 @@ static const struct ctl_table filemap_sy
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_dointvec_minmax,
+ 		.extra1		= SYSCTL_ZERO,
+-	}
++	},
++	{
++		.procname	= "pagecache_sidechannel_restrict",
++		.data		= &sysctl_pagecache_sidechannel_restrict,
++		.maxlen		= sizeof(sysctl_pagecache_sidechannel_restrict),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
+ };
+ 
+ void __init pagecache_init(void)
+@@ -4755,20 +4807,6 @@ resched:
+ }
+ 
+ /*
+- * See mincore: reveal pagecache information only for files
+- * that the calling process has write access to, or could (if
+- * tried) open for writing.
+- */
+-static inline bool can_do_cachestat(struct file *f)
+-{
+-	if (f->f_mode & FMODE_WRITE)
+-		return true;
+-	if (file_owner_or_capable(f))
+-		return true;
+-	return file_permission(f, MAY_WRITE) == 0;
+-}
+-
+-/*
+  * The cachestat(2) system call.
+  *
+  * cachestat() returns the page cache statistics of a file in the

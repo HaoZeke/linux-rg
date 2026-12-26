@@ -37,6 +37,14 @@ reason for each patch.
   `perf_event_open` returns `EACCES` without `CAP_PERFMON`. The default
   stays 2.
 
+- `0060` adds `vm.pagecache_sidechannel_restrict`, 1 by default. A process
+  that neither owns a file nor could write it can no longer evict its pages
+  or ask which are cached. `POSIX_FADV_DONTNEED` and `POSIX_FADV_RANDOM`
+  return 0 and do nothing on it, and a read with `RWF_NOWAIT` waits for the
+  data instead of returning `EAGAIN`, also through io_uring. Nothing changes
+  on files the process owns or could write. 0 restores the behavior of
+  mainline. The time that a read takes still tells whether a page was cached.
+
 - `0061` adds `net.ipv4.icmp_timestamp_ignore_all`, per network namespace and
   0 by default. While it is 1 an ICMP Timestamp request gets no reply, so it
   does not tell the wall clock of the host. An IP timestamp option is still
