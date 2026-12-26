@@ -19,9 +19,10 @@ reason for each patch.
   resident` seals its file-backed read-only and executable mappings and
   waits. `enter` execs the command, so a seal there would not cover it.
   `mprotect` of the sealed text returns `EPERM`, and `smaps` shows `sl`.
-  A kernel without `mseal` prints `ENOSYS`. `warp-portal` and the
-  `warpctl` session supervisor seal themselves the same way. So do
-  `linux-rg-fence`, `sensor`, `status` and `unload` while they run.
+  A kernel without `mseal` prints `ENOSYS`. `warp-portal`,
+  `linux-rg-fence`, `sensor`, `status` and `unload` seal themselves
+  the same way. The `warpctl` session supervisor seals before it
+  forks, so the session pid namespace cannot hide `/proc/self/maps`.
 - `linux-rg-ctl sandbox run` forwards `--allow-userns`. `audit` still
   reports `landlock_abi`. Without perl or python it reads that number
   from `linux-rg-sandbox abi`. The sandbox guest starts that program

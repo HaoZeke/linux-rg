@@ -87,11 +87,48 @@ warp_gw=10.77.0.1
 origin=wrong.example
 exec=/bin/warp-userspace-test
 EOF
+rm -f /run/warpctl-sealed /run/warpctl-done
+(
+	while [ ! -f /run/warpctl-done ]; do
+		for comm in /proc/[0-9]*/comm; do
+			[ -r "$comm" ] || continue
+			name=$(cat "$comm" 2>/dev/null) || continue
+			if [ "$name" != warpctl ]; then
+				continue
+			fi
+			pid=${comm%/comm}
+			pid=${pid#/proc/}
+			if grep -E -q '^VmFlags:.* sl( |$)' "/proc/$pid/smaps" 2>/dev/null; then
+				echo "$pid" > /run/warpctl-sealed
+				exit 0
+			fi
+		done
+	done
+) &
+watch=$!
 warpctl boot --conf /run/boot.conf --origin portal.example -- \
 	probe --tunnel 10.88.0.1 --port 9 --tag "$tag" \
-	--phys 198.51.100.2 --origin portal.example
+	--phys 198.51.100.2 --origin portal.example \
+	> /run/warpctl.out 2> /run/warpctl.err
 probe_rc=$?
+: > /run/warpctl-done
+wait "$watch" 2>/dev/null || true
 echo "probe_exit=$probe_rc"
+if [ -s /run/warpctl.out ]; then
+	cat /run/warpctl.out
+fi
+if [ -s /run/warpctl.err ]; then
+	cat /run/warpctl.err
+fi
+if grep -q 'cannot seal mappings' /run/warpctl.err 2>/dev/null; then
+	fail "warpctl cannot seal mappings"
+fi
+echo "warpctl_seal_errors=0"
+if [ -s /run/warpctl-sealed ]; then
+	echo "warpctl_smaps=sl"
+else
+	fail "warpctl smaps has no sl"
+fi
 
 if [ -s /run/sniff.pid ]; then
 	kill "$(cat /run/sniff.pid)" 2>/dev/null || true

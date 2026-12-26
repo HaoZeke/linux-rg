@@ -181,8 +181,18 @@ static int __attribute__((unused)) linux_rg_smaps_sealed(void)
 	if (!smaps)
 		return 0;
 	while (fgets(line, (int)sizeof(line), smaps)) {
-		if (!strncmp(line, "VmFlags:", 8) && strstr(line, " sl"))
-			sealed = 1;
+		const char *flag;
+
+		if (strncmp(line, "VmFlags:", 8))
+			continue;
+		flag = line;
+		while ((flag = strstr(flag, " sl")) != NULL) {
+			flag += 3;
+			if (*flag == '\0' || *flag == ' ' || *flag == '\n') {
+				sealed = 1;
+				break;
+			}
+		}
 	}
 	fclose(smaps);
 	return sealed;

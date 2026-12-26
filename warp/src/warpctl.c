@@ -714,6 +714,10 @@ static void session_child(const struct boot_cfg *cfg, int rx, int tx,
 	configure_warp_net(cfg);
 	if (unshare(CLONE_NEWPID) < 0)
 		die("unshare pid: %s", strerror(errno));
+	/* The child overmounts /proc with its own pid namespace. Seal
+	 * while this /proc still names the supervisor.
+	 */
+	linux_rg_seal_warn("warpctl");
 	pid = fork();
 	if (pid < 0)
 		die("fork pid namespace: %s", strerror(errno));
@@ -727,7 +731,6 @@ static void session_child(const struct boot_cfg *cfg, int rx, int tx,
 		die("supervisor seal: %s", strerror(-rc));
 	lock_after_seal();
 	/* The supervisor stays until the session pid 1 exits. */
-	linux_rg_seal_warn("warpctl");
 	for (;;) {
 		if (waitpid(pid, &status, 0) < 0) {
 			if (errno == EINTR)

@@ -30,7 +30,7 @@ $(OUT)/warpctl: $(WARPCTL_OBJS)
 $(OUT)/warp-portal: $(PORTAL_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(PORTAL_OBJS)
 
-$(OUT)/%.o: $(src)/src/%.c $(src)/src/warp.h $(src)/include/warp_uapi.h
+$(OUT)/%.o: $(src)/src/%.c $(src)/src/warp.h $(src)/include/warp_uapi.h $(src)/../sandbox/mseal.h
 	@mkdir -p $(OUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<
 
