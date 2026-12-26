@@ -241,9 +241,24 @@ reason for each patch.
 - The `selftests` job of `ci.yml` installs `dwarves` (`pahole`), so
   `linux-rg-heap-cfi-selftest` keeps `CONFIG_DEBUG_INFO_BTF` through
   `olddefconfig`. Each job of `ci.yml` stops after 45 minutes.
-- The nested guest in `ci/kvm` keeps the exit status of `timeout`. The
-  boot without kvmclock has 300 seconds. A timeout is printed with the
-  end of its serial log, and the outer run fails on that line.
+- The nested guest in `ci/kvm` runs QEMU under `timeout -s KILL`. BusyBox
+  `timeout` sends `SIGTERM` by default, and QEMU exits 0 on that signal,
+  so a timed-out guest looked successful. `SIGKILL` exits 137. The guest
+  prints that status with the end of its serial log, and the outer run
+  fails on that line. The boot without kvmclock has 300 seconds. The
+  other nested boots have 120 seconds.
+- Selftests that matched command output with `rg -q` or `grep -q` on a
+  pipe now match a here-string. A hit can no longer fail the test with
+  `SIGPIPE` under `pipefail`.
+- `boot.yml` runs when a patch the boot guest checks changes, including
+  `0070`, `0073`, and `0077`, and when `ci/fuse-userns-test.c` changes.
+  It does not run for every patch. `diag-owner-only` runs for `0084`
+  and its harness.
+- The Rust jobs of `ci.yml`, `edid-scrub`, and `rust-hid-guard` install
+  `rustfmt` with `rust-src`, so bindgen does not report that `rustfmt`
+  is missing.
+- `linux-rg-warp-guest` sets the console log level to 1 before it prints
+  `warp-*` lines. A kernel warning cannot split a value on the serial log.
 - A workflow for one patch or harness runs when that patch or harness
   changes, on `main`, `develop`, and every other branch. An unrelated
   patch does not start it. `llvm-lto` and `net-fq-vsock` keep a `ccache`
