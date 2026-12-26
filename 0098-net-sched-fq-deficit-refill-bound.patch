@@ -1,0 +1,760 @@
+From: Victor Nogueira <victor@mojatatu.com>
+Subject: [PATCH] net/sched: bound the deficit-refill dequeue loops
+
+Backport of the net-next v5 series posted on 2026-12-21, which Linux 7.4 does not contain.
+
+fq, fq_codel, fq_pie, drr and sfq refill one quantum per iteration until the
+head entity can send. A size table that inflates a packet to 1 MiB with a
+256-byte quantum makes one dequeue walk every backlogged entity that many
+times under the qdisc lock with bottom halves off. The series adds the quanta
+still owed in one pass. The DRR selftest pins the deficit that results, the
+service order, and the inflated-packet arithmetic.
+
+---
+diff --git a/net/sched/sch_fq.c b/net/sched/sch_fq.c
+index a282812c192e..4e878623c6a9 100644
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -732,16 +732,94 @@ static struct fq_flow_head *fq_pband_head_select(struct fq_perband_flows *pband)
+ 	return pband->old_flows.first ? &pband->old_flows : NULL;
+ }
+ 
++/* Called from fq_dequeue() when the first flow of pband->old_flows has
++ * no credit, and new_flows is empty.
++ *
++ * As long as no flow can be served, each round gives one quantum to every
++ * flow and leaves old_flows in the same order. When packets are much bigger
++ * than the quantum (for example inflated by a size table), thousands of such
++ * rounds can be needed. Add them all at once.
++ *
++ * An empty flow gets the credit it would have had when detached by the
++ * one-quantum loop. It stays in the list and is detached on its next visit.
++ *
++ * Returns true if credits were changed, and the number of flows looked at
++ * in *scanned.
++ */
++static bool fq_skip_rounds(const struct fq_sched_data *q,
++			   const struct fq_perband_flows *pband,
++			   unsigned int *scanned)
++{
++	u32 add = U32_MAX, quantum = q->quantum;
++	int max_credit = INT_MIN;
++	bool changed = false;
++	unsigned int n = 0;
++	struct fq_flow *f;
++
++	for (f = pband->old_flows.first; f; f = f->next) {
++		n++;
++		/* fq_flow_add_tail() would move f to another band. */
++		if (f->band != q->band_nr)
++			goto out;
++		if (!f->qlen)
++			continue;
++		if (f->credit > 0)
++			goto out;
++		max_credit = max(max_credit, f->credit);
++	}
++
++	/* All flows have the same quantum: the non-empty flow with the
++	 * highest credit is the first one to get credit.
++	 */
++	if (max_credit != INT_MIN)
++		add = DIV_ROUND_UP(1U - (u32)max_credit, quantum) * quantum;
++
++	/* One quantum is a single round; let the normal loop do it. */
++	if (add == quantum)
++		goto out;
++
++	for (f = pband->old_flows.first; f; f = f->next) {
++		int credit = f->credit;
++
++		if (!f->qlen) {
++			if (credit > 0)
++				continue;
++			/* Only flows to be detached need a divide. */
++			if (add > (u32)-credit) {
++				credit += DIV_ROUND_UP(1U - (u32)credit,
++						       quantum) * quantum;
++				f->credit = credit;
++				changed = true;
++				continue;
++			}
++		}
++		f->credit = credit + add;
++		changed = true;
++	}
++out:
++	*scanned = n;
++	return changed;
++}
++
++/* Number of visits to a flow of old_flows with no credit before
++ * fq_skip_rounds() is tried: the scan runs on the 8th visit, after 7
++ * one-quantum refills.
++ */
++#define FQ_SKIP_ROUNDS_THRESH  8
++
+ static struct sk_buff *fq_dequeue(struct Qdisc *sch)
+ {
+ 	struct fq_sched_data *q = qdisc_priv(sch);
+ 	u64 offload_horizon = fq_offload_horizon(sch, q);
++	unsigned int next_scan = FQ_SKIP_ROUNDS_THRESH;
+ 	struct fq_perband_flows *pband;
+ 	struct fq_flow_head *head;
+ 	u64 time_next_packet = 0;
++	unsigned int visits = 0;
++	bool servable = false;
+ 	struct sk_buff *skb;
+-	struct fq_flow *f;
+ 	unsigned long rate;
++	struct fq_flow *f;
+ 	int retry;
+ 	u32 plen;
+ 	u64 now;
+@@ -782,9 +860,21 @@ static struct sk_buff *fq_dequeue(struct Qdisc *sch)
+ 	f = head->first;
+ 	retry = 0;
+ 	if (f->credit <= 0) {
++		if (unlikely(head == &pband->old_flows && !servable &&
++			     ++visits >= next_scan)) {
++			unsigned int scanned;
++			bool skipped = fq_skip_rounds(q, pband, &scanned);
++
++			/* Bound scans by the visits since the last scan. */
++			next_scan = visits + scanned;
++			if (skipped)
++				goto begin;
++		}
+ 		f->credit += q->quantum;
+ 		head->first = f->next;
+ 		fq_flow_add_tail(q, f, OLD_FLOW);
++		if (f->qlen && f->credit > 0 && f->band == q->band_nr)
++			servable = true;
+ 		goto begin;
+ 	}
+ 
+@@ -797,6 +887,8 @@ static struct sk_buff *fq_dequeue(struct Qdisc *sch)
+ 			head->first = f->next;
+ 			f->time_next_packet = time_next_packet;
+ 			fq_flow_set_throttled(q, f);
++			/* This positive flow left old_flows unserved. */
++			servable = false;
+ 			goto begin;
+ 		}
+ 		prefetch(&skb->end);
+-- 
+2.43.0
+
+
+diff --git a/net/sched/sch_fq_codel.c b/net/sched/sch_fq_codel.c
+index e0fcda26ff62..9ec57ca10f25 100644
+--- a/net/sched/sch_fq_codel.c
++++ b/net/sched/sch_fq_codel.c
+@@ -281,12 +281,87 @@ static void drop_func(struct sk_buff *skb, void *ctx)
+ 	qdisc_qstats_drop(sch);
+ }
+ 
++/* Called from __fq_codel_dequeue() when the first flow of old_flows has
++ * no credit, and new_flows is empty.
++ *
++ * As long as no flow can be served, each round gives one quantum to every
++ * flow and leaves old_flows in the same order. When packets are much bigger
++ * than the quantum (for example inflated by a size table), thousands of such
++ * rounds can be needed. Add them all at once.
++ *
++ * An empty flow gets the credit it would have had when detached by the
++ * one-quantum loop. It stays in the list and is detached on its next visit,
++ * which keeps the CoDel state reset in codel_dequeue().
++ *
++ * Returns true if deficits were changed, and the number of flows looked at
++ * in *scanned.
++ */
++static bool fq_codel_skip_rounds(const struct fq_codel_sched_data *q,
++				 unsigned int *scanned)
++{
++	u32 add = U32_MAX, quantum = q->quantum;
++	struct fq_codel_flow *flow;
++	int max_deficit = INT_MIN;
++	bool changed = false;
++	unsigned int n = 0;
++
++	list_for_each_entry(flow, &q->old_flows, flowchain) {
++		n++;
++		if (!flow->head)
++			continue;
++		if (flow->deficit > 0)
++			goto out;
++		max_deficit = max(max_deficit, flow->deficit);
++	}
++
++	/* All flows have the same quantum: the non-empty flow with the
++	 * highest deficit is the first one to get credit.
++	 */
++	if (max_deficit != INT_MIN)
++		add = DIV_ROUND_UP(1U - (u32)max_deficit, quantum) * quantum;
++
++	/* One quantum is a single round; let the normal loop do it. */
++	if (add == quantum)
++		goto out;
++
++	list_for_each_entry(flow, &q->old_flows, flowchain) {
++		int deficit = flow->deficit;
++
++		if (!flow->head) {
++			if (deficit > 0)
++				continue;
++			/* Only flows to be detached need a divide. */
++			if (add > (u32)-deficit) {
++				WRITE_ONCE(flow->deficit, deficit +
++					   DIV_ROUND_UP(1U - (u32)deficit,
++							quantum) * quantum);
++				changed = true;
++				continue;
++			}
++		}
++		WRITE_ONCE(flow->deficit, deficit + add);
++		changed = true;
++	}
++out:
++	*scanned = n;
++	return changed;
++}
++
++/* Number of visits to a flow of old_flows with no credit before
++ * fq_codel_skip_rounds() is tried: the scan runs on the 8th visit, after 7
++ * one-quantum refills.
++ */
++#define FQ_CODEL_SKIP_ROUNDS_THRESH  8
++
+ static struct sk_buff *__fq_codel_dequeue(struct Qdisc *sch)
+ {
++	unsigned int next_scan = FQ_CODEL_SKIP_ROUNDS_THRESH;
+ 	struct fq_codel_sched_data *q = qdisc_priv(sch);
+-	struct sk_buff *skb;
+ 	struct fq_codel_flow *flow;
++	unsigned int visits = 0;
+ 	struct list_head *head;
++	bool servable = false;
++	struct sk_buff *skb;
+ 
+ begin:
+ 	head = &q->new_flows;
+@@ -298,8 +373,20 @@ static struct sk_buff *__fq_codel_dequeue(struct Qdisc *sch)
+ 	flow = list_first_entry(head, struct fq_codel_flow, flowchain);
+ 
+ 	if (flow->deficit <= 0) {
++		if (unlikely(head == &q->old_flows && !servable &&
++			     ++visits >= next_scan)) {
++			unsigned int scanned;
++			bool skipped = fq_codel_skip_rounds(q, &scanned);
++
++			/* Bound scans by the visits since the last scan. */
++			next_scan = visits + scanned;
++			if (skipped)
++				goto begin;
++		}
+ 		WRITE_ONCE(flow->deficit, flow->deficit + q->quantum);
+ 		list_move_tail(&flow->flowchain, &q->old_flows);
++		if (flow->head && flow->deficit > 0)
++			servable = true;
+ 		goto begin;
+ 	}
+ 
+@@ -309,10 +396,13 @@ static struct sk_buff *__fq_codel_dequeue(struct Qdisc *sch)
+ 
+ 	if (!skb) {
+ 		/* force a pass through old_flows to prevent starvation */
+-		if ((head == &q->new_flows) && !list_empty(&q->old_flows))
++		if (head == &q->new_flows && !list_empty(&q->old_flows)) {
+ 			list_move_tail(&flow->flowchain, &q->old_flows);
+-		else
++		} else {
++			/* This positive flow was detached unserved. */
+ 			list_del_init(&flow->flowchain);
++			servable = false;
++		}
+ 		goto begin;
+ 	}
+ 	qdisc_bstats_update(sch, skb);
+-- 
+2.43.0
+
+
+diff --git a/net/sched/sch_fq_pie.c b/net/sched/sch_fq_pie.c
+index a5e2a83efb67..64ec55371659 100644
+--- a/net/sched/sch_fq_pie.c
++++ b/net/sched/sch_fq_pie.c
+@@ -235,12 +235,86 @@ static inline struct sk_buff *dequeue_head(struct fq_pie_flow *flow)
+ 	return skb;
+ }
+ 
++/* Called from fq_pie_qdisc_dequeue() when the first flow of old_flows has
++ * no credit, and new_flows is empty.
++ *
++ * As long as no flow can be served, each round gives one quantum to every
++ * flow and leaves old_flows in the same order. When packets are much bigger
++ * than the quantum (for example inflated by a size table), thousands of such
++ * rounds can be needed. Add them all at once.
++ *
++ * An empty flow gets the credit it would have had when detached by the
++ * one-quantum loop. It stays in the list and is detached on its next visit.
++ *
++ * Returns true if deficits were changed, and the number of flows looked at
++ * in *scanned.
++ */
++static bool fq_pie_skip_rounds(const struct fq_pie_sched_data *q,
++			       unsigned int *scanned)
++{
++	u32 add = U32_MAX, quantum = q->quantum;
++	int max_deficit = INT_MIN;
++	struct fq_pie_flow *flow;
++	bool changed = false;
++	unsigned int n = 0;
++
++	list_for_each_entry(flow, &q->old_flows, flowchain) {
++		n++;
++		if (!flow->head)
++			continue;
++		if (flow->deficit > 0)
++			goto out;
++		max_deficit = max(max_deficit, flow->deficit);
++	}
++
++	/* All flows have the same quantum: the non-empty flow with the
++	 * highest deficit is the first one to get credit.
++	 */
++	if (max_deficit != INT_MIN)
++		add = DIV_ROUND_UP(1U - (u32)max_deficit, quantum) * quantum;
++
++	/* One quantum is a single round; let the normal loop do it. */
++	if (add == quantum)
++		goto out;
++
++	list_for_each_entry(flow, &q->old_flows, flowchain) {
++		int deficit = flow->deficit;
++
++		if (!flow->head) {
++			if (deficit > 0)
++				continue;
++			/* Only flows to be detached need a divide. */
++			if (add > (u32)-deficit) {
++				flow->deficit = deficit +
++					DIV_ROUND_UP(1U - (u32)deficit,
++						     quantum) * quantum;
++				changed = true;
++				continue;
++			}
++		}
++		flow->deficit = deficit + add;
++		changed = true;
++	}
++out:
++	*scanned = n;
++	return changed;
++}
++
++/* Number of visits to a flow of old_flows with no credit before
++ * fq_pie_skip_rounds() is tried: the scan runs on the 8th visit, after 7
++ * one-quantum refills.
++ */
++#define FQ_PIE_SKIP_ROUNDS_THRESH  8
++
+ static struct sk_buff *fq_pie_qdisc_dequeue(struct Qdisc *sch)
+ {
++	unsigned int next_scan = FQ_PIE_SKIP_ROUNDS_THRESH;
+ 	struct fq_pie_sched_data *q = qdisc_priv(sch);
+ 	struct sk_buff *skb = NULL;
+ 	struct fq_pie_flow *flow;
++	unsigned int visits = 0;
+ 	struct list_head *head;
++	bool servable = false;
+ 	u32 pkt_len;
+ 
+ begin:
+@@ -254,8 +328,20 @@ static struct sk_buff *fq_pie_qdisc_dequeue(struct Qdisc *sch)
+ 	flow = list_first_entry(head, struct fq_pie_flow, flowchain);
+ 	/* Flow has exhausted all its credits */
+ 	if (flow->deficit <= 0) {
++		if (unlikely(head == &q->old_flows && !servable &&
++			     ++visits >= next_scan)) {
++			unsigned int scanned;
++			bool skipped = fq_pie_skip_rounds(q, &scanned);
++
++			/* Bound scans by the visits since the last scan. */
++			next_scan = visits + scanned;
++			if (skipped)
++				goto begin;
++		}
+ 		flow->deficit += q->quantum;
+ 		list_move_tail(&flow->flowchain, &q->old_flows);
++		if (flow->head && flow->deficit > 0)
++			servable = true;
+ 		goto begin;
+ 	}
+ 
+-- 
+2.43.0
+
+
+diff --git a/net/sched/sch_drr.c b/net/sched/sch_drr.c
+index 8621d057edd9..e2c74ef545e8 100644
+--- a/net/sched/sch_drr.c
++++ b/net/sched/sch_drr.c
+@@ -98,8 +98,15 @@ static int drr_change_class(struct Qdisc *sch, u32 classid, u32 parentid,
+ 			}
+ 		}
+ 
+-		if (tb[TCA_DRR_QUANTUM])
++		if (tb[TCA_DRR_QUANTUM]) {
++			/* The dequeue path reads the quantum under the tree
++			 * lock; take it here so that a bulk refill uses one
++			 * quantum for the class.
++			 */
++			sch_tree_lock(sch);
+ 			WRITE_ONCE(cl->quantum, quantum);
++			sch_tree_unlock(sch);
++		}
+ 
+ 		return 0;
+ 	}
+@@ -369,12 +376,70 @@ static int drr_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+ 	return err;
+ }
+ 
++/* Called from drr_dequeue() when the first class of the active list cannot
++ * serve its head packet.
++ *
++ * As long as no class can be served, each round gives every class one of its
++ * own quanta and leaves the active list order unchanged. When packets are
++ * much bigger than the quantum (for example inflated by a size table),
++ * thousands of such rounds can be needed. Add them all at once.
++ *
++ * Returns true if the deficits changed, and the number of classes looked at
++ * in *scanned.
++ */
++static bool drr_skip_rounds(struct drr_sched *q, unsigned int *scanned)
++{
++	unsigned int rounds = UINT_MAX;
++	struct drr_class *cl_next;
++	bool changed = false;
++	struct drr_class *cl;
++	unsigned int n = 0;
++
++	list_for_each_entry_safe(cl, cl_next, &q->active, alist) {
++		unsigned int pkt_len;
++		struct sk_buff *skb;
++
++		n++;
++		skb = cl->qdisc->ops->peek(cl->qdisc);
++		if (!skb)
++			goto out;
++		pkt_len = qdisc_pkt_len(skb);
++		/* A class that can already be served means no round is owed. */
++		if (pkt_len <= cl->deficit)
++			goto out;
++		rounds = min(rounds, DIV_ROUND_UP(pkt_len - cl->deficit,
++						  READ_ONCE(cl->quantum)));
++	}
++
++	/* One round is what the normal refill loop does. */
++	if (rounds == 1)
++		goto out;
++
++	list_for_each_entry(cl, &q->active, alist)
++		WRITE_ONCE(cl->deficit, cl->deficit +
++			   rounds * READ_ONCE(cl->quantum));
++	changed = true;
++out:
++	*scanned = n;
++	return changed;
++}
++
++/* Number of visits to an active class that cannot serve its head packet
++ * before drr_skip_rounds() is tried: the scan runs on the 8th visit, after
++ * 7 one-quantum refills.
++ */
++#define DRR_SKIP_ROUNDS_THRESH  8
++
+ static struct sk_buff *drr_dequeue(struct Qdisc *sch)
+ {
++	unsigned int next_scan = DRR_SKIP_ROUNDS_THRESH;
+ 	struct drr_sched *q = qdisc_priv(sch);
++	unsigned int visits = 0;
++	bool servable = false;
+ 	struct drr_class *cl;
+ 	struct sk_buff *skb;
+ 	unsigned int len;
++	u32 deficit;
+ 
+ 	if (list_empty(&q->active))
+ 		goto out;
+@@ -402,7 +467,22 @@ static struct sk_buff *drr_dequeue(struct Qdisc *sch)
+ 			return skb;
+ 		}
+ 
+-		WRITE_ONCE(cl->deficit, cl->deficit + READ_ONCE(cl->quantum));
++		if (unlikely(!servable && ++visits >= next_scan)) {
++			unsigned int scanned;
++			bool skipped = drr_skip_rounds(q, &scanned);
++
++			/* Bound scans by the visits since the last scan. */
++			next_scan = visits + scanned;
++			if (skipped) {
++				servable = true;
++				continue;
++			}
++		}
++
++		deficit = cl->deficit + READ_ONCE(cl->quantum);
++		WRITE_ONCE(cl->deficit, deficit);
++		if (len <= deficit)
++			servable = true;
+ 		list_move_tail(&cl->alist, &q->active);
+ 	}
+ out:
+-- 
+2.43.0
+
+
+diff --git a/net/sched/sch_sfq.c b/net/sched/sch_sfq.c
+index 8bbcfc9e85d9..35b3375a547f 100644
+--- a/net/sched/sch_sfq.c
++++ b/net/sched/sch_sfq.c
+@@ -475,13 +475,75 @@ sfq_enqueue(struct sk_buff *skb, struct Qdisc *sch, struct sk_buff **to_free)
+ 	return NET_XMIT_SUCCESS;
+ }
+ 
++/* Called from sfq_dequeue() when the first slot of the round has no allot.
++ *
++ * As long as no slot can be served, each round gives one quantum to every
++ * slot and leaves the round robin order unchanged. When packets are much
++ * bigger than the quantum (for example inflated by a size table), thousands
++ * of such rounds can be needed. Add them all at once.
++ *
++ * A slot is unlinked from the ring as soon as its last packet is dequeued,
++ * so every slot in the ring has a packet.
++ *
++ * Returns true if the allots changed, and the number of slots looked at in
++ * *scanned.
++ */
++static bool sfq_skip_rounds(struct sfq_sched_data *q, unsigned int *scanned)
++{
++	sfq_index a = q->tail->next;
++	int max_allot = INT_MIN;
++	bool changed = false;
++	unsigned int n = 0;
++	u32 add;
++
++	do {
++		struct sfq_slot *slot = &q->slots[a];
++
++		n++;
++		/* A slot that can already be served means no round is owed. */
++		if (slot->allot > 0)
++			goto out;
++		max_allot = max(max_allot, slot->allot);
++		a = slot->next;
++	} while (a != q->tail->next);
++
++	/* All slots have the same quantum: the slot with the highest allot
++	 * is the first one to get credit.
++	 */
++	add = DIV_ROUND_UP(1U - (u32)max_allot, q->quantum) * q->quantum;
++
++	/* One quantum is a single round; let the normal loop do it. */
++	if (add == q->quantum)
++		goto out;
++
++	a = q->tail->next;
++	do {
++		struct sfq_slot *slot = &q->slots[a];
++
++		WRITE_ONCE(slot->allot, slot->allot + add);
++		a = slot->next;
++	} while (a != q->tail->next);
++	changed = true;
++out:
++	*scanned = n;
++	return changed;
++}
++
++/* Number of visits to a slot with no allot before sfq_skip_rounds() is
++ * tried: the scan runs on the 8th visit, after 7 one-quantum refills.
++ */
++#define SFQ_SKIP_ROUNDS_THRESH  8
++
+ static struct sk_buff *
+ sfq_dequeue(struct Qdisc *sch)
+ {
++	unsigned int next_scan = SFQ_SKIP_ROUNDS_THRESH;
+ 	struct sfq_sched_data *q = qdisc_priv(sch);
++	unsigned int visits = 0;
++	struct sfq_slot *slot;
++	bool servable = false;
+ 	struct sk_buff *skb;
+ 	sfq_index a, next_a;
+-	struct sfq_slot *slot;
+ 
+ 	/* No active slots */
+ 	if (q->tail == NULL)
+@@ -491,8 +553,21 @@ sfq_dequeue(struct Qdisc *sch)
+ 	a = q->tail->next;
+ 	slot = &q->slots[a];
+ 	if (slot->allot <= 0) {
++		if (unlikely(!servable && ++visits >= next_scan)) {
++			unsigned int scanned;
++			bool skipped = sfq_skip_rounds(q, &scanned);
++
++			/* Bound scans by the visits since the last scan. */
++			next_scan = visits + scanned;
++			if (skipped) {
++				servable = true;
++				goto next_slot;
++			}
++		}
+ 		q->tail = slot;
+ 		WRITE_ONCE(slot->allot, slot->allot + q->quantum);
++		if (slot->allot > 0)
++			servable = true;
+ 		goto next_slot;
+ 	}
+ 	skb = slot_dequeue_head(slot);
+-- 
+2.43.0
+
+
+diff --git a/tools/testing/selftests/tc-testing/tc-tests/qdiscs/drr.json b/tools/testing/selftests/tc-testing/tc-tests/qdiscs/drr.json
+index 2b61d8d79bde..367a9643bf42 100644
+--- a/tools/testing/selftests/tc-testing/tc-tests/qdiscs/drr.json
++++ b/tools/testing/selftests/tc-testing/tc-tests/qdiscs/drr.json
+@@ -86,5 +86,127 @@
+         "teardown": [
+             "$TC qdisc del dev $DUMMY root"
+         ]
++    },
++    {
++        "id": "3f3e",
++        "name": "DRR deficit after refilling a 1514-byte packet at quantum 256",
++        "category": [
++            "qdisc",
++            "drr"
++        ],
++        "plugins": {
++            "requires": "nsPlugin"
++        },
++        "setup": [
++            "$IP addr add 10.10.11.10/24 dev $DUMMY",
++            "$TC qdisc add dev $DUMMY root handle 1: drr",
++            "$TC class add dev $DUMMY parent 1: classid 1:1 drr quantum 256",
++            "$TC qdisc add dev $DUMMY parent 1:1 handle 10: netem delay 3s limit 10",
++            "$TC filter add dev $DUMMY parent 1: protocol ip prio 1 u32 match u32 0 0 flowid 1:1",
++            "ping -c 1 -s 1472 10.10.11.11 -I $DUMMY -W 0.01 >/dev/null 2>&1 || true",
++            "sleep 2",
++            "ping -c 1 -s 1472 10.10.11.11 -I $DUMMY -W 0.01 >/dev/null 2>&1 || true"
++        ],
++        "cmdUnderTest": "timeout 15 sh -c 'until $TC -s class show dev $DUMMY 2>/dev/null | grep -q \"deficit 22b\"; do sleep 0.1; done'",
++        "expExitCode": "0",
++        "verifyCmd": "$TC -s class show dev $DUMMY | grep -E 'backlog|deficit'",
++        "matchPattern": "backlog 1514b 1p requeues 0\\s+deficit 22b",
++        "matchCount": "1",
++        "teardown": [
++            "$TC qdisc del dev $DUMMY root"
++        ]
++    },
++    {
++        "id": "57a1",
++        "name": "DRR serves the class that fits its deficit first",
++        "category": [
++            "qdisc",
++            "drr"
++        ],
++        "plugins": {
++            "requires": "nsPlugin"
++        },
++        "setup": [
++            "$IP addr add 10.10.11.10/24 dev $DUMMY",
++            "$TC qdisc add dev $DUMMY root handle 1: drr",
++            "$TC class add dev $DUMMY parent 1: classid 1:1 drr quantum 256",
++            "$TC class add dev $DUMMY parent 1: classid 1:2 drr quantum 256",
++            "$TC qdisc add dev $DUMMY parent 1:1 handle 10: netem delay 4s limit 10",
++            "$TC qdisc add dev $DUMMY parent 1:2 handle 20: netem delay 4s limit 10",
++            "$TC filter add dev $DUMMY parent 1: protocol ip prio 1 u32 match ip dport 1111 0xffff flowid 1:1",
++            "$TC filter add dev $DUMMY parent 1: protocol ip prio 1 u32 match ip dport 2222 0xffff flowid 1:2",
++            "python3 -c \"import socket; a=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); b=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); a.sendto(b'A'*1472,('10.10.11.11',1111)); b.sendto(b'B'*472,('10.10.11.11',2222))\" >/dev/null 2>&1",
++            "sleep 2",
++            "python3 -c \"import socket; a=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); b=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); a.sendto(b'A'*1472,('10.10.11.11',1111)); b.sendto(b'B'*472,('10.10.11.11',2222))\" >/dev/null 2>&1"
++        ],
++        "cmdUnderTest": "timeout 15 sh -c 'until $TC -s class show dev $DUMMY 2>/dev/null | grep -q \"deficit 254b\"; do sleep 0.1; done'",
++        "expExitCode": "0",
++        "verifyCmd": "$TC -s class show dev $DUMMY | grep -E 'class drr|backlog|deficit'",
++        "matchPattern": "class drr 1:1 root leaf 10: quantum 256b\\s+backlog 3028b 2p requeues 0\\s+deficit 1Kb\\s+class drr 1:2 root leaf 20: quantum 256b\\s+backlog 514b 1p requeues 0\\s+deficit 254b",
++        "matchCount": "1",
++        "teardown": [
++            "$TC qdisc del dev $DUMMY root"
++        ]
++    },
++    {
++        "id": "6b1d",
++        "name": "DRR bulk refill keeps the deficit of a stab-inflated packet",
++        "category": [
++            "qdisc",
++            "drr"
++        ],
++        "plugins": {
++            "requires": "nsPlugin"
++        },
++        "setup": [
++            "$IP addr add 10.10.11.10/24 dev $DUMMY",
++            "$TC qdisc add dev $DUMMY root handle 1: stab mtu 2048 tsize 0 overhead 1048576 drr",
++            "$TC class add dev $DUMMY parent 1: classid 1:1 drr quantum 300",
++            "$TC qdisc add dev $DUMMY parent 1:1 handle 10: netem delay 3s limit 10",
++            "$TC filter add dev $DUMMY parent 1: protocol ip prio 1 u32 match u32 0 0 flowid 1:1",
++            "ping -c 1 -s 1472 10.10.11.11 -I $DUMMY -W 0.01 >/dev/null 2>&1 || true",
++            "sleep 2",
++            "ping -c 1 -s 1472 10.10.11.11 -I $DUMMY -W 0.01 >/dev/null 2>&1 || true"
++        ],
++        "cmdUnderTest": "timeout 15 sh -c 'until $TC -s class show dev $DUMMY 2>/dev/null | grep -q \"deficit 224b\"; do sleep 0.1; done'",
++        "expExitCode": "0",
++        "verifyCmd": "$TC -s class show dev $DUMMY | grep -E 'backlog|deficit'",
++        "matchPattern": "backlog 1Mb 1p requeues 0\\s+deficit 224b",
++        "matchCount": "1",
++        "teardown": [
++            "$TC qdisc del dev $DUMMY root"
++        ]
++    },
++    {
++        "id": "d8e1",
++        "name": "DRR bulk refill uses the smallest per-class quantum rounds",
++        "category": [
++            "qdisc",
++            "drr"
++        ],
++        "plugins": {
++            "requires": "nsPlugin"
++        },
++        "setup": [
++            "$IP addr add 10.10.11.10/24 dev $DUMMY",
++            "$TC qdisc add dev $DUMMY root handle 1: stab mtu 2048 tsize 0 overhead 1048576 drr",
++            "$TC class add dev $DUMMY parent 1: classid 1:1 drr quantum 300",
++            "$TC class add dev $DUMMY parent 1: classid 1:2 drr quantum 500",
++            "$TC qdisc add dev $DUMMY parent 1:1 handle 10: netem delay 4s limit 10",
++            "$TC qdisc add dev $DUMMY parent 1:2 handle 20: netem delay 4s limit 10",
++            "$TC filter add dev $DUMMY parent 1: protocol ip prio 1 u32 match ip dport 1111 0xffff flowid 1:1",
++            "$TC filter add dev $DUMMY parent 1: protocol ip prio 1 u32 match ip dport 2222 0xffff flowid 1:2",
++            "python3 -c \"import socket; a=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); b=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); a.sendto(b'A'*1472,('10.10.11.11',1111)); b.sendto(b'B'*1472,('10.10.11.11',2222))\" >/dev/null 2>&1",
++            "sleep 2",
++            "python3 -c \"import socket; a=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); b=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); a.sendto(b'A'*1472,('10.10.11.11',1111)); b.sendto(b'B'*1472,('10.10.11.11',2222))\" >/dev/null 2>&1"
++        ],
++        "cmdUnderTest": "timeout 15 sh -c 'until $TC -s class show dev $DUMMY 2>/dev/null | grep -q \"deficit 424b\"; do sleep 0.1; done'",
++        "expExitCode": "0",
++        "verifyCmd": "$TC -s class show dev $DUMMY | grep -E 'class drr|backlog|deficit'",
++        "matchPattern": "class drr 1:1 root leaf 10: quantum 300b\\s+backlog 2Mb 2p requeues 0\\s+deficit 629700b\\s+class drr 1:2 root leaf 20: quantum 500b\\s+backlog 1Mb 1p requeues 0\\s+deficit 424b",
++        "matchCount": "1",
++        "teardown": [
++            "$TC qdisc del dev $DUMMY root"
++        ]
+     }
+ ]
+-- 
+2.43.0
+

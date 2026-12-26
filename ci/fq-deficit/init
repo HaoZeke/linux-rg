@@ -1,0 +1,29 @@
+#!/bin/sh
+# First process of the deficit-refill guest. fq-burst prints RESULT lines.
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev /sys/kernel/debug /tmp
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/net
+if [ ! -c /dev/net/tun ]; then
+	mknod /dev/net/tun c 10 200
+	chmod 600 /dev/net/tun
+fi
+mount -t debugfs debugfs /sys/kernel/debug || echo 'FAIL debugfs'
+mkdir -p /sys/kernel/tracing
+mount -t tracefs tracefs /sys/kernel/tracing || echo 'FAIL tracefs'
+for arg in $(cat /proc/cmdline); do
+	case $arg in
+	fq.cases=*) export FQ_CASES=${arg#fq.cases=} ;;
+	fq.flows=*) export FQ_BURST_FLOWS=${arg#fq.flows=} ;;
+	esac
+done
+echo '=== the guest'
+/bin/fq-burst
+status=$?
+if [ "$status" -ne 0 ]; then
+	echo "FAIL fq-burst status $status"
+fi
+echo '=== the guest done'
+poweroff -f

@@ -20,6 +20,11 @@ reason for each patch.
     in the background from 85% of their limit down to 75%.
     `linux-rg-memcg.service` starts it, and is installed but not enabled.
   - `ci/memcg-bpf-ops` checks both in a KVM guest.
+- `0098` stops `fq` and `fq_codel` from walking every backlogged flow once
+  per quantum when a size table inflates a packet. The quanta still owed
+  are added in one pass. `fq_pie`, `drr` and `sfq` get the same bound. A
+  normal drain keeps its service order. `ci/fq-deficit` checks this in a
+  KVM guest.
 
 ### Tools
 
