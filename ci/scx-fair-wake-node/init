@@ -1,0 +1,96 @@
+#!/bin/sh
+# Init inside the QEMU guest for patch 0103. CPUs 0 and 1 are on node 0 and CPUs
+# 2 and 3 on node 1. Node 2 has only memory and is nearer to node 0 than node 1.
+# CPU 3 is an isolated cpuset partition, outside the scheduling domains.
+set -eu
+
+export PATH=/bin:/usr/bin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+mount -t cgroup2 none /sys/fs/cgroup
+echo '+cpu +cpuset' > /sys/fs/cgroup/cgroup.subtree_control
+mkdir /sys/fs/cgroup/cpu2 /sys/fs/cgroup/cpu3
+echo 3 > /sys/fs/cgroup/cpu3/cpuset.cpus
+echo isolated > /sys/fs/cgroup/cpu3/cpuset.cpus.partition
+ulimit -l unlimited
+
+fails=0
+check() {
+  if [ "$2" -eq 1 ]; then
+    printf 'PASS: %s\n' "$1"
+  else
+    printf 'FAIL: %s\n' "$1"
+    fails=$((fails + 1))
+  fi
+}
+field() { sed -n "s/^$1:.* $2=\([0-9]*\).*/\1/p" /tmp/out; }
+truth() { if [ "$@" ] 2>/dev/null; then echo 1; else echo 0; fi; }
+
+expect_bug=0
+grep -q 'rg_expect_0103_bug=1' /proc/cmdline && expect_bug=1
+
+echo '=== the guest is up ==='
+uname -r
+printf 'KASAN: %s, lockdep: %s\n' \
+  "$(grep -c kasan_report /proc/kallsyms || true)" \
+  "$([ -e /proc/lockdep ] && echo on || echo off)"
+printf 'nodes online: %s, nodes with CPUs: %s\n' \
+  "$(cat /sys/devices/system/node/online)" \
+  "$(cat /sys/devices/system/node/has_cpu)"
+printf 'CPU 3: %s cpuset partition\n' "$(cat /sys/fs/cgroup/cpu3/cpuset.cpus.partition)"
+for node in 0 1 2; do
+  printf 'node%d: cpus "%s" %s\n' "$node" \
+    "$(cat /sys/devices/system/node/node$node/cpulist)" \
+    "$(sed -n 's/^Node . //; /MemTotal/p' /sys/devices/system/node/node$node/meminfo)"
+done
+
+echo '--- fair load that is left after the switch to sched_ext ---'
+for cpu in 2 3; do
+  # Idle balancing can remove the load of CPU 2 before the switch ends, which it
+  # always did under TCG. Only the isolated CPU 3 has to show the bug.
+  all=$([ "$cpu" -eq 3 ] && echo 40 || echo 12)
+  fwn-probe pelt "$cpu" "$all" | tee /tmp/out
+  rounds=$(field pelt rounds)
+  stale=$(field pelt stale)
+  check "CPU $cpu: the hog exits just before its turn in $rounds of $all rounds" "$(truth "${rounds:-0}" -ge 3)"
+  if [ "$expect_bug" -eq 0 ]; then
+    check "CPU $cpu: no fair load stays after the switch ($stale of $rounds)" "$(truth "${stale:-1}" -eq 0)"
+  elif [ "$cpu" -eq 3 ]; then
+    check "CPU $cpu: fair load stays after the switch without 0103 ($stale of $rounds)" "$(truth "${stale:-0}" -gt 0)"
+  fi
+done
+
+echo '--- CPU-selected flag of queued wakeups ---'
+fwn-probe wake 2 500 | tee /tmp/out
+queued=$(field wake queued)
+flagged=$(field wake flagged)
+early=$(field wake early_flagged)
+check "wakeups went through the wakelist ($queued)" "$(truth "${queued:-0}" -ge 100)"
+check "no flag when select_cpu did not run ($early)" "$(truth "${early:-1}" -eq 0)"
+if [ "$expect_bug" -eq 1 ]; then
+  check "queued wakeups lose the flag without 0103 ($flagged of $queued have it)" "$(truth "${flagged:-1}" -eq 0)"
+else
+  check "queued wakeups keep the flag ($flagged of $queued)" "$(truth "${flagged:-0}" -eq "$queued")"
+fi
+
+echo '--- nodes that a search for an idle CPU looks at ---'
+fwn-probe idle 2 500 | tee /tmp/out
+found=$(field idle found_cpu2)
+empty=$(field idle node2_visits)
+check "the search finds the idle CPU of node 1 ($found of 500)" "$(truth "${found:-0}" -ge 250)"
+if [ "$expect_bug" -eq 1 ]; then
+  check "the search looks at node 2 without 0103 ($empty times)" "$(truth "${empty:-0}" -gt 0)"
+else
+  check "the search never looks at node 2 ($empty times)" "$(truth "${empty:-1}" -eq 0)"
+fi
+
+echo '--- load and unload under wakeups ---'
+fwn-probe churn 20 | tee /tmp/out
+check 'the scheduler is unloaded' "$(truth "$(cat /sys/kernel/sched_ext/state)" = disabled)"
+if [ -e /proc/lockdep_stats ]; then
+  check 'lockdep is still on' "$(truth "$(sed -n 's/.*debug_locks: *//p' /proc/lockdep_stats)" -eq 1)"
+fi
+
+printf 'scx-fair-wake-node test: %d checks failed\n' "$fails"
+poweroff -f

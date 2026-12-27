@@ -166,6 +166,7 @@ block does not match.
 | 0100 | erofs: buffered RWF_DONTCACHE reads and larger file-backed requests | Wenjie Qi <qiwenjie@xiaomi.com>: Backport of two commits of the tag erofs-for-7.5-rc1, tip 4df0770d65011cc5d96925561c8db5089f4d5b10, which Linux 7.4 does not contain. commit 9968f13782b0 |
 | 0101 | block: don't take i_rwsem in blkdev_llseek() | Frederic Nass <frederic.nass@clyso.com>: Backport of commit 755f95521055, which Linux 7.4 does not contain. commit 755f95521055 |
 | 0102 | mm: gup: batch PTE-mapped large folios in GUP-fast | Yeoreum Yun <yeoreum.yun@arm.com>: Backport of five commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 3d738020eaa6 |
+| 0103 | sched_ext: flush removed fair load, keep the CPU-selected flag, skip nodes without CPUs | Peng Huang <penghuang@google.com>: Backport of three commits of the branch for-7.5 of tj/sched_ext, tip afaeb6719b9a, which Linux 7.4 does not contain. commit 822f7ebbcd14 |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -441,6 +442,9 @@ billion instructions).
 | `0101`, eight processes on a 100 ms dm-delay device | 19.628 s (18.779-19.973) | 4.684 s (3.900-5.496) | 5 alternating QEMU TCG boots, generic KASAN and lockdep, 4 vCPUs; one process 2.862 s to 2.857 s |
 | `0102`, `try_grab_folio_fast()` calls for a 16 MiB `O_DIRECT` write from 64 KiB folios | 4096 | 256, and 256 calls that take 15 pages each | QEMU TCG with KASAN and lockdep; KVM gave the same counts |
 | `0102`, time to pin 16 MiB of 64 KiB folios with `gup_test` | 113 us | 18 us | 5 alternating KVM boots, AMD EPYC 9V74; single pages 116 us to 120 us |
+| `0103`, exits that left fair load on an isolated CPU when a `sched_ext` scheduler took over | 13 of 28 | 0 of 25 | QEMU TCG with KASAN and lockdep; KVM gave 11 of 26 and 0 of 26, and 8 of 10 and 0 of 10 on a CPU that is not isolated |
+| `0103`, queued wakeups that tell `ops.enqueue()` that `ops.select_cpu()` ran | 0 of 469 | 477 of 477 | the same guest |
+| `0103`, looks at a node without CPUs in 500 searches for an idle CPU | 500 | 0 | the same guest |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
@@ -537,6 +541,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through `/dev/uhid`, with Rust and without it, in a virtual machine
 - `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox, Landlock ABI 12, and `mseal`, in a virtual machine
+- `.github/workflows/scx-fair-wake-node.yml` -- fair load at the switch to `sched_ext`, the CPU-selected flag of queued wakeups, and idle searches past a node without CPUs, with `0103` and without it, with KASAN+lockdep, in a virtual machine
 - `.github/workflows/scx-idle-accounting.yml` -- `sched_ext` idle-throttled cgroup `cpu.stat` and `cpu.max` accounting with `0089` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/scx-rg-seat.yml` -- `cpu.weight`, `cpu.max`, and the longest stall of a task under `scx_rg_seat`, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it

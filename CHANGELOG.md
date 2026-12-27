@@ -66,6 +66,44 @@ reason for each patch.
   - `ci/gup-fast-batch` checks this in a KVM guest. Drop `0102` when the base
     kernel is 7.5.
 
+- `0103` takes three fixes for `sched_ext` from the branch `for-7.5` of
+  `tj/sched_ext`: `822f7ebbcd14` (Peng Huang), `77a227669756` (Kuba Piecuch)
+  and `18a5b2b1cd44` (Cheng-Yang Chou). They change nothing until a
+  `sched_ext` scheduler is loaded.
+  - A fair task that exits just before the scheduler takes over leaves no load
+    behind. Its CPU kept a `util_avg` of 1023 or 1024 while the scheduler ran,
+    in 13 of 28 such exits. After the patch it was 0 of 25.
+  - With that load, the PELT clock of the CPU falls behind once real-time work
+    runs there. It advanced 2382 to 2417 ms in 3.0 s and lost 596 to 623 ms.
+    After the patch it lost nothing.
+  - `ops.enqueue()` sees `SCX_ENQ_CPU_SELECTED` for a wakeup that the target CPU
+    enqueues. It was set in 0 of 469 before and in 477 of 477 after. If
+    `ops.select_cpu()` did not run, the flag stays clear. Only a scheduler with
+    `SCX_OPS_ALLOW_QUEUED_WAKEUP` gets such wakeups.
+  - With `SCX_OPS_BUILTIN_IDLE_PER_NODE`, 500 searches for an idle CPU looked at
+    a node that has only memory 500 times before and 0 times after. None of the
+    four machines has such a node.
+  - These numbers are from one QEMU TCG boot of each kernel with KASAN and
+    lockdep, 4 vCPUs and 3 nodes. Neither reported a fault.
+  - A KVM guest with the same checks agreed, on a Xeon 6973P-C and against 7.4
+    without this series. Exits that left load went from 11 of 26 to 0 of 26 on
+    an isolated CPU and from 8 of 10 to 0 of 10 on a CPU in the scheduling
+    domains, and the clock lost 599 ms of 3.0 s before and nothing after. The
+    flag went from 0 of 490 to 496 of 496, and the looks at the empty node from
+    500 to 0.
+  - The 28 and 25 exits under TCG are on a CPU in an isolated cpuset partition.
+    On a CPU in the scheduling domains, TCG gave 0 of 7 before and 0 of 9 after.
+    The switch is so slow there that idle balancing removes the load first.
+  - A guest always reports full CPU speed, and then the clock cannot fall
+    behind. For the clock, a test module set the speed to half.
+  - One earlier TCG boot of a kernel without `0103` stopped with an unhandled
+    `int3` in `__schedule()` while the scheduler was loaded and unloaded. The
+    cause is not known. The KVM guests did not show it.
+  - BORE is not touched. Its compiled functions are the same with the patch and
+    without it.
+  - `ci/scx-fair-wake-node` has the checks. Drop `0103` when the base kernel is
+    7.5.
+
 ## 7.4-12 - 2026-12-27
 
 ### Tools

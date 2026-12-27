@@ -1,0 +1,172 @@
+From 822f7ebbcd14c02358029ac72d5a2f1cedcdaab4 Mon Sep 17 00:00:00 2001
+From: Peng Huang <penghuang@google.com>
+Date: Tue, 8 Dec 2026 19:35:23 -0800
+Subject: [PATCH] sched_ext: flush removed fair load, keep the CPU-selected flag, skip nodes without CPUs
+
+Backport of three commits of the branch for-7.5 of tj/sched_ext, tip
+afaeb6719b9a, which Linux 7.4 does not contain.
+
+822f7ebbcd14 ("sched_ext, sched/fair: Flush removed fair load on
+scx_switched_all"), Peng Huang: the load of a fair task that exits stays
+in cfs_rq->removed until the next update of that cfs_rq. When a sched_ext
+scheduler takes all tasks, those updates stop. A cfs_rq whose last task
+had just exited then kept its utilization in rq->cfs.avg for as long as
+the scheduler ran. Together with the utilization of real-time tasks it
+makes an idle CPU look fully busy, and update_idle_rq_clock_pelt() books
+its time as lost, so rq_clock_pelt() falls behind. The switch now updates
+the blocked averages of each CPU once.
+
+77a227669756 ("sched/core: Preserve WF_RQ_SELECTED across queued
+wakeups"), Kuba Piecuch: a wakeup that goes through the wakelist of
+another CPU after select_task_rq() lost WF_RQ_SELECTED. ops.enqueue() of a
+scheduler with SCX_OPS_ALLOW_QUEUED_WAKEUP then saw no
+SCX_ENQ_CPU_SELECTED, although ops.select_cpu() had run. The flag now
+travels in task_struct::sched_rq_selected, like WF_MIGRATED does in
+sched_remote_wakeup. The fair class reads the flag only together with
+WF_SYNC, which the wakelist does not carry, so it decides as before.
+
+18a5b2b1cd44 ("sched_ext/idle: Skip nodes without CPUs"), Cheng-Yang Chou:
+with SCX_OPS_BUILTIN_IDLE_PER_NODE the search for an idle CPU went through
+all online nodes, also those that have only memory. It goes through the
+nodes with CPUs now.
+
+They apply to 7.4 with this series without a change to a line. Left out
+are 5d3b64b97096, which renumbers WF_MIGRATED and WF_CURRENT_CPU for
+shorter code, and afaeb6719b9a, which exposes SCX_WAKE_CURRENT_CPU because
+of that. The numbers stay those of 7.4. SCX_ENQ_CPU_SELECTED is exposed in
+7.4 already.
+
+---
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index effeacf9fb30..593e5dc7c63f 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1040,7 +1040,7 @@ struct task_struct {
+ 	/* Unserialized, strictly 'current' */
+ 
+ 	/*
+-	 * This field must not be in the scheduler word above due to wakelist
++	 * These fields must not be in the scheduler word above due to wakelist
+ 	 * queueing no longer being serialized by p->on_cpu. However:
+ 	 *
+ 	 * p->XXX = X;			ttwu()
+@@ -1050,9 +1050,11 @@ struct task_struct {
+ 	 *     p->on_rq = 0;			p->sched_remote_wakeup = Y;
+ 	 *
+ 	 * guarantees all stores of 'current' are visible before
+-	 * ->sched_remote_wakeup gets used, so it can be in this word.
++	 * ->sched_remote_wakeup and ->sched_rq_selected get used, so they can
++	 * be in this word.
+ 	 */
+ 	unsigned			sched_remote_wakeup:1;
++	unsigned			sched_rq_selected:1;
+ #ifdef CONFIG_RT_MUTEXES
+ 	unsigned			sched_rt_mutex:1;
+ #endif
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 253e578cbb91..02ca098a3643 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4019,13 +4019,20 @@ void sched_ttwu_pending(void *arg)
+ 	update_rq_clock(rq);
+ 
+ 	llist_for_each_entry_safe(p, t, llist, wake_entry.llist) {
++		int wake_flags = 0;
++
+ 		if (WARN_ON_ONCE(p->on_cpu))
+ 			smp_cond_load_acquire(&p->on_cpu, !VAL);
+ 
+ 		if (WARN_ON_ONCE(task_cpu(p) != cpu_of(rq)))
+ 			set_task_cpu(p, cpu_of(rq));
+ 
+-		ttwu_do_activate(rq, p, p->sched_remote_wakeup ? WF_MIGRATED : 0, &rf);
++		if (p->sched_remote_wakeup)
++			wake_flags |= WF_MIGRATED;
++		if (p->sched_rq_selected)
++			wake_flags |= WF_RQ_SELECTED;
++
++		ttwu_do_activate(rq, p, wake_flags, &rf);
+ 	}
+ 
+ 	/*
+@@ -4069,6 +4076,7 @@ static void __ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags
+ 	struct rq *rq = cpu_rq(cpu);
+ 
+ 	p->sched_remote_wakeup = !!(wake_flags & WF_MIGRATED);
++	p->sched_rq_selected = !!(wake_flags & WF_RQ_SELECTED);
+ 
+ 	WRITE_ONCE(rq->ttwu_pending, 1);
+ #ifdef CONFIG_SMP
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index 4d2fa6cf07f2..eb62e6593b57 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -9117,6 +9117,10 @@ static void scx_root_enable_workfn(struct kthread_work *work)
+ 	 * back to the RT class. The matching ext_server attach already
+ 	 * happened earlier; this only releases bandwidth and cannot fail.
+ 	 *
++	 * Also flush pending cfs_rq->removed entries on empty cfs_rqs
++	 * and propagate them to rq->cfs.avg in one pass before
++	 * periodic fair updates stop.
++	 *
+ 	 * In partial mode keep fair_server attached.
+ 	 */
+ 	if (scx_switched_all()) {
+@@ -9126,6 +9130,7 @@ static void scx_root_enable_workfn(struct kthread_work *work)
+ 			guard(rq_lock_irqsave)(rq);
+ 			update_rq_clock(rq);
+ 			dl_server_detach_bw(&rq->fair_server);
++			__sched_balance_update_blocked_averages(rq);
+ 		}
+ 	}
+ 
+diff --git a/kernel/sched/ext/idle.c b/kernel/sched/ext/idle.c
+index 922fbc3065cc..1e7b26869e8d 100644
+--- a/kernel/sched/ext/idle.c
++++ b/kernel/sched/ext/idle.c
+@@ -168,10 +168,10 @@ static s32 pick_idle_cpu_from_online_nodes(const struct cpumask *cpus_allowed, i
+ 	unvisited = this_cpu_ptr(&per_cpu_unvisited);
+ 
+ 	/*
+-	 * Restrict the search to the online nodes (excluding the current
++	 * Restrict the search to the nodes with CPUs (excluding the current
+ 	 * node that has been visited already).
+ 	 */
+-	nodes_copy(*unvisited, node_states[N_ONLINE]);
++	nodes_copy(*unvisited, node_states[N_CPU]);
+ 	node_clear(node, *unvisited);
+ 
+ 	/*
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 0baa60aa03ea..3c5c5893ada1 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -11954,10 +11954,15 @@ static unsigned long task_h_load(struct task_struct *p)
+ }
+ #endif /* !CONFIG_FAIR_GROUP_SCHED */
+ 
+-static void __sched_balance_update_blocked_averages(struct rq *rq)
++/*
++ * Update blocked PELT averages for fair and other classes on @rq.
++ * Caller must hold @rq's lock and have updated @rq's clock.
++ */
++void __sched_balance_update_blocked_averages(struct rq *rq)
+ {
+ 	bool decayed = false, done = true;
+ 
++	lockdep_assert_rq_held(rq);
+ 	update_blocked_load_tick(rq);
+ 
+ 	decayed |= __update_blocked_others(rq, &done);
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 962cfe9bae0e..207e7e8c0d0d 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3046,6 +3046,7 @@ extern struct task_struct *pick_task_idle(struct rq *rq, struct rq_flags *rf);
+ extern void update_group_capacity(struct sched_domain *sd, int cpu);
+ 
+ extern void sched_balance_trigger(struct rq *rq);
++void __sched_balance_update_blocked_averages(struct rq *rq);
+ 
+ extern int __set_cpus_allowed_ptr(struct task_struct *p, struct affinity_context *ctx);
+ extern void set_cpus_allowed_common(struct task_struct *p, struct affinity_context *ctx);

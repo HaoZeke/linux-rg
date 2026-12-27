@@ -1,0 +1,98 @@
+name: scx-fair-wake-node
+
+# Boot Linux 7.4 without patch 0103 and this series with it, both with KASAN and
+# lockdep, under a sched_ext scheduler that takes all tasks. GCC and Clang build
+# the touched files with W=1.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0103-sched-ext-fair-load-wake-flag-idle-node.patch
+      - 'ci/scx-fair-wake-node/**'
+      - .github/workflows/scx-fair-wake-node.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: scx-fair-wake-node-${{ hashFiles('0103-sched-ext-fair-load-wake-flag-idle-node.patch', 'ci/scx-fair-wake-node/*.config') }}
+          restore-keys: scx-fair-wake-node-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            zlib1g-dev pkg-config cpio busybox-static qemu-system-x86 \
+            clang lld llvm ccache dwarves
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo udevadm settle
+          sudo chmod 666 /dev/kvm
+      - name: Replay patched tree and unpack base 7.4
+        run: |
+          scripts/linux-rg-ci-replay "$HOME/linux-rg-srcdest" "$HOME/fwn-patched-tree"
+          mkdir -p "$HOME/fwn-base-tree"
+          tar -xf "$HOME/linux-rg-srcdest/linux-${{ steps.key.outputs.pkgver }}.tar.xz" \
+            -C "$HOME/fwn-base-tree"
+      - name: Check GCC and Clang W=1 on touched files
+        run: |
+          set -o pipefail
+          tree="$HOME/fwn-patched-tree/linux-${{ steps.key.outputs.pkgver }}"
+          objects='kernel/sched/core.o kernel/sched/fair.o kernel/sched/build_policy.o'
+          for cc in gcc llvm; do
+            out="$HOME/fwn-w1-$cc"
+            mkdir -p "$out"
+            flags=(ARCH=x86 -j"$(nproc)")
+            if [ "$cc" = llvm ]; then
+              flags+=(LLVM=1 LLVM_IAS=1)
+            fi
+            make -C "$tree" O="$out" "${flags[@]}" -s defconfig kvm_guest.config
+            cat ci/scx-fair-wake-node/guest.config >> "$out/.config"
+            make -C "$tree" O="$out" "${flags[@]}" -s olddefconfig prepare
+            make -C "$tree" O="$out" "${flags[@]}" W=1 KCFLAGS=-Werror $objects 2>&1 | tee "$out/w1.log"
+            for o in $objects; do grep -q "CC .*$o" "$out/w1.log"; done
+            ! grep -i 'warning:' "$out/w1.log"
+          done
+      - name: Verify that 7.4 has the three bugs
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/scx-fair-wake-node/run.sh \
+            "$HOME/fwn-base-tree/linux-${{ steps.key.outputs.pkgver }}" \
+            "$HOME/fwn-work-base" \
+            rg_expect_0103_bug=1 \
+            ci/scx-fair-wake-node/debug.config
+      - name: Verify the series with 0103
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/scx-fair-wake-node/run.sh \
+            "$HOME/fwn-patched-tree/linux-${{ steps.key.outputs.pkgver }}" \
+            "$HOME/fwn-work-patched" '' \
+            ci/scx-fair-wake-node/debug.config
+      - name: Keep guest logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scx-fair-wake-node-logs
+          path: |
+            ~/fwn-work-*/serial.log
+            ~/fwn-w1-*/w1.log
+          if-no-files-found: warn
