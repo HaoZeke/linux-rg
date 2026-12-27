@@ -5,6 +5,33 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0101` stops `blkdev_llseek()` from taking the block-device inode lock.
+  Buffered reads and writes hold that lock shared for the whole I/O. The
+  seek took it exclusive, so a seek waited for buffered reads already in
+  flight, and a read that arrived during the seek waited for the seek.
+  `fixed_size_llseek()` only needs `i_size_read()`, and the size of a block
+  device is updated under `bd_size_lock`. `pread()` and `O_DIRECT` use other
+  paths. A seek of a regular file stays as it was. `SEEK_CUR` on one shared
+  file description stays serialized by `f_lock`.
+  - Five alternating QEMU TCG boots (`qemu64`, 4 vCPUs, 1536 MiB) with
+    generic KASAN and lockdep. A 128 MiB ramdisk sits behind dm-delay of
+    100 ms (`0 262144 delay` on `/dev/ram0`). Each process opens the raw
+    delay device, with no filesystem mounted, and does 20 buffered `lseek`
+    plus 100 KiB `read` calls. The blocks are eight apart, so a later read
+    misses the page cache. One process: 2.862 s (2.674 to 2.945) before,
+    2.857 s (2.693 to 3.218) after, and those ranges overlap. Four
+    processes: 10.298 s (9.763 to 11.567) before, 3.446 s (3.376 to 4.564)
+    after. Eight processes: 19.628 s (18.779 to 19.973) before, 4.684 s
+    (3.900 to 5.496) after. Eight processes finish near one process. With
+    the lock they took 6.9 times one process. The gap that remains, 4.684 s
+    against 2.857 s, is what the wall clock still shows once the 100 ms
+    delays overlap. That remainder fits CPU work under TCG and KASAN on
+    four vCPUs, and this run did not time the CPU separately. Each boot
+    reported no KASAN fault and no lockdep warning. These wall times are
+    QEMU TCG.
+
 ## 7.4-12 - 2026-12-27
 
 ### Tools

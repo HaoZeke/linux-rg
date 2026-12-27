@@ -75,8 +75,9 @@ turns the Intel iGPU and iwlwifi options off. That profile also installs
 out-of-tree open NVIDIA module, not a patch in this tree.
 
 Patch decisions: `docs/patches.org`. Measurements and papers:
-`docs/literature.org`. The before and after for every unreleased change,
-with the guest and the limits of the run: `docs/v74-11-evidence.org`.
+`docs/literature.org`. The before and after through `0100`, with the guest
+and the limits of the run: `docs/v74-11-evidence.org`. The ranges for
+`0101` are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -163,6 +164,7 @@ block does not match.
 | 0098 | net/sched: bound the deficit-refill dequeue loops | Victor Nogueira <victor@mojatatu.com>: Backport of the net-next v5 series posted on 2026-12-21, which Linux 7.4 does not contain. |
 | 0099 | io_uring: add support for copy_file_range | Henrik Ma Johansson <dahankzter@gmail.com>: Backport of commit 00ec376dcd6550794a92abf7fa47191cc6390f1d from Jens Axboe's for-7.5/io_uring-20261221 pull request, which Linux 7.4 does not contain. commit 00ec376dcd65 |
 | 0100 | erofs: buffered RWF_DONTCACHE reads and larger file-backed requests | Wenjie Qi <qiwenjie@xiaomi.com>: Backport of two commits of the tag erofs-for-7.5-rc1, tip 4df0770d65011cc5d96925561c8db5089f4d5b10, which Linux 7.4 does not contain. commit 9968f13782b0 |
+| 0101 | block: don't take i_rwsem in blkdev_llseek() | Frederic Nass <frederic.nass@clyso.com>: Backport of commit 755f95521055, which Linux 7.4 does not contain. commit 755f95521055 |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -417,7 +419,8 @@ has the commands. `config.x86_64` sets `CONFIG_NET_SCH_BPF`,
 
 ## What the unreleased series measured
 
-`docs/v74-11-evidence.org` is the full record. A TCG time is software
+`docs/v74-11-evidence.org` is the full record through `0100`. The ranges
+for `0101` are in `CHANGELOG.md`. A TCG time is software
 emulation and is not a time on the machines above. KVM rows are named in
 that page. Instruction counts use `-icount` (one guest second is one
 billion instructions).
@@ -434,9 +437,16 @@ billion instructions).
 | `0098`, longest `fq` dequeue | 1205258 us | 1137 us | 5 alternating QEMU TCG boots |
 | `0099`, 64 MiB btrfs copy | opcode 65 returns `-EINVAL`; splice median 1024.827 ms | reflink median 7.844 ms, 241664 bytes written | QEMU TCG, 5 rounds; KVM reflink median 1.990 ms |
 | `0100`, mean cgroup memory under a 244 MiB limit | 203.0 MiB with cached reads | 10.8 MiB with `RWF_DONTCACHE` | QEMU TCG; KVM agreed at 205.7 to 11.0 MiB and the same 8322 to 1154 reads |
+| `0101`, eight processes on a 100 ms dm-delay device | 19.628 s (18.779-19.973) | 4.684 s (3.900-5.496) | 5 alternating QEMU TCG boots, generic KASAN and lockdep, 4 vCPUs; one process 2.862 s to 2.857 s |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
+
+`0101` times a seek of the block device itself. A seek of a file on a
+filesystem stays as it was, and so do `pread()` and `O_DIRECT`. The eight
+processes finish in 4.684 s, beside 2.857 s for one process, because the
+100 ms delays overlap. The time above one process fits CPU work under TCG
+and KASAN, and this run did not time the CPU separately.
 
 `0089` is the kernel idle-tick fix. The userspace scheduler `scx_rg_seat`
 is not part of this series. `0092` spends background write IOPS to buy the
@@ -448,7 +458,7 @@ does not apply to a child scope.
 
 - `CHANGELOG.md` -- what each tagged version brings
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
-- `docs/v74-11-evidence.org` -- before and after for the unreleased series, with the guest and the limits
+- `docs/v74-11-evidence.org` -- before and after through `0100`, with the guest and the limits. The `0101` ranges are in `CHANGELOG.md`
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr cgroup slices

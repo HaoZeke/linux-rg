@@ -118,6 +118,7 @@ _patches=(
   0098-net-sched-fq-deficit-refill-bound.patch
   0099-io-uring-copy-file-range.patch
   0100-fs-erofs-rwf-dontcache-fileio-bioset.patch
+  0101-block-dont-take-i_rwsem-in-blkdev_llseek.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

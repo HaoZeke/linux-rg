@@ -1,0 +1,51 @@
+From 755f95521055dd79e3092b5c72ca5729d99ea791 Mon Sep 17 00:00:00 2001
+From: Frederic Nass <frederic.nass@clyso.com>
+Date: Fri, 18 Dec 2026 16:05:19 +0100
+Subject: [PATCH] block: don't take i_rwsem in blkdev_llseek()
+
+Backport of commit 755f95521055, which Linux 7.4 does not contain.
+Sasha Levin queued the same diff for the 7.4 stable series. The queued
+hunk applies here with no context edit: blkdev_llseek() is still the
+function that takes the inode lock around fixed_size_llseek(). No other
+patch in this series edits block/fops.c.
+
+Buffered reads and writes of a block device hold that inode lock shared
+for the whole I/O, since c0e473a0d226 ("block: fix race between
+set_blocksize and read paths"). blkdev_llseek() took the same lock
+exclusive. A seek waited for every buffered read already in flight on
+that device, and a read that arrived while the seek waited then waited
+for the seek. Processes that seek and then read the same block device
+ran one at a time.
+
+pread() and O_DIRECT do not take this path. A seek of a regular file is
+unchanged. This is only the llseek method of a block device.
+
+The lock is not what keeps the size stable. blkdev_llseek() passes
+i_size_read() to fixed_size_llseek(), and the size of a block device is
+updated under bd_size_lock. The lock is left over from when
+block_llseek() wrote f_pos itself. Commit 5d48f3a2de56 switched that to
+fixed_size_llseek() and kept the lock.
+
+SEEK_CUR on one shared file description stays serialized. A block device
+file has neither FMODE_ATOMIC_POS nor iterate_shared, so SEEK_CUR takes
+f_lock. That behaviour is commit 1448959fe3d0, which v7.4 already has.
+
+Drop this patch when the base kernel has 755f95521055.
+
+diff --git a/block/fops.c b/block/fops.c
+--- a/block/fops.c
++++ b/block/fops.c
+@@ -587,12 +587,8 @@ const struct address_space_operations def_blk_aops = {
+ static loff_t blkdev_llseek(struct file *file, loff_t offset, int whence)
+ {
+ 	struct inode *bd_inode = bdev_file_inode(file);
+-	loff_t retval;
+ 
+-	inode_lock(bd_inode);
+-	retval = fixed_size_llseek(file, offset, whence, i_size_read(bd_inode));
+-	inode_unlock(bd_inode);
+-	return retval;
++	return fixed_size_llseek(file, offset, whence, i_size_read(bd_inode));
+ }
+ 
+ static int blkdev_fsync(struct file *filp, loff_t start, loff_t end,
