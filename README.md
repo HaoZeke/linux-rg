@@ -165,6 +165,7 @@ block does not match.
 | 0099 | io_uring: add support for copy_file_range | Henrik Ma Johansson <dahankzter@gmail.com>: Backport of commit 00ec376dcd6550794a92abf7fa47191cc6390f1d from Jens Axboe's for-7.5/io_uring-20261221 pull request, which Linux 7.4 does not contain. commit 00ec376dcd65 |
 | 0100 | erofs: buffered RWF_DONTCACHE reads and larger file-backed requests | Wenjie Qi <qiwenjie@xiaomi.com>: Backport of two commits of the tag erofs-for-7.5-rc1, tip 4df0770d65011cc5d96925561c8db5089f4d5b10, which Linux 7.4 does not contain. commit 9968f13782b0 |
 | 0101 | block: don't take i_rwsem in blkdev_llseek() | Frederic Nass <frederic.nass@clyso.com>: Backport of commit 755f95521055, which Linux 7.4 does not contain. commit 755f95521055 |
+| 0102 | mm: gup: batch PTE-mapped large folios in GUP-fast | Yeoreum Yun <yeoreum.yun@arm.com>: Backport of five commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 3d738020eaa6 |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -438,6 +439,8 @@ billion instructions).
 | `0099`, 64 MiB btrfs copy | opcode 65 returns `-EINVAL`; splice median 1024.827 ms | reflink median 7.844 ms, 241664 bytes written | QEMU TCG, 5 rounds; KVM reflink median 1.990 ms |
 | `0100`, mean cgroup memory under a 244 MiB limit | 203.0 MiB with cached reads | 10.8 MiB with `RWF_DONTCACHE` | QEMU TCG; KVM agreed at 205.7 to 11.0 MiB and the same 8322 to 1154 reads |
 | `0101`, eight processes on a 100 ms dm-delay device | 19.628 s (18.779-19.973) | 4.684 s (3.900-5.496) | 5 alternating QEMU TCG boots, generic KASAN and lockdep, 4 vCPUs; one process 2.862 s to 2.857 s |
+| `0102`, `try_grab_folio_fast()` calls for a 16 MiB `O_DIRECT` write from 64 KiB folios | 4096 | 256, and 256 calls that take 15 pages each | QEMU TCG with KASAN and lockdep; KVM gave the same counts |
+| `0102`, time to pin 16 MiB of 64 KiB folios with `gup_test` | 113 us | 18 us | 5 alternating KVM boots, AMD EPYC 9V74; single pages 116 us to 120 us |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
@@ -504,6 +507,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
 - `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
 - `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
+- `.github/workflows/gup-fast-batch.yml` -- `O_DIRECT` writes and `vmsplice` from 64 KiB folios, with `0102` and without it, in a virtual machine
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine

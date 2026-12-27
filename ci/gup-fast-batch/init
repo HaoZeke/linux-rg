@@ -1,0 +1,172 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. The kernel command line
+# has the parts to run in gup.parts, and the kernel in gup.kernel: new with
+# 0102, and old without it. Both have to give the right bytes and return every
+# reference. They differ in how many calls take the references.
+export PATH=/bin
+failed=0
+thp=/sys/kernel/mm/transparent_hugepage
+tracing=/sys/kernel/tracing
+
+title() { printf '\n=== %s\n' "$*"; }
+
+option() { sed -n "s/.*gup\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+
+wanted() {
+	case ",$(option parts)," in *",$1,"* | ,all,) return 0 ;; esac
+	return 1
+}
+
+# check TEXT CONDITION... prints one line, and counts what does not hold.
+check() {
+	text=$1
+	shift
+	if [ "$@" ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text ($*)"
+		failed=$((failed + 1))
+	fi
+}
+
+put() {
+	echo "\$ echo $1 > $2"
+	echo "$1" >"$2" || failed=$((failed + 1))
+}
+
+vmstat() { sed -n "s/^$1 //p" /proc/vmstat; }
+
+# load ARGUMENT... runs gup-load and keeps what it prints for value.
+load() {
+	echo "\$ gup-load $*"
+	gup-load "$@" >/tmp/out
+	status=$?
+	cat /tmp/out
+	check "gup-load $1 finished" $status -eq 0
+	check 'every byte is right' "$(value wrong_words)" = 0
+}
+
+value() { sed -n "s/^RESULT.* $1=\([0-9]*\).*/\1/p" /tmp/out; }
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t tracefs tracefs $tracing
+kernel=$(option kernel)
+uname -rv
+echo "$kernel kernel, $(nproc) processors, lru_gen $(cat /sys/kernel/mm/lru_gen/enabled)"
+if [ -e /proc/lockdep_stats ]; then
+	echo "KASAN and lockdep are on: $(grep -c ' kasan_report$' /proc/kallsyms) kasan_report, $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats) lock classes"
+fi
+
+# Only the buffers of gup-load ask for large folios, so a folio that is left at
+# the end is one that GUP kept.
+title 'folios of 64 KiB for MADV_HUGEPAGE, and a kprobe on each of the two functions'
+for file in "$thp"/hugepages-*/enabled "$thp"/hugepages-*/shmem_enabled; do
+	echo never >"$file"
+done
+# khugepaged takes the page table away for a moment while it looks for pages to
+# collapse, and GUP-fast then leaves the rest to the slow path. It sleeps while
+# calls are counted.
+put 3600000 $thp/khugepaged/scan_sleep_millisecs
+put madvise $thp/hugepages-64kB/enabled
+put advise $thp/hugepages-64kB/shmem_enabled
+# QEMU without KVM can crash when the kernel patches its code while other
+# processors run it. So the probes are set up once, and record-cmd, which
+# patches the scheduler, is off.
+put 0 /proc/sys/debug/kprobes-optimization
+put 0 $tracing/options/record-cmd
+probe() {
+	echo "\$ echo p:gup/$1 $2 refs=%si:u32 >> $tracing/kprobe_events"
+	echo "p:gup/$1 $2 refs=%si:u32" >>$tracing/kprobe_events &&
+		echo 'hist:keys=refs if comm == "gup-load"' \
+			>$tracing/events/gup/"$1"/trigger || failed=$((failed + 1))
+}
+probe fast try_grab_folio_fast
+probe more try_grab_folio
+
+# A buffer has 4096 pages, which is 256 folios of 64 KiB.
+for part in write splice; do
+	wanted $part || continue
+	device=
+	[ $part = splice ] || device=/dev/vda
+	for kind in anon shared order0; do
+		title "$part of 16 MiB, $kind"
+		# shellcheck disable=SC2086
+		load $part $device $kind
+		if [ $kind = order0 ]; then
+			check 'no page is in a large folio' "$(value folios)" -eq 0
+		else
+			check 'the buffer is 256 folios' "$(value folios)" -eq 256
+			check 'each folio is marked referenced' "$(value referenced)" -eq 256
+		fi
+		if [ "$kernel" = new ] && [ $kind != order0 ]; then
+			check 'one fast call for each folio' "$(value fast)" -eq 256
+			check 'one more call for its other 15 pages' "$(value more15)" -eq 256
+			check 'and no other call' "$(value more)" -eq 256
+		else
+			check 'one fast call for each page' "$(value fast)" -eq 4096
+			check 'and no other call' "$(value more)" -eq 0
+		fi
+	done
+done
+
+if wanted partial; then
+	title 'read-only folios, the first half exclusive to the process'
+	load partial /dev/vda
+	check 'the buffer is 256 folios' "$(value folios)" -eq 256
+	if [ "$kernel" = new ]; then
+		check 'each run ends before the ninth page' "$(value more7)" -eq 256
+		check 'no run has 16 pages' "$(value more15)" -eq 0
+	fi
+fi
+
+if wanted race; then
+	seconds=$(option seconds)
+	title 'a shared mapping, while two threads call MADV_DONTNEED'
+	load race /dev/vda shared "$seconds"
+	check 'the buffer is 256 folios' "$(value folios)" -eq 256
+	check 'the mapping changed' "$(value dontneed)" -gt 100
+	title 'anonymous memory, with MADV_DONTNEED, fork, MADV_COLLAPSE and khugepaged'
+	put 0 $thp/khugepaged/scan_sleep_millisecs
+	load race /dev/vda anon "$seconds"
+	check 'the mapping changed' "$(value dontneed)" -gt 100
+	check 'the process forked' "$(value forks)" -gt 0
+	check 'huge pages were made' "$(value collapses)" -gt 0
+	put 3600000 $thp/khugepaged/scan_sleep_millisecs
+	scans=$(cat $thp/khugepaged/full_scans)
+	check "khugepaged ran, with $scans scans and $(cat $thp/khugepaged/pages_collapsed) huge pages" \
+		"$scans" -gt 0
+fi
+
+title 'every reference came back'
+sleep 2
+# A counter that is below zero gets a line in the log.
+echo 1 >/proc/sys/vm/stat_refresh || failed=$((failed + 1))
+acquired=$(vmstat nr_foll_pin_acquired)
+check "$acquired pins were taken, and as many released" \
+	"$acquired" -eq "$(vmstat nr_foll_pin_released)"
+echo 1 >/proc/sys/vm/compact_memory
+for size in 64 2048; do
+	check "no anonymous folio of $size KiB is left" \
+		"$(cat $thp/hugepages-${size}kB/stats/nr_anon)" -eq 0
+done
+
+if wanted speed; then
+	# The kprobes would be part of the time.
+	for event in fast more; do
+		echo '!hist:keys=refs if comm == "gup-load"' >$tracing/events/gup/$event/trigger
+	done
+	echo >$tracing/kprobe_events
+	title 'the time to take 16 MiB with gup_test'
+	for kind in anon order0; do
+		echo "\$ gup-load speed $kind $(option rounds)"
+		gup-load speed $kind "$(option rounds)" || failed=$((failed + 1))
+	done
+fi
+
+echo
+echo "gup-fast-batch test: $failed checks failed"
+poweroff -f

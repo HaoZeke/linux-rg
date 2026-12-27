@@ -32,6 +32,40 @@ reason for each patch.
     reported no KASAN fault and no lockdep warning. These wall times are
     QEMU TCG.
 
+- `0102` lets GUP-fast take a large folio that is mapped by PTEs in one step,
+  from five commits of Linux 7.5. `O_DIRECT`, `vmsplice`, registered io_uring
+  buffers and RDMA get their pages this way. `process_vm_readv` does not.
+  - A 16 MiB `O_DIRECT` write from 64 KiB folios called
+    `try_grab_folio_fast()` 4096 times before, once for each page. Now it calls
+    it 256 times, once for each folio, and 256 calls of `try_grab_folio()` take
+    the other 15 pages of each. `vmsplice` has the same counts. Single pages
+    need 4096 calls, as before.
+  - All 256 folios are marked referenced after the write, before and after.
+    `0097` marks a folio once for each run of pages now, not once for each page.
+  - While two threads called `MADV_DONTNEED` on a shared mapping, an `O_DIRECT`
+    write stored no wrong byte: 347 MiB and 3230 `MADV_DONTNEED` calls in a QEMU
+    TCG guest, and 33193 MiB and 3623089 calls in a KVM guest, both with KASAN
+    and lockdep. Anonymous memory gave no wrong byte either, with `fork`,
+    `MADV_COLLAPSE` and khugepaged in addition. All pins were released, and
+    KASAN and lockdep reported nothing.
+  - The time to take 16 MiB with `gup_test`, as the median of five KVM boots of
+    each kernel in turn. Each cell is without a pin, then with one.
+
+    | Guest and pages | Before | After |
+    | --- | --- | --- |
+    | AMD EPYC 9V74, 64 KiB folios | 76 us, 113 us | 13 us, 18 us |
+    | AMD EPYC 9V74, single pages | 77 us, 116 us | 79 us, 120 us |
+    | Xeon Platinum 8573C, 64 KiB folios | 52 us, 84 us | 10 us, 15 us |
+    | Xeon Platinum 8573C, single pages | 53 us, 94 us | 55 us, 99 us |
+
+  - Single pages take 2 to 5% longer. The ranges with a pin overlap.
+  - This is the time to take the pages and not the speed of a disk. Nothing was
+    timed on the four machines.
+  - If a page is missing, or khugepaged works on that memory, the rest of the
+    request takes the slow path, as before.
+  - `ci/gup-fast-batch` checks this in a KVM guest. Drop `0102` when the base
+    kernel is 7.5.
+
 ## 7.4-12 - 2026-12-27
 
 ### Tools
