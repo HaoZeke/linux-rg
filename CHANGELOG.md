@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-12 - 2026-12-27
+
 ### Tools
 
 - `scx_rg_seat` is a sched_ext scheduler that follows `cpu.weight` and
