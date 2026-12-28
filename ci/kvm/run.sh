@@ -96,8 +96,51 @@ guest() {
 }
 
 # part NAME: the lines of one part of the console.
+# A printk on ttyS0 can land in the middle of a guest line. The timestamp
+# starts after the guest's text and the rest of that line follows the printk.
+# The guest line is joined, and the printk is kept as its own line.
 part() {
-	awk -v want="== $1" '/^== / { on = $0 == want; next } on' "$console"
+	awk -v want="== $1" '
+		function emit_held() {
+			if (!on) {
+				hold = ""
+				kmsg = ""
+				return
+			}
+			if (hold != "")
+				print hold
+			if (kmsg != "")
+				print kmsg
+			hold = ""
+			kmsg = ""
+		}
+		/^== / {
+			emit_held()
+			on = $0 == want
+			next
+		}
+		hold != "" {
+			if ($0 ~ /^\[[ ]*[0-9]+\.[0-9]+\]/)
+				emit_held()
+			else {
+				if (on) {
+					print hold $0
+					if (kmsg != "")
+						print kmsg
+				}
+				hold = ""
+				kmsg = ""
+				next
+			}
+		}
+		match($0, /\[[ ]*[0-9]+\.[0-9]+\]/) && RSTART > 1 {
+			hold = substr($0, 1, RSTART - 1)
+			kmsg = substr($0, RSTART)
+			next
+		}
+		on { print }
+		END { emit_held() }
+	' "$console"
 }
 
 failed=0
