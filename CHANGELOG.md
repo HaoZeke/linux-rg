@@ -5,6 +5,24 @@ reason for each patch.
 
 ## Unreleased
 
+- `0108` validates a qdisc size table before `->change()`, from Jamal Hadi
+  Salim's `9a03520119de` ("net/sched: validate the size table before a qdisc
+  change"). Linux 7.4 does not contain it. The hunk is that commit with no
+  edit, and it stays in `net/sched/sch_api.c`. `0098` edits the dequeue loops
+  of `fq`, `fq_codel`, `fq_pie`, `sfq` and `drr`, and does not edit this file.
+  `qdisc_change()` ran `->change()` and only then parsed `TCA_STAB`. A request
+  with valid options and an empty size table returned `-EINVAL` after the new
+  options were committed. `qdisc_create()` already checks the table before
+  `->init()`. The change path now parses the table first, and drops the new
+  table when the callback rejects the request.
+  - A QEMU TCG guest, 2 vCPUs, 2 GiB, generic KASAN and lockdep, and `sch_netem`
+    built in, entered a user and network namespace and added `netem` on `lo`
+    with a delay of 20 ms. One `RTM_NEWQDISC` then set the delay to 100 ms and
+    carried an empty `TCA_STAB`. The call returned `-EINVAL` on both kernels
+    (`errno` -22). A dump showed 100000000 ns without this patch and 20000000
+    ns with it. `lo` transmitted no packet (`tx_delta` 0). The guest reported
+    no KASAN fault and no lockdep warning. `ci/qdisc-stab` runs that guest.
+
 ## 7.4-14 - 2026-12-28
 
 - `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu

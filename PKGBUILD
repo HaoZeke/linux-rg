@@ -125,6 +125,7 @@ _patches=(
   0105-btrfs-async-data-csum-off-experimental.patch
   0106-io-uring-queue-7-4-bugfixes.patch
   0107-kvm-ioeventfd-post-write.patch
+  0108-net-sched-validate-size-table.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

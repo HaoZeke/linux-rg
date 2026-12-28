@@ -1,0 +1,46 @@
+From 9a03520119de7d430dfd03b94c8b54263688015e Mon Sep 17 00:00:00 2001
+From: Jamal Hadi Salim <jhs@mojatatu.com>
+Date: Wed, 16 Dec 2026 08:31:49 -0500
+Subject: [PATCH] net/sched: validate the size table before a qdisc change
+
+Backport of commit 9a03520119de, which Linux 7.4 does not contain.
+
+qdisc_change() ran ->change() and only then parsed TCA_STAB. A request
+with valid options and an empty size table returned -EINVAL after the
+new options were already committed. qdisc_create() already checks the
+table before ->init(). The change path now parses the table first, and
+drops the new table when the callback rejects the request.
+
+The diff is that commit with no edit. It stays in net/sched/sch_api.c.
+The qdisc files of 0098 are not touched.
+
+---
+diff --git a/net/sched/sch_api.c b/net/sched/sch_api.c
+index 6e3ecd1782f6f..ccb1243d16873 100644
+--- a/net/sched/sch_api.c
++++ b/net/sched/sch_api.c
+@@ -1464,9 +1464,6 @@ static int qdisc_change(struct Qdisc *sch, struct nlattr **tca,
+ 			NL_SET_ERR_MSG(extack, "Change of blocks is not supported");
+ 			return -EOPNOTSUPP;
+ 		}
+-		err = sch->ops->change(sch, tca[TCA_OPTIONS], extack);
+-		if (err)
+-			return err;
+ 	}
+ 
+ 	if (tca[TCA_STAB]) {
+@@ -1475,6 +1472,14 @@ static int qdisc_change(struct Qdisc *sch, struct nlattr **tca,
+ 			return PTR_ERR(stab);
+ 	}
+ 
++	if (tca[TCA_OPTIONS]) {
++		err = sch->ops->change(sch, tca[TCA_OPTIONS], extack);
++		if (err) {
++			qdisc_put_stab(stab);
++			return err;
++		}
++	}
++
+ 	ostab = rtnl_dereference(sch->stab);
+ 	rcu_assign_pointer(sch->stab, stab);
+ 	qdisc_put_stab(ostab);

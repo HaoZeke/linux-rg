@@ -171,6 +171,7 @@ block does not match.
 | 0105 | btrfs: calculate data checksums outside the experimental option | Qu Wenruo <wqu@suse.com>: Backport of Qu Wenruo's data checksum series and Josef Bacik's fast fsync waits from Linux 7.5. |
 | 0106 | io_uring: 24 fixes queued for Linux 7.4 stable | Hang Zhengyang <hang.zhengyang1010@gmail.com>: Backport of the 24 io_uring fixes in queue-7.4 of the stable-queue tree at e82fed8294d154d1d5fd7be111db494307b601e4. commit d7b3d59c8d1e |
 | 0107 | KVM: Add support for posting writes to userspace on ioeventfd writes | Thanos Makatos <thanos.makatos@nutanix.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit c1962eaba76c |
+| 0108 | net/sched: validate the size table before a qdisc change | Jamal Hadi Salim <jhs@mojatatu.com>: Backport of commit 9a03520119de, which Linux 7.4 does not contain. commit 9a03520119de |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -474,9 +475,15 @@ billion instructions).
 | `0106`, bytes of `siginfo` written into a process that cancels the `waitid` request of another one | 24 | 0 | the same guest |
 | `0106`, a 1 MiB zero-copy receive area 64 KiB off its 128 KiB buffer size | not checked, `EOPNOTSUPP` from the later driver step | `ERANGE` | the same guest with an e1000, which has no zero-copy receive |
 | `0107`, returns of `KVM_RUN` to the VMM for 10000 doorbells whose value a device thread gets | 10000 | 0 | 10 alternating KVM boots, AMD EPYC 7763; QEMU TCG with KASAN and lockdep gave 1000 and 0 for 1000. The guest still exits for each doorbell |
+| `0108`, delay left on `lo` after a rejected `netem` change with an empty size table | 100 ms | 20 ms | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs; both calls returned `-EINVAL` and `lo` sent no packet |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
+
+`0108` parses a qdisc size table before it commits a change. The guest
+above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
+asked for 100 ms and carried an empty size table. The dump showed 100 ms
+without the patch and 20 ms with it. `ci/qdisc-stab` runs that guest.
 
 `0101` times a seek of the block device itself. A seek of a file on a
 filesystem stays as it was, and so do `pread()` and `O_DIRECT`. The eight
@@ -568,6 +575,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
+- `.github/workflows/qdisc-stab.yml` -- a rejected netem change that carries an empty size table, with `0108` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with the open file that minted them, in a virtual machine
 - `.github/workflows/rg-shmring.yml` -- `/dev/rg_shmring`, including a 1000000-message run and the unload, in a virtual machine
 - `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through `/dev/uhid`, with Rust and without it, in a virtual machine

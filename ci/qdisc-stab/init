@@ -1,0 +1,69 @@
+#!/bin/sh
+# First process of the size-table guest. stab.kernel is new when 0108 is
+# applied and old when it is not. qdisc-stab enters a user and network
+# namespace, the same shape as unshare -Urn, and changes netem on lo.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "release $(uname -r)"
+
+opt() {
+	sed -n "s/.*stab\\.$1=\\([^ ]*\\).*/\\1/p" /proc/cmdline | head -n 1
+}
+
+check() {
+	text=$1
+	ok=$2
+	if [ "$ok" -eq 1 ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+if [ -f /proc/lockdep_stats ]; then
+	lockdep=1
+	echo "lock classes $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats)"
+else
+	lockdep=0
+fi
+check 'lockdep is on' "$lockdep"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	kasan=1
+else
+	kasan=0
+fi
+check 'KASAN is on' "$kasan"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_NET_SCH_NETEM=y'; then
+	netem=1
+else
+	netem=0
+fi
+check 'sch_netem is built in' "$netem"
+
+kernel=$(opt kernel)
+[ -n "$kernel" ] || kernel=new
+echo "+ unshare -Urn /bin/qdisc-stab $kernel"
+if unshare -Urn /bin/qdisc-stab "$kernel"; then
+	ran=1
+else
+	ran=0
+fi
+if [ "$kernel" = old ]; then
+	label='rejected change commits 100 ms (old)'
+else
+	label="rejected change keeps the delay ($kernel)"
+fi
+check "$label" "$ran"
+
+echo "qdisc-stab test: $failed checks failed"
+# The serial port sends on its own time, and "Power down" can cut into the line.
+sleep 1
+poweroff -f
