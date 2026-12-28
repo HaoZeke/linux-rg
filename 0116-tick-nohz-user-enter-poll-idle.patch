@@ -1,0 +1,235 @@
+From 726f0bebc686cd2fa96b98342266cf9a91dcab39 Mon Sep 17 00:00:00 2001
+From: Marco Crivellari <marco.crivellari@suse.com>
+Date: Thu, 12 Nov 2026 16:38:09 +0000
+Subject: [PATCH] tick/nohz: stop the tick on user return and on polling idle
+
+Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for
+Linux 7.5 and which Linux 7.4 does not contain. They apply in that
+order, with no change to a line. Only include/linux/tick.h,
+kernel/context_tracking.c, kernel/time/tick-sched.c and
+kernel/sched/idle.c change. kernel/sched/fair.c, kernel/sched/core.c,
+kernel/sched/deadline.c and kernel/sched/bore.c are not touched.
+
+726f0bebc686 ("tick/nohz: Re-evaluate the tick on return to user
+space"). On a nohz_full CPU the tick is re-evaluated on IRQ exit and
+on idle exit. A tick left running in the kernel, because a dependency
+was cleared without a kick or because a timer was cancelled, fires
+once in userspace before the next IRQ exit stops it. Context tracking
+now stops it immediately before userspace resumes. When the tick is
+already stopped, this is a few flag tests.
+
+9a4096ac1229 ("sched/idle: Don't handle polling idle as dynticks
+idle"). TS_FLAG_INIDLE tells nohz that the idle loop owns the tick.
+idle=poll sets that flag while polling, and cpu_idle_poll() does not
+return to the idle loop when an interrupt arrives, so a restarted tick
+is not stopped until something sets TIF_NEED_RESCHED. The tick then
+keeps running after the wake-up and interrupts userspace. Dynticks
+idle is now entered only from cpuidle_idle_call(), and left before
+cpu_idle_poll(). While polling, the tick is managed on IRQ exit as for
+a running task. On a nohz_full CPU it stays stopped, so the wake-up
+has nothing left to stop. On another CPU, leaving dynticks idle
+restarts the tick as before. tick_nohz_idle_enter() may run on each
+idle iteration and always with interrupts disabled.
+tick_nohz_idle_exit() may run outside dynticks idle and with
+interrupts disabled.
+
+develop had already published 0112 for zswap writeback, so this
+backport is 0116. Drop it when the base kernel is 7.5.
+
+---
+diff --git a/include/linux/tick.h b/include/linux/tick.h
+index b121c5d..8bfbb05 100644
+--- a/include/linux/tick.h
++++ b/include/linux/tick.h
+@@ -269,6 +269,7 @@ static inline void tick_dep_clear_signal(struct signal_struct *signal,
+ extern void tick_nohz_full_kick_cpu(int cpu);
+ extern void __tick_nohz_task_switch(void);
+ extern void __init tick_nohz_full_setup(cpumask_var_t cpumask);
++extern void __tick_nohz_user_enter(void);
+ #else
+ static inline bool tick_nohz_full_enabled(void) { return false; }
+ static inline bool tick_nohz_full_cpu(int cpu) { return false; }
+@@ -294,6 +295,7 @@ static inline void tick_dep_clear_signal(struct signal_struct *signal,
+ static inline void tick_nohz_full_kick_cpu(int cpu) { }
+ static inline void __tick_nohz_task_switch(void) { }
+ static inline void tick_nohz_full_setup(cpumask_var_t cpumask) { }
++static inline void __tick_nohz_user_enter(void) { }
+ #endif
+ 
+ static inline void tick_nohz_task_switch(void)
+@@ -302,6 +304,12 @@ static inline void tick_nohz_task_switch(void)
+ 		__tick_nohz_task_switch();
+ }
+ 
++static inline void tick_nohz_user_enter(void)
++{
++	if (tick_nohz_full_enabled())
++		__tick_nohz_user_enter();
++}
++
+ static inline void tick_nohz_user_enter_prepare(void)
+ {
+ 	if (tick_nohz_full_cpu(smp_processor_id()))
+diff --git a/kernel/context_tracking.c b/kernel/context_tracking.c
+index a743e7f..8e898b3 100644
+--- a/kernel/context_tracking.c
++++ b/kernel/context_tracking.c
+@@ -24,6 +24,7 @@
+ #include <linux/export.h>
+ #include <linux/kprobes.h>
+ #include <trace/events/rcu.h>
++#include <linux/tick.h>
+ 
+ 
+ DEFINE_PER_CPU(struct context_tracking, context_tracking) = {
+@@ -470,6 +471,17 @@ void noinstr __ct_user_enter(enum ctx_state state)
+ 				vtime_user_enter(current);
+ 				instrumentation_end();
+ 			}
++
++			/*
++			 * On nohz_full CPUs the tick may have been left running in the
++			 * kernel, e.g. kept by a tick dependency that is now gone.
++			 * Stop it now rather than let it interrupt userspace once
++			 * more before the next IRQ exit notices.
++			 */
++			instrumentation_begin();
++			tick_nohz_user_enter();
++			instrumentation_end();
++
+ 			/*
+ 			 * Other than generic entry implementation, we may be past the last
+ 			 * rescheduling opportunity in the entry code. Trigger a self IPI
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index 717d566..8019186 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -193,6 +193,8 @@ static void cpuidle_idle_call(bool stop_tick)
+ 		return;
+ 	}
+ 
++	tick_nohz_idle_enter();
++
+ 	if (cpuidle_not_available(drv, dev)) {
+ 		idle_call_stop_or_retain_tick(stop_tick);
+ 
+@@ -303,7 +305,6 @@ static void do_idle(void)
+ 	 */
+ 
+ 	__current_set_polling();
+-	tick_nohz_idle_enter();
+ 
+ 	while (!need_resched()) {
+ 
+@@ -349,7 +350,15 @@ static void do_idle(void)
+ 		 * idle as we know that the IPI is going to arrive right away.
+ 		 */
+ 		if (cpu_idle_force_poll || tick_check_broadcast_expired()) {
+-			tick_nohz_idle_restart_tick();
++			/*
++			 * Polling idle is not dynticks idle: leave it before
++			 * polling so that the tick is managed on IRQ exit as for
++			 * a running task. On nohz_full CPUs it stays stopped and
++			 * nothing is left to do on wake-up that would delay the
++			 * task. On other CPUs, leaving dynticks idle restarts it
++			 * as before.
++			 */
++			tick_nohz_idle_exit();
+ 			cpu_idle_poll();
+ 		} else {
+ 			cpuidle_idle_call(got_tick);
+diff --git a/kernel/time/tick-sched.c b/kernel/time/tick-sched.c
+index 867d83a..7f25e15 100644
+--- a/kernel/time/tick-sched.c
++++ b/kernel/time/tick-sched.c
+@@ -1032,6 +1032,28 @@ static void tick_nohz_full_stop_tick(struct tick_sched *ts, int cpu)
+ 	else
+ 		tick_nohz_retain_tick(ts);
+ }
++
++void __tick_nohz_user_enter(void)
++{
++	struct tick_sched *ts;
++	int cpu;
++
++	lockdep_assert_irqs_disabled();
++
++	cpu = smp_processor_id();
++	if (!tick_nohz_full_cpu(cpu))
++		return;
++
++	ts = this_cpu_ptr(&tick_cpu_sched);
++	if (!tick_sched_flag_test(ts, TS_FLAG_NOHZ))
++		return;
++
++	if (tick_sched_flag_test(ts, TS_FLAG_STOPPED))
++		return;
++
++	if (can_stop_full_tick(cpu, ts))
++		tick_nohz_full_stop_tick(ts, cpu);
++}
+ #endif /* CONFIG_NO_HZ_FULL */
+ 
+ static void tick_nohz_restart_sched_tick(struct tick_sched *ts, ktime_t now)
+@@ -1209,23 +1231,22 @@ static void tick_nohz_clock_wakeup(struct tick_sched *ts)
+ /**
+  * tick_nohz_idle_enter - prepare for entering idle on the current CPU
+  *
+- * Called when we start the idle loop.
++ * Called with IRQs disabled on each idle loop iteration that enters
++ * cpuidle. Only the first call enters dynticks idle.
+  */
+ void tick_nohz_idle_enter(void)
+ {
+-	struct tick_sched *ts;
++	struct tick_sched *ts = this_cpu_ptr(&tick_cpu_sched);
+ 
+-	lockdep_assert_irqs_enabled();
++	lockdep_assert_irqs_disabled();
+ 
+-	local_irq_disable();
++	if (tick_sched_flag_test(ts, TS_FLAG_INIDLE))
++		return;
+ 
+-	ts = this_cpu_ptr(&tick_cpu_sched);
+ 	WARN_ON_ONCE(ts->timer_expires_base);
+ 	tick_sched_flag_set(ts, TS_FLAG_INIDLE);
+ 	ts->idle_entrytime = ktime_get();
+ 	tick_nohz_clock_sleep(ts);
+-
+-	local_irq_enable();
+ }
+ 
+ /**
+@@ -1397,15 +1418,20 @@ static void tick_nohz_idle_update_tick(struct tick_sched *ts, ktime_t now)
+  *        as long as possible.
+  *   2.2) If the tick has dependencies, restart the tick.
+  *
++ * Also called before polling idle, which is not dynticks idle: it may
++ * therefore be called outside dynticks idle, with or without IRQs
++ * disabled.
+  */
+ void tick_nohz_idle_exit(void)
+ {
+ 	struct tick_sched *ts = this_cpu_ptr(&tick_cpu_sched);
+ 	ktime_t now;
+ 
+-	local_irq_disable();
++	guard(irqsave)();
++
++	if (!tick_sched_flag_test(ts, TS_FLAG_INIDLE))
++		return;
+ 
+-	WARN_ON_ONCE(!tick_sched_flag_test(ts, TS_FLAG_INIDLE));
+ 	WARN_ON_ONCE(ts->timer_expires_base);
+ 
+ 	tick_sched_flag_clear(ts, TS_FLAG_INIDLE);
+@@ -1416,8 +1442,6 @@ void tick_nohz_idle_exit(void)
+ 		tick_nohz_dyntick_stop(ts, now);
+ 		tick_nohz_idle_update_tick(ts, now);
+ 	}
+-
+-	local_irq_enable();
+ }
+ 
+ /*

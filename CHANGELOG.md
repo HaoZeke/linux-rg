@@ -62,6 +62,51 @@ reason for each patch.
     `fs/fuse/file.o` has no warning with `W=1` on that configuration.
     `ci/fuse-async-ra` runs that guest.
 
+- `0116` stops a tick that is still due before a `nohz_full` CPU returns
+  to user space, and does not treat polling idle as dynticks idle. Two
+  commits that mainline merged for Linux 7.5: `726f0bebc686` ("tick/nohz:
+  Re-evaluate the tick on return to user space") and `9a4096ac1229`
+  ("sched/idle: Don't handle polling idle as dynticks idle"). Linux 7.4
+  has neither. Only `include/linux/tick.h`, `kernel/context_tracking.c`,
+  `kernel/time/tick-sched.c` and `kernel/sched/idle.c` change.
+  `kernel/sched/fair.c`, `kernel/sched/core.c`, `kernel/sched/deadline.c`
+  and `kernel/sched/bore.c` are not touched. develop had already
+  published `0112`, so this backport is `0116`.
+  - On a `nohz_full` CPU the tick is re-evaluated on IRQ exit and on
+    idle exit. A tick left running in the kernel, because a dependency
+    was cleared without a kick or because a timer was cancelled, fires
+    once in userspace before the next IRQ exit stops it. Context
+    tracking now stops it before userspace resumes. When the tick is
+    already stopped, this is a few flag tests.
+  - `TS_FLAG_INIDLE` tells nohz that the idle loop owns the tick.
+    `idle=poll` set that flag while polling, and `cpu_idle_poll()` does
+    not return to the idle loop when an interrupt arrives, so a
+    restarted tick kept running until `TIF_NEED_RESCHED`. Dynticks idle
+    is now entered only from `cpuidle_idle_call()`, and left before
+    `cpu_idle_poll()`. While polling, the tick is managed on IRQ exit
+    as for a running task. On a `nohz_full` CPU it stays stopped.
+  - One QEMU TCG boot of each kernel, `thread=multi` and no KVM,
+    `qemu64`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, booted with
+    `nohz_full=1 rcu_nocbs=1 idle=poll`. A thread pinned to CPU 1 slept
+    500 ms so that CPU entered poll idle, then spun in userspace for
+    1 s. The parent, pinned to CPU 0, read CPU 1's local-timer count in
+    `/proc/interrupts` when the sleep started, when the thread was back
+    in userspace, and when the spin ended. It did not read `/proc`
+    during the spin. CPU 1 idle time rose on both kernels, from 994 to
+    1041 without the patch and from 814 to 863 with it. Those are
+    `USER_HZ` ticks of 10 ms: 47 ticks and 49 ticks, about 0.5 s. The
+    kernel runs at `HZ` 1000. During the sleep the local timer rose by
+    440 without the patch and by 5 with it. During the spin it rose by
+    12 on both kernels. This guest measures `9a4096ac1229` only. It does
+    not measure `726f0bebc686`. The spin does not keep a tick of about
+    1000 Hz on either kernel: the first IRQ exit after idle exit stops a
+    tick that polling idle had restarted.
+    Neither guest reported a KASAN fault or a lockdep warning.
+    `ci/nohz-poll-tick` runs that guest. `tick-sched.c`,
+    `context_tracking.c` and `idle.c` have no warning with `W=1` under
+    GCC in that configuration. Drop the patch when the base kernel is
+    7.5.
+
 - `0117` does not take the XFS IOLOCK for `POSIX_FADV_WILLNEED`. It is
   Josef Bacik's `4544bb18ff1c` ("xfs: don't take the IOLOCK for
   POSIX_FADV_WILLNEED"), which mainline merged for Linux 7.5 and which

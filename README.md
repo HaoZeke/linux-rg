@@ -180,6 +180,7 @@ block does not match.
 | 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
 | 0114 | block: skip quiescing the queue for the default elevator | Qiliang Yuan <qiliang.yuan@linux.dev>: Backport of commit 335fb7c7b897, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 335fb7c7b897 |
 | 0115 | fuse: fix async readahead check during congestion | Luis Henriques <luis@igalia.com>: Backport of commit 7a44c4abe110, which Linux 7.4 does not contain. commit 7a44c4abe110 |
+| 0116 | tick/nohz: stop the tick on user return and on polling idle | Marco Crivellari <marco.crivellari@suse.com>: Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 726f0bebc686 |
 | 0117 | xfs: don't take the IOLOCK for POSIX_FADV_WILLNEED | Josef Bacik <josef@bacik.io>: Backport of commit 4544bb18ff1c, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 4544bb18ff1c |
 | 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
 <!-- linux-rg-patch-table:end -->
@@ -580,9 +581,9 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, and v7.4-15 shipped `0108` through `0112`. `CHANGELOG.md` has the
-same before and after. The last rows of the table, `0114`, `0115`, `0117`, and `0118`,
-are not in a tagged release. A TCG time is software emulation and is not a time
-on the machines above.
+same before and after. The last rows of the table, `0114`, `0115`,
+`0116`, `0117`, and `0118`, are not in a tagged release. A TCG time is
+software emulation and is not a time on the machines above.
 
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
@@ -610,6 +611,8 @@ on the machines above.
 | `0112`, `written_back_pages`, and `stored_pages` after that scan | 0 to 2941, and 6240 to 1 | 0 to 396, and 6240 to 5844 | the same guests; `reject_reclaim_fail` went from 0 to 16 without the patch and from 0 to 1 with it. 5844 is 6240 minus the 396 pages written back. Neither guest reported a KASAN fault or a lockdep warning |
 | `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]`. This row is not in a tagged release |
 | `0115`, pages a congested FUSE daemon reads across a split readahead window | 0-9, async tail absent | 0-9 and 11-20, including 16-20 | one QEMU TCG boot of each kernel, `qemu64`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `max_background` 1. This row is not in a tagged release |
+| `0116`, local-timer interrupts on CPU 1 during a 500 ms poll-idle sleep | 440 | 5 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `nohz_full=1 rcu_nocbs=1 idle=poll` |
+| `0116`, the same count during the following 1 s userspace spin | 12 | 12 | the same guest |
 | `0117`, sum of 40 `POSIX_FADV_WILLNEED` calls while a buffered write loops | 6.839 s (6.274-7.209) | 0.628 s (0.608-0.686) | five alternating QEMU TCG boots, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, 6 MiB XFS file, generic KASAN and lockdep |
 | `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB. This row is not in a tagged release |
 
@@ -617,6 +620,13 @@ on the machines above.
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
 asked for 100 ms and carried an empty size table. The dump showed 100 ms
 without the patch and 20 ms with it. `ci/qdisc-stab` runs that guest.
+
+`0116` leaves the tick stopped while a `nohz_full` CPU polls in idle.
+The guest in the `0116` rows pinned a thread to CPU 1, slept 500 ms,
+then spun in userspace for 1 s. The local timer on CPU 1 rose by 440
+during the sleep without the patch and by 5 with it. The following spin
+rose by 12 on both kernels. That guest measures `9a4096ac1229` only.
+`726f0bebc686` is not measured. `ci/nohz-poll-tick` runs that guest.
 
 `0101` times a seek of the block device itself. A seek of a file on a
 filesystem stays as it was, and so do `pread()` and `O_DIRECT`. The eight
@@ -705,6 +715,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/net-fence.yml` -- the radio, Bluetooth, and egress fences in a virtual machine
 - `.github/workflows/net-fq-vsock.yml` -- `fq` on an Ethernet device and `/dev/vhost-vsock`, in a virtual machine
 - `.github/workflows/net-secret.yml` -- ICMP Timestamp replies and the TCP secret of a network namespace, with `0061` and without it
+- `.github/workflows/nohz-poll-tick.yml` -- the local timer after polling idle on a `nohz_full` CPU, with `0116` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine

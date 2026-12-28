@@ -1,0 +1,109 @@
+#!/bin/sh
+# First process. polltick.mode is new when 0116 is applied and old when
+# it is not. poll-tick pins a thread to CPU 1, sleeps into poll idle, then
+# spins in userspace for one second.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "release $(uname -r)"
+
+opt() {
+	sed -n "s/.*polltick\\.$1=\\([^ ]*\\).*/\\1/p" /proc/cmdline | head -n 1
+}
+
+check() {
+	text=$1
+	ok=$2
+	if [ "$ok" -eq 1 ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+if [ -f /proc/lockdep_stats ]; then
+	lockdep=1
+	echo "lock classes $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats)"
+else
+	lockdep=0
+fi
+check 'lockdep is on' "$lockdep"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	kasan=1
+else
+	kasan=0
+fi
+check 'KASAN is on' "$kasan"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_NO_HZ_FULL=y'; then
+	full=1
+else
+	full=0
+fi
+check 'CONFIG_NO_HZ_FULL is on' "$full"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_NO_HZ=y'; then
+	nohz=1
+else
+	nohz=0
+fi
+check 'CONFIG_NO_HZ is on' "$nohz"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_KASAN_GENERIC=y'; then
+	generic=1
+else
+	generic=0
+fi
+check 'generic KASAN is on' "$generic"
+
+mask=$(cat /sys/devices/system/cpu/nohz_full 2>/dev/null || true)
+echo "nohz_full mask ${mask}"
+case " $mask " in
+*' 1 '* | ' 1' | '1 ' | '1')
+	fullcpu=1
+	;;
+*)
+	# cpumask_pr_args prints "1" or "1," with no extra spaces.
+	if [ "$mask" = 1 ]; then
+		fullcpu=1
+	else
+		fullcpu=0
+	fi
+	;;
+esac
+check 'CPU 1 is nohz_full' "$fullcpu"
+
+dmesg | grep -F 'using polling idle threads' >/dev/null && poll=1 || poll=0
+check 'idle=poll' "$poll"
+
+dmesg | grep -F 'NO_HZ: Full dynticks CPUs:' >/dev/null && dyn=1 || dyn=0
+check 'full dynticks announced' "$dyn"
+
+dmesg | grep -F 'Offload RCU callbacks from CPUs: 1' >/dev/null && nocb=1 || nocb=0
+check 'rcu_nocbs offloads CPU 1' "$nocb"
+
+mode=$(opt mode)
+[ -n "$mode" ] || mode=new
+echo "+ /bin/poll-tick $mode"
+if /bin/poll-tick "$mode"; then
+	ran=1
+else
+	ran=0
+fi
+if [ "$mode" = old ]; then
+	label='local timer runs during poll idle (old)'
+else
+	label="local timer stays stopped during poll idle ($mode)"
+fi
+check "$label" "$ran"
+
+echo "nohz-poll-tick test: $failed checks failed"
+# The serial port sends on its own time, and "Power down" can cut into the line.
+sleep 1
+poweroff -f
