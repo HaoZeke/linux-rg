@@ -174,21 +174,23 @@ block does not match.
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
 fast fsync waits for ordered IO before it copies the sums. The option stays
 off. Zone placement is not included, and the include added by `0097` in
-`fs/btrfs/compression.c` is unchanged. A QEMU TCG guest, with `thread=multi`
-and no KVM, 4 vCPUs, 2 GiB, virtio-blk, crc32c, KASAN and lockdep, and the
-experimental option unset, wrote 64 MiB seven times on each kernel,
-alternating. fio `job_runtime` median was 134394 ms without this patch
-(range 124766 to 144281) and 135063 ms with it (range 128372 to 148121).
-The ranges overlap, so that is not a measured speed change. A later 4 MiB
-write entered `csum_one_bio_work` on a kworker only with this patch: work
-hits were 0 on every round without it and 2, 3, 2, 3, 2, 3, 3 with it. The
-guest reported no KASAN or lockdep fault. The same kernel, with 1 GiB of
-RAM and twelve processes spinning, overwrote 16 MiB by asynchronous
-`O_DIRECT` while a fast fsync ran, fsynced again after the writes
-completed, and reset without unmounting. Five rounds each read 4096 blocks
-after remount, with eio 0, stale 0 and bad 0. Each fsync during the writes
-returned 0, and all 16 writes had finished by the time it returned. No
-checksum failure was reported.
+`fs/btrfs/compression.c` is unchanged. develop had already published `0104`
+for the dst tclassid backport in 7.4-13, so this backport is `0105`. A QEMU
+TCG guest, with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, virtio-blk,
+crc32c, KASAN and lockdep, and the experimental option unset, wrote 64 MiB
+seven times on each kernel, alternating. fio `job_runtime` median was
+134394 ms without this patch (range 124766 to 144281) and 135063 ms with it
+(range 128372 to 148121). The ranges overlap, so that is not a measured
+speed change. A later 4 MiB write entered `csum_one_bio_work` on a kworker
+only with this patch: work hits were 0 on every round without it and 2, 3,
+2, 3, 2, 3, 3 with it. The guest reported no KASAN or lockdep fault. The
+same kernel, with 1 GiB of RAM and twelve processes spinning, overwrote 16
+MiB by asynchronous `O_DIRECT` while a fast fsync ran, fsynced again after
+the writes completed, and reset without unmounting. Five rounds each read
+4096 blocks after remount, with eio 0, stale 0 and bad 0. Each fsync during
+the writes returned 0, and all 16 writes had finished by the time it
+returned. No checksum failure was reported.
+
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and

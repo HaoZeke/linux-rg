@@ -5,8 +5,6 @@ reason for each patch.
 
 ## Unreleased
 
-### Kernel
-
 - `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu
   Wenruo's series of 2026-11-27, and waits for ordered IO in a fast fsync,
   from Josef Bacik. The option stays off in `config.x86_64`. The checksum
@@ -23,6 +21,8 @@ reason for each patch.
   barrier before the bit is `smp_mb__before_atomic()`, as in `79541ad4ad86`.
   Zone placement and the rest of the 7.5 btrfs pull are not included. The
   include added by `0097` in `fs/btrfs/compression.c` is not touched.
+  develop had already published `0104` for the dst tclassid backport in
+  7.4-13, so this backport is `0105`.
   - A QEMU TCG guest, with `thread=multi` and no KVM, 4 vCPUs, 2 GiB,
     virtio-blk, crc32c, KASAN and lockdep, and `CONFIG_BTRFS_EXPERIMENTAL`
     unset, wrote 64 MiB seven times on each kernel, alternating. fio
