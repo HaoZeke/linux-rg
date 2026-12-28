@@ -23,6 +23,43 @@ reason for each patch.
     ns with it. `lo` transmitted no packet (`tx_delta` 0). The guest reported
     no KASAN fault and no lockdep warning. `ci/qdisc-stab` runs that guest.
 
+- `0109` fixes an fsync of a file logged only as existing, lookups in a
+  deleted subvolume, and the two ends of the subvolume sync queue. The
+  commits are `cdf31e7ac250` ("btrfs: fix fsync of an evicted file logged
+  only as existing"), `e535c6124aa3` ("btrfs: refuse lookups in a deleted
+  subvolume") and `41d31684b01d` ("btrfs: fix swapped PEEK_FIRST and
+  PEEK_LAST of subvolume sync wait"). Linux 7.4 has none of them. Only
+  `fs/btrfs/inode.c` and `fs/btrfs/ioctl.c` change. The files owned by
+  `0105` are not touched, and neither is the include added by `0097` in
+  `fs/btrfs/compression.c`. `CONFIG_BTRFS_EXPERIMENTAL` stays off.
+  - A directory fsync logs a new file with `LOG_INODE_EXISTS`. That sets
+    `logged_trans` and leaves `last_log_commit` alone. An inode that was
+    evicted and loaded again starts with `last_sub_trans` and
+    `last_log_commit` both 0, so it looks already logged. `fsync` returns
+    0 and the data is not in the log. After a reset the file size is 0.
+    `last_log_commit` now starts at -1, so the inode counts as logged only
+    after `LOG_INODE_ALL`.
+  - A lookup in a subvolume whose root reference count is already 0
+    returns `ENOENT` and does not make a negative dentry.
+  - The dead-root list is in deletion order. `PEEK_FIRST` returns the
+    oldest queued id, the one the cleaner takes next, and `PEEK_LAST`
+    returns the newest. Waiting for that id waits for every deletion
+    already queued.
+  - One QEMU TCG guest, with `thread=multi` and no KVM, 4 vCPUs, 2 GiB,
+    virtio-blk, crc32c, KASAN and lockdep, and `CONFIG_BTRFS_EXPERIMENTAL`
+    unset. Two subvolumes were deleted one after the other, and both stayed
+    queued. A 64 KiB direct write, then `drop_caches` of 2 with the directory
+    held open, then a directory `fsync` and a file `fsync`, then a reset without
+    unmount. Without this patch the file came back at size 0. With it the
+    size was 65536 and every byte was the written value (`REPLAY bad=0`).
+    Both `fsync` calls returned 0 on both kernels. The deleted ids were
+    257 then 258, and the queue still held 2. Without this patch
+    `PEEK_FIRST` was 258 and `PEEK_LAST` was 257. With it `PEEK_FIRST` was
+    257 and `PEEK_LAST` was 258. An open of a name in a deleted subvolume,
+    while a directory fd there was still open, returned `ENOENT` on both
+    kernels, so this guest does not show that lookup change. No KASAN
+    report and no lockdep warning.
+
 ## 7.4-14 - 2026-12-28
 
 - `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu

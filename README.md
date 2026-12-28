@@ -172,6 +172,7 @@ block does not match.
 | 0106 | io_uring: 24 fixes queued for Linux 7.4 stable | Hang Zhengyang <hang.zhengyang1010@gmail.com>: Backport of the 24 io_uring fixes in queue-7.4 of the stable-queue tree at e82fed8294d154d1d5fd7be111db494307b601e4. commit d7b3d59c8d1e |
 | 0107 | KVM: Add support for posting writes to userspace on ioeventfd writes | Thanos Makatos <thanos.makatos@nutanix.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit c1962eaba76c |
 | 0108 | net/sched: validate the size table before a qdisc change | Jamal Hadi Salim <jhs@mojatatu.com>: Backport of commit 9a03520119de, which Linux 7.4 does not contain. commit 9a03520119de |
+| 0109 | btrfs: fix fsync of an evicted file and subvolume sync peeks | Miroslav Cimerman <mc@raidlab.org>: Backport of three commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit cdf31e7ac250 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -194,6 +195,20 @@ the writes completed, and reset without unmounting. Five rounds each read
 the writes returned 0, and all 16 writes had finished by the time it
 returned. No checksum failure was reported.
 
+`0109` keeps the data of a file that a directory fsync logged only as
+existing, once that inode has been evicted, and it returns the ends of
+the subvolume sync queue in deletion order. `CONFIG_BTRFS_EXPERIMENTAL`
+stays off. `0105` is not touched. A QEMU TCG guest, with `thread=multi`
+and no KVM, 4 vCPUs, 2 GiB, virtio-blk, crc32c, KASAN and lockdep, deleted
+two subvolumes one after the other, did a 64 KiB direct write, dropped
+caches with the directory held open, fsynced the directory and then the
+file, and reset without unmounting. Without this patch the file came back
+at size 0. With it the size was 65536 and every byte was the written
+value. The deleted ids were 257 then 258, and both were still queued:
+`PEEK_LAST` was 257 without this patch and 258 with it. An open of a name
+in a deleted subvolume, while a directory fd there was still open, returned
+`ENOENT` on both kernels, so this guest does not show that lookup change.
+No KASAN report and no lockdep warning.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -533,6 +548,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/bpf-fault.yml` -- BPF programs and userfaultfd that handle page faults, in a virtual machine
 - `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an OOM policy and with one, in a virtual machine
 - `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
+- `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the ends of the subvolume sync queue, with `0109` and without it, in a virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
