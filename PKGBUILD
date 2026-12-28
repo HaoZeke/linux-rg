@@ -132,6 +132,7 @@ _patches=(
   0112-mm-zswap-writeback-oom.patch
   0114-block-skip-quiesce-default-elevator.patch
   0115-fuse-async-readahead-congestion.patch
+  0117-xfs-dont-take-iolock-for-willneed.patch
   0118-io-uring-epoll-fixed-file.patch
 )
 

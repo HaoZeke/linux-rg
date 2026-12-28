@@ -1,0 +1,97 @@
+#!/bin/sh
+# First process of the WILLNEED guest. Mounts an XFS volume on virtio-blk
+# and times 40 POSIX_FADV_WILLNEED calls under a looping buffered writer.
+# willneed.bytes on the kernel command line is the file size. willneed.kernel
+# is new when 0117 is applied and old when it is not.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "release $(uname -r)"
+
+opt() {
+	sed -n "s/.*willneed\\.$1=\\([^ ]*\\).*/\\1/p" /proc/cmdline | head -n 1
+}
+
+check() {
+	text=$1
+	ok=$2
+	if [ "$ok" -eq 1 ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+bytes=$(opt bytes)
+[ -n "$bytes" ] || bytes=18874368
+kernel=$(opt kernel)
+[ -n "$kernel" ] || kernel=new
+echo "xfs-willneed: kernel $kernel bytes $bytes"
+
+if [ -f /proc/lockdep_stats ]; then
+	lockdep=1
+	echo 'xfs-willneed: lockdep on'
+else
+	lockdep=0
+	echo 'xfs-willneed: lockdep off'
+fi
+check 'lockdep is on' "$lockdep"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	kasan=1
+	echo 'xfs-willneed: kasan on'
+else
+	kasan=0
+	echo 'xfs-willneed: kasan off'
+fi
+check 'KASAN is on' "$kasan"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_XFS_FS=y'; then
+	xfs=1
+else
+	xfs=0
+fi
+check 'XFS is built in' "$xfs"
+
+n=0
+while [ ! -b /dev/vda ]; do
+	n=$((n + 1))
+	if [ "$n" -gt 50 ]; then
+		break
+	fi
+	sleep 0.1
+done
+if [ -b /dev/vda ]; then
+	disk=1
+else
+	disk=0
+fi
+check 'virtio disk is present' "$disk"
+
+mkdir -p /mnt
+if mount -t xfs -o noatime /dev/vda /mnt; then
+	mounted=1
+else
+	mounted=0
+fi
+check 'XFS mount' "$mounted"
+
+if [ "$failed" -eq 0 ]; then
+	echo "+ /bin/willneed /mnt/file $bytes"
+	if /bin/willneed /mnt/file "$bytes"; then
+		ran=1
+	else
+		ran=0
+	fi
+	check '40 WILLNEED calls' "$ran"
+fi
+
+echo "xfs-willneed test: $failed checks failed"
+# The serial port sends on its own time, and poweroff can cut into the line.
+sleep 1
+poweroff -f

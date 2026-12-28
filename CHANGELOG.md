@@ -62,6 +62,43 @@ reason for each patch.
     `fs/fuse/file.o` has no warning with `W=1` on that configuration.
     `ci/fuse-async-ra` runs that guest.
 
+- `0117` does not take the XFS IOLOCK for `POSIX_FADV_WILLNEED`. It is
+  Josef Bacik's `4544bb18ff1c` ("xfs: don't take the IOLOCK for
+  POSIX_FADV_WILLNEED"), which mainline merged for Linux 7.5 and which
+  Linux 7.4 does not contain. Only `fs/xfs/xfs_file.c` changes. The hunks
+  apply with no edit. Nothing else in the series edits that file.
+  `0060` ignores `POSIX_FADV_DONTNEED` and `POSIX_FADV_RANDOM` for a file
+  the caller could not write, and it leaves `POSIX_FADV_WILLNEED` alone.
+  - `xfs_file_fadvise()` took `XFS_IOLOCK_SHARED` for
+    `POSIX_FADV_WILLNEED` and then called `generic_fadvise()`. A buffered
+    write holds `XFS_IOLOCK_EXCL` for the copy, so `posix_fadvise` and
+    `readahead(2)` waited behind that writer. Commit `40144e49ff84` added
+    the lock so readahead would not race a hole punch. Since
+    `2433480a7e1d`, readahead and hole punch take the invalidate lock, so
+    the IOLOCK is not what closes that race. The file operations no
+    longer set `.fadvise`, and the advice goes through `generic_fadvise()`.
+  - An unaligned direct write that fails halfway can leave stale pages
+    that this readahead brought in. Aligned direct writes already do that.
+  - The last patch in 7.4-15 is `0112`. Unreleased also has `0114`,
+    `0115`, and `0118`. This backport is `0117`. Drop it when the base kernel is 7.5.
+  - Five alternating QEMU TCG boots of each kernel, `qemu64` with
+    `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, a 6 MiB file, generic
+    KASAN and lockdep. One process looped buffered `pwrite`. Its buffer
+    was dropped before each write, so the copy faulted those pages while
+    the IOLOCK was held. Another process issued 40
+    `posix_fadvise(..., POSIX_FADV_WILLNEED)` calls covering that file
+    and summed their times. Without this patch the sum was 6.274 s to
+    7.209 s, median 6.839 s. With it the sum was 0.608 s to 0.686 s,
+    median 0.628 s. Every call returned 0. No boot reported a KASAN fault
+    or a lockdep warning. Those boots ran the v7.4-15 series through
+    `0112`, one kernel with this patch and one without it. `uname` prints
+    7.4.0. `fs/xfs/xfs_file.c` has no warning with `W=1` under generic
+    KASAN and lockdep. The harness defaults to an 18 MiB file, because a
+    faster host finished this 6 MiB file in 3.130 s without the patch.
+    A patched run must finish in under 3 s, an unpatched run must take
+    over 5 s, and the unpatched sum must be at least 4 times the patched
+    sum.
+
 - `0118` supports a registered file for `IORING_OP_EPOLL_CTL`. It is Dominik
   Maier's `2fead013c623` ("io_uring/epoll: support fixed files for
   IORING_OP_EPOLL_CTL"), which Linux 7.4 does not contain. The diff is that
