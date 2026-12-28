@@ -1,0 +1,54 @@
+From 7a44c4abe11069b63cc73c70f70ebf11a1df20ad Mon Sep 17 00:00:00 2001
+From: Luis Henriques <luis@igalia.com>
+Date: Thu, 26 Nov 2026 15:42:51 +0000
+Subject: [PATCH] fuse: fix async readahead check during congestion
+
+Backport of commit 7a44c4abe110, which Linux 7.4 does not contain.
+
+The pages of one readahead window are a synchronous part and an async
+tail. fuse_handle_readahead() drops the rest of a request when the
+connection is congested and only the async tail is left. It decided
+that by comparing ra->async_size with readahead_count(). After a cached
+page splits the window, readahead_count() is the size of this fragment
+and ra->async_size is still the whole window, so a fragment that starts
+in the synchronous part can be smaller than the async tail and is
+dropped, including the async pages that follow it. The index of this
+fragment is what decides. Nothing else in this series edits
+fs/fuse/file.c. fs/fuse/fuse_i.h and fs/fuse/sysctl.c are not touched.
+
+---
+diff --git a/fs/fuse/file.c b/fs/fuse/file.c
+index e9261ba6299b7d..f20982e2aa379a 100644
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -947,6 +947,21 @@ struct fuse_fill_read_data {
+ 	unsigned int nr_bytes;
+ };
+ 
++/*
++ * This function checks whether the index is within the async part of the
++ * readahead window:
++ *
++ * |<---------- ra->size ---------->|
++ * ^             |<-- async_size -->|
++ * |
++ * ra->start
++ */
++static bool fuse_ra_is_async(const struct file_ra_state *ra, pgoff_t index)
++{
++	return ra->async_size && index < ra->start + ra->size &&
++		index >= ra->start + ra->size - ra->async_size;
++}
++
+ /* forward declarations */
+ static bool fuse_folios_need_send(struct fuse_conn *fc, loff_t pos,
+ 				  unsigned len, struct fuse_args_pages *ap,
+@@ -975,7 +990,7 @@ static int fuse_handle_readahead(struct folio *folio,
+ 	}
+ 	if (!ia) {
+ 		if (fuse_chan_num_background(fc->chan) >= fc->congestion_threshold &&
+-		    rac->ra->async_size >= readahead_count(rac))
++		    fuse_ra_is_async(rac->ra, readahead_index(rac)))
+ 			/*
+ 			 * Congested and only async pages left, so skip the
+ 			 * rest.

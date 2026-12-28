@@ -179,6 +179,7 @@ block does not match.
 | 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
 | 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
 | 0114 | block: skip quiescing the queue for the default elevator | Qiliang Yuan <qiliang.yuan@linux.dev>: Backport of commit 335fb7c7b897, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 335fb7c7b897 |
+| 0115 | fuse: fix async readahead check during congestion | Luis Henriques <luis@igalia.com>: Backport of commit 7a44c4abe110, which Linux 7.4 does not contain. commit 7a44c4abe110 |
 | 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
 <!-- linux-rg-patch-table:end -->
 
@@ -267,6 +268,12 @@ whole call took 123.0 ms to 147.1 ms without the patch and 113.9 ms to
 143.6 ms with it, so this guest does not show a shorter registration.
 `block/elevator.c` has no warning with `W=1` for GCC and Clang.
 `ci/elevator-default` runs the guest.
+
+`0115` keeps a congested readahead going when a cached page has split
+the window. Page 10 of a 21-page file was already cached, and the async
+tail started at page 16. The daemon logged pages 0-9 without the patch.
+With it, the same daemon also logged pages 11-20, which include 16-20,
+after the reply to the first read. `ci/fuse-async-ra` runs that guest.
 
 `0118` resolves the epoll instance through the registered file. The guest
 closed fd 0, registered the epoll fd at fixed slot 0, and submitted the
@@ -560,8 +567,8 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, and v7.4-15 shipped `0108` through `0112`. `CHANGELOG.md` has the
-same before and after. The last two rows of the table, `0114` and
-`0118`, are not in a tagged release. A TCG time is software emulation and is not a time
+same before and after. The last three rows of the table, `0114`,
+`0115`, and `0118`, are not in a tagged release. A TCG time is software emulation and is not a time
 on the machines above.
 
 | Change | Before | After | Guest |
@@ -589,6 +596,7 @@ on the machines above.
 | `0112`, `oom_kill` in `memory.events` while the zswap shrinker scans a cgroup at `memory.max` | 0 to 1, and the process was killed | stayed 0, and the process stayed alive | one QEMU TCG guest of each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd, KASAN and lockdep; `stored_pages` started at 6240. This guest does not call `drop_caches` |
 | `0112`, `written_back_pages`, and `stored_pages` after that scan | 0 to 2941, and 6240 to 1 | 0 to 396, and 6240 to 5844 | the same guests; `reject_reclaim_fail` went from 0 to 16 without the patch and from 0 to 1 with it. 5844 is 6240 minus the 396 pages written back. Neither guest reported a KASAN fault or a lockdep warning |
 | `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]`. This row is not in a tagged release |
+| `0115`, pages a congested FUSE daemon reads across a split readahead window | 0-9, async tail absent | 0-9 and 11-20, including 16-20 | one QEMU TCG boot of each kernel, `qemu64`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `max_background` 1. This row is not in a tagged release |
 | `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB. This row is not in a tagged release |
 
 `0108` parses a qdisc size table before it commits a change. The guest
@@ -655,6 +663,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and uncompressed EROFS images with a memory limit, with `0100` and without it, in a virtual machine
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
 - `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
+- `.github/workflows/fuse-async-ra.yml` -- a congested FUSE read across a split readahead window, with `0115` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
 - `.github/workflows/gup-fast-batch.yml` -- `O_DIRECT` writes and `vmsplice` from 64 KiB folios, with `0102` and without it, in a virtual machine
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine

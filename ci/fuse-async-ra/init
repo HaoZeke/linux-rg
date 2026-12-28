@@ -1,0 +1,60 @@
+#!/bin/sh
+# First process of the readahead guest. fuse_ra.kernel is new when 0115
+# is applied and old when it is not. fuse-ra mounts its own daemon.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /mnt /sys/fs/fuse
+echo "release $(uname -r)"
+
+check() {
+	text=$1
+	ok=$2
+	if [ "$ok" -eq 1 ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+if [ -f /proc/lockdep_stats ]; then
+	lockdep=1
+	echo "lock classes $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats)"
+else
+	lockdep=0
+fi
+check 'lockdep is on' "$lockdep"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	kasan=1
+else
+	kasan=0
+fi
+check 'KASAN is on' "$kasan"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_FUSE_FS=y'; then
+	fuse=1
+else
+	fuse=0
+fi
+check 'FUSE is built in' "$fuse"
+
+echo '+ /bin/fuse-ra'
+if /bin/fuse-ra; then
+	ran=1
+else
+	ran=0
+fi
+check 'the readahead program finished' "$ran"
+
+if [ "$failed" -ne 0 ]; then
+	echo "fuse-ra test: $failed checks failed"
+fi
+# The serial port sends on its own time, and "Power down" can cut into the line.
+sleep 1
+poweroff -f

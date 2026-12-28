@@ -34,6 +34,34 @@ reason for each patch.
     with `W=1` for GCC and Clang, with generic KASAN, lockdep, and
     `CONFIG_MQ_IOSCHED_DEADLINE=y`. `ci/elevator-default` runs that guest.
 
+- `0115` fixes the async readahead check while a FUSE connection is
+  congested, from Luis Henriques's `7a44c4abe110` ("fuse: fix async
+  readahead check during congestion"). Linux 7.4 does not contain it.
+  The hunk is that commit with no edit, and it stays in `fs/fuse/file.c`.
+  Nothing else in the series edits that file. `fs/fuse/fuse_i.h` and
+  `fs/fuse/sysctl.c` are not touched.
+  - One readahead window is a synchronous part and an async tail. A page
+    that is already cached splits the window, and `readahead_count()` is
+    then the size of that fragment while `ra->async_size` is still the
+    whole window. The old check drops a fragment shorter than the async
+    tail even when the fragment starts in the synchronous part, so the
+    async pages after the cached page are not requested by this readahead.
+    The index of the fragment is what decides.
+  - A QEMU TCG guest, `qemu64`, 2 vCPUs, 2 GiB, generic KASAN and lockdep,
+    and `CONFIG_FUSE_FS=y`. The daemon answers `FUSE_INIT` with
+    `max_background` 1 and `congestion_threshold` 1. The file is 21 pages
+    and the window is 32 pages, so the async tail starts at page 16.
+    Page 10 is read first and stays cached. A sequential fault of page 0
+    then reads. Without this patch the daemon logs
+    `READ offset=40960 length=4096` and `READ offset=0 length=40960`,
+    and does not log pages 11-20. With it the daemon also logs
+    `READ offset=45056 length=40960` after the reply to the first read.
+    That is pages 11-20, including pages 16-20. One background slot holds
+    the second read until the first reply. Page 10 is not read again.
+    Neither guest reported a KASAN fault or a lockdep warning.
+    `fs/fuse/file.o` has no warning with `W=1` on that configuration.
+    `ci/fuse-async-ra` runs that guest.
+
 - `0118` supports a registered file for `IORING_OP_EPOLL_CTL`. It is Dominik
   Maier's `2fead013c623` ("io_uring/epoll: support fixed files for
   IORING_OP_EPOLL_CTL"), which Linux 7.4 does not contain. The diff is that
