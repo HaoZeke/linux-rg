@@ -168,7 +168,27 @@ block does not match.
 | 0102 | mm: gup: batch PTE-mapped large folios in GUP-fast | Yeoreum Yun <yeoreum.yun@arm.com>: Backport of five commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 3d738020eaa6 |
 | 0103 | sched_ext: flush removed fair load, keep the CPU-selected flag, skip nodes without CPUs | Peng Huang <penghuang@google.com>: Backport of three commits of the branch for-7.5 of tj/sched_ext, tip afaeb6719b9a, which Linux 7.4 does not contain. commit 822f7ebbcd14 |
 | 0104 | net: dst: avoid false sharing between tclassid and __rcuref | Jiebin Sun <jiebin.sun@intel.com>: Backport of commit 24f23927ee6d, which Linux 7.4 does not contain. commit 24f23927ee6d |
+| 0105 | btrfs: calculate data checksums outside the experimental option | Qu Wenruo <wqu@suse.com>: Backport of Qu Wenruo's data checksum series and Josef Bacik's fast fsync waits from Linux 7.5. |
 <!-- linux-rg-patch-table:end -->
+
+`0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
+fast fsync waits for ordered IO before it copies the sums. The option stays
+off. Zone placement is not included, and the include added by `0097` in
+`fs/btrfs/compression.c` is unchanged. A QEMU TCG guest, with `thread=multi`
+and no KVM, 4 vCPUs, 2 GiB, virtio-blk, crc32c, KASAN and lockdep, and the
+experimental option unset, wrote 64 MiB seven times on each kernel,
+alternating. fio `job_runtime` median was 134394 ms without this patch
+(range 124766 to 144281) and 135063 ms with it (range 128372 to 148121).
+The ranges overlap, so that is not a measured speed change. A later 4 MiB
+write entered `csum_one_bio_work` on a kworker only with this patch: work
+hits were 0 on every round without it and 2, 3, 2, 3, 2, 3, 3 with it. The
+guest reported no KASAN or lockdep fault. The same kernel, with 1 GiB of
+RAM and twelve processes spinning, overwrote 16 MiB by asynchronous
+`O_DIRECT` while a fast fsync ran, fsynced again after the writes
+completed, and reset without unmounting. Five rounds each read 4096 blocks
+after remount, with eio 0, stale 0 and bad 0. Each fsync during the writes
+returned 0, and all 16 writes had finished by the time it returned. No
+checksum failure was reported.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and

@@ -1,0 +1,646 @@
+From: Qu Wenruo <wqu@suse.com>
+Subject: [PATCH] btrfs: calculate data checksums outside the experimental option
+
+Backport of Qu Wenruo's data checksum series and Josef Bacik's fast fsync waits from Linux 7.5.
+
+The checksum series is b3f57bcc14f2 ("btrfs: fix an ASSERT() race with async csum generation"), 13060f8ae64c ("btrfs: make btrfs_fs_info::workers to be a regular workqueue") and 4ed238823296 ("btrfs: move async data csum generation out of experimental features"). Linux 7.4 checksums data in line with submission unless CONFIG_BTRFS_EXPERIMENTAL is set. With that option, btrfs_csum_one_bio() queues csum_one_bio_work and the bio is submitted without waiting for the checksum. This package leaves the option unset, so a crc32c write still waits. The series removes that gate: every data write queues the checksum on fs_info->workers, which is now an ordinary workqueue, and bio_inc_remaining() holds the data-write completion until the checksum is filled. The older offload that ran only for a slow checksum (btrfs_wq_submit_bio(), should_async_write()) is removed, and so is BTRFS_FS_CSUM_IMPL_FAST. CONFIG_BTRFS_EXPERIMENTAL itself is unchanged and stays off in config.x86_64.
+
+A fast fsync can copy checksums that the work has not filled, and it can also log an extent from a COW write that failed or was truncated. Josef Bacik's e8e6ad5eda8c ("btrfs: make fsync wait for all incomplete COW writes") records that failure or truncation before BTRFS_ORDERED_IO_DONE is set. His 79541ad4ad86 ("btrfs: wait for ordered extent IO in fast fsync") waits for that bit before the log copies the sums. The bio completion sets the bit after the checksum work ends the bio. end_bbio_data_write() clears writeback before it sets the bit, so a buffered fsync can sleep in the wait. An asynchronous direct write has no writeback for the fsync to wait on. The barrier before the bit is smp_mb__before_atomic(), as in 79541ad4ad86, and it pairs with the test_and_clear_bit() of the inode flag.
+
+Zone placement and the rest of the 7.5 btrfs pull are not included. The include added by 0097 in fs/btrfs/compression.c is not touched.
+
+A QEMU TCG guest, with thread=multi and no KVM, 4 vCPUs, 2 GiB, virtio-blk, crc32c, KASAN and lockdep, and CONFIG_BTRFS_EXPERIMENTAL unset, wrote 64 MiB seven times on each kernel, alternating. fio job_runtime median was 134394 ms without this patch (range 124766 to 144281) and 135063 ms with it (range 128372 to 148121). The ranges overlap, so that is not a measured speed change. A later 4 MiB write entered csum_one_bio_work on a kworker only with this patch: work hits were 0 on every round without it and 2, 3, 2, 3, 2, 3, 3 with it. The guest reported no KASAN or lockdep fault. The published percents for the series are for SHA256 and BLAKE2b metadata, not this crc32c run.
+
+The same kernel, with 1 GiB of RAM and twelve processes spinning, overwrote 16 MiB by asynchronous O_DIRECT while a fast fsync ran, fsynced again after the writes completed, and reset without unmounting. Five rounds each read 4096 blocks after remount, with eio 0, stale 0 and bad 0. Each fsync during the writes returned 0, and all 16 writes had finished by the time it returned. No checksum failure was reported.
+
+---
+diff --git a/fs/btrfs/Kconfig b/fs/btrfs/Kconfig
+--- a/fs/btrfs/Kconfig
++++ b/fs/btrfs/Kconfig
+@@ -111,8 +111,6 @@
+ 
+ 	  - huge folios for data - folios can be as large as 2MiB now
+ 
+-	  - asynchronous checksum generation for data writes
+-
+ 	  - remap-tree - logical address remapping tree
+ 
+ 	  If unsure, say N.
+diff --git a/fs/btrfs/bio.c b/fs/btrfs/bio.c
+--- a/fs/btrfs/bio.c
++++ b/fs/btrfs/bio.c
+@@ -10,7 +10,6 @@
+ #include "ctree.h"
+ #include "volumes.h"
+ #include "raid56.h"
+-#include "async-thread.h"
+ #include "dev-replace.h"
+ #include "zoned.h"
+ #include "file-item.h"
+@@ -563,138 +562,7 @@
+ {
+ 	if (bbio->bio.bi_opf & REQ_META)
+ 		return btree_csum_one_bio(bbio);
+-#ifdef CONFIG_BTRFS_EXPERIMENTAL
+-	return btrfs_csum_one_bio(bbio, true);
+-#else
+-	return btrfs_csum_one_bio(bbio, false);
+-#endif
+-}
+-
+-/*
+- * Async submit bios are used to offload expensive checksumming onto the worker
+- * threads.
+- */
+-struct async_submit_bio {
+-	struct btrfs_bio *bbio;
+-	struct btrfs_io_context *bioc;
+-	struct btrfs_io_stripe smap;
+-	int mirror_num;
+-	struct btrfs_work work;
+-};
+-
+-/*
+- * In order to insert checksums into the metadata in large chunks, we wait
+- * until bio submission time.   All the pages in the bio are checksummed and
+- * sums are attached onto the ordered extent record.
+- *
+- * At IO completion time the csums attached on the ordered extent record are
+- * inserted into the btree.
+- */
+-static void run_one_async_start(struct btrfs_work *work)
+-{
+-	struct async_submit_bio *async =
+-		container_of(work, struct async_submit_bio, work);
+-	int ret;
+-
+-	ret = btrfs_bio_csum(async->bbio);
+-	if (ret)
+-		async->bbio->bio.bi_status = errno_to_blk_status(ret);
+-}
+-
+-/*
+- * In order to insert checksums into the metadata in large chunks, we wait
+- * until bio submission time.   All the pages in the bio are checksummed and
+- * sums are attached onto the ordered extent record.
+- *
+- * At IO completion time the csums attached on the ordered extent record are
+- * inserted into the tree.
+- *
+- * If called with @do_free == true, then it will free the work struct.
+- */
+-static void run_one_async_done(struct btrfs_work *work, bool do_free)
+-{
+-	struct async_submit_bio *async =
+-		container_of(work, struct async_submit_bio, work);
+-	struct bio *bio = &async->bbio->bio;
+-
+-	if (do_free) {
+-		kfree(container_of(work, struct async_submit_bio, work));
+-		return;
+-	}
+-
+-	/* If an error occurred we just want to clean up the bio and move on. */
+-	if (bio->bi_status) {
+-		btrfs_put_bioc(async->bioc);
+-		btrfs_bio_counter_dec(async->bbio->inode->root->fs_info);
+-		btrfs_bio_end_io(async->bbio, bio->bi_status);
+-		return;
+-	}
+-
+-	/*
+-	 * All of the bios that pass through here are from async helpers.
+-	 * Use REQ_BTRFS_CGROUP_PUNT to issue them from the owning cgroup's
+-	 * context.  This changes nothing when cgroups aren't in use.
+-	 */
+-	bio->bi_opf |= REQ_BTRFS_CGROUP_PUNT;
+-	btrfs_submit_bio(bio, async->bioc, &async->smap, async->mirror_num);
+-}
+-
+-static bool should_async_write(struct btrfs_bio *bbio)
+-{
+-	struct btrfs_fs_info *fs_info = bbio->inode->root->fs_info;
+-	bool auto_csum_mode = true;
+-
+-#ifdef CONFIG_BTRFS_EXPERIMENTAL
+-	/*
+-	 * Write bios will calculate checksum and submit bio at the same time.
+-	 * Unless explicitly required don't offload serial csum calculate and bio
+-	 * submit into a workqueue.
+-	 */
+-	return false;
+-#endif
+-
+-	/* Submit synchronously if the checksum implementation is fast. */
+-	if (auto_csum_mode && test_bit(BTRFS_FS_CSUM_IMPL_FAST, &fs_info->flags))
+-		return false;
+-
+-	/*
+-	 * Try to defer the submission to a workqueue to parallelize the
+-	 * checksum calculation unless the I/O is issued synchronously.
+-	 */
+-	if (op_is_sync(bbio->bio.bi_opf))
+-		return false;
+-
+-	/* Zoned devices require I/O to be submitted in order. */
+-	if ((bbio->bio.bi_opf & REQ_META) && btrfs_is_zoned(fs_info))
+-		return false;
+-
+-	return true;
+-}
+-
+-/*
+- * Submit bio to an async queue.
+- *
+- * Return true if the work has been successfully submitted, else false.
+- */
+-static bool btrfs_wq_submit_bio(struct btrfs_bio *bbio,
+-				struct btrfs_io_context *bioc,
+-				struct btrfs_io_stripe *smap, int mirror_num)
+-{
+-	struct btrfs_fs_info *fs_info = bbio->inode->root->fs_info;
+-	struct async_submit_bio *async;
+-
+-	async = kmalloc_obj(*async, GFP_NOFS);
+-	if (!async)
+-		return false;
+-
+-	async->bbio = bbio;
+-	async->bioc = bioc;
+-	async->smap = *smap;
+-	async->mirror_num = mirror_num;
+-
+-	btrfs_init_work(&async->work, run_one_async_start, run_one_async_done);
+-	btrfs_queue_work(fs_info->workers, &async->work);
+-	return true;
++	return btrfs_csum_one_bio(bbio);
+ }
+ 
+ static u64 btrfs_append_map_length(struct btrfs_bio *bbio, u64 map_length)
+@@ -803,10 +671,6 @@
+ 		if (!(inode->flags & BTRFS_INODE_NODATASUM) &&
+ 		    !test_bit(BTRFS_FS_STATE_NO_DATA_CSUMS, &fs_info->fs_state) &&
+ 		    !btrfs_is_data_reloc_root(inode->root) && !bbio->is_remap) {
+-			if (should_async_write(bbio) &&
+-			    btrfs_wq_submit_bio(bbio, bioc, &smap, mirror_num))
+-				goto done;
+-
+ 			ret = btrfs_bio_csum(bbio);
+ 			status = errno_to_blk_status(ret);
+ 			if (status)
+@@ -821,7 +685,6 @@
+ 	}
+ 
+ 	btrfs_submit_bio(bio, bioc, &smap, mirror_num);
+-done:
+ 	return map_length == length;
+ 
+ fail:
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -1842,7 +1842,12 @@
+ 	if (fs_info->fixup_workers)
+ 		destroy_workqueue(fs_info->fixup_workers);
+ 	btrfs_destroy_workqueue(fs_info->delalloc_workers);
+-	btrfs_destroy_workqueue(fs_info->workers);
++	/*
++	 * The async csum work on @workers can queue work on the endio queues
++	 * destroyed below, so @workers must be destroyed before them.
++	 */
++	if (fs_info->workers)
++		destroy_workqueue(fs_info->workers);
+ 	if (fs_info->endio_workers)
+ 		destroy_workqueue(fs_info->endio_workers);
+ 	if (fs_info->rmw_workers)
+@@ -2053,8 +2058,7 @@
+ 	unsigned int flags = WQ_MEM_RECLAIM | WQ_FREEZABLE | WQ_UNBOUND;
+ 	unsigned int ordered_flags = WQ_MEM_RECLAIM | WQ_FREEZABLE;
+ 
+-	fs_info->workers =
+-		btrfs_alloc_workqueue(fs_info, "worker", flags, max_active, 16);
++	fs_info->workers = alloc_workqueue("btrfs-worker", flags, max_active);
+ 
+ 	fs_info->delalloc_workers =
+ 		btrfs_alloc_workqueue(fs_info, "delalloc",
+@@ -2100,25 +2104,6 @@
+ 	return 0;
+ }
+ 
+-static void btrfs_init_csum_hash(struct btrfs_fs_info *fs_info, u16 csum_type)
+-{
+-	/* Check if the checksum implementation is a fast accelerated one. */
+-	switch (csum_type) {
+-	case BTRFS_CSUM_TYPE_CRC32:
+-		if (crc32_optimizations() & CRC32C_OPTIMIZATION)
+-			set_bit(BTRFS_FS_CSUM_IMPL_FAST, &fs_info->flags);
+-		break;
+-	case BTRFS_CSUM_TYPE_XXHASH:
+-		set_bit(BTRFS_FS_CSUM_IMPL_FAST, &fs_info->flags);
+-		break;
+-	default:
+-		break;
+-	}
+-
+-	btrfs_info(fs_info, "using %s checksum algorithm",
+-		   btrfs_super_csum_name(csum_type));
+-}
+-
+ static int btrfs_replay_log(struct btrfs_fs_info *fs_info,
+ 			    struct btrfs_fs_devices *fs_devices)
+ {
+@@ -3491,7 +3476,8 @@
+ 	fs_info->csum_size = btrfs_super_csum_size(disk_super);
+ 	fs_info->csum_type = csum_type;
+ 
+-	btrfs_init_csum_hash(fs_info, csum_type);
++	btrfs_info(fs_info, "using %s checksum algorithm",
++		   btrfs_super_csum_name(csum_type));
+ 
+ 	/*
+ 	 * We want to check superblock checksum, the type is stored inside.
+@@ -4481,17 +4467,20 @@
+ 	btrfs_flush_workqueue(fs_info->delalloc_workers);
+ 
+ 	/*
+-	 * We can have ordered extents getting their last reference dropped from
+-	 * the fs_info->workers queue because for async writes for data bios we
+-	 * queue a work for that queue, at btrfs_wq_submit_bio(), that runs
+-	 * run_one_async_done() which calls btrfs_bio_end_io() in case the bio
+-	 * has an error, and that later function can do the final
++	 * The fs_info->workers queue runs the async data checksum work, queued
++	 * at btrfs_csum_one_bio(), which calls bio_endio() on the write bio
++	 * after the checksums are calculated. If the device has already
++	 * finished the bio, this is the final bio_endio() which ends up in
++	 * btrfs_finish_ordered_extent(), and that can do the final
+ 	 * btrfs_put_ordered_extent() on the ordered extent attached to the bio,
+ 	 * which adds a delayed iput for the inode. So we must flush the queue
+ 	 * so that we don't have delayed iputs after committing the current
+ 	 * transaction below and stopping the cleaner and transaction kthreads.
++	 *
++	 * That final bio_endio() can also queue work on the endio queues
++	 * flushed below, so this queue must be flushed before them.
+ 	 */
+-	btrfs_flush_workqueue(fs_info->workers);
++	flush_workqueue(fs_info->workers);
+ 
+ 	/*
+ 	 * When finishing a compressed write bio we schedule a work queue item
+diff --git a/fs/btrfs/file-item.c b/fs/btrfs/file-item.c
+--- a/fs/btrfs/file-item.c
++++ b/fs/btrfs/file-item.c
+@@ -807,15 +807,18 @@
+ {
+ 	struct btrfs_bio *bbio = container_of(work, struct btrfs_bio, csum_work);
+ 
+-	ASSERT(btrfs_op(&bbio->bio) == BTRFS_MAP_WRITE);
+ 	csum_one_bio(bbio);
+ 	bio_endio(&bbio->bio);
+ }
+ 
+ /*
+  * Calculate checksums of the data contained inside a bio.
++ *
++ * The checksums are calculated by a work queued on fs_info->workers, so they
++ * are not valid on return. This must be called before the bio is submitted, as
++ * the extra bio_inc_remaining() makes the bio completion wait for the work.
+  */
+-int btrfs_csum_one_bio(struct btrfs_bio *bbio, bool async)
++int btrfs_csum_one_bio(struct btrfs_bio *bbio)
+ {
+ 	struct btrfs_ordered_extent *ordered = bbio->ordered;
+ 	struct btrfs_inode *inode = bbio->inode;
+@@ -824,6 +827,8 @@
+ 	struct btrfs_ordered_sum *sums;
+ 	unsigned nofs_flag;
+ 
++	ASSERT(btrfs_op(&bbio->bio) == BTRFS_MAP_WRITE);
++
+ 	nofs_flag = memalloc_nofs_save();
+ 	sums = kvzalloc(btrfs_ordered_sum_size(fs_info, bio->bi_iter.bi_size),
+ 		       GFP_KERNEL);
+@@ -839,13 +844,9 @@
+ 	btrfs_add_ordered_sum(ordered, sums);
+ 
+ 	bbio->csum_saved_iter = bio->bi_iter;
+-	if (!async) {
+-		csum_one_bio(bbio);
+-		return 0;
+-	}
+ 	bio_inc_remaining(bio);
+ 	INIT_WORK(&bbio->csum_work, csum_one_bio_work);
+-	queue_work(fs_info->endio_workers, &bbio->csum_work);
++	queue_work(fs_info->workers, &bbio->csum_work);
+ 	return 0;
+ }
+ 
+diff --git a/fs/btrfs/file-item.h b/fs/btrfs/file-item.h
+--- a/fs/btrfs/file-item.h
++++ b/fs/btrfs/file-item.h
+@@ -64,7 +64,7 @@
+ int btrfs_insert_data_csums(struct btrfs_trans_handle *trans,
+ 			    struct btrfs_root *root,
+ 			    struct btrfs_ordered_sum *sums);
+-int btrfs_csum_one_bio(struct btrfs_bio *bbio, bool async);
++int btrfs_csum_one_bio(struct btrfs_bio *bbio);
+ int btrfs_alloc_dummy_sum(struct btrfs_bio *bbio);
+ int btrfs_lookup_csums_range(struct btrfs_root *root, u64 start, u64 end,
+ 			     struct list_head *list, int search_commit,
+diff --git a/fs/btrfs/fs.h b/fs/btrfs/fs.h
+--- a/fs/btrfs/fs.h
++++ b/fs/btrfs/fs.h
+@@ -189,12 +189,6 @@
+ 	/* Indicate that the cleaner thread is awake and doing something. */
+ 	BTRFS_FS_CLEANER_RUNNING,
+ 
+-	/*
+-	 * The checksumming has an optimized version and is considered fast,
+-	 * so we don't need to offload checksums to workqueues.
+-	 */
+-	BTRFS_FS_CSUM_IMPL_FAST,
+-
+ 	/* Indicate that the discard workqueue can service discards. */
+ 	BTRFS_FS_DISCARD_RUNNING,
+ 
+@@ -696,15 +690,10 @@
+ 	struct list_head delalloc_roots;
+ 
+ 	/*
+-	 * There is a pool of worker threads for checksumming during writes and
+-	 * a pool for checksumming after reads.  This is because readers can
+-	 * run with FS locks held, and the writers may be waiting for those
+-	 * locks.  We don't want ordering in the pending list to cause
+-	 * deadlocks, and so the two are serviced separately.
+-	 *
+-	 * A third pool does submit_bio to avoid deadlocking with the other two.
++	 * @workers is the pool of worker threads for checksumming during
++	 * data writes.
+ 	 */
+-	struct btrfs_workqueue *workers;
++	struct workqueue_struct *workers;
+ 	struct btrfs_workqueue *delalloc_workers;
+ 	struct btrfs_workqueue *flush_workers;
+ 	struct workqueue_struct *endio_workers;
+diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c
+--- a/fs/btrfs/super.c
++++ b/fs/btrfs/super.c
+@@ -1235,7 +1235,7 @@
+ 	btrfs_info(fs_info, "resize thread pool %d -> %d",
+ 	       old_pool_size, new_pool_size);
+ 
+-	btrfs_workqueue_set_max(fs_info->workers, new_pool_size);
++	workqueue_set_max_active(fs_info->workers, new_pool_size);
+ 	btrfs_workqueue_set_max(fs_info->delalloc_workers, new_pool_size);
+ 	btrfs_workqueue_set_max(fs_info->caching_workers, new_pool_size);
+ 	workqueue_set_max_active(fs_info->endio_workers, new_pool_size);
+diff --git a/fs/btrfs/btrfs_inode.h b/fs/btrfs/btrfs_inode.h
+--- a/fs/btrfs/btrfs_inode.h
++++ b/fs/btrfs/btrfs_inode.h
+@@ -90,15 +90,23 @@
+ 	/* Set when there are no capabilities in XATTs for the inode. */
+ 	BTRFS_INODE_NO_CAP_XATTR,
+ 	/*
+-	 * Set if an error happened when doing a COW write before submitting a
+-	 * bio or during writeback. Used for both buffered writes and direct IO
+-	 * writes. This is to signal a fast fsync that it has to wait for
+-	 * ordered extents to complete and therefore not log extent maps that
+-	 * point to unwritten extents (when an ordered extent completes and it
+-	 * has the BTRFS_ORDERED_IOERR flag set, it drops extent maps in its
+-	 * range).
++	 * Set when a COW write failed, before submitting a bio or during
++	 * writeback, or when a COW ordered extent was truncated. Used for both
++	 * buffered writes and direct IO writes.
++	 *
++	 * The extent maps of what was not written point to blocks that won't be
++	 * written until the ordered extent completes and
++	 * btrfs_finish_one_ordered() drops them. Completion runs in a work
++	 * queue, queued once the IO of the write is finished, and a fast fsync
++	 * does not wait for it, to reduce latency. If a fast fsync logged
++	 * those extent maps, replaying the log would put unwritten extents in
++	 * place of the file's data, so this tells it to wait for the ordered
++	 * extents to complete.
++	 *
++	 * It is set under the inode's ordered_tree_lock, before
++	 * BTRFS_ORDERED_IO_DONE is set.
+ 	 */
+-	BTRFS_INODE_COW_WRITE_ERROR,
++	BTRFS_INODE_INCOMPLETE_COW_WRITE,
+ 	/*
+ 	 * Set by reflink while it holds the source's VFS inode lock shared.
+ 	 * Direct IO writes also take that lock shared; one that finds this bit
+diff --git a/fs/btrfs/extent_io.c b/fs/btrfs/extent_io.c
+--- a/fs/btrfs/extent_io.c
++++ b/fs/btrfs/extent_io.c
+@@ -1955,11 +1955,8 @@
+ 			 * there must be an ordered extent.
+ 			 */
+ 			ASSERT(ordered != NULL);
+-			spin_lock(&inode->ordered_tree_lock);
+-			set_bit(BTRFS_ORDERED_TRUNCATED, &ordered->flags);
+-			ordered->truncated_len = min(ordered->truncated_len,
+-						     cur - ordered->file_offset);
+-			spin_unlock(&inode->ordered_tree_lock);
++			btrfs_mark_ordered_extent_truncated(ordered,
++							    cur - ordered->file_offset);
+ 			btrfs_put_ordered_extent(ordered);
+ 
+ 			btrfs_mark_ordered_io_finished(inode, cur, fs_info->sectorsize, true);
+diff --git a/fs/btrfs/file.c b/fs/btrfs/file.c
+--- a/fs/btrfs/file.c
++++ b/fs/btrfs/file.c
+@@ -1508,8 +1508,8 @@
+ 	 * If we are doing a fast fsync we can not bail out if the inode's
+ 	 * last_trans is <= then the last committed transaction, because we only
+ 	 * update the last_trans of the inode during ordered extent completion,
+-	 * and for a fast fsync we don't wait for that, we only wait for the
+-	 * writeback to complete.
++	 * and for a fast fsync we don't wait for that, we only wait for the IO
++	 * of the writes to complete.
+ 	 */
+ 	if (inode->last_trans <= btrfs_get_last_trans_committed(fs_info) &&
+ 	    (test_bit(BTRFS_INODE_NEEDS_FULL_SYNC, &inode->runtime_flags) ||
+@@ -1520,6 +1520,41 @@
+ }
+ 
+ /*
++ * Wait for the IO of the ordered extents collected for logging to be accounted,
++ * starting IO on the dirty folios of a buffered write that is not done yet.
++ *
++ * Waiting for writeback is not enough: the end IO handler clears writeback
++ * before it finishes the ordered extent, and a direct IO write has no
++ * writeback. A failed or truncated write sets BTRFS_INODE_INCOMPLETE_COW_WRITE
++ * before BTRFS_ORDERED_IO_DONE is set, see can_finish_ordered_extent().
++ *
++ * If starting IO fails, the rest of the ordered extent may never be submitted,
++ * so return the error instead of waiting.
++ */
++static int wait_ordered_io_done(struct btrfs_inode *inode,
++				struct list_head *ordered_extents)
++{
++	struct btrfs_ordered_extent *ordered;
++	int ret;
++
++	list_for_each_entry(ordered, ordered_extents, log_list) {
++		if (test_bit(BTRFS_ORDERED_IO_DONE, &ordered->flags))
++			continue;
++		if (!test_bit(BTRFS_ORDERED_DIRECT, &ordered->flags)) {
++			ret = btrfs_fdatawrite_range(inode, ordered->file_offset,
++						     ordered->file_offset +
++						     ordered->num_bytes - 1);
++			if (ret)
++				return ret;
++		}
++		wait_event(ordered->wait,
++			   test_bit(BTRFS_ORDERED_IO_DONE, &ordered->flags));
++	}
++
++	return 0;
++}
++
++/*
+  * fsync call for both files and directories.  This logs the inode into
+  * the tree log instead of forcing full commits whenever possible.
+  *
+@@ -1622,11 +1657,11 @@
+ 	 * IO of a lower priority task while holding a transaction open.
+ 	 *
+ 	 * For a full fsync we wait for the ordered extents to complete while
+-	 * for a fast fsync we wait just for writeback to complete, and then
+-	 * attach the ordered extents to the transaction so that a transaction
+-	 * commit waits for their completion, to avoid data loss if we fsync,
+-	 * the current transaction commits before the ordered extents complete
+-	 * and a power failure happens right after that.
++	 * for a fast fsync we wait just for the IO of the writes to complete,
++	 * and then attach the ordered extents to the transaction so that a
++	 * transaction commit waits for their completion, to avoid data loss if
++	 * we fsync, the current transaction commits before the ordered extents
++	 * complete and a power failure happens right after that.
+ 	 *
+ 	 * For zoned filesystem, if a write IO uses a ZONE_APPEND command, the
+ 	 * logical address recorded in the ordered extent may change. We need
+@@ -1634,7 +1669,7 @@
+ 	 */
+ 	if (full_sync || btrfs_is_zoned(fs_info)) {
+ 		ret = btrfs_wait_ordered_range(inode, start, len);
+-		clear_bit(BTRFS_INODE_COW_WRITE_ERROR, &inode->runtime_flags);
++		clear_bit(BTRFS_INODE_INCOMPLETE_COW_WRITE, &inode->runtime_flags);
+ 	} else {
+ 		/*
+ 		 * Get our ordered extents as soon as possible to avoid doing
+@@ -1646,16 +1681,23 @@
+ 		if (ret)
+ 			goto out_release_extents;
+ 
++		ret = wait_ordered_io_done(inode, &ctx.ordered_extents);
++		if (ret)
++			goto out_release_extents;
++
+ 		/*
+-		 * Check and clear the BTRFS_INODE_COW_WRITE_ERROR now after
+-		 * starting and waiting for writeback, because for buffered IO
+-		 * it may have been set during the end IO callback
+-		 * (end_bbio_data_write() -> btrfs_finish_ordered_extent()) in
+-		 * case an error happened and we need to wait for ordered
+-		 * extents to complete so that any extent maps that point to
+-		 * unwritten locations are dropped and we don't log them.
++		 * Check and clear BTRFS_INODE_INCOMPLETE_COW_WRITE now after
++		 * waiting for the IO of the ordered extents, because it may
++		 * have been set while we waited, and if a write failed or was
++		 * truncated we need to wait for ordered extents to complete so
++		 * that any extent maps that point to unwritten locations are
++		 * dropped and we don't log them.
++		 *
++		 * test_and_clear_bit() is fully ordered, which pairs with the
++		 * barrier before BTRFS_ORDERED_IO_DONE is set in
++		 * can_finish_ordered_extent().
+ 		 */
+-		if (test_and_clear_bit(BTRFS_INODE_COW_WRITE_ERROR, &inode->runtime_flags))
++		if (test_and_clear_bit(BTRFS_INODE_INCOMPLETE_COW_WRITE, &inode->runtime_flags))
+ 			ret = btrfs_wait_ordered_range(inode, start, len);
+ 	}
+ 
+diff --git a/fs/btrfs/ordered-data.c b/fs/btrfs/ordered-data.c
+--- a/fs/btrfs/ordered-data.c
++++ b/fs/btrfs/ordered-data.c
+@@ -367,6 +367,9 @@
+ 	spin_lock(&inode->ordered_tree_lock);
+ 	set_bit(BTRFS_ORDERED_TRUNCATED, &ordered->flags);
+ 	ordered->truncated_len = min(ordered->truncated_len, truncate_len);
++	/* As for a failed write, see can_finish_ordered_extent(). */
++	if (!test_bit(BTRFS_ORDERED_NOCOW, &ordered->flags))
++		set_bit(BTRFS_INODE_INCOMPLETE_COW_WRITE, &inode->runtime_flags);
+ 	spin_unlock(&inode->ordered_tree_lock);
+ }
+ 
+@@ -398,8 +401,18 @@
+ 		ordered->bytes_left -= len;
+ 	}
+ 
+-	if (!uptodate)
++	if (!uptodate) {
+ 		btrfs_mark_ordered_extent_error(ordered);
++		/*
++		 * The extent maps of a failed COW write point to blocks that
++		 * won't be written until the ordered extent completes and
++		 * drops them. Make a fast fsync wait for that, before
++		 * BTRFS_ORDERED_IO_DONE is set.
++		 */
++		if (!test_bit(BTRFS_ORDERED_NOCOW, &ordered->flags))
++			set_bit(BTRFS_INODE_INCOMPLETE_COW_WRITE,
++				&inode->runtime_flags);
++	}
+ 
+ 	if (ordered->bytes_left)
+ 		return false;
+@@ -407,7 +420,13 @@
+ 	/*
+ 	 * All the IO of the ordered extent is finished, we need to queue
+ 	 * the finish_func to be executed.
++	 *
++	 * Order BTRFS_INODE_INCOMPLETE_COW_WRITE, if set above, before
++	 * BTRFS_ORDERED_IO_DONE, as a fast fsync tests the latter without
++	 * the ordered_tree_lock. Pairs with the test_and_clear_bit() in
++	 * btrfs_sync_file().
+ 	 */
++	smp_mb__before_atomic();
+ 	set_bit(BTRFS_ORDERED_IO_DONE, &ordered->flags);
+ 	cond_wake_up(&ordered->wait);
+ 	refcount_inc(&ordered->refs);
+@@ -436,37 +455,6 @@
+ 					uptodate);
+ 	spin_unlock(&inode->ordered_tree_lock);
+ 
+-	/*
+-	 * If this is a COW write it means we created new extent maps for the
+-	 * range and they point to unwritten locations if we got an error either
+-	 * before submitting a bio or during IO.
+-	 *
+-	 * We have marked the ordered extent with BTRFS_ORDERED_IOERR, and we
+-	 * are queuing its completion below. During completion, at
+-	 * btrfs_finish_one_ordered(), we will drop the extent maps for the
+-	 * unwritten extents.
+-	 *
+-	 * However because completion runs in a work queue we can end up having
+-	 * a fast fsync running before that. In the case of direct IO, once we
+-	 * unlock the inode the fsync might start, and we queue the completion
+-	 * before unlocking the inode. In the case of buffered IO when writeback
+-	 * finishes (end_bbio_data_write()) we queue the completion, so if the
+-	 * writeback was triggered by a fast fsync, the fsync might start
+-	 * logging before ordered extent completion runs in the work queue.
+-	 *
+-	 * The fast fsync will log file extent items based on the extent maps it
+-	 * finds, so if by the time it collects extent maps the ordered extent
+-	 * completion didn't happen yet, it will log file extent items that
+-	 * point to unwritten extents, resulting in a corruption if a crash
+-	 * happens and the log tree is replayed. Note that a fast fsync does not
+-	 * wait for completion of ordered extents in order to reduce latency.
+-	 *
+-	 * Set a flag in the inode so that the next fast fsync will wait for
+-	 * ordered extents to complete before starting to log.
+-	 */
+-	if (!uptodate && !test_bit(BTRFS_ORDERED_NOCOW, &ordered->flags))
+-		set_bit(BTRFS_INODE_COW_WRITE_ERROR, &inode->runtime_flags);
+-
+ 	if (ret)
+ 		btrfs_queue_ordered_fn(ordered);
+ }

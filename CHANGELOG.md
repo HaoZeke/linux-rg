@@ -5,6 +5,41 @@ reason for each patch.
 
 ## Unreleased
 
+### Kernel
+
+- `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu
+  Wenruo's series of 2026-11-27, and waits for ordered IO in a fast fsync,
+  from Josef Bacik. The option stays off in `config.x86_64`. The checksum
+  commits are `b3f57bcc14f2` ("btrfs: fix an ASSERT() race with async csum
+  generation"), `13060f8ae64c` ("btrfs: make btrfs_fs_info::workers to be a
+  regular workqueue") and `4ed238823296` ("btrfs: move async data csum
+  generation out of experimental features"). `e8e6ad5eda8c` ("btrfs: make
+  fsync wait for all incomplete COW writes") records a failed or truncated
+  COW write before `BTRFS_ORDERED_IO_DONE` is set, and `79541ad4ad86`
+  ("btrfs: wait for ordered extent IO in fast fsync") waits for that bit
+  before the log copies the sums. `end_bbio_data_write()` clears writeback
+  before it sets the bit, so a buffered fsync can sleep in the wait. An
+  asynchronous direct write has no writeback for the fsync to wait on. The
+  barrier before the bit is `smp_mb__before_atomic()`, as in `79541ad4ad86`.
+  Zone placement and the rest of the 7.5 btrfs pull are not included. The
+  include added by `0097` in `fs/btrfs/compression.c` is not touched.
+  - A QEMU TCG guest, with `thread=multi` and no KVM, 4 vCPUs, 2 GiB,
+    virtio-blk, crc32c, KASAN and lockdep, and `CONFIG_BTRFS_EXPERIMENTAL`
+    unset, wrote 64 MiB seven times on each kernel, alternating. fio
+    `job_runtime` median was 134394 ms without this patch (range 124766 to
+    144281) and 135063 ms with it (range 128372 to 148121). The ranges
+    overlap, so that is not a measured speed change. A later 4 MiB write
+    entered `csum_one_bio_work` on a kworker only with this patch: work hits
+    were 0 on every round without it and 2, 3, 2, 3, 2, 3, 3 with it. The
+    guest reported no KASAN or lockdep fault. The published percents for the
+    series are for SHA256 and BLAKE2b metadata, not this crc32c run.
+  - The same kernel, with 1 GiB of RAM and twelve processes spinning,
+    overwrote 16 MiB by asynchronous `O_DIRECT` while a fast fsync ran,
+    fsynced again after the writes completed, and reset without unmounting.
+    Five rounds each read 4096 blocks after remount, with eio 0, stale 0 and
+    bad 0. Each fsync during the writes returned 0, and all 16 writes had
+    finished by the time it returned. No checksum failure was reported.
+
 ## 7.4-13 - 2026-12-28
 
 ### Kernel
