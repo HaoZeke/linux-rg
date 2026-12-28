@@ -34,6 +34,31 @@ reason for each patch.
     with `W=1` for GCC and Clang, with generic KASAN, lockdep, and
     `CONFIG_MQ_IOSCHED_DEADLINE=y`. `ci/elevator-default` runs that guest.
 
+- `0118` supports a registered file for `IORING_OP_EPOLL_CTL`. It is Dominik
+  Maier's `2fead013c623` ("io_uring/epoll: support fixed files for
+  IORING_OP_EPOLL_CTL"), which Linux 7.4 does not contain. The diff is that
+  commit with no edit. It applies on top of `0099`. `0099` adds
+  `IORING_OP_COPY_FILE_RANGE` at the end of `io_uring/opdef.c` and does not
+  change the `IORING_OP_EPOLL_CTL` entry. `0106` edits neither
+  `io_uring/epoll.c` nor `io_uring/opdef.c`. Only those two files change.
+  `EPOLL_CTL` stored `sqe->fd` and looked that number up in the normal
+  descriptor table, so `IOSQE_FIXED_FILE` was ignored. `EPOLL_WAIT` already
+  uses `.needs_file` and `req->file`. `EPOLL_CTL` now does the same and
+  passes `req->file` to `do_epoll_ctl_file()`. The descriptor added to the
+  set is still `sqe->off`, and it is still a normal fd. develop had already
+  published `0114` in Unreleased, and this backport is `0118`.
+  - `ci/io-uring-epoll-fixed` creates an epoll fd and a pipe, closes fd 0,
+    and registers the epoll fd at fixed slot 0. fd 0 is not open and is not
+    the epoll fd. The guest submits `IORING_OP_EPOLL_CTL` with
+    `IOSQE_FIXED_FILE` and `sqe->fd` 0 to add the read end of the pipe, writes
+    one byte, and calls `epoll_wait`.
+  - One QEMU TCG boot of each kernel, `qemu64`, 2 vCPUs, 2 GiB, generic KASAN
+    and lockdep. The completion was -9 without this patch and 0 with it.
+    `epoll_wait` returned 0 events without it and one event for the pipe
+    with it. Neither guest reported a KASAN fault or a lockdep warning.
+    `io_uring/epoll.o` and `io_uring/opdef.o` have no warning with `W=1`
+    for GCC or Clang.
+
 ## 7.4-15 - 2026-12-28
 
 - `0108` validates a qdisc size table before `->change()`, from Jamal Hadi

@@ -1,0 +1,75 @@
+From 2fead013c62319ed2eeadd1329c7e42cfe45bbb2 Mon Sep 17 00:00:00 2001
+From: Dominik Maier <dmnk@google.com>
+Date: Tue, 24 Nov 2026 18:06:10 +0000
+Subject: [PATCH] io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL
+
+Backport of commit 2fead013c623, which Linux 7.4 does not contain. The
+diff is that commit with no edit. It applies on top of 0099, which adds
+IORING_OP_COPY_FILE_RANGE at the end of io_uring/opdef.c and does not
+change the IORING_OP_EPOLL_CTL entry. 0106 edits neither io_uring/epoll.c
+nor io_uring/opdef.c. Only those two files change.
+
+IORING_OP_EPOLL_CTL stored sqe->fd and looked that number up in the
+normal descriptor table, so IOSQE_FIXED_FILE was ignored.
+IORING_OP_EPOLL_WAIT already resolves the epoll instance through
+.needs_file and req->file. EPOLL_CTL now does the same and passes
+req->file to do_epoll_ctl_file(). A registered epoll fd works with
+IOSQE_FIXED_FILE. The fd added to the set is still sqe->off, and it is
+still a normal descriptor.
+
+---
+ io_uring/epoll.c | 8 +-------
+ io_uring/opdef.c | 1 +
+ 2 files changed, 2 insertions(+), 7 deletions(-)
+
+diff --git a/io_uring/epoll.c b/io_uring/epoll.c
+index 4fb04d4b9136dd..349bebdb0298b4 100644
+--- a/io_uring/epoll.c
++++ b/io_uring/epoll.c
+@@ -14,7 +14,6 @@
+ 
+ struct io_epoll {
+ 	struct file			*file;
+-	int				epfd;
+ 	int				op;
+ 	int				fd;
+ 	struct epoll_event		event;
+@@ -33,7 +32,6 @@ int io_epoll_ctl_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+ 	if (sqe->buf_index || sqe->splice_fd_in)
+ 		return -EINVAL;
+ 
+-	epoll->epfd = READ_ONCE(sqe->fd);
+ 	epoll->op = READ_ONCE(sqe->len);
+ 	epoll->fd = READ_ONCE(sqe->off);
+ 
+@@ -55,17 +53,13 @@ int io_epoll_ctl(struct io_kiocb *req, unsigned int issue_flags)
+ 	struct epoll_key key;
+ 	int ret;
+ 
+-	CLASS(fd, f)(ie->epfd);
+-	if (fd_empty(f))
+-		return -EBADF;
+-
+ 	CLASS(fd, tf)(ie->fd);
+ 	if (fd_empty(tf))
+ 		return -EBADF;
+ 
+ 	key.file = fd_file(tf);
+ 	key.fd = ie->fd;
+-	ret = do_epoll_ctl_file(fd_file(f), ie->op, &key, &ie->event, force_nonblock);
++	ret = do_epoll_ctl_file(req->file, ie->op, &key, &ie->event, force_nonblock);
+ 	if (force_nonblock && ret == -EAGAIN)
+ 		return -EAGAIN;
+ 
+diff --git a/io_uring/opdef.c b/io_uring/opdef.c
+index 533ba187d80f7c..702875f8639e38 100644
+--- a/io_uring/opdef.c
++++ b/io_uring/opdef.c
+@@ -313,6 +313,7 @@ const struct io_issue_def io_issue_defs[] = {
+ 		.filter_populate	= io_openat_bpf_populate,
+ 	},
+ 	[IORING_OP_EPOLL_CTL] = {
++		.needs_file		= 1,
+ 		.unbound_nonreg_file	= 1,
+ 		.audit_skip		= 1,
+ #if defined(CONFIG_EPOLL)

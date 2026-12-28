@@ -179,6 +179,7 @@ block does not match.
 | 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
 | 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
 | 0114 | block: skip quiescing the queue for the default elevator | Qiliang Yuan <qiliang.yuan@linux.dev>: Backport of commit 335fb7c7b897, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 335fb7c7b897 |
+| 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -266,6 +267,12 @@ whole call took 123.0 ms to 147.1 ms without the patch and 113.9 ms to
 143.6 ms with it, so this guest does not show a shorter registration.
 `block/elevator.c` has no warning with `W=1` for GCC and Clang.
 `ci/elevator-default` runs the guest.
+
+`0118` resolves the epoll instance through the registered file. The guest
+closed fd 0, registered the epoll fd at fixed slot 0, and submitted the
+control with the fixed-file flag. The completion was -9 without the patch
+and 0 with it. `epoll_wait` saw the pipe only with the patch.
+`ci/io-uring-epoll-fixed` runs that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -553,8 +560,8 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, and v7.4-15 shipped `0108` through `0112`. `CHANGELOG.md` has the
-same before and after. The last row of the table, `0114`, is not in a
-tagged release. A TCG time is software emulation and is not a time
+same before and after. The last two rows of the table, `0114` and
+`0118`, are not in a tagged release. A TCG time is software emulation and is not a time
 on the machines above.
 
 | Change | Before | After | Guest |
@@ -582,6 +589,7 @@ on the machines above.
 | `0112`, `oom_kill` in `memory.events` while the zswap shrinker scans a cgroup at `memory.max` | 0 to 1, and the process was killed | stayed 0, and the process stayed alive | one QEMU TCG guest of each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd, KASAN and lockdep; `stored_pages` started at 6240. This guest does not call `drop_caches` |
 | `0112`, `written_back_pages`, and `stored_pages` after that scan | 0 to 2941, and 6240 to 1 | 0 to 396, and 6240 to 5844 | the same guests; `reject_reclaim_fail` went from 0 to 16 without the patch and from 0 to 1 with it. 5844 is 6240 minus the 396 pages written back. Neither guest reported a KASAN fault or a lockdep warning |
 | `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]`. This row is not in a tagged release |
+| `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB. This row is not in a tagged release |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -653,6 +661,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
 - `.github/workflows/io-uring-copy-file-range.yml` -- `IORING_OP_COPY_FILE_RANGE` (patch `0099`) on btrfs reflink vs two-stage splice, ext4, cross-fs, fixed files, and error paths in plain and KASAN+lockdep virtual machines
+- `.github/workflows/io-uring-epoll-fixed.yml` -- `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on a registered epoll fd, with `0118` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/io-uring-queue-fixes.yml` -- reproducers for 16 of the 24 io_uring fixes of `0106`, with it and without it, in virtual machines with KASAN and lockdep
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
 - `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine

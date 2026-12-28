@@ -1,0 +1,71 @@
+#!/bin/sh
+# First process. epoll.kernel is new when 0118 is applied and old when it
+# is not. epoll-fixed closes fd 0, registers the epoll fd at fixed slot 0,
+# and submits IORING_OP_EPOLL_CTL with IOSQE_FIXED_FILE.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "release $(uname -r)"
+
+opt() {
+	sed -n "s/.*epoll\\.$1=\\([^ ]*\\).*/\\1/p" /proc/cmdline | head -n 1
+}
+
+check() {
+	text=$1
+	ok=$2
+	if [ "$ok" -eq 1 ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+if [ -f /proc/lockdep_stats ]; then
+	lockdep=1
+	echo "lock classes $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats)"
+else
+	lockdep=0
+fi
+check 'lockdep is on' "$lockdep"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	kasan=1
+else
+	kasan=0
+fi
+check 'KASAN is on' "$kasan"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_IO_URING=y'; then
+	uring=1
+else
+	uring=0
+fi
+check 'io_uring is built in' "$uring"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_KASAN_GENERIC=y'; then
+	generic=1
+else
+	generic=0
+fi
+check 'generic KASAN is on' "$generic"
+
+kernel=$(opt kernel)
+[ -n "$kernel" ] || kernel=new
+echo "+ /bin/epoll-fixed $kernel"
+if /bin/epoll-fixed "$kernel"; then
+	ran=1
+else
+	ran=0
+fi
+check "fixed-file epoll_ctl ($kernel)" "$ran"
+
+echo "epoll-fixed test: $failed checks failed"
+# The serial port sends on its own time, and poweroff can cut into the line.
+sleep 1
+poweroff -f

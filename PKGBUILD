@@ -131,6 +131,7 @@ _patches=(
   0111-sched-deadline-admission-and-lost-tasks.patch
   0112-mm-zswap-writeback-oom.patch
   0114-block-skip-quiesce-default-elevator.patch
+  0118-io-uring-epoll-fixed-file.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
