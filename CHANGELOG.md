@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-15 - 2026-12-28
+
 - `0108` validates a qdisc size table before `->change()`, from Jamal Hadi
   Salim's `9a03520119de` ("net/sched: validate the size table before a qdisc
   change"). Linux 7.4 does not contain it. The hunk is that commit with no
