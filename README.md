@@ -178,6 +178,7 @@ block does not match.
 | 0110 | KVM: Don't reset dirty ring entries that KVM hasn't pushed | James Houghton <jthoughton@google.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 2f64289f7ced |
 | 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
 | 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
+| 0114 | block: skip quiescing the queue for the default elevator | Qiliang Yuan <qiliang.yuan@linux.dev>: Backport of commit 335fb7c7b897, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 335fb7c7b897 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -251,6 +252,20 @@ With the patch `oom_kill` stayed 0 and the process stayed alive.
 written back. Neither guest reported a KASAN fault or a lockdep warning.
 `drop_caches` can start the same writeback, and this guest does not call
 it. `ci/zswap-writeback` runs that guest.
+
+`0114` does not quiesce the queue when `elevator_set_default()` attaches
+`mq-deadline`. Only `block/elevator.c` and `block/elevator.h` change. A
+later change of the scheduler still quiesces. One QEMU TCG boot of each
+kernel, `qemu64`, 4 vCPUs, 2 GiB, generic KASAN and lockdep, loaded
+`scsi_debug` with 8 LUNs. `sda` through `sdh` each read
+`none [mq-deadline]`. The function-graph trace recorded one
+`blk_mq_quiesce_queue` inside each of the 8 `elevator_set_default` calls
+without the patch, and 0 with it. No call of that function sat outside
+`elevator_set_default`. The nested quiesce took 8.3 ms to 16.4 ms. The
+whole call took 123.0 ms to 147.1 ms without the patch and 113.9 ms to
+143.6 ms with it, so this guest does not show a shorter registration.
+`block/elevator.c` has no warning with `W=1` for GCC and Clang.
+`ci/elevator-default` runs the guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -538,7 +553,8 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, and v7.4-15 shipped `0108` through `0112`. `CHANGELOG.md` has the
-same before and after. A TCG time is software emulation and is not a time
+same before and after. The last row of the table, `0114`, is not in a
+tagged release. A TCG time is software emulation and is not a time
 on the machines above.
 
 | Change | Before | After | Guest |
@@ -565,6 +581,7 @@ on the machines above.
 | `0111`, a second 3.1 s/4 s reservation after the first leaves the class | `EBUSY`, 289 us to 715 us | 0, 231 us to 649 us | the same guest, eight boots, `sched_rt_runtime_us` 300000 |
 | `0112`, `oom_kill` in `memory.events` while the zswap shrinker scans a cgroup at `memory.max` | 0 to 1, and the process was killed | stayed 0, and the process stayed alive | one QEMU TCG guest of each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd, KASAN and lockdep; `stored_pages` started at 6240. This guest does not call `drop_caches` |
 | `0112`, `written_back_pages`, and `stored_pages` after that scan | 0 to 2941, and 6240 to 1 | 0 to 396, and 6240 to 5844 | the same guests; `reject_reclaim_fail` went from 0 to 16 without the patch and from 0 to 1 with it. 5844 is 6240 minus the 396 pages written back. Neither guest reported a KASAN fault or a lockdep warning |
+| `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]`. This row is not in a tagged release |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -626,6 +643,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/dst-cacheline.yml` -- `dst_entry` cache lines and a multi-thread IPv4 loopback, with `0104` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
 - `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
+- `.github/workflows/elevator-default.yml` -- eight `scsi_debug` LUNs and the quiesce under `elevator_set_default`, with `0114` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and uncompressed EROFS images with a memory limit, with `0100` and without it, in a virtual machine
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
 - `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
