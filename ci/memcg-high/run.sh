@@ -138,7 +138,10 @@ for kernel in "$@"; do
 		tar -C "$source" --strip-components=1 -xf "$srcdest/${src##*/}.tar.xz"
 		;;
 	without)
-		[[ ! -f $tree/$patch ]] || apply -R <"$tree/$patch"
+		# Later patches insert code around 0075, so reversing that
+		# patch rejects. without.patch drops its behavior and leaves
+		# those insertions in place.
+		[[ ! -f $tree/$patch ]] || apply <"$here/without.patch"
 		;;
 	with)
 		[[ -f $tree/$patch ]] || die "$tree has no $patch"

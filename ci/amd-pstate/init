@@ -1,8 +1,21 @@
 #!/bin/sh
+# Print the synthetic results from the ring buffer, not by copying dmesg
+# onto the console while it runs. A printk during that copy (the stack
+# depth line) shares the UART and can split a result line.
 export PATH=/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /tmp
 echo '=== the guest'
-dmesg | grep -F 'amd-pstate' || echo 'no amd-pstate lines'
+# The stack-depth printk fires while dmesg walks the log. Drain first so
+# it cannot land inside the marker, and keep the records in a file so it
+# cannot split them either.
+console-drain || sleep 1
+dmesg > /tmp/boot.log
+grep -F 'amd-pstate' /tmp/boot.log || echo 'no amd-pstate lines'
+grep -F 'Malformed early option' /tmp/boot.log || true
 echo '=== the guest done'
+# "reboot: Power down" is a printk on this UART. Wait until the lines
+# above have left the transmitter.
+console-drain || sleep 1
 poweroff -f

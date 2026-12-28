@@ -53,6 +53,8 @@ pack() {
     ln -s busybox "$stage/bin/$name"
   done
   install "$(command -v busybox)" "$stage/bin/busybox"
+  gcc -O2 -Wall -Wextra -Werror -static -o "$stage/bin/console-drain" \
+    "$here/console-drain.c"
   install "$here/init" "$stage/init"
   (cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1) >"$work/initramfs.gz"
 }
@@ -60,7 +62,10 @@ pack() {
 boot_one() {
   local tag=$1 extra=$2 raw append
   raw=$work/$tag.raw
-  append="earlyprintk=serial,ttyS0,115200,keep console=ttyS0,115200 panic=1 oops=panic loglevel=8 ignore_loglevel ${extra}"
+  # No "keep": the early console and ttyS0 would both write this UART and
+  # drop bytes of the later results. Early lines stay in the ring buffer
+  # and are printed again when the real console is registered.
+  append="earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 panic=1 oops=panic loglevel=8 ignore_loglevel ${extra}"
   : >"$raw"
   printf '+ qemu-system-x86_64 -accel %s -cpu qemu64 -append %q\n' "$accel" "$append"
   set +e

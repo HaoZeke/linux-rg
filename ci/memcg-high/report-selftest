@@ -23,7 +23,9 @@ log() {
 	echo 'memcg-high: version Linux version 7.4.0'
 	line local 16384 16200 70 0 8000 2000 0 0 0
 	if [[ $kind == without ]]; then
-		line khugepaged 40960 66048 0 0 0 0 0 0 0
+		# 42496 KiB is inside the 4 MiB allowance. Events and queue
+		# counts are what make an unpatched kernel fail.
+		line khugepaged 40960 42496 0 0 0 0 0 0 0
 		line loop 16384 35000 900 0 0 190000 0 0 0
 		line remote 16384 32800 0 0 0 7000 0 0 0
 		line burst 16384 65800 0 0 0 500 0 0 0
@@ -63,6 +65,10 @@ accept stock "$tmp/without"
 [[ $(grep -c '^stock: fail ' "$tmp/out") == 5 ]] || fail "a check does not fail without the patch"
 accept with "$tmp/with"
 [[ $(grep -c '^with: pass ' "$tmp/out") == 7 ]] || fail "a check does not pass with the patch"
+# One huge page still in flight is inside the same allowance as a remote writer.
+sed '/result khugepaged/s/current_kb=[0-9]*/current_kb=43000/' "$tmp/with" >"$tmp/over"
+accept with "$tmp/over"
+[[ $(grep -c '^with: pass ' "$tmp/out") == 7 ]] || fail "a few MiB over the limit does not pass"
 accept unguarded "$tmp/unguarded"
 refuse with "$tmp/without"
 refuse with "$tmp/unguarded"
@@ -76,7 +82,7 @@ broken() {
 	! cmp -s "$tmp/with" "$tmp/broken" || fail "no change by $1"
 	refuse with "$tmp/broken"
 }
-broken '/result khugepaged/s/current_kb=[0-9]*/current_kb=41000/'
+broken '/result khugepaged/s/current_kb=[0-9]*/current_kb=46000/'
 broken '/result khugepaged/s/events_high=[0-9]*/events_high=0/'
 broken '/result remote/s/current_kb=[0-9]*/current_kb=32000/'
 broken '/result loop/s/ ms=[0-9]*/ ms=190000/'

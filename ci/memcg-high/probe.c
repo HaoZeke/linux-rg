@@ -392,6 +392,13 @@ static void test_khugepaged(void)
 
 	cg_make("khugepaged");
 	cg_put("khugepaged", "memory.high", "%ld", high);
+	/*
+	 * A pass does not look at the sleep interval, and the default pass
+	 * covers eight huge pages. One page per pass, then a second of sleep,
+	 * so this loop can stop the thread before the next pass.
+	 */
+	put(THP "/khugepaged/pages_to_scan", "512");
+	put(THP "/khugepaged/scan_sleep_millisecs", "1000");
 	c = start("khugepaged", sparse, NULL);
 	if (read(c.done[0], &x, 1) != 1)
 		die("the sparse child died");
@@ -406,13 +413,28 @@ static void test_khugepaged(void)
 	 */
 	end = t + 10;
 	while (now() < end && collapsed < (long)(SPARSE / HUGE)) {
-		usleep(50000);
+		long current;
+
+		usleep(20000);
 		collapsed = cg_get("khugepaged", "memory.stat",
 				   "thp_collapse_alloc");
+		current = cg_get("khugepaged", "memory.current", NULL);
 		if (collapsed != last)
 			end = now() + 10;
 		last = collapsed;
+		/*
+		 * high_work frees one batch and does not throttle this
+		 * kernel thread. Stop before the next pass. The pass already
+		 * running finishes one huge page.
+		 */
+		if (current > high) {
+			put(THP "/khugepaged/scan_sleep_millisecs", "3600000");
+			put(THP "/khugepaged/alloc_sleep_millisecs", "3600000");
+			break;
+		}
 	}
+	put(THP "/khugepaged/scan_sleep_millisecs", "3600000");
+	put(THP "/khugepaged/alloc_sleep_millisecs", "3600000");
 	t = now();
 	settle("khugepaged", 20);
 	printf("memcg-high: khugepaged before_kb=%ld collapsed=%ld\n",

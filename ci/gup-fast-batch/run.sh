@@ -60,6 +60,8 @@ pack() {
   install "$(command -v busybox)" "$stage/bin/busybox"
   gcc -O2 -Wall -Wextra -Werror -static -pthread -o "$stage/bin/gup-load" \
     "$here/gup-load.c"
+  gcc -O2 -Wall -Wextra -Werror -static -o "$stage/bin/console-drain" \
+    "$here/console-drain.c"
   install "$here/init" "$stage/init"
   (cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1) >"$work/initramfs.gz"
 }

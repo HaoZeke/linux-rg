@@ -54,7 +54,9 @@ def checks(t: dict[str, dict[str, int]]) -> list[tuple[str, bool, str]]:
             "kernel thread",
             huge["by_kthread"] > 0
             and huge["events_high"] > 0
-            and huge["current_kb"] <= huge["high_kb"],
+            # high_work frees one batch and does not throttle khugepaged,
+            # so a huge page already in flight can sit above the limit.
+            and huge["current_kb"] <= huge["high_kb"] + 4 * MB,
             f"khugepaged leaves {huge['current_kb']} KiB in a cgroup with "
             f"memory.high at {huge['high_kb']} KiB, high events {huge['events_high']}, "
             f"high_work runs {huge['runs']}",
