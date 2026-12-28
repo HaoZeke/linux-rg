@@ -176,6 +176,7 @@ block does not match.
 | 0110 | KVM: Don't reset dirty ring entries that KVM hasn't pushed | James Houghton <jthoughton@google.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 2f64289f7ced |
 | 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
 | 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
+| 0113 | block: fix segment count of a gapped discard on a single-range queue | Alexander Ivanov <alexander.ivanov@virtuozzo.com>: Backport of commit 2b61605ba140, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 2b61605ba140 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -582,6 +583,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, a dry-run when a newer 7.4.y tarball is published, and a run when its scripts change
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and `/proc/net`, with `0084` and without it, in a virtual machine
+- `.github/workflows/discard-gap.yml` -- a merged gapped discard cloned onto single-range virtio-blk, with `0113` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/dmcrypt-bench.yml` -- the default dm-crypt write workqueue against `no_write_workqueue` on a virtio disk; a push runs the short smoke on the runner's installed kernel
 - `.github/workflows/drm-dmem-cgroup.yml` -- `drm.weight` and the size of device-memory regions, in a virtual machine
 - `.github/workflows/dst-cacheline.yml` -- `dst_entry` cache lines and a multi-thread IPv4 loopback, with `0104` and without it, with KASAN and lockdep, in a virtual machine

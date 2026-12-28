@@ -1,0 +1,55 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# The lines that begin with discard-gap: are the result. A line that
+# begins with FAIL is a broken setup. /bin/gap issues the discard.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t debugfs debugfs /sys/kernel/debug
+
+echo '=== the guest'
+uname -r
+if [ -r /proc/lockdep_stats ]; then
+	echo 'discard-gap: lockdep on'
+else
+	echo 'discard-gap: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'discard-gap: kasan on'
+else
+	echo 'discard-gap: kasan off'
+	fail 'kasan is off'
+fi
+
+i=0
+while [ ! -b /dev/vda ] || [ ! -b /dev/nvme0n1 ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 30 ]; then
+		fail 'vda or nvme0n1 did not appear'
+		break
+	fi
+	sleep 1
+done
+echo "discard-gap: vda_dev=$(cat /sys/block/vda/dev 2>/dev/null) nvme_dev=$(cat /sys/block/nvme0n1/dev 2>/dev/null)"
+
+if [ -x /bin/gap ]; then
+	/bin/gap || fail 'gap returned nonzero'
+else
+	fail 'gap is missing'
+fi
+
+dmesg | grep -E 'over max segments|Failing path|device-mapper:' | tail -n 40 || true
+echo "discard-gap: init $failed checks failed"
+sleep 1
+poweroff -f
