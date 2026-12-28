@@ -1,0 +1,188 @@
+#!/bin/sh
+# First process. Load scsi_debug with 8 LUNs while the function-graph tracer
+# records elevator_set_default and blk_mq_quiesce_queue.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "release $(uname -r)"
+
+check() {
+	text=$1
+	ok=$2
+	if [ "$ok" -eq 1 ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+if [ -f /proc/lockdep_stats ]; then
+	lockdep=1
+	echo "lock classes $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats)"
+else
+	lockdep=0
+fi
+check 'lockdep is on' "$lockdep"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	kasan=1
+else
+	kasan=0
+fi
+check 'KASAN is on' "$kasan"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_MQ_IOSCHED_DEADLINE=y'; then
+	deadline_cfg=1
+else
+	deadline_cfg=0
+fi
+check 'mq-deadline is built in' "$deadline_cfg"
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_KASAN_GENERIC=y'; then
+	generic=1
+else
+	generic=0
+fi
+check 'generic KASAN is on' "$generic"
+
+if mount -t debugfs debugfs /sys/kernel/debug; then
+	debugfs=1
+else
+	debugfs=0
+fi
+check 'debugfs is mounted' "$debugfs"
+
+trace=/sys/kernel/debug/tracing
+if [ -d "$trace" ]; then
+	tracer=1
+else
+	tracer=0
+fi
+check 'ftrace is available' "$tracer"
+
+if [ "$tracer" -eq 1 ]; then
+	if grep -qx 'elevator_set_default' "$trace/available_filter_functions" &&
+		grep -qx 'blk_mq_quiesce_queue' "$trace/available_filter_functions"; then
+		symbols=1
+	else
+		symbols=0
+	fi
+	check 'both functions can be traced' "$symbols"
+
+	echo 0 >"$trace/tracing_on"
+	echo nop >"$trace/current_tracer"
+	: >"$trace/set_ftrace_filter"
+	echo elevator_set_default >>"$trace/set_ftrace_filter"
+	echo blk_mq_quiesce_queue >>"$trace/set_ftrace_filter"
+	echo function_graph >"$trace/current_tracer"
+	if [ -f "$trace/options/funcgraph-tail" ]; then
+		echo 1 >"$trace/options/funcgraph-tail"
+	fi
+	echo 4096 >"$trace/buffer_size_kb"
+	: >"$trace/trace"
+	echo '=== filter'
+	cat "$trace/set_ftrace_filter"
+	echo '=== filter end'
+	echo "current_tracer $(cat "$trace/current_tracer")"
+fi
+
+echo '=== block before'
+for disk in /sys/block/*; do
+	[ -e "$disk/queue/scheduler" ] || continue
+	basename "$disk"
+done
+echo '=== block before end'
+
+if [ "$tracer" -eq 1 ]; then
+	echo 1 >"$trace/tracing_on"
+fi
+
+if insmod /crc-t10dif.ko; then
+	crc=1
+else
+	crc=0
+fi
+check 'crc-t10dif loaded' "$crc"
+
+if insmod /scsi_debug.ko max_luns=8; then
+	loaded=1
+else
+	loaded=0
+fi
+check 'scsi_debug loaded with 8 LUNs' "$loaded"
+
+tries=0
+sd=0
+while [ "$tries" -lt 30 ]; do
+	sd=0
+	for disk in /sys/block/sd*; do
+		if [ -d "$disk" ]; then
+			sd=$((sd + 1))
+		fi
+	done
+	if [ "$sd" -ge 8 ]; then
+		break
+	fi
+	tries=$((tries + 1))
+	sleep 1
+done
+
+if [ "$tracer" -eq 1 ]; then
+	echo 0 >"$trace/tracing_on"
+fi
+
+echo "RESULT sd=$sd"
+check '8 scsi_debug disks registered' "$([ "$sd" -ge 8 ] && echo 1 || echo 0)"
+
+deadline=0
+seen=0
+miss=0
+echo '=== schedulers'
+for disk in /sys/block/*; do
+	[ -e "$disk/queue/scheduler" ] || continue
+	name=$(basename "$disk")
+	line=$(cat "$disk/queue/scheduler")
+	echo "scheduler $name $line"
+	seen=$((seen + 1))
+	case $line in
+	*'[mq-deadline]'*) deadline=$((deadline + 1)) ;;
+	*) miss=$((miss + 1)) ;;
+	esac
+done
+echo '=== schedulers end'
+echo "RESULT deadline=$deadline"
+echo "RESULT schedulers=$seen"
+check 'mq-deadline is active on every block device' "$([ "$miss" -eq 0 ] && [ "$seen" -ge 8 ] && echo 1 || echo 0)"
+check 'the new disks are the scsi_debug LUNs' "$([ "$deadline" -eq "$sd" ] && echo 1 || echo 0)"
+
+over=0
+if [ "$tracer" -eq 1 ]; then
+	for stats in "$trace"/per_cpu/cpu*/stats; do
+		[ -f "$stats" ] || continue
+		one=$(sed -n 's/^overrun: *//p' "$stats")
+		[ -n "$one" ] || one=0
+		over=$((over + one))
+	done
+	echo "RESULT overrun=$over"
+	check 'the trace buffer did not drop events' "$([ "$over" -eq 0 ] && echo 1 || echo 0)"
+	lines=$(wc -l <"$trace/trace")
+	echo "RESULT trace_lines=$lines"
+	echo '=== trace'
+	if [ "$lines" -le 400 ]; then
+		cat "$trace/trace"
+	else
+		echo 'FAIL  trace is longer than 400 lines'
+		failed=$((failed + 1))
+		head -n 80 "$trace/trace"
+	fi
+	echo '=== trace end'
+fi
+
+echo "elevator-default test: $failed checks failed"
+sleep 1
+poweroff -f

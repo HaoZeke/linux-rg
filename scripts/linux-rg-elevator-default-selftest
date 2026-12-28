@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Offline selftest for patch 0114 and ci/elevator-default. No root, no kernel.
+set -euo pipefail
+
+export PYTHONDONTWRITEBYTECODE=1
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0114-block-skip-quiesce-default-elevator.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+python3 - "$patch" << 'PY' || fail "patch is not ASCII"
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+bad = [i for i, b in enumerate(raw) if b > 127]
+raise SystemExit(1 if bad else 0)
+PY
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == $'diff --git a/block/elevator.c b/block/elevator.c\ndiff --git a/block/elevator.h b/block/elevator.h' ]] ||
+	fail "patch does not edit elevator.c and elevator.h alone"
+grep -q 'no_quiesce' "$patch" || fail "patch does not add no_quiesce"
+! grep -q '^diff --git a/block/blk-merge.c' "$patch" || fail "patch edits blk-merge.c"
+! grep -q '^diff --git a/block/fops.c' "$patch" || fail "patch edits fops.c"
+
+dir=ci/elevator-default
+wf=.github/workflows/elevator-default.yml
+for f in $dir/{guest.config,init,run.sh,w1.sh,count_trace.py} "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] || fail "init, run.sh, and w1.sh must be executable"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+grep -q 'SMP=4' "$wf" || fail "$wf does not request 4 vCPUs"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_MQ_IOSCHED_DEADLINE=y' "$dir/guest.config" || fail "guest.config has no mq-deadline"
+grep -q 'CONFIG_SCSI_DEBUG=m' "$dir/guest.config" || fail "guest.config has no scsi_debug module"
+grep -q 'max_luns=8' "$dir/init" || fail "init does not load 8 LUNs"
+grep -q 'function_graph' "$dir/init" || fail "init does not use the function-graph tracer"
+grep -q 'elevator_set_default' "$dir/init" || fail "init does not trace elevator_set_default"
+grep -q 'blk_mq_quiesce_queue' "$dir/init" || fail "init does not trace blk_mq_quiesce_queue"
+grep -q 'sleep 1' "$dir/init" || fail "init does not wait before poweroff"
+grep -q '0114' docs/patches.org || fail "0114 missing from docs/patches.org"
+grep -q '| 0114 |' README.md || fail "0114 missing from README.md patch table"
+grep -q '0114' CHANGELOG.md || fail "0114 missing from CHANGELOG.md"
+
+python3 - << 'PY'
+import importlib.util
+from pathlib import Path
+path = Path("ci/elevator-default/count_trace.py")
+spec = importlib.util.spec_from_file_location("count_trace", path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+before = """
+# tracer: function_graph
+ 0)               |  elevator_set_default() {
+ 0)   1.000 us    |    blk_mq_quiesce_queue();
+ 0) + 10.000 us   |  }
+ 1)               |  elevator_set_default() {
+ 1)               |    blk_mq_quiesce_queue() {
+ 1)   0.500 us    |    }
+ 1) ! 20.000 us   |  } /* elevator_set_default */
+ 2)   2.000 us    |  blk_mq_quiesce_queue();
+"""
+got = mod.count_trace(before)
+assert got == {"set_default": 2, "quiesce_under": 2, "quiesce_outside": 1}, got
+
+after = """
+ 0)   5.000 us    |  elevator_set_default();
+ 1)   5.000 us    |  elevator_set_default();
+ 2)   5.000 us    |  elevator_set_default();
+"""
+got = mod.count_trace(after)
+assert got == {"set_default": 3, "quiesce_under": 0, "quiesce_outside": 0}, got
+
+migrated = """
+ 3)               |  elevator_set_default() {
+ 3)               |    blk_mq_quiesce_queue() {
+ ------------------------------------------
+ 2)   kworker-43   =>   kworker-45
+ ------------------------------------------
+
+ 2) * 20806.84 us |    } /* blk_mq_quiesce_queue */
+ 2) @ 141361.0 us |  } /* elevator_set_default */
+"""
+got = mod.count_trace(migrated)
+assert got == {"set_default": 1, "quiesce_under": 1, "quiesce_outside": 0}, got
+print("ok: count_trace samples")
+PY
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" scripts/linux-rg-elevator-default-selftest
+fi
+
+echo "ok: patch 0114 metadata, workflow, scripts, and the trace counter"

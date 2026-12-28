@@ -41,6 +41,35 @@ reason for each patch.
     `block/blk-merge.o` has no warning with `W=1`. `ci/discard-gap` runs
     that guest.
 
+- `0114` skips the queue quiesce when the default elevator is attached.
+  It is Qiliang Yuan's 335fb7c7b897 ("block: skip quiescing the queue for
+  the default elevator"), which mainline merged for Linux 7.5 and which
+  Linux 7.4 does not contain. The diff is that commit with no edit. It
+  stays in `block/elevator.c` and `block/elevator.h`. Nothing else in the
+  series edits those files. `0101` stays in `block/fops.c`, and this patch
+  does not edit `block/blk-merge.c` or `block/fops.c`.
+  `elevator_set_default()` attaches `mq-deadline` from
+  `blk_register_queue()`, before the disk is openable, so only passthrough
+  requests can reach the queue. The queue is frozen and dispatch work is
+  cancelled. `elevator_switch()` still quiesced every switch, and each
+  default elevator waited for an RCU grace period. The switch now skips
+  that quiesce when `elevator_set_default()` asks it to. A later change
+  of the scheduler still quiesces.
+  - One QEMU TCG guest of each kernel, `qemu64`, 4 vCPUs, 2 GiB, generic
+    KASAN and lockdep. `scsi_debug` was loaded with 8 LUNs while the
+    function-graph tracer recorded `elevator_set_default` and
+    `blk_mq_quiesce_queue`. Both kernels registered `sda` through `sdh`,
+    and each scheduler read `none [mq-deadline]`. Without this patch each
+    of the 8 calls contained one `blk_mq_quiesce_queue`, 8.3 ms to 16.4 ms.
+    With it each call was a leaf, and `blk_mq_quiesce_queue` ran 0 times.
+    No call of that function sat outside `elevator_set_default` on either
+    kernel. The whole call took 123.0 ms to 147.1 ms without the patch and
+    113.9 ms to 143.6 ms with it, so this guest does not show a shorter
+    registration. The trace buffer dropped nothing. Neither guest reported
+    a KASAN fault or a lockdep warning. `block/elevator.c` has no warning
+    with `W=1` for GCC and Clang, with generic KASAN, lockdep, and
+    `CONFIG_MQ_IOSCHED_DEADLINE=y`. `ci/elevator-default` runs that guest.
+
 ## 7.4-15 - 2026-12-28
 
 - `0108` validates a qdisc size table before `->change()`, from Jamal Hadi

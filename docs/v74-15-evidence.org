@@ -1,0 +1,337 @@
+#+TITLE: Measured evidence for 7.4-13 through 7.4-15
+#+DATE: [2026-12-28 Mon]
+
+Each number below was read from a booted guest. Before is the kernel
+without that change. After is the kernel with it. =docs/patches.org= says
+why the change is carried. =CHANGELOG.md= lists =0101= through =0104=
+under 7.4-13, =0105= through =0107= under 7.4-14, and =0108= through
+=0112= under 7.4-15. =docs/v74-11-evidence.org= holds =0085=, =0088=
+to =0090=, =0092=, and =0097= to =0100=, which first shipped in 7.4-11.
+
+QEMU TCG emulates the CPU in software. Its wall-clock times move with the
+host and are not times on the machines in =README.md=. A row that says KVM
+uses hardware virtualization.
+
+* =0101= block device seek
+
+=blkdev_llseek()= no longer takes the block-device inode lock. Five
+alternating QEMU TCG boots (=qemu64=, 4 vCPUs, 1536 MiB) with generic
+KASAN and lockdep. A 128 MiB ramdisk sits behind dm-delay of 100 ms
+(=0 262144 delay= on =/dev/ram0=).
+Each process opens the raw delay device, with no filesystem mounted, and
+does 20 buffered =lseek= plus 100 KiB =read= calls. The blocks are eight
+apart, so a later read misses the page cache.
+
+| Case | Before | After |
+| One process | 2.862 s (2.674 to 2.945) | 2.857 s (2.693 to 3.218) |
+| Four processes | 10.298 s (9.763 to 11.567) | 3.446 s (3.376 to 4.564) |
+| Eight processes | 19.628 s (18.779 to 19.973) | 4.684 s (3.900 to 5.496) |
+
+The one-process ranges overlap. With the lock, eight processes took 6.9
+times one process. Eight processes finish near one process. The gap that
+remains, 4.684 s against 2.857 s, is what the wall clock still shows once
+the 100 ms delays overlap. That remainder fits CPU work under TCG and
+KASAN on four vCPUs, and this run did not time the CPU separately. Each
+boot reported no KASAN fault and no lockdep warning. These wall times are
+QEMU TCG. A seek of a regular file stays as it was, and so do =pread()=
+and =O_DIRECT=.
+
+* =0102= GUP-fast of a PTE-mapped large folio
+
+A 16 MiB =O_DIRECT= write from 64 KiB folios called
+=try_grab_folio_fast()= 4096 times before, once for each page. Now it
+calls it 256 times, once for each folio, and 256 calls of
+=try_grab_folio()= take the other 15 pages. =vmsplice= has the same
+counts. Single pages need 4096 calls, as before. All 256 folios are
+marked referenced after the write, before and after. The counts are the
+same in a QEMU TCG guest with KASAN and lockdep and in KVM guests.
+
+While two threads called =MADV_DONTNEED= on a shared mapping, an
+=O_DIRECT= write stored no wrong byte: 347 MiB and 3230 =MADV_DONTNEED=
+calls in a QEMU TCG guest, and 33193 MiB and 3623089 calls in a KVM guest,
+both with KASAN and lockdep. Anonymous memory gave no wrong byte either,
+with =fork=, =MADV_COLLAPSE= and khugepaged in addition. All pins were
+released, and KASAN and lockdep reported nothing.
+
+The time to take 16 MiB with =gup_test=, as the median of five KVM boots
+of each kernel in turn. Each cell is without a pin, then with one.
+
+| Guest and pages | Before | After |
+| AMD EPYC 9V74, 64 KiB folios | 76 us, 113 us | 13 us, 18 us |
+| AMD EPYC 9V74, single pages | 77 us, 116 us | 79 us, 120 us |
+| Xeon Platinum 8573C, 64 KiB folios | 52 us, 84 us | 10 us, 15 us |
+| Xeon Platinum 8573C, single pages | 53 us, 94 us | 55 us, 99 us |
+
+Single pages take 2 to 5% longer. The ranges with a pin overlap. This is
+the time to take the pages and not the speed of a disk. Nothing was timed
+on the four machines. If a page is missing, or khugepaged works on that
+memory, the rest of the request takes the slow path, as before.
+=ci/gup-fast-batch= checks this in a KVM guest.
+
+* =0103= =sched_ext= fair load, wake flag, and idle nodes
+
+One QEMU TCG boot of each kernel with KASAN and lockdep, 4 vCPUs and 3
+nodes. Neither reported a fault. The fixes change nothing until a
+=sched_ext= scheduler is loaded.
+
+| Case | Before | After |
+| Exits that left =util_avg= at 1023 or 1024 | 13 of 28 | 0 of 25 |
+| PELT time lost of 3.0 s | 596 to 623 ms | nothing |
+| =SCX_ENQ_CPU_SELECTED= on queued wakeups | 0 of 469 | 477 of 477 |
+| Looks at a node without CPUs, of 500 searches | 500 | 0 |
+
+Those exits left in the last 63 ms of the switch. The 28 and 25 exits
+under TCG are on a CPU in an isolated cpuset partition. The clock
+advanced 2382 to 2417 ms in 3.0 s before and lost 596 to 623 ms. After
+the patch it lost nothing. On a CPU in the scheduling domains, TCG gave
+0 of 7 before and 0 of 9 after. The switch is so slow there that idle
+balancing removes the load first. If =ops.select_cpu()= did not run, the
+flag stays clear. Only a scheduler with =SCX_OPS_ALLOW_QUEUED_WAKEUP=
+gets such wakeups. With =SCX_OPS_BUILTIN_IDLE_PER_NODE=, 500 searches for
+an idle CPU looked at a node that has only memory 500 times before and 0
+times after. None of the four machines has such a node.
+
+A KVM guest on a Xeon 6973P-C, against 7.4 without this series, agreed.
+Exits that left load went from 11 of 26 to 0 of 26 on an isolated CPU and
+from 8 of 10 to 0 of 10 on a CPU in the scheduling domains, and the clock
+lost 599 ms of 3.0 s before and nothing after. The flag went from 0 of
+490 to 496 of 496, and the looks at the empty node from 500 to 0.
+
+A guest always reports full CPU speed, and then the clock cannot fall
+behind. For the clock, a test module set the speed to half. One earlier
+TCG boot of a kernel without =0103= stopped with an unhandled =int3= in
+=__schedule()= while the scheduler was loaded and unloaded. The cause is
+not known. The KVM guests did not show it. =ci/scx-fair-wake-node= has
+the checks.
+
+* =0104= =tclassid= and =__rcuref=
+
+Five alternating QEMU TCG boots (=qemu64=, 4 vCPUs, 3 GiB) with generic
+KASAN and lockdep. The guest has =CONFIG_IP_ROUTE_CLASSID=y=. The running
+kernel prints the field offsets. Every boot printed those offsets.
+
+| Case | Before | After |
+| =tclassid= byte, cache line | 100, line 1 | 28, line 0 |
+| =__rcuref= byte, cache line | 64, line 1 | 64, line 1 |
+| =struct dst_entry= size | 136 bytes | 136 bytes |
+
+Four TCP connections to 127.0.0.1 echo a 32-byte payload for 5 seconds.
+Operations per second, median of the five boots: 1098 (1077 to 1127)
+before and 1096 (1092 to 1100) after. The ranges overlap. A later boot of
+the same images printed 1116 before and 1054 after, one sample each.
+Each of these boots finished with no KASAN fault, no lockdep warning,
+and no BUG or WARNING. These rates are QEMU TCG.
+
+One KVM boot of each kernel, on an Intel Xeon 6975P-C, ran the same 5
+second load. It printed 33332 operations per second before and 31685
+after. The patched sample is 1647 lower. Both boots printed the same
+offsets as the QEMU TCG boots, and neither reported a KASAN fault, a
+lockdep warning, a BUG, or a WARNING. That is one sample of each kernel.
+
+The upstream message describes a memcached run on another machine. This
+package did not repeat that run, and these notes do not repeat its rate.
+=ci/dst-cacheline= checks the lines and the loopback load.
+
+* =0105= data checksums and fast fsync
+
+A QEMU TCG guest, with =thread=multi= and no KVM, 4 vCPUs, 2 GiB,
+virtio-blk, crc32c, KASAN and lockdep, and =CONFIG_BTRFS_EXPERIMENTAL=
+unset, wrote 64 MiB seven times on each kernel, alternating.
+
+| Case | Before | After |
+| fio =job_runtime= median | 134394 ms (124766 to 144281) | 135063 ms (128372 to 148121) |
+| =csum_one_bio_work= hits on a later 4 MiB write | 0 on every round | 2, 3, 2, 3, 2, 3, 3 |
+
+The fio ranges overlap, so that is not a measured speed change. The 4 MiB
+write entered =csum_one_bio_work= on a kworker only with this patch. The
+guest reported no KASAN or lockdep fault. The published percents for the
+series are for SHA256 and BLAKE2b metadata, not this crc32c run.
+
+The same kernel, with 1 GiB of RAM and twelve processes spinning,
+overwrote 16 MiB by asynchronous =O_DIRECT= while a fast fsync ran,
+fsynced again after the writes completed, and reset without unmounting.
+Five rounds each read 4096 blocks after remount, with eio 0, stale 0 and
+bad 0. Each fsync during the writes returned 0, and all 16 writes had
+finished by the time it returned. No checksum failure was reported.
+
+* =0106= io_uring fixes queued for 7.4
+
+All of these numbers are from QEMU TCG guests with 4 vCPUs, KASAN and
+lockdep, which reported no fault, unless the row says KVM. Nothing was
+added to the kernel to widen the exit race. =ci/io-uring-queue-fixes=
+has the checks. =IORING_WAITID_MULTISHOT= is not part of this.
+
+| Case | Before | After |
+| Exit of a process whose 4 threads share a polled ring on =null_blk= | one of the first 5 hung, in each of 4 boots | all 1000 exited, the slowest in under 1 s |
+| Bytes of =siginfo= written by canceling another process's =waitid= | 24 | 0 |
+| Zero-copy receive area, 64 KiB into a 2 MiB page, =rx_buf_len= 128 KiB | =EOPNOTSUPP= | =ERANGE= |
+| An aligned zero-copy receive area on the guest e1000 | =EOPNOTSUPP= | =EOPNOTSUPP= |
+| =O_DIRECT= writes done, worst of 5 rounds, of 512 | 2 | 512 |
+| Buffered writes done, worst round, of 512 | 0 | 0 |
+| KVM =O_DIRECT= writes done, of 512 | 3 | 512 |
+| Times a device that fails the next 20 reads was given the same read | 20, then the request succeeded | fails after 2 |
+| =min_complete= of 0xffffffff, timeout 500 ms | 0 at once | =ETIME= after 500 ms |
+| =MSG_WAITALL= on =SOCK_SEQPACKET=, records of 50 and 100 bytes | 120 bytes | 50 |
+| Multishot receive with a limit of 100 bytes | 4096 | 100 |
+| Multishot receive, cap 1024 bytes, 4 busy TCP sockets | 33792 from one socket | 1024 |
+
+The guest e1000 has no zero-copy receive, so the aligned area ends at
+=EOPNOTSUPP= on both kernels. No card that receives into such an area was
+tested. The unaligned row shows the check that was missing before.
+Buffered writes are not saved: the exit sends =SIGKILL= to the workers,
+and =generic_perform_write()= then returns =EINTR=. A direct write gets
+=EINTR= for the same reason if it has to pin a page the slow way or is
+the first asynchronous one on the mount, which has to start a kernel
+thread.
+
+Eight more bugs show without the patch and not with it. The
+=min_complete= row is a wait for more than =INT_MAX= events. The others:
+one 2 GiB buffer in a buffer ring was handed out to two reads, and now
+the second gets =ENOBUFS=. A failed =IORING_OP_PIPE= left the two fixed
+file slots empty, and now they keep their files. =fdinfo= left out the
+request behind a 128-byte one. A 32-bit ring gave =EINVAL= for a
+=sendmsg= with a control message that was retried. After CPU 3 went
+offline and online, a new io-wq worker of a task registered to CPUs
+0-1 could run on CPU 3. A bundled send from an
+incremental buffer of 16384 bytes stopped after 4096. A copying zero-copy
+receive with 4 buffers gave =ENOMEM= for the fifth packet although all
+had been given back.
+
+Three of the 24 change nothing on x86_64. =ffec39621f40=
+(=min_wait_usec=) and =2428ce599707= (napi busy polling) fix an overflow
+of a 32-bit =long=, and =cf36347b2896= is for data caches that alias.
+Four have no reproducer here: =0ec58253028f=, =90101b16b003=,
+=67597874f250= and =ebb178754d2d=. For =d245d78696c9=, 1300 =waitid=
+requests with 1000 children alive reported the right child on both
+kernels. It should make many such requests cheaper, and no gain was
+measured.
+
+A KVM guest showed the same 16 bugs without the patch and none with it.
+There the first process hung, and 3 of 512 writes were done before and
+512 after. =0099= passes its own checks on such a kernel with =0106=.
+
+* =0107= posted ioeventfd writes
+
+For 10000 doorbells whose value a device thread gets, =KVM_RUN= returned
+to the VMM 10000 times before and 0 times after. The device got all 10000
+values both times. Writes of 1, 2, 4 and 8 bytes to memory and of 4 bytes
+to a port gave the same, in ten KVM boots of each kernel in turn on an
+AMD EPYC 7763, and with KASAN and lockdep on a Xeon 6975P-C. A QEMU TCG
+guest with KASAN and lockdep gave 1000 and 0 for 1000.
+
+Each doorbell still leaves the guest: 10202 to 10481 exits before and
+10119 to 10544 after, over the ten boots.
+
+A doorbell took the guest 160.6 us (146.7 to 174.4) before and 136.6 us
+(119.2 to 150.9) after, as the median and range of the ten boots. It was
+shorter in each of the ten pairs, and the ranges overlap. An ioeventfd
+without the flag, which =0107= does not change, took 134.5 us (117.5 to
+150.6) and 148.7 us (118.6 to 162.7) there, so boots alone differ by more
+than half of that. The test VM is a guest in a guest of a cloud host,
+where the exit itself is slow. Nothing was timed on the four machines.
+
+If KVM cannot write the address, it does not signal, and the doorbell
+returns to the VMM. The slot holds one value, so a second doorbell before
+the device reads it overwrites the first, and of doorbells that several
+vCPUs ring at once it holds one. While one thread added and removed the
+ioeventfd and another replaced the page, each of 698590 doorbells was
+one signal or one return. KASAN and lockdep reported nothing.
+=ci/kvm-ioeventfd-post-write= checks this in a KVM guest. =ci/kvm= passes
+with =0107=.
+
+* =0108= qdisc size table
+
+One QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and
+lockdep, and =sch_netem= built in. The guest entered a user and network
+namespace and added =netem= on =lo= with a delay of 20 ms. One
+=RTM_NEWQDISC= then set the delay to 100 ms and carried an empty
+=TCA_STAB=. The call returned =-EINVAL= on both kernels (=errno= -22).
+A dump showed 100000000 ns (100 ms) without this patch and 20000000 ns
+(20 ms) with it. =lo= transmitted no packet (=tx_delta= 0). The guest
+reported no KASAN fault and no lockdep warning. =ci/qdisc-stab= runs
+that guest.
+
+* =0109= evicted-file fsync and subvolume sync
+
+One QEMU TCG guest, with =thread=multi= and no KVM, 4 vCPUs, 2 GiB,
+virtio-blk, crc32c, KASAN and lockdep, and =CONFIG_BTRFS_EXPERIMENTAL=
+unset. Two subvolumes were deleted one after the other, and both stayed
+queued. A 64 KiB direct write, then =drop_caches= of 2 with the directory
+held open, then a directory =fsync= and a file =fsync=, then a reset
+without unmount.
+
+| Case | Before | After |
+| File size after the reset | 0 | 65536, every byte the written value |
+| =PEEK_FIRST= / =PEEK_LAST= | 258 / 257 | 257 / 258 |
+| Open of a name in a deleted subvolume | =ENOENT= | =ENOENT= |
+
+=REPLAY bad=0= with the patch. Both =fsync= calls returned 0 on both
+kernels. The deleted ids were 257 then 258, and the queue still held 2.
+An open of a name in a deleted subvolume, while a directory fd there was
+still open, returned =ENOENT= on both kernels, so this guest does not
+show that lookup change. No KASAN report and no lockdep warning.
+=ci/btrfs-evict-fsync= has the checks.
+
+* =0110= dirty ring reset
+
+One QEMU TCG boot of each kernel, 4 vCPUs, 2 GiB, generic KASAN and
+lockdep. The emulated processor is AMD with SVM. VMX is not supported on
+that CPU. The guest loads =kvm_amd= (=npt Y=) and runs =KVM_CREATE_VM=
+and =KVM_RUN= on =/dev/kvm= inside the guest. Userspace marked entry 0
+RESET with slot =0xffff= before any push. A guest then wrote =0x12345678=
+to one logged page.
+
+| Case | Before | After |
+| Entries the first reset cleared | 1 | 0 |
+| =kvm_dirty_ring_push= warning | once | none |
+| Entries the harvest cleared | 0 | 1 |
+
+The dirty entry was slot 1, offset 0, and the stored word was
+=0x12345678=, on both. KASAN and lockdep reported nothing. This run did
+not preempt the push, so the preemption race from =8edb2a45c382= was not
+shown. =ci/kvm-dirty-ring= runs the guest.
+
+* =0111= deadline admission
+
+A QEMU TCG guest, =qemu64=, 4 vCPUs, 2 GiB, generic KASAN and lockdep.
+The throttled task is 10 ms every 500 ms. One millisecond of runtime
+never reaches the spinner on this kernel. The period is 500 ms so a
+=SIGKILL= that lands at the next replenishment is inside 2 s. The switch
+back uses a lower bound of the deadline, and the clock is read again
+after the switch. A late switch is retried.
+
+| Case | Before | After |
+| Task alive 2 s after =SIGKILL=, eight boots | still alive | exited in 10 ms to 996 ms |
+| Second reservation of 3.1 s every 4 s | =EBUSY=, 289 us to 715 us | 0, 231 us to 649 us |
+
+Each patched boot exited in under 2 s. =sched_rt_runtime_us= is 300000,
+so one reservation of 3.1 s every 4 s fits beside the fair servers and
+two do not. On the unpatched kernel the same call returned 0 after
+another 8 s. No boot reported a KASAN fault or a lockdep warning.
+
+Clearing a donor's parameters exposes an rtmutex chain-walk bug: the
+owner can keep a deadline waiter that has left the class. Until the
+owner unlocks, other deadline tasks keep their bandwidth but run late,
+and real-time and fair tasks on that CPU can starve. The rtmutex fixes
+are not in this backport. The newest commit in
+=kernel/locking/rtmutex.c= is =9cd2f4e304d9= from 2026-09-19, which is
+older than this series, so those fixes are not in that file to backport.
+=ci/sched-deadline= runs that guest.
+
+* =0112= zswap writeback
+
+One QEMU TCG guest of each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd,
+KASAN and lockdep. A cgroup held a 32 MiB anonymous mapping. =memory.max=
+was lowered until zswap =stored_pages= was 6240, then =memory.max= and
+=memory.swap.max= were set to that cgroup's current usage, and the zswap
+shrinker scanned the cgroup. =drop_caches= can start the same writeback,
+and this guest does not call it.
+
+| Case | Before | After |
+| =oom_kill= in =memory.events= | 0 to 1, process killed | stayed 0, process alive |
+| =written_back_pages= | 0 to 2941 | 0 to 396 |
+| =reject_reclaim_fail= | 0 to 16 | 0 to 1 |
+| =stored_pages= | 6240 to 1 | 6240 to 5844 |
+
+5844 is 6240 minus the 396 pages written back. Neither guest reported a
+KASAN fault or a lockdep warning. =ci/zswap-writeback= runs that guest.

@@ -75,9 +75,11 @@ turns the Intel iGPU and iwlwifi options off. That profile also installs
 out-of-tree open NVIDIA module, not a patch in this tree.
 
 Patch decisions: `docs/patches.org`. Measurements and papers:
-`docs/literature.org`. The before and after through `0100`, with the guest
-and the limits of the run: `docs/v74-11-evidence.org`. The ranges for
-`0101` are in `CHANGELOG.md`.
+`docs/literature.org`. The before and after for `0085`, `0088` to
+`0090`, `0092`, and `0097` to `0100`, which first shipped in 7.4-11, with
+the guest and the limits of the run: `docs/v74-11-evidence.org`.
+The before and after for `0101` through `0112`, which shipped in v7.4-13,
+v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -177,6 +179,7 @@ block does not match.
 | 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
 | 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
 | 0113 | block: fix segment count of a gapped discard on a single-range queue | Alexander Ivanov <alexander.ivanov@virtuozzo.com>: Backport of commit 2b61605ba140, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 2b61605ba140 |
+| 0114 | block: skip quiescing the queue for the default elevator | Qiliang Yuan <qiliang.yuan@linux.dev>: Backport of commit 335fb7c7b897, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 335fb7c7b897 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -221,9 +224,10 @@ lockdep, on an emulated AMD processor with SVM. VMX is not supported on
 that CPU. The guest loads `kvm_amd` (`npt Y`) and runs the VM on
 `/dev/kvm` inside the guest. Without the patch the push warned once and
 the harvest cleared 0. With it there was no warning and the harvest
-cleared 1. The page was slot 1, offset 0. `virt/kvm/dirty_ring.c` has no
-warning with `W=1`. The `w1` job checks that build. `ci/kvm-dirty-ring`
-runs the guest.
+cleared 1. The page was slot 1, offset 0. This run did not preempt the
+push, so the preemption race from `8edb2a45c382` was not shown.
+`virt/kvm/dirty_ring.c` has no warning with `W=1`. The `w1` job checks
+that build. `ci/kvm-dirty-ring` runs the guest.
 
 `0111` is six deadline fixes from Linux 7.5, and only
 `kernel/sched/deadline.c` changes. A throttled task switched out and
@@ -234,6 +238,21 @@ patch and 0 with it. The guest has 4 vCPUs and `sched_rt_runtime_us`
 of 300000, so one such reservation fits beside the fair servers and two
 do not. `5582a6d907c9` can leave real-time and fair tasks on that CPU
 waiting until an rtmutex owner unlocks. `ci/sched-deadline` checks both.
+
+`0112` avoids OOM kills during zswap writeback. One QEMU TCG guest of
+each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd, KASAN and lockdep, held a
+32 MiB anonymous mapping in a cgroup. `memory.max` was lowered until
+zswap `stored_pages` was 6240, then `memory.max` and `memory.swap.max`
+were set to that cgroup's current usage, and the zswap shrinker scanned
+the cgroup. Without this patch `oom_kill` in `memory.events` went from 0
+to 1 and the process was killed. `reject_reclaim_fail` went from 0 to 16,
+`written_back_pages` from 0 to 2941, and `stored_pages` from 6240 to 1.
+With the patch `oom_kill` stayed 0 and the process stayed alive.
+`written_back_pages` went from 0 to 396, `reject_reclaim_fail` from 0 to
+1, and `stored_pages` from 6240 to 5844, which is 6240 minus the 396 pages
+written back. Neither guest reported a KASAN fault or a lockdep warning.
+`drop_caches` can start the same writeback, and this guest does not call
+it. `ci/zswap-writeback` runs that guest.
 
 `0113` counts a gapped discard as more than one segment on a queue that
 takes a single range. Only `block/blk-merge.c` changes. A request merged
@@ -248,6 +267,20 @@ of the package. One QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic
 KASAN and lockdep, reported no KASAN fault and no lockdep warning.
 `block/blk-merge.o` has no warning with `W=1`. `ci/discard-gap` runs
 that guest.
+
+`0114` does not quiesce the queue when `elevator_set_default()` attaches
+`mq-deadline`. Only `block/elevator.c` and `block/elevator.h` change. A
+later change of the scheduler still quiesces. One QEMU TCG boot of each
+kernel, `qemu64`, 4 vCPUs, 2 GiB, generic KASAN and lockdep, loaded
+`scsi_debug` with 8 LUNs. `sda` through `sdh` each read
+`none [mq-deadline]`. The function-graph trace recorded one
+`blk_mq_quiesce_queue` inside each of the 8 `elevator_set_default` calls
+without the patch, and 0 with it. No call of that function sat outside
+`elevator_set_default`. The nested quiesce took 8.3 ms to 16.4 ms. The
+whole call took 123.0 ms to 147.1 ms without the patch and 113.9 ms to
+143.6 ms with it, so this guest does not show a shorter registration.
+`block/elevator.c` has no warning with `W=1` for GCC and Clang.
+`ci/elevator-default` runs the guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -499,13 +532,14 @@ program is a patch, and neither is loaded at boot. `docs/slice-fq.org`
 has the commands. `config.x86_64` sets `CONFIG_NET_SCH_BPF`,
 `CONFIG_IO_URING_BPF`, and `CONFIG_IO_URING_BPF_OPS`.
 
-## What the unreleased series measured
+## What v7.4-11 measured
 
-`docs/v74-11-evidence.org` is the full record through `0100`. The ranges
-for `0101` are in `CHANGELOG.md`. A TCG time is software
-emulation and is not a time on the machines above. KVM rows are named in
-that page. Instruction counts use `-icount` (one guest second is one
-billion instructions).
+`docs/v74-11-evidence.org` records `0085`, `0088` to `0090`, `0092`,
+and `0097` to `0100`, which first shipped in v7.4-11, and the pipe, UDP,
+and herdr rows below.
+A TCG time is software emulation and is not a time on the machines above.
+KVM rows are named in that page. Instruction counts use `-icount` (one
+guest second is one billion instructions).
 
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
@@ -519,25 +553,52 @@ billion instructions).
 | `0098`, longest `fq` dequeue | 1205258 us | 1137 us | 5 alternating QEMU TCG boots |
 | `0099`, 64 MiB btrfs copy | opcode 65 returns `-EINVAL`; splice median 1024.827 ms | reflink median 7.844 ms, 241664 bytes written | QEMU TCG, 5 rounds; KVM reflink median 1.990 ms |
 | `0100`, mean cgroup memory under a 244 MiB limit | 203.0 MiB with cached reads | 10.8 MiB with `RWF_DONTCACHE` | QEMU TCG; KVM agreed at 205.7 to 11.0 MiB and the same 8322 to 1154 reads |
+| 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
+| UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
+| herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
+
+`0089` is the kernel idle-tick fix. The userspace scheduler `scx_rg_seat`
+is not part of this series. `0092` spends background write IOPS to buy the
+foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
+effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
+does not apply to a child scope.
+
+## What v7.4-13 through v7.4-15 measured
+
+`docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
+v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
+`0107`, and v7.4-15 shipped `0108` through `0112`. `CHANGELOG.md` has the
+same before and after. The last row of the table, `0114`, is not in a
+tagged release. A TCG time is software emulation and is not a time
+on the machines above.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
 | `0101`, eight processes on a 100 ms dm-delay device | 19.628 s (18.779-19.973) | 4.684 s (3.900-5.496) | 5 alternating QEMU TCG boots, generic KASAN and lockdep, 4 vCPUs; one process 2.862 s to 2.857 s |
 | `0102`, `try_grab_folio_fast()` calls for a 16 MiB `O_DIRECT` write from 64 KiB folios | 4096 | 256, and 256 calls that take 15 pages each | QEMU TCG with KASAN and lockdep; KVM gave the same counts |
 | `0102`, time to pin 16 MiB of 64 KiB folios with `gup_test` | 113 us | 18 us | 5 alternating KVM boots, AMD EPYC 9V74; single pages 116 us to 120 us |
 | `0103`, exits that left fair load on an isolated CPU when a `sched_ext` scheduler took over | 13 of 28 | 0 of 25 | QEMU TCG with KASAN and lockdep; KVM gave 11 of 26 and 0 of 26, and 8 of 10 and 0 of 10 on a CPU that is not isolated |
 | `0103`, queued wakeups that tell `ops.enqueue()` that `ops.select_cpu()` ran | 0 of 469 | 477 of 477 | the same guest |
 | `0103`, looks at a node without CPUs in 500 searches for an idle CPU | 500 | 0 | the same guest |
+| `0104`, `tclassid` and `__rcuref` byte offsets in `dst_entry` | 100 and 64, both on cache line 1; struct 136 bytes | 28 on line 0, and 64 on line 1; struct 136 bytes | five alternating QEMU TCG boots, `qemu64`, 4 vCPUs, 3 GiB, generic KASAN and lockdep; every boot printed those offsets |
+| `0104`, operations per second, four TCP connections echoing 32 bytes to 127.0.0.1 for 5 s | 1098 (1077 to 1127) | 1096 (1092 to 1100) | median of those five boots; the ranges overlap. A later boot printed 1116 before and 1054 after, one sample each. One KVM boot of each kernel on an Intel Xeon 6975P-C printed 33332 before and 31685 after; the patched sample is 1647 lower. The upstream memcached run was not repeated |
+| `0105`, 64 MiB fio `job_runtime` median | 134394 ms (124766 to 144281) | 135063 ms (128372 to 148121) | seven alternating writes on each kernel, QEMU TCG, `thread=multi`, 4 vCPUs, 2 GiB, virtio-blk, crc32c, KASAN and lockdep, `CONFIG_BTRFS_EXPERIMENTAL` unset; the ranges overlap, so this is not a speed change |
+| `0105`, `csum_one_bio_work` hits on a later 4 MiB write | 0 on every round | 2, 3, 2, 3, 2, 3, 3 | the same guest; the work ran on a kworker only with this patch. Five rounds with 1 GiB of RAM and twelve spinning processes read 4096 blocks after remount, with eio 0, stale 0 and bad 0 |
 | `0106`, processes that shared a polled io_uring ring between 4 threads and did not finish their exit | hung within the first 5 of 1000, in each of 4 boots | 0 of 1000 | QEMU TCG with KASAN and lockdep, `null_blk`; KVM hung at the first process, and at none with the patch |
 | `0106`, bytes of `siginfo` written into a process that cancels the `waitid` request of another one | 24 | 0 | the same guest |
 | `0106`, a 1 MiB zero-copy receive area 64 KiB off its 128 KiB buffer size | not checked, `EOPNOTSUPP` from the later driver step | `ERANGE` | the same guest with an e1000, which has no zero-copy receive |
 | `0107`, returns of `KVM_RUN` to the VMM for 10000 doorbells whose value a device thread gets | 10000 | 0 | 10 alternating KVM boots, AMD EPYC 7763; QEMU TCG with KASAN and lockdep gave 1000 and 0 for 1000. The guest still exits for each doorbell |
 | `0108`, delay left on `lo` after a rejected `netem` change with an empty size table | 100 ms | 20 ms | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs; both calls returned `-EINVAL` and `lo` sent no packet |
+| `0109`, size of an evicted file after a directory fsync and a reset | 0 | 65536, every byte the written value, `REPLAY bad=0` | one QEMU TCG guest, `thread=multi`, 4 vCPUs, 2 GiB, virtio-blk, crc32c, KASAN and lockdep; both `fsync` calls returned 0 on both kernels |
+| `0109`, `PEEK_FIRST` and `PEEK_LAST` of deleted subvolumes 257 then 258, both still queued | 258 and 257 | 257 and 258 | the same guest; the queue still held 2. An open of a name in a deleted subvolume returned `ENOENT` on both kernels, so this guest does not show that lookup change |
 | `0110`, reset of an unpushed dirty ring entry, then one logged guest page | `kvm_dirty_ring_push` warns once, harvest clears 0 | no warning, harvest clears 1 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs; the page is slot 1, offset 0 |
 | `0111`, a throttled deadline task switched out and back, alive 2 s after `SIGKILL` | still alive at 2 s, eight boots | exited in 10 ms to 996 ms | QEMU TCG, `qemu64`, 4 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0111`, a second 3.1 s/4 s reservation after the first leaves the class | `EBUSY`, 289 us to 715 us | 0, 231 us to 649 us | the same guest, eight boots, `sched_rt_runtime_us` 300000 |
+| `0112`, `oom_kill` in `memory.events` while the zswap shrinker scans a cgroup at `memory.max` | 0 to 1, and the process was killed | stayed 0, and the process stayed alive | one QEMU TCG guest of each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd, KASAN and lockdep; `stored_pages` started at 6240. This guest does not call `drop_caches` |
+| `0112`, `written_back_pages`, and `stored_pages` after that scan | 0 to 2941, and 6240 to 1 | 0 to 396, and 6240 to 5844 | the same guests; `reject_reclaim_fail` went from 0 to 16 without the patch and from 0 to 1 with it. 5844 is 6240 minus the 396 pages written back. Neither guest reported a KASAN fault or a lockdep warning |
 | `0113`, bytes of `0x5A` left in the gap between two merged discards | 0 | 65536 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0113`, errno of each of the two discards after the clone | 0 and 0 | 5 and 5 | the same guest; the first and second ranges were 0 then 65536, and 65536 then 65536, bytes of `0x5A` |
-| 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
-| UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
-| herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
+| `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]`. This row is not in a tagged release |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -550,17 +611,12 @@ processes finish in 4.684 s, beside 2.857 s for one process, because the
 100 ms delays overlap. The time above one process fits CPU work under TCG
 and KASAN, and this run did not time the CPU separately.
 
-`0089` is the kernel idle-tick fix. The userspace scheduler `scx_rg_seat`
-is not part of this series. `0092` spends background write IOPS to buy the
-foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
-effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
-does not apply to a child scope.
-
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
-- `docs/v74-11-evidence.org` -- before and after through `0100`, with the guest and the limits. The `0101` ranges are in `CHANGELOG.md`
+- `docs/v74-11-evidence.org` -- before and after for `0085`, `0088` to `0090`, `0092`, and `0097` to `0100`, which first shipped in v7.4-11, with the guest and the limits
+- `docs/v74-15-evidence.org` -- before and after for `0101` through `0112`, which shipped in v7.4-13, v7.4-14 and v7.4-15, with the guest and the limits
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
 - `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr cgroup slices
@@ -605,6 +661,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/dst-cacheline.yml` -- `dst_entry` cache lines and a multi-thread IPv4 loopback, with `0104` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
 - `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
+- `.github/workflows/elevator-default.yml` -- eight `scsi_debug` LUNs and the quiesce under `elevator_set_default`, with `0114` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and uncompressed EROFS images with a memory limit, with `0100` and without it, in a virtual machine
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
 - `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
