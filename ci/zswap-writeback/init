@@ -1,0 +1,164 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# A cgroup stores anonymous pages in zswap, then memory.max is set to its
+# current usage and memory.swap.max to its current swap, so a new charge
+# cannot land and reclaim cannot swap further. Writeback of those entries
+# is then started from outside the cgroup. The lines beginning with
+# zswap-wb: are the result. A line that begins with FAIL is a broken setup.
+#
+# zswap_wb.mb, zswap_wb.high and zswap_wb.cap on the kernel command line are
+# the hog size, the limit it allocates under, and the limit that pushes the
+# rest into zswap, in MiB. The measured trigger is the shrinker scan.
+# zswap_wb.drop is 1 to also write back through drop_caches, which walks
+# every pool entry. The guest does not call drop_caches unless that is set.
+export PATH=/bin
+failed=0
+mb=32
+high=48
+cap=8
+drop=0
+cgroup=/sys/fs/cgroup/A
+zswap=/sys/module/zswap/parameters
+debug=/sys/kernel/debug/zswap
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+event() {
+	awk -v key="$2" '$1 == key { print $2 }' "$1/memory.events"
+}
+
+read_u64() {
+	cat "$1" 2>/dev/null || echo 0
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mount -t cgroup2 cgroup2 /sys/fs/cgroup
+mount -t debugfs debugfs /sys/kernel/debug
+for word in $(cat /proc/cmdline); do
+	case $word in
+	zswap_wb.mb=*) mb=${word#*=} ;;
+	zswap_wb.high=*) high=${word#*=} ;;
+	zswap_wb.cap=*) cap=${word#*=} ;;
+	zswap_wb.drop=*) drop=${word#*=} ;;
+	esac
+done
+
+echo '=== the guest'
+uname -r
+if [ -r /proc/lockdep_stats ]; then
+	echo 'zswap-wb: lockdep on'
+else
+	echo 'zswap-wb: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'zswap-wb: kasan on'
+else
+	echo 'zswap-wb: kasan off'
+	fail 'kasan is off'
+fi
+echo "zswap enabled $(cat $zswap/enabled) compressor $(cat $zswap/compressor)"
+[ "$(cat $zswap/enabled)" = Y ] || fail 'zswap is off'
+[ "$(cat $zswap/compressor)" = zstd ] || fail 'compressor is not zstd'
+echo 100 >/proc/sys/vm/swappiness
+echo N >$zswap/shrinker_enabled || fail 'shrinker switch'
+
+echo +memory >/sys/fs/cgroup/cgroup.subtree_control || fail 'memory controller'
+mkdir "$cgroup"
+echo "${high}M" >$cgroup/memory.max || fail 'memory.max for the fill'
+echo 1 >$cgroup/memory.zswap.writeback || fail 'zswap writeback switch'
+
+mkswap /dev/vda >/dev/null
+swapon /dev/vda || fail swapon
+
+sh -c "echo \$\$ >$cgroup/cgroup.procs && exec hog $mb" >/tmp/hog.out &
+i=0
+while ! grep -q '^hog ready ' /tmp/hog.out 2>/dev/null; do
+	i=$((i + 1))
+	if [ "$i" -gt 180 ]; then
+		fail 'the hog did not get ready'
+		break
+	fi
+	sleep 1
+done
+pid=$(awk '/^hog ready / { print $3; exit }' /tmp/hog.out)
+echo "zswap-wb: hog pid=${pid:-missing} out=$(cat /tmp/hog.out 2>/dev/null)"
+if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+	fail 'the hog is not running'
+fi
+
+# Push every page that does not fit under the cap into zswap. The write
+# returns when reclaim has finished.
+echo "${cap}M" >$cgroup/memory.max || fail 'could not cap the cgroup'
+stored=$(read_u64 $debug/stored_pages)
+echo "zswap-wb: after cap stored_pages=$stored current=$(read_u64 $cgroup/memory.current) oom_kill=$(event "$cgroup" oom_kill)"
+if [ "$stored" -lt 64 ]; then
+	fail "zswap stored $stored pages, wanted at least 64"
+fi
+if [ "$(event "$cgroup" oom_kill)" != 0 ]; then
+	fail 'the fill itself killed a process'
+fi
+if ! kill -0 "$pid" 2>/dev/null; then
+	fail 'the hog died while its pages moved to zswap'
+fi
+
+# No new swap slot, and no spare charge. Reclaim of what is left cannot
+# swap, and a folio for writeback has nowhere to be charged.
+swap_now=$(read_u64 $cgroup/memory.swap.current)
+echo "$swap_now" >$cgroup/memory.swap.max || fail 'could not cap swap'
+mem_now=$(read_u64 $cgroup/memory.current)
+echo "$mem_now" >$cgroup/memory.max || fail 'could not pin memory.max'
+echo Y >$zswap/shrinker_enabled || fail 'could not enable the shrinker'
+
+cgid=$(ls -id "$cgroup" | awk '{ print $1 }')
+set -- /sys/kernel/debug/shrinker/mm-zswap-*
+shrinker=$1
+if [ ! -d "$shrinker" ]; then
+	fail "no zswap shrinker in debugfs"
+	shrinker=
+fi
+echo "zswap-wb: pinned current=$mem_now swap=$swap_now cgroup_id=$cgid shrinker=${shrinker:-missing}"
+
+before_oom=$(event "$cgroup" oom_kill)
+before_reject=$(read_u64 $debug/reject_reclaim_fail)
+before_written=$(read_u64 $debug/written_back_pages)
+if [ "$before_oom" != 0 ]; then
+	fail 'oom_kill moved while the limit was pinned'
+fi
+
+# The first walk only clears the second chance on entries that were just
+# stored. It does not allocate. The second walk is short on purpose: each
+# writeback on an unpatched kernel prints an OOM header, and a walk of the
+# whole pool would repeat that for every entry. A handful is enough to see
+# whether the shrinker stops or keeps charging.
+if [ -n "$shrinker" ]; then
+	echo "$cgid 0 $stored" >"$shrinker/scan" || fail 'first shrinker scan'
+	echo "$cgid 0 4" >"$shrinker/scan" || fail 'second shrinker scan'
+fi
+if [ "$drop" = 1 ]; then
+	echo 'zswap-wb: trigger drop_caches'
+	echo 3 >/proc/sys/vm/drop_caches || fail drop_caches
+fi
+
+after_oom=$(event "$cgroup" oom_kill)
+after_reject=$(read_u64 $debug/reject_reclaim_fail)
+after_written=$(read_u64 $debug/written_back_pages)
+after_stored=$(read_u64 $debug/stored_pages)
+alive=0
+if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+	alive=1
+fi
+dmesg | grep -E 'oom-killer|Killed process|Memory cgroup out of memory' | tail -n 8 || true
+
+echo "zswap-wb: result oom_kill_before=$before_oom oom_kill_after=$after_oom child_alive=$alive reject_before=$before_reject reject_after=$after_reject written_before=$before_written written_after=$after_written stored_before=$stored stored_after=$after_stored"
+echo "zswap-wb: $failed checks failed"
+# The serial port sends on its own time, and "Power down" can cut into a line.
+sleep 1
+poweroff -f

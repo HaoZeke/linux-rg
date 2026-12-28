@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Offline selftest for patch 0112 (zswap writeback must not kill the owner
+# cgroup) and its ci/zswap-writeback guest. No root, no kernel build.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0112-mm-zswap-writeback-oom.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q "=$patch=" docs/patches.org || fail "$patch missing from docs/patches.org"
+grep -q '| 0112 |' README.md || fail "0112 missing from README.md patch table"
+
+files=$(grep '^diff --git ' "$patch" || true)
+[[ $files == 'diff --git a/mm/zswap.c b/mm/zswap.c' ]] ||
+	fail "$patch does not edit mm/zswap.c alone"
+grep -q '__GFP_NORETRY' "$patch" || fail "$patch does not add __GFP_NORETRY"
+grep -q '__GFP_NOWARN' "$patch" || fail "$patch does not add __GFP_NOWARN"
+grep -q 'writeback_result == -ENOMEM' "$patch" ||
+	fail "$patch does not stop the walk on -ENOMEM"
+grep -q '^+		ret = -ENOENT;$' "$patch" ||
+	fail "$patch does not return -ENOENT for an invalidated entry"
+
+dir=ci/zswap-writeback
+wf=.github/workflows/zswap-writeback.yml
+for f in $dir/{guest.config,debug.config,init,run.sh,hog.c} "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh ]] || fail "$dir/init and run.sh must be executable"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'EXPECT=stop' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'EXPECT=oom' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q '0085-mm-zswap-75-mthp-large-folio.patch' "$wf" ||
+	fail "$wf paths omit 0085"
+grep -q 'sleep 1' "$dir/init" || fail "$dir/init does not wait before poweroff"
+! grep -q 'DROP=1' "$wf" || fail "$wf must leave drop_caches off"
+grep -q 'CONFIG_KASAN=y' "$dir/debug.config" || fail "debug.config has no KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/debug.config" ||
+	fail "debug.config has no lockdep"
+grep -q 'CONFIG_ZSWAP=y' "$dir/guest.config" || fail "guest.config has no zswap"
+
+if command -v gcc >/dev/null 2>&1; then
+	tmp=$(mktemp -d)
+	trap 'rm -rf "$tmp"' EXIT
+	gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/hog" $dir/hog.c
+	status=0
+	"$tmp/hog" >/dev/null 2>&1 || status=$?
+	[[ $status == 2 ]] || fail "hog without arguments exits with $status, not 2"
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error $dir/init $dir/run.sh scripts/linux-rg-zswap-writeback-selftest
+fi
+
+echo "ok: patch 0112 metadata, workflow, scripts, and the hog"

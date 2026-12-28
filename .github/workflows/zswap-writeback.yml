@@ -1,0 +1,83 @@
+name: zswap-writeback
+
+# Write back zswap entries of a cgroup that is already at memory.max. The
+# kernel is built with the checks of ci/zswap-writeback/debug.config, with
+# 0112 and without it. DROP stays 0: the guest does not call drop_caches,
+# and the measured trigger is the shrinker scan.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0085-mm-zswap-75-mthp-large-folio.patch
+      - 0112-mm-zswap-writeback-oom.patch
+      - 'ci/zswap-writeback/**'
+      - .github/workflows/zswap-writeback.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: zswap-writeback-${{ hashFiles('*.patch', 'ci/zswap-writeback/*.config') }}
+          restore-keys: zswap-writeback-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run with 0112
+        run: |
+          DEBUG=1 EXPECT=stop ci/zswap-writeback/run.sh \
+            ~/replay/linux-* ~/zswap-writeback-with
+      - name: mm/zswap.o has no warning with W=1
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          touch "$tree/mm/zswap.c"
+          make -C "$tree" O="$HOME/zswap-writeback-with/build" ARCH=x86 W=1 \
+            mm/zswap.o 2>&1 | tee ~/w1.log
+          grep -q 'CC .*mm/zswap.o' ~/w1.log
+          ! grep -i 'warning:' ~/w1.log
+      - name: Build and run without 0112
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          patch -d "$tree" -Rp1 -F0 < 0112-mm-zswap-writeback-oom.patch
+          DEBUG=1 EXPECT=oom ci/zswap-writeback/run.sh \
+            "$tree" ~/zswap-writeback-without
+          patch -d "$tree" -Np1 -F0 < 0112-mm-zswap-writeback-oom.patch
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: zswap-writeback
+          path: |
+            ~/zswap-writeback-with/serial.log
+            ~/zswap-writeback-without/serial.log
+            ~/w1.log
+          if-no-files-found: warn

@@ -130,6 +130,34 @@ reason for each patch.
     a KASAN fault or a lockdep warning. `ci/sched-deadline` runs that
     guest.
 
+- `0112` avoids OOM kills during zswap writeback. It is Yosry Ahmed's
+  78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does
+  not contain. The hunks apply on top of `0085` with no edit. Nothing else in
+  the series edits `mm/zswap.c`. Writeback allocates the swap-cache folio with
+  `GFP_KERNEL` and charges it to the cgroup that owned the page. That charge
+  is not forced when the shrinker runs it, because that path does not have
+  `PF_MEMALLOC`. `drop_caches` can start the same writeback, and this guest
+  does not call it. A cgroup that is already at `memory.max` can be chosen
+  by the OOM killer. The folio is now allocated with `__GFP_NORETRY` and
+  `__GFP_NOWARN`, and the shrinker returns `LRU_STOP` when the allocation
+  returns `-ENOMEM`. An entry that was already invalidated returns `-ENOENT`,
+  so one stale entry does not stop the walk. The later zsmalloc handle
+  rewrite and the shrinker `NONSLAB` commits are not included. develop had
+  already published `0111` for the deadline admission fixes, so this backport
+  is `0112`.
+  - One QEMU TCG guest of each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd,
+    KASAN and lockdep. A cgroup held a 32 MiB anonymous mapping. `memory.max`
+    was lowered until zswap `stored_pages` was 6240, then `memory.max` and
+    `memory.swap.max` were set to that cgroup's current usage, and the zswap
+    shrinker scanned the cgroup. Without this patch `oom_kill` in
+    `memory.events` went from 0 to 1 and the process was killed.
+    `reject_reclaim_fail` went from 0 to 16, `written_back_pages` from 0 to
+    2941, and `stored_pages` from 6240 to 1. With the patch `oom_kill` stayed
+    0 and the process stayed alive. `written_back_pages` went from 0 to 396,
+    `reject_reclaim_fail` from 0 to 1, and `stored_pages` from 6240 to 5844,
+    which is 6240 minus the 396 pages written back. Neither guest reported a
+    KASAN fault or a lockdep warning.
+
 ## 7.4-14 - 2026-12-28
 
 - `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu

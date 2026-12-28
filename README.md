@@ -175,6 +175,7 @@ block does not match.
 | 0109 | btrfs: fix fsync of an evicted file and subvolume sync peeks | Miroslav Cimerman <mc@raidlab.org>: Backport of three commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit cdf31e7ac250 |
 | 0110 | KVM: Don't reset dirty ring entries that KVM hasn't pushed | James Houghton <jthoughton@google.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 2f64289f7ced |
 | 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
+| 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -639,6 +640,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/warp-vm.yml` -- the warp guest launcher in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/zram-streams.yml` -- zram in every configuration with GCC and Clang, then checked and measured with `0086` and without it, in a virtual machine
+- `.github/workflows/zswap-writeback.yml` -- zswap writeback of a cgroup at `memory.max`, with `0112` and without it, with KASAN and lockdep, in a virtual machine
 
 Started by hand:
 
