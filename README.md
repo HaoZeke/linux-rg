@@ -178,6 +178,7 @@ block does not match.
 | 0110 | KVM: Don't reset dirty ring entries that KVM hasn't pushed | James Houghton <jthoughton@google.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 2f64289f7ced |
 | 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
 | 0112 | mm: zswap: avoid OOM kills during zswap writeback | Yosry Ahmed <yosry@kernel.org>: Backport of commit 78d2f14c6b12, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 78d2f14c6b12 |
+| 0113 | block: fix segment count of a gapped discard on a single-range queue | Alexander Ivanov <alexander.ivanov@virtuozzo.com>: Backport of commit 2b61605ba140, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 2b61605ba140 |
 | 0114 | block: skip quiescing the queue for the default elevator | Qiliang Yuan <qiliang.yuan@linux.dev>: Backport of commit 335fb7c7b897, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 335fb7c7b897 |
 | 0115 | fuse: fix async readahead check during congestion | Luis Henriques <luis@igalia.com>: Backport of commit 7a44c4abe110, which Linux 7.4 does not contain. commit 7a44c4abe110 |
 | 0116 | tick/nohz: stop the tick on user return and on polling idle | Marco Crivellari <marco.crivellari@suse.com>: Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 726f0bebc686 |
@@ -256,6 +257,20 @@ With the patch `oom_kill` stayed 0 and the process stayed alive.
 written back. Neither guest reported a KASAN fault or a lockdep warning.
 `drop_caches` can start the same writeback, and this guest does not call
 it. `ci/zswap-writeback` runs that guest.
+
+`0113` counts a gapped discard as more than one segment on a queue that
+takes a single range. Only `block/blk-merge.c` changes. A request merged
+on dm-multipath, whose origin was nvme, was cloned onto virtio-blk after
+a table reload. Without the patch the 65536-byte gap between two
+65536-byte discards came back as zeros, and the second range stayed
+`0x5A`. With the patch the clone was rejected (`2 > 1` segments) and all
+196608 bytes stayed `0x5A`. Both discards returned 0 without the patch
+and 5 with it. `BLKDISCARD` holds the inode lock until it returns, so
+this guest submits both bios under one plug. That submitter is not part
+of the package. One QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic
+KASAN and lockdep, reported no KASAN fault and no lockdep warning.
+`block/blk-merge.o` has no warning with `W=1`. `ci/discard-gap` runs
+that guest.
 
 `0114` does not quiesce the queue when `elevator_set_default()` attaches
 `mq-deadline`. Only `block/elevator.c` and `block/elevator.h` change. A
@@ -581,9 +596,9 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, and v7.4-15 shipped `0108` through `0112`. `CHANGELOG.md` has the
-same before and after. The last rows of the table, `0114`, `0115`,
-`0116`, `0117`, and `0118`, are not in a tagged release. A TCG time is
-software emulation and is not a time on the machines above.
+same before and after. The last rows of the table, `0113` through `0118`,
+are not in a tagged release. A TCG time is software emulation and is not a
+time on the machines above.
 
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
@@ -609,6 +624,8 @@ software emulation and is not a time on the machines above.
 | `0111`, a second 3.1 s/4 s reservation after the first leaves the class | `EBUSY`, 289 us to 715 us | 0, 231 us to 649 us | the same guest, eight boots, `sched_rt_runtime_us` 300000 |
 | `0112`, `oom_kill` in `memory.events` while the zswap shrinker scans a cgroup at `memory.max` | 0 to 1, and the process was killed | stayed 0, and the process stayed alive | one QEMU TCG guest of each kernel, 2 vCPUs, 2 GiB, virtio swap, zstd, KASAN and lockdep; `stored_pages` started at 6240. This guest does not call `drop_caches` |
 | `0112`, `written_back_pages`, and `stored_pages` after that scan | 0 to 2941, and 6240 to 1 | 0 to 396, and 6240 to 5844 | the same guests; `reject_reclaim_fail` went from 0 to 16 without the patch and from 0 to 1 with it. 5844 is 6240 minus the 396 pages written back. Neither guest reported a KASAN fault or a lockdep warning |
+| `0113`, bytes of `0x5A` left in the gap between two merged discards | 0 | 65536 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
+| `0113`, errno of each of the two discards after the clone | 0 and 0 | 5 and 5 | the same guest; the first and second ranges were 0 then 65536, and 65536 then 65536, bytes of `0x5A` |
 | `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]`. This row is not in a tagged release |
 | `0115`, pages a congested FUSE daemon reads across a split readahead window | 0-9, async tail absent | 0-9 and 11-20, including 16-20 | one QEMU TCG boot of each kernel, `qemu64`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `max_background` 1. This row is not in a tagged release |
 | `0116`, local-timer interrupts on CPU 1 during a 500 ms poll-idle sleep | 440 | 5 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `nohz_full=1 rcu_nocbs=1 idle=poll` |
@@ -678,6 +695,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, a dry-run when a newer 7.4.y tarball is published, and a run when its scripts change
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
 - `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and `/proc/net`, with `0084` and without it, in a virtual machine
+- `.github/workflows/discard-gap.yml` -- a merged gapped discard cloned onto single-range virtio-blk, with `0113` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/dmcrypt-bench.yml` -- the default dm-crypt write workqueue against `no_write_workqueue` on a virtio disk; a push runs the short smoke on the runner's installed kernel
 - `.github/workflows/drm-dmem-cgroup.yml` -- `drm.weight` and the size of device-memory regions, in a virtual machine
 - `.github/workflows/dst-cacheline.yml` -- `dst_entry` cache lines and a multi-thread IPv4 loopback, with `0104` and without it, with KASAN and lockdep, in a virtual machine

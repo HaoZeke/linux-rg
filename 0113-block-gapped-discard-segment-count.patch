@@ -1,0 +1,55 @@
+From 2b61605ba14012a4735a4f9f29e904e174381c93 Mon Sep 17 00:00:00 2001
+From: Alexander Ivanov <alexander.ivanov@virtuozzo.com>
+Date: Tue, 8 Dec 2026 13:34:28 +0100
+Subject: [PATCH] block: fix segment count of a gapped discard on a single-range queue
+
+Backport of commit 2b61605ba140, which mainline merged for Linux 7.5 and
+which Linux 7.4 does not contain. The hunk applies with no edit. Nothing
+else in the series edits block/blk-merge.c.
+
+blk_recalc_rq_segments() counted one segment for every discard or secure
+erase on a queue that takes a single range. That count is right for a
+request merged on that queue, because a gap does not merge there. A
+request-based dm device inherits max_discard_segments from its origin, so
+a gap does merge while the origin allows more than one range. A table
+reload that is not a noflush suspend installs the new limits without
+freezing the queue, and a request queued during the suspend is cloned
+onto the new origin. The clone was still counted as one segment, so the
+driver discarded the contiguous span from the first sector through the
+sum of the bio lengths. The blocks in the gap were discarded, and the
+requested blocks past that sum were kept. A bio that does not start
+where the previous one ended is now its own segment, and the clone is
+rejected.
+
+---
+diff --git a/block/blk-merge.c b/block/blk-merge.c
+index 501ddc01c4499..6d21091ee9a7a 100644
+--- a/block/blk-merge.c
++++ b/block/blk-merge.c
+@@ -548,15 +548,19 @@ unsigned int blk_recalc_rq_segments(struct request *rq)
+ 
+ 	switch (bio_op(rq->bio)) {
+ 	case REQ_OP_DISCARD:
+-	case REQ_OP_SECURE_ERASE:
+-		if (queue_max_discard_segments(rq->q) > 1) {
+-			struct bio *bio = rq->bio;
+-
+-			for_each_bio(bio)
++	case REQ_OP_SECURE_ERASE: {
++		bool multi = queue_max_discard_segments(rq->q) > 1;
++		struct bio *bio = rq->bio;
++		sector_t end = bio_end_sector(bio);
++
++		nr_phys_segs = 1;
++		for (bio = bio->bi_next; bio; bio = bio->bi_next) {
++			if (multi || bio->bi_iter.bi_sector != end)
+ 				nr_phys_segs++;
+-			return nr_phys_segs;
++			end = bio_end_sector(bio);
+ 		}
+-		return 1;
++		return nr_phys_segs;
++	}
+ 	case REQ_OP_WRITE_ZEROES:
+ 		return 0;
+ 	default:

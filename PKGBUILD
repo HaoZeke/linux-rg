@@ -130,6 +130,7 @@ _patches=(
   0110-kvm-dirty-ring-unpushed-reset.patch
   0111-sched-deadline-admission-and-lost-tasks.patch
   0112-mm-zswap-writeback-oom.patch
+  0113-block-gapped-discard-segment-count.patch
   0114-block-skip-quiesce-default-elevator.patch
   0115-fuse-async-readahead-congestion.patch
   0116-tick-nohz-user-enter-poll-idle.patch

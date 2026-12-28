@@ -1,0 +1,81 @@
+name: discard-gap
+
+# Clone a merged gapped discard across a dm-multipath reload onto a
+# single-range virtio-blk device. The kernel is built with the checks of
+# ci/discard-gap/debug.config, with 0113 and without it.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0113-block-gapped-discard-segment-count.patch
+      - 'ci/discard-gap/**'
+      - .github/workflows/discard-gap.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: discard-gap-${{ hashFiles('*.patch', 'ci/discard-gap/*.config') }}
+          restore-keys: discard-gap-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run with 0113
+        run: |
+          DEBUG=1 EXPECT=kept ci/discard-gap/run.sh \
+            ~/replay/linux-* ~/discard-gap-with
+      - name: block/blk-merge.o has no warning with W=1
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          touch "$tree/block/blk-merge.c"
+          make -C "$tree" O="$HOME/discard-gap-with/build" ARCH=x86 W=1 \
+            block/blk-merge.o 2>&1 | tee ~/w1.log
+          grep -q 'CC .*block/blk-merge.o' ~/w1.log
+          ! grep -i 'warning:' ~/w1.log
+      - name: Build and run without 0113
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          patch -d "$tree" -Rp1 -F0 < 0113-block-gapped-discard-segment-count.patch
+          DEBUG=1 EXPECT=wiped ci/discard-gap/run.sh \
+            "$tree" ~/discard-gap-without
+          patch -d "$tree" -Np1 -F0 < 0113-block-gapped-discard-segment-count.patch
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: discard-gap
+          path: |
+            ~/discard-gap-with/serial.log
+            ~/discard-gap-without/serial.log
+            ~/w1.log
+          if-no-files-found: warn
