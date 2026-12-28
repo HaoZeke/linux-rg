@@ -60,6 +60,34 @@ reason for each patch.
     kernels, so this guest does not show that lookup change. No KASAN
     report and no lockdep warning.
 
+- `0110` stops KVM from resetting a dirty ring entry it has not pushed, and
+  disables preemption for the push. Two commits of Linux 7.5: `2f64289f7ced`
+  (James Houghton) and `8edb2a45c382` (Siddharth Mishra). Only
+  `virt/kvm/dirty_ring.c` changes. The pre-fault stop when the ring is full
+  is not included, because it edits `virt/kvm/kvm_main.c`.
+  - The ring is mapped writable. Userspace can set `KVM_DIRTY_GFN_F_RESET` on
+    an entry KVM never pushed. Reset then walks `reset_index` past
+    `dirty_index`, `kvm_dirty_ring_used()` underflows, and the next push hits
+    `WARN_ON_ONCE()` in `kvm_dirty_ring_push()`. The entry is written where a
+    later harvest does not look, so `KVM_RESET_DIRTY_RINGS` does not collect
+    it. Reset now stops when the ring has no pushed entry, and `dirty_index`
+    is published before the DIRTY flag. Preemption is off for the push, so a
+    preempted vCPU cannot push into the same slot and leave a hole.
+  - One QEMU TCG boot of each kernel, 4 vCPUs, 2 GiB, generic KASAN and
+    lockdep. The emulated processor is AMD with SVM. VMX is not supported on
+    that CPU. The guest loads `kvm_amd` (`npt Y`) and runs `KVM_CREATE_VM`
+    and `KVM_RUN` on `/dev/kvm` inside the guest. Userspace marked entry 0
+    RESET with slot `0xffff` before any push. A guest then wrote `0x12345678`
+    to one logged page.
+  - Without `0110` the first reset cleared 1 entry, `kvm_dirty_ring_push`
+    warned once, and the harvest cleared 0. With `0110` the first reset
+    cleared 0, there was no warning, and the harvest cleared 1. The dirty
+    entry was slot 1, offset 0, and the stored word was `0x12345678`, on both.
+    KASAN and lockdep reported nothing. This run did not preempt the push, so
+    the hole from the second commit was not shown.
+  - `virt/kvm/dirty_ring.c` has no warning with `W=1`. The `w1` job checks
+    that build. Drop `0110` when the base kernel is 7.5.
+
 ## 7.4-14 - 2026-12-28
 
 - `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu

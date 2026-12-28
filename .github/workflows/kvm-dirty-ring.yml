@@ -1,0 +1,121 @@
+name: kvm-dirty-ring
+
+# One guest page on a dirty ring after userspace marks an unpushed entry
+# RESET, on the KVM without 0110 and with it. The same check runs again with
+# KASAN and lockdep. The w1 job compiles virt/kvm/dirty_ring.c with W=1.
+# A runner without /dev/kvm is not this workflow: the harness can boot that
+# case with ACCEL=tcg.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0110-kvm-dirty-ring-unpushed-reset.patch
+      - 'ci/kvm-dirty-ring/**'
+      - .github/workflows/kvm-dirty-ring.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [compare, debug]
+    env:
+      PATCH: 0110-kvm-dirty-ring-unpushed-reset.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: kvm-dirty-ring-${{ matrix.name }}-${{ hashFiles('*.patch', 'ci/kvm-dirty-ring/*.config') }}
+          restore-keys: kvm-dirty-ring-${{ matrix.name }}-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache
+          sudo udevadm settle
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          grep -H . /sys/module/kvm_*/parameters/nested
+          grep -m 1 '^model name' /proc/cpuinfo
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0110 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          fragment=()
+          [ "${{ matrix.name }}" = compare ] || fragment=(ci/kvm-dirty-ring/debug.config)
+          export BUILD_ONLY=1
+          ci/kvm-dirty-ring/run.sh "$tree" ~/work/new "${fragment[@]}"
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          ci/kvm-dirty-ring/run.sh "$tree" ~/work/old "${fragment[@]}"
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels in turn
+        if: matrix.name == 'compare'
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1
+          for kernel in old new; do
+            KERNEL=$kernel LOG=~/work/$kernel.log \
+              ci/kvm-dirty-ring/run.sh "$tree" ~/work/$kernel
+          done
+          grep -HE '^RESULT' ~/work/*.log
+      - name: The checks with KASAN and lockdep
+        if: matrix.name == 'debug'
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 TIMEOUT=3000
+          for kernel in old new; do
+            KERNEL=$kernel LOG=~/work/debug-$kernel.log \
+              ci/kvm-dirty-ring/run.sh "$tree" ~/work/$kernel
+          done
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-dirty-ring-${{ matrix.name }}
+          path: ~/work/*.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/kvm-dirty-ring/w1.sh ~/replay/linux-* ~/kvm-dirty-ring-w1

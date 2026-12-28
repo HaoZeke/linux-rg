@@ -173,6 +173,7 @@ block does not match.
 | 0107 | KVM: Add support for posting writes to userspace on ioeventfd writes | Thanos Makatos <thanos.makatos@nutanix.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit c1962eaba76c |
 | 0108 | net/sched: validate the size table before a qdisc change | Jamal Hadi Salim <jhs@mojatatu.com>: Backport of commit 9a03520119de, which Linux 7.4 does not contain. commit 9a03520119de |
 | 0109 | btrfs: fix fsync of an evicted file and subvolume sync peeks | Miroslav Cimerman <mc@raidlab.org>: Backport of three commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit cdf31e7ac250 |
+| 0110 | KVM: Don't reset dirty ring entries that KVM hasn't pushed | James Houghton <jthoughton@google.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 2f64289f7ced |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -209,6 +210,17 @@ value. The deleted ids were 257 then 258, and both were still queued:
 in a deleted subvolume, while a directory fd there was still open, returned
 `ENOENT` on both kernels, so this guest does not show that lookup change.
 No KASAN report and no lockdep warning.
+
+`0110` stops KVM from resetting a dirty ring entry it has not pushed, and
+disables preemption for the push. Only `virt/kvm/dirty_ring.c` changes.
+One QEMU TCG boot of each kernel, 4 vCPUs, 2 GiB, generic KASAN and
+lockdep, on an emulated AMD processor with SVM. VMX is not supported on
+that CPU. The guest loads `kvm_amd` (`npt Y`) and runs the VM on
+`/dev/kvm` inside the guest. Without the patch the push warned once and
+the harvest cleared 0. With it there was no warning and the harvest
+cleared 1. The page was slot 1, offset 0. `virt/kvm/dirty_ring.c` has no
+warning with `W=1`. The `w1` job checks that build. `ci/kvm-dirty-ring`
+runs the guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -491,6 +503,7 @@ billion instructions).
 | `0106`, a 1 MiB zero-copy receive area 64 KiB off its 128 KiB buffer size | not checked, `EOPNOTSUPP` from the later driver step | `ERANGE` | the same guest with an e1000, which has no zero-copy receive |
 | `0107`, returns of `KVM_RUN` to the VMM for 10000 doorbells whose value a device thread gets | 10000 | 0 | 10 alternating KVM boots, AMD EPYC 7763; QEMU TCG with KASAN and lockdep gave 1000 and 0 for 1000. The guest still exits for each doorbell |
 | `0108`, delay left on `lo` after a rejected `netem` change with an empty size table | 100 ms | 20 ms | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs; both calls returned `-EINVAL` and `lo` sent no packet |
+| `0110`, reset of an unpushed dirty ring entry, then one logged guest page | `kvm_dirty_ring_push` warns once, harvest clears 0 | no warning, harvest clears 1 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs; the page is slot 1, offset 0 |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
@@ -573,6 +586,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
 - `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine
 - `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval jitter, in a virtual machine
+- `.github/workflows/kvm-dirty-ring.yml` -- an unpushed dirty ring entry and one guest page, with `0110` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/kvm-ioeventfd-post-write.yml` -- doorbells of a small VM whose value a device thread gets, with `0107` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine

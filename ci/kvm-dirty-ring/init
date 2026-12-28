@@ -1,0 +1,86 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. KVM of this kernel runs
+# the small VM in ring. The kernel command line names the kernel in
+# ring.kernel: new with 0110, and old without it.
+export PATH=/bin
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+option() { sed -n "s/.*ring\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+
+# check TEXT CONDITION... prints one line, and counts what does not hold.
+check() {
+	text=$1
+	shift
+	if [ "$@" ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text ($*)"
+		failed=$((failed + 1))
+	fi
+}
+
+value() { sed -n "s/^RESULT.* $1=\([0-9]*\).*/\1/p" /tmp/out; }
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+kernel=$(option kernel)
+uname -rv
+echo "$kernel kernel, $(nproc) processors, $(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -n 1)"
+file=/sys/module/kvm_amd/parameters/npt
+[ ! -e "$file" ] || echo "kvm_amd: npt $(cat "$file")"
+flags=$(sed -n 's/^flags[[:space:]]*: //p' /proc/cpuinfo | head -n 1)
+case " $flags " in
+*" vmx "*)
+	file=/sys/module/kvm_intel/parameters/ept
+	[ ! -e "$file" ] || echo "kvm_intel: ept $(cat "$file")"
+	;;
+*)
+	echo "kvm_intel: VMX is not supported on this CPU"
+	;;
+esac
+if [ -e /proc/lockdep_stats ]; then
+	echo "KASAN and lockdep are on: $(grep -c ' kasan_report$' /proc/kallsyms) kasan_report, $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats) lock classes"
+fi
+
+title 'an unpushed dirty ring entry, then one guest page'
+echo "\$ ring"
+ring >/tmp/out
+status=$?
+cat /tmp/out
+[ "$status" -eq 0 ] || failed=$((failed + 1))
+
+warning=$(value warning)
+dirty=$(value dirty)
+harvested=$(value harvested)
+bogus=$(value bogus)
+slot=$(value slot)
+offset=$(value offset)
+stored=$(value value)
+kasan=$(value kasan)
+lockdep=$(value lockdep)
+found=$(value found)
+
+check 'the guest stored the word' "$stored" -eq 305419896
+check 'one dirty entry' "$dirty" -eq 1
+check 'that entry is the written page' "$found" -eq 1
+check 'the entry names slot 1' "$slot" -eq 1
+check 'at offset 0' "$offset" -eq 0
+check 'no KASAN report' "$kasan" -eq 0
+check 'no lockdep report' "$lockdep" -eq 0
+if [ "$kernel" = new ]; then
+	check 'no kvm_dirty_ring_push warning' "$warning" -eq 0
+	check 'the bogus reset did not consume an entry' "$bogus" -eq 0
+	check 'the pushed entry is harvested' "$harvested" -eq 1
+else
+	check 'kvm_dirty_ring_push warns' "$warning" -eq 1
+	check 'the bogus reset consumed an entry' "$bogus" -eq 1
+	check 'the pushed entry is not harvested' "$harvested" -eq 0
+fi
+
+echo
+echo "kvm-dirty-ring test: $failed checks failed"
+poweroff -f

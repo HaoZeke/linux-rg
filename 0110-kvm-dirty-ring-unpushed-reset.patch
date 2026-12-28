@@ -1,0 +1,87 @@
+From 2f64289f7ced7f09b500cbd6aa16f2017b8dcb77 Mon Sep 17 00:00:00 2001
+From: James Houghton <jthoughton@google.com>
+Date: Mon, 23 Nov 2026 08:32:37 -0700
+Subject: [PATCH] KVM: Don't reset dirty ring entries that KVM hasn't pushed
+
+Backport of two commits that mainline merged for Linux 7.5 and that Linux
+7.4 does not contain. Only virt/kvm/dirty_ring.c changes.
+
+2f64289f7ced ("KVM: Don't reset dirty ring entries that KVM hasn't
+pushed"), James Houghton: the ring is mapped writable, so userspace can
+set KVM_DIRTY_GFN_F_RESET on an entry KVM never pushed. Reset then walks
+reset_index past dirty_index, kvm_dirty_ring_used() underflows, and the
+next push hits WARN_ON_ONCE() in kvm_dirty_ring_push(). The reset now
+stops when the ring has no pushed entry. dirty_index is published before
+the DIRTY flag, so a harvest that sees the flag also sees the index.
+
+8edb2a45c382 ("KVM: Disable preemption while pushing to the dirty ring"),
+Siddharth Mishra: kvm_dirty_ring_push() can be preempted after it picks an
+entry. The preempted vCPU dirties a page on the way out and pushes to the
+same ring, and the interrupted push then overwrites that entry and leaves
+a hole. Harvesting in order stops at the hole, so every later dirty page
+is missed. Preemption is disabled for the push.
+
+Both apply to 7.4 with this series without a change to a line. The
+pre-fault stop when the ring is full is not included: it edits
+virt/kvm/kvm_main.c, which this series already changes.
+
+---
+diff --git a/virt/kvm/dirty_ring.c b/virt/kvm/dirty_ring.c
+index 572b854..f49dfc6 100644
+--- a/virt/kvm/dirty_ring.c
++++ b/virt/kvm/dirty_ring.c
+@@ -140,6 +140,16 @@ int kvm_dirty_ring_reset(struct kvm *kvm, struct kvm_dirty_ring *ring,
+ 		if (!kvm_dirty_gfn_harvested(entry))
+ 			break;
+ 
++		/*
++		 * Don't reset entries that KVM hasn't pushed, e.g. if userspace
++		 * set the RESET flag on an unused entry. Check the number of
++		 * used entries after checking the flag, so that dirty_index is
++		 * up-to-date for entries that were harvested (pairs with the
++		 * ordering in kvm_dirty_ring_push()).
++		 */
++		if (!kvm_dirty_ring_used(ring))
++			break;
++
+ 		next_slot = READ_ONCE(entry->slot);
+ 		next_offset = READ_ONCE(entry->offset);
+ 
+@@ -221,6 +231,13 @@ void kvm_dirty_ring_push(struct kvm_vcpu *vcpu, u32 slot, u64 offset)
+ 	struct kvm_dirty_ring *ring = &vcpu->dirty_ring;
+ 	struct kvm_dirty_gfn *entry;
+ 
++	/*
++	 * Disable preemption while pushing to the ring, as KVM may write to
++	 * guest memory when scheduling out a vCPU, e.g. to mark the vCPU as
++	 * being preempted in steal time.
++	 */
++	guard(preempt)();
++
+ 	/* It should never get full */
+ 	WARN_ON_ONCE(kvm_dirty_ring_full(ring));
+ 
+@@ -228,13 +245,22 @@ void kvm_dirty_ring_push(struct kvm_vcpu *vcpu, u32 slot, u64 offset)
+ 
+ 	entry->slot = slot;
+ 	entry->offset = offset;
++
++	/*
++	 * Bump dirty_index before publishing the entry to userspace (done by
++	 * marking the entry DIRTY), so that kvm_dirty_ring_reset() sees the
++	 * new dirty_index if it sees the entry as harvested.  Note, the ring
++	 * metadata isn't exposed to userspace, i.e. KVM doesn't need to ensure
++	 * the entry is fully prepared before bumping the index.
++	 */
++	WRITE_ONCE(ring->dirty_index, ring->dirty_index + 1);
++
+ 	/*
+ 	 * Make sure the data is filled in before we publish this to
+ 	 * the userspace program.  There's no paired kernel-side reader.
+ 	 */
+ 	smp_wmb();
+ 	kvm_dirty_gfn_set_dirtied(entry);
+-	ring->dirty_index++;
+ 	trace_kvm_dirty_ring_push(ring, slot, offset);
+ 
+ 	if (kvm_dirty_ring_soft_full(ring))
