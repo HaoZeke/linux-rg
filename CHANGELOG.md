@@ -83,6 +83,37 @@ reason for each patch.
   - `ci/io-uring-queue-fixes` has the checks. Drop `0106` when the base kernel
     is a 7.4 stable release that has these commits, or 7.5.
 
+- `0107` lets KVM hand the value of a doorbell to a device outside the VMM,
+  from two commits of Linux 7.5: `a23295c68eab` and `c1962eaba76c` (Thanos
+  Makatos). With `KVM_IOEVENTFD_FLAG_POST_WRITE`, KVM copies the value to an
+  address of the process and then signals the eventfd. An ioeventfd without
+  the flag drops the value. Nothing changes until a VMM sets the flag.
+  - For 10000 doorbells whose value a device thread gets, `KVM_RUN` returned to
+    the VMM 10000 times before and 0 times after. The device got all 10000
+    values both times. Writes of 1, 2, 4 and 8 bytes to memory and of 4 bytes to
+    a port gave the same, in ten KVM boots of each kernel in turn on an AMD EPYC
+    7763, and with KASAN and lockdep on a Xeon 6975P-C. A QEMU TCG guest with
+    KASAN and lockdep gave 1000 and 0 for 1000.
+  - Each doorbell still leaves the guest: 10202 to 10481 exits before and 10119
+    to 10544 after, over the ten boots.
+  - A doorbell took the guest 160.6 us (146.7 to 174.4) before and 136.6 us
+    (119.2 to 150.9) after, as the median and range of the ten boots. It was
+    shorter in each of the ten pairs, and the ranges overlap. An ioeventfd
+    without the flag, which `0107` does not change, took 134.5 us (117.5 to
+    150.6) and 148.7 us (118.6 to 162.7) there, so boots alone differ by more
+    than half of that. The test VM is a guest in a guest of a cloud host, where
+    the exit itself is slow. Nothing was timed on the four machines.
+  - If KVM cannot write the address, it does not signal, and the doorbell returns
+    to the VMM. A second doorbell before the device reads the value overwrites
+    the first.
+  - While one thread added and removed the ioeventfd and another replaced the
+    page, each of 698590 doorbells was one signal or one return. KASAN and
+    lockdep reported nothing.
+  - `0051`, `0052` and `0062` are as they were. `ci/kvm` passes with `0107`: a
+    guest still gets no wall clock and no steal time when they are hidden.
+  - `ci/kvm-ioeventfd-post-write` checks this in a KVM guest. Drop `0107` when
+    the base kernel is 7.5.
+
 ## 7.4-13 - 2026-12-28
 
 ### Kernel

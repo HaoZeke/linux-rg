@@ -1,0 +1,100 @@
+#!/bin/sh
+# The first process of the guest that run.sh starts. KVM of this kernel runs the
+# small VM of doorbell.c. The kernel command line has the parts to run in
+# bell.parts, and the kernel in bell.kernel: new with 0107, and old without it.
+export PATH=/bin
+failed=0
+
+title() { printf '\n=== %s\n' "$*"; }
+
+option() { sed -n "s/.*bell\.$1=\([^ ]*\).*/\1/p" /proc/cmdline; }
+
+wanted() {
+	case ",$(option parts)," in *",$1,"* | ,all,) return 0 ;; esac
+	return 1
+}
+
+# check TEXT CONDITION... prints one line, and counts what does not hold.
+check() {
+	text=$1
+	shift
+	if [ "$@" ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text ($*)"
+		failed=$((failed + 1))
+	fi
+}
+
+# bell ARGUMENT... runs doorbell and keeps what it prints for value.
+bell() {
+	echo "\$ doorbell $*"
+	doorbell "$@" >/tmp/out
+	status=$?
+	cat /tmp/out
+	[ $status -eq 0 ] || failed=$((failed + 1))
+}
+
+value() { sed -n "s/^RESULT.* $1=\([0-9]*\).*/\1/p" /tmp/out; }
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+kernel=$(option kernel)
+number=$(option number)
+uname -rv
+echo "$kernel kernel, $(nproc) processors, $(sed -n 's/^model name.*: //p' /proc/cpuinfo | head -n 1)"
+for module in kvm_amd kvm_intel; do
+	for name in npt ept; do
+		file=/sys/module/$module/parameters/$name
+		[ ! -e $file ] || echo "$module: $name $(cat $file)"
+	done
+done
+if [ -e /proc/lockdep_stats ]; then
+	echo "KASAN and lockdep are on: $(grep -c ' kasan_report$' /proc/kallsyms) kasan_report, $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats) lock classes"
+fi
+
+if wanted count; then
+	title "$number doorbells, and the device gets the value of each"
+	for args in 'mmio 4' 'mmio 1' 'mmio 2' 'mmio 8' 'pio 4'; do
+		# shellcheck disable=SC2086
+		bell count value $args "$number"
+		check 'the device got every value' "$(value values_received)" -eq "$number"
+		check 'and no wrong one' "$(value wrong)" -eq 0
+		if [ "$kernel" = new ]; then
+			check 'KVM_RUN never returned for a doorbell' "$(value kvm_run_returns)" -eq 0
+		else
+			check 'KVM_RUN returned for every doorbell' "$(value kvm_run_returns)" -eq "$number"
+		fi
+		check 'each doorbell still leaves the guest' "$(value vm_exits)" -ge "$number"
+	done
+	title 'the two ways that both kernels have'
+	bell count vmm mmio 4 "$number"
+	check 'the VMM gets every value' "$(value values_received)" -eq "$number"
+	check 'KVM_RUN returned for every doorbell' "$(value kvm_run_returns)" -eq "$number"
+	bell count plain mmio 4 "$number"
+	check 'an ioeventfd signals every doorbell' "$(value signals)" -eq "$number"
+	check 'KVM_RUN never returned for a doorbell' "$(value kvm_run_returns)" -eq 0
+fi
+
+if wanted checks; then
+	title 'wrong arguments, and memory that KVM cannot write'
+	bell checks
+fi
+
+if wanted race; then
+	title 'the ioeventfd and the page change while the guest rings'
+	bell race "$(option seconds)"
+fi
+
+if wanted speed; then
+	title 'the time of a doorbell'
+	for how in value plain; do
+		bell speed $how mmio 4 "$number" "$(option rounds)"
+	done
+fi
+
+echo
+echo "kvm-ioeventfd-post-write test: $failed checks failed"
+poweroff -f

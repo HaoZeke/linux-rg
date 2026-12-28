@@ -170,6 +170,7 @@ block does not match.
 | 0104 | net: dst: avoid false sharing between tclassid and __rcuref | Jiebin Sun <jiebin.sun@intel.com>: Backport of commit 24f23927ee6d, which Linux 7.4 does not contain. commit 24f23927ee6d |
 | 0105 | btrfs: calculate data checksums outside the experimental option | Qu Wenruo <wqu@suse.com>: Backport of Qu Wenruo's data checksum series and Josef Bacik's fast fsync waits from Linux 7.5. |
 | 0106 | io_uring: 24 fixes queued for Linux 7.4 stable | Hang Zhengyang <hang.zhengyang1010@gmail.com>: Backport of the 24 io_uring fixes in queue-7.4 of the stable-queue tree at e82fed8294d154d1d5fd7be111db494307b601e4. commit d7b3d59c8d1e |
+| 0107 | KVM: Add support for posting writes to userspace on ioeventfd writes | Thanos Makatos <thanos.makatos@nutanix.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit c1962eaba76c |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -472,6 +473,7 @@ billion instructions).
 | `0106`, processes that shared a polled io_uring ring between 4 threads and did not finish their exit | hung within the first 5 of 1000, in each of 4 boots | 0 of 1000 | QEMU TCG with KASAN and lockdep, `null_blk`; KVM hung at the first process, and at none with the patch |
 | `0106`, bytes of `siginfo` written into a process that cancels the `waitid` request of another one | 24 | 0 | the same guest |
 | `0106`, a 1 MiB zero-copy receive area 64 KiB off its 128 KiB buffer size | not checked, `EOPNOTSUPP` from the later driver step | `ERANGE` | the same guest with an e1000, which has no zero-copy receive |
+| `0107`, returns of `KVM_RUN` to the VMM for 10000 doorbells whose value a device thread gets | 10000 | 0 | 10 alternating KVM boots, AMD EPYC 7763; QEMU TCG with KASAN and lockdep gave 1000 and 0 for 1000. The guest still exits for each doorbell |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
@@ -548,6 +550,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
 - `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine
 - `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval jitter, in a virtual machine
+- `.github/workflows/kvm-ioeventfd-post-write.yml` -- doorbells of a small VM whose value a device thread gets, with `0107` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
 - `.github/workflows/large-files.yml` -- the history for a file over 1 MiB, on every push and every pull request

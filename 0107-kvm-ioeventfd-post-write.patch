@@ -1,0 +1,275 @@
+From c1962eaba76cee1f87cbbb791dcea22668177729 Mon Sep 17 00:00:00 2001
+From: Thanos Makatos <thanos.makatos@nutanix.com>
+Date: Wed, 28 Oct 2026 16:47:30 +0000
+Subject: [PATCH] KVM: Add support for posting writes to userspace on ioeventfd writes
+
+Backport of two commits that mainline merged for Linux 7.5 and that Linux
+7.4 does not contain. They come from
+https://patch.msgid.link/20261028164728.848-1-thanos.makatos@nutanix.com.
+
+a23295c68eab ("KVM: Extract logic to get a maybe-unaligned ioeventfd value
+to a macro"), Thanos Makatos: no change of what the code does.
+
+c1962eaba76c ("KVM: Add support for posting writes to userspace on
+ioeventfd writes"), Thanos Makatos: an ioeventfd signals an eventfd when
+the guest writes to an address, and drops the value. A device outside the
+VMM that needs the value, such as an NVMe controller that needs the new
+tail of a queue, had to wait until KVM_RUN returned to the VMM and the VMM
+passed it on. With KVM_IOEVENTFD_FLAG_POST_WRITE, KVM copies the value to
+post_addr in the memory of the process and then signals the eventfd, and
+the vCPU goes on. If KVM cannot write there, nothing is signaled and
+KVM_RUN returns as for a write without an ioeventfd.
+
+The write still leaves the guest. Only the return to userspace is gone.
+Nothing changes for a VMM that does not set the flag. KVM_CHECK_EXTENSION
+returns 1 for KVM_CAP_IOEVENTFD_POST_WRITE, which is 253 as in mainline.
+
+Both apply to 7.4 with this series without a change to a line. Their
+selftest, 31b309f57767, is left out.
+
+---
+diff --git a/Documentation/virt/kvm/api.rst b/Documentation/virt/kvm/api.rst
+index 8f21713..40e9c82 100644
+--- a/Documentation/virt/kvm/api.rst
++++ b/Documentation/virt/kvm/api.rst
+@@ -2138,7 +2138,9 @@ provided event instead of triggering an exit.
+ 	__u32 len;         /* 0, 1, 2, 4, or 8 bytes    */
+ 	__s32 fd;
+ 	__u32 flags;
+-	__u8  pad[36];
++	__u32 pad0;
++	__u64 post_addr;   /* address to write to if POST_WRITE is set */
++	__u8  pad[24];
+   };
+ 
+ For the special case of virtio-ccw devices on s390, the ioevent is matched
+@@ -2151,6 +2153,7 @@ The following flags are defined::
+   #define KVM_IOEVENTFD_FLAG_DEASSIGN  (1 << kvm_ioeventfd_flag_nr_deassign)
+   #define KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY \
+ 	(1 << kvm_ioeventfd_flag_nr_virtio_ccw_notify)
++  #define KVM_IOEVENTFD_FLAG_POST_WRITE (1 << kvm_ioeventfd_flag_nr_post_write)
+ 
+ If datamatch flag is set, the event will be signaled only if the written value
+ to the registered address is equal to datamatch in struct kvm_ioeventfd.
+@@ -2163,6 +2166,15 @@ the kernel will ignore the length of guest write and may get a faster vmexit.
+ The speedup may only apply to specific architectures, but the ioeventfd will
+ work anyway.
+ 
++With KVM_IOEVENTFD_FLAG_POST_WRITE, the value being written is copied to the
++userspace address specified by post_addr, and the eventfd is signaled.  The
++copy is guaranteed to complete before the eventfd is signaled, so a userspace
++reader that wakes on the eventfd will observe the written value.  When multiple
++vCPUs write to the same ioeventfd concurrently, the value at post_addr reflects
++one of the writes. If the copy to post_addr fails (e.g. the memory has been
++unmapped), the eventfd is not signaled and the write is reported to userspace
++as a regular MMIO/PIO exit.
++
+ 4.60 KVM_DIRTY_TLB
+ ------------------
+ 
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 8dff2fc..07ac314 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -644,6 +644,7 @@ enum {
+ 	kvm_ioeventfd_flag_nr_deassign,
+ 	kvm_ioeventfd_flag_nr_virtio_ccw_notify,
+ 	kvm_ioeventfd_flag_nr_fast_mmio,
++	kvm_ioeventfd_flag_nr_post_write,
+ 	kvm_ioeventfd_flag_nr_max,
+ };
+ 
+@@ -652,6 +653,7 @@ enum {
+ #define KVM_IOEVENTFD_FLAG_DEASSIGN  (1 << kvm_ioeventfd_flag_nr_deassign)
+ #define KVM_IOEVENTFD_FLAG_VIRTIO_CCW_NOTIFY \
+ 	(1 << kvm_ioeventfd_flag_nr_virtio_ccw_notify)
++#define KVM_IOEVENTFD_FLAG_POST_WRITE (1 << kvm_ioeventfd_flag_nr_post_write)
+ 
+ #define KVM_IOEVENTFD_VALID_FLAG_MASK  ((1 << kvm_ioeventfd_flag_nr_max) - 1)
+ 
+@@ -661,7 +663,9 @@ struct kvm_ioeventfd {
+ 	__u32 len;         /* 1, 2, 4, or 8 bytes; or 0 to ignore length */
+ 	__s32 fd;
+ 	__u32 flags;
+-	__u8  pad[36];
++	__u32 pad0;
++	__u64 post_addr;   /* address to write to if POST_WRITE is set */
++	__u8  pad[24];
+ };
+ 
+ #define KVM_X86_DISABLE_EXITS_MWAIT          (1 << 0)
+@@ -1000,6 +1004,7 @@ struct kvm_enable_cap {
+ #define KVM_CAP_PPC_COMPAT_CAPS 250
+ #define KVM_CAP_ARM_PMU_V3_STRICT 251
+ #define KVM_CAP_GUEST_MEMFD_MEMORY_ATTRIBUTES 252
++#define KVM_CAP_IOEVENTFD_POST_WRITE 253
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;
+diff --git a/virt/kvm/eventfd.c b/virt/kvm/eventfd.c
+index f43b8b2..10b6b8d 100644
+--- a/virt/kvm/eventfd.c
++++ b/virt/kvm/eventfd.c
+@@ -743,6 +743,7 @@ struct _ioeventfd {
+ 	struct kvm_io_device dev;
+ 	u8                   bus_idx;
+ 	bool                 wildcard;
++	void         __user *post_addr;
+ };
+ 
+ static inline struct _ioeventfd *
+@@ -759,11 +760,32 @@ ioeventfd_release(struct _ioeventfd *p)
+ 	kfree(p);
+ }
+ 
++#define ioeventfd_get_val(__ptr, __len, __unsupported_len)	\
++({								\
++	u64 __val;						\
++								\
++	switch (__len) {						\
++	case 1:							\
++		__val = get_unaligned((u8 *)__ptr);		\
++		break;						\
++	case 2:							\
++		__val = get_unaligned((u16 *)__ptr);		\
++		break;						\
++	case 4:							\
++		__val = get_unaligned((u32 *)__ptr);		\
++		break;						\
++	case 8:							\
++		__val = get_unaligned((u64 *)__ptr);		\
++		break;						\
++	default:						\
++		goto __unsupported_len;				\
++	}							\
++	__val;							\
++})
++
+ static bool
+ ioeventfd_in_range(struct _ioeventfd *p, gpa_t addr, int len, const void *val)
+ {
+-	u64 _val;
+-
+ 	if (addr != p->addr)
+ 		/* address must be precise for a hit */
+ 		return false;
+@@ -781,24 +803,10 @@ ioeventfd_in_range(struct _ioeventfd *p, gpa_t addr, int len, const void *val)
+ 		return true;
+ 
+ 	/* otherwise, we have to actually compare the data */
+-	switch (len) {
+-	case 1:
+-		_val = get_unaligned((u8 *)val);
+-		break;
+-	case 2:
+-		_val = get_unaligned((u16 *)val);
+-		break;
+-	case 4:
+-		_val = get_unaligned((u32 *)val);
+-		break;
+-	case 8:
+-		_val = get_unaligned((u64 *)val);
+-		break;
+-	default:
+-		return false;
+-	}
++	return ioeventfd_get_val(val, len, unsupported_len) == p->datamatch;
+ 
+-	return _val == p->datamatch;
++unsupported_len:
++	return false;
+ }
+ 
+ /* MMIO/PIO writes trigger an event if the addr/val match */
+@@ -811,8 +819,37 @@ ioeventfd_write(struct kvm_vcpu *vcpu, struct kvm_io_device *this, gpa_t addr,
+ 	if (!ioeventfd_in_range(p, addr, len, val))
+ 		return -EOPNOTSUPP;
+ 
++	if (p->post_addr) {
++		u64 _val = ioeventfd_get_val(val, len, unsupported_len);
++		int r;
++
++		switch (len) {
++		case 1:
++			r = put_user(_val, (u8 __user *)p->post_addr);
++			break;
++		case 2:
++			r = put_user(_val, (u16 __user *)p->post_addr);
++			break;
++		case 4:
++			r = put_user(_val, (u32 __user *)p->post_addr);
++			break;
++		case 8:
++			r = put_user(_val, (u64 __user *)p->post_addr);
++			break;
++		default:
++			WARN_ON_ONCE(1);
++			r = 0;
++			goto unsupported_len;
++		}
++		if (r)
++			return r;
++	}
++
+ 	eventfd_signal(p->eventfd);
+ 	return 0;
++
++unsupported_len:
++	return -EOPNOTSUPP;
+ }
+ 
+ /*
+@@ -872,6 +909,19 @@ static int kvm_assign_ioeventfd_idx(struct kvm *kvm,
+ 	if (IS_ERR(eventfd))
+ 		return PTR_ERR(eventfd);
+ 
++	/*
++	 * Disallow posting to virtual address 0 so that KVM can treat
++	 * a NULL user pointer as "no posted write".
++	 */
++	if ((args->flags & KVM_IOEVENTFD_FLAG_POST_WRITE) &&
++	    (!args->len || !u64_to_user_ptr(args->post_addr) ||
++	     args->post_addr != untagged_addr(args->post_addr) ||
++	     !access_ok(u64_to_user_ptr(args->post_addr), args->len) ||
++	     !IS_ALIGNED(args->post_addr, args->len))) {
++		ret = -EINVAL;
++		goto fail;
++	}
++
+ 	p = kzalloc_obj(*p, GFP_KERNEL_ACCOUNT);
+ 	if (!p) {
+ 		ret = -ENOMEM;
+@@ -890,6 +940,9 @@ static int kvm_assign_ioeventfd_idx(struct kvm *kvm,
+ 	else
+ 		p->wildcard = true;
+ 
++	if (args->flags & KVM_IOEVENTFD_FLAG_POST_WRITE)
++		p->post_addr = u64_to_user_ptr(args->post_addr);
++
+ 	mutex_lock(&kvm->slots_lock);
+ 
+ 	/* Verify that there isn't a match already */
+@@ -941,6 +994,11 @@ kvm_deassign_ioeventfd_idx(struct kvm *kvm, enum kvm_bus bus_idx,
+ 	mutex_lock(&kvm->slots_lock);
+ 
+ 	list_for_each_entry(p, &kvm->ioeventfds, list) {
++		/*
++		 * No need to match post_addr, ioeventfd_check_collision
++		 * prevents duplicate registrations that only differ by
++		 * post_addr.
++		 */
+ 		if (p->bus_idx != bus_idx ||
+ 		    p->eventfd != eventfd  ||
+ 		    p->addr != args->addr  ||
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index faed8c2..86fa6f1 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -5029,6 +5029,7 @@ static int kvm_vm_ioctl_check_extension_generic(struct kvm *kvm, long arg)
+ 	case KVM_CAP_IRQFD:
+ #endif
+ 	case KVM_CAP_IOEVENTFD_ANY_LENGTH:
++	case KVM_CAP_IOEVENTFD_POST_WRITE:
+ 	case KVM_CAP_CHECK_EXTENSION_VM:
+ 	case KVM_CAP_ENABLE_CAP_VM:
+ 	case KVM_CAP_HALT_POLL:
