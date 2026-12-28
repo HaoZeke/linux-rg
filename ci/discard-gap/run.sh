@@ -9,6 +9,9 @@
 # earlier run left in WORKDIR. EXPECT=kept requires the byte pattern in the
 # gap to stay. EXPECT=wiped requires that gap to be zero and the second
 # range to keep the pattern. ACCEL is kvm or tcg.
+#
+# build() copies submit.c into the tree. BLKDISCARD holds the inode lock
+# until the ioctl returns, so the guest cannot merge two discards itself.
 set -euo pipefail
 
 usage='usage: ci/discard-gap/run.sh TREE WORKDIR'
@@ -53,13 +56,21 @@ kmake() {
 	make -C "$tree" O="$work/build" ARCH=x86 -s -j"$(nproc)" "$@"
 }
 
+install_submit() {
+	cp -- "$here/submit.c" "$tree/block/discard-gap-submit.c"
+	if ! grep -q 'discard-gap-submit.o' "$tree/block/Makefile"; then
+		printf '\nobj-y += discard-gap-submit.o\n' >>"$tree/block/Makefile"
+	fi
+}
+
 build() {
 	local config=$work/build/.config dropped
+	install_submit
 	mkdir -p -- "$work/build"
 	kmake defconfig kvm_guest.config
 	cat -- "${fragments[@]}" >>"$config"
 	kmake olddefconfig
-	dropped=$(grep '^CONFIG_' "${fragments[@]}" | grep -vxFf "$config" || true)
+	dropped=$(cat -- "${fragments[@]}" | grep '^CONFIG_' | grep -vxFf "$config" || true)
 	[[ -z $dropped ]] || die "these options did not survive olddefconfig: $dropped"
 	kmake bzImage
 }

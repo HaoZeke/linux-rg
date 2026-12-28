@@ -5,6 +5,42 @@ reason for each patch.
 
 ## Unreleased
 
+- `0113` counts a discard bio that does not continue the previous one as its
+  own segment when the queue takes a single range. It is Alexander Ivanov's
+  `2b61605ba140` ("block: fix segment count of a gapped discard on a
+  single-range queue"), which mainline merged for Linux 7.5 and which Linux
+  7.4 does not contain. Only `block/blk-merge.c` changes. The hunk applies
+  with no edit, and nothing else in the series edits that file.
+  `blk_recalc_rq_segments()` counted one segment for every discard on a
+  single-range queue. A request merged on dm-multipath while the origin still
+  allowed a gap kept that gap when it was cloned onto virtio-blk. The clone
+  was counted as one segment, so virtio-blk discarded the contiguous span from
+  the first sector through the sum of the bio lengths. The blocks in the gap
+  were discarded, and the requested blocks past that sum were kept. A bio that
+  does not start where the previous one ended is now its own segment, and
+  `blk_insert_cloned_request()` rejects the clone. develop had already
+  published `0112` for the zswap writeback fix, so this backport is `0113`.
+  - One QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, virtio-blk and nvme,
+    generic KASAN and lockdep. The virtio-blk queue reported 1 discard
+    segment and the nvme queue reported 256. dm-multipath inherited 256, and
+    after the table reload it reported 1. The guest wrote `0x5A` across
+    196608 bytes, then suspended the dm queue and submitted two 65536-byte
+    discards with a 65536-byte gap. `BLKDISCARD` holds the inode lock until
+    it returns, so the guest submits both bios under one plug. That submitter
+    is built only into this guest, not into the package. Both bios merged:
+    inflight was 1 and discard merges were 1, on both kernels.
+  - Without this patch both discards returned 0. The first range and the gap
+    were 65536 zeros each, and the second range stayed 65536 bytes of `0x5A`.
+    The first eight bytes of the gap were `0000000000000000`.
+  - With this patch the clone was rejected: the log said
+    `over max segments limit. (2 > 1)`, multipath failed path `253:0`, and
+    both discards returned 5. The first range, the gap, and the second range
+    each stayed 65536 bytes of `0x5A`. The first eight bytes of the gap were
+    `5a5a5a5a5a5a5a5a`.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `block/blk-merge.o` has no warning with `W=1`. `ci/discard-gap` runs
+    that guest.
+
 ## 7.4-15 - 2026-12-28
 
 - `0108` validates a qdisc size table before `->change()`, from Jamal Hadi

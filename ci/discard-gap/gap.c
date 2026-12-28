@@ -3,9 +3,12 @@
  * Clone one merged discard, whose two ranges have a gap, across a
  * dm-multipath table reload onto virtio-blk.
  *
- * The first table points at nvme, which takes many discard ranges, so the
- * two bios merge. Suspend leaves that request on the dm queue. The second
- * table points at virtio-blk, which takes one range. Resume clones the
+ * The first table points at nvme, which takes many discard ranges. The
+ * queue is switched to the none scheduler and suspended. /proc/discard-gap
+ * then submits both bios under one plug, so they merge before the elevator
+ * sees them. BLKDISCARD cannot do that: it holds the inode lock until the
+ * discard returns, and the second ioctl never starts. The second table
+ * points at virtio-blk, which takes one range. Resume clones the queued
  * request onto virtio-blk.
  *
  * The bytes under test are written to virtio-blk before the discard. The
@@ -15,16 +18,13 @@
 #include <fcntl.h>
 #include <linux/dm-ioctl.h>
 #include <linux/fs.h>
-#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -75,63 +75,31 @@ static int read_dev(const char *disk, unsigned int *maj, unsigned int *min)
 	return n == 2 ? 0 : -1;
 }
 
-static int task_state(pid_t pid, char *state)
-{
-	char path[64];
-	char buf[512];
-	char *paren;
-	FILE *f;
-
-	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
-	f = fopen(path, "r");
-	if (!f)
-		return -1;
-	if (!fgets(buf, sizeof(buf), f)) {
-		fclose(f);
-		return -1;
-	}
-	fclose(f);
-	paren = strrchr(buf, ')');
-	if (!paren || paren[1] != ' ' || paren[2] == '\0')
-		return -1;
-	*state = paren[2];
-	return 0;
-}
-
-static void task_wchan(pid_t pid, char *buf, size_t len)
-{
-	char path[64];
-	FILE *f;
-
-	snprintf(path, sizeof(path), "/proc/%d/wchan", (int)pid);
-	f = fopen(path, "r");
-	if (!f) {
-		snprintf(buf, len, "missing");
-		return;
-	}
-	if (!fgets(buf, len, f))
-		snprintf(buf, len, "empty");
-	fclose(f);
-	buf[strcspn(buf, "\n")] = '\0';
-}
-
-static int inflight_of(const char *disk)
+/*
+ * stat's inflight field counts a request from the moment it is built.
+ * The inflight attribute counts only a request the driver has started,
+ * which stays 0 while the dm queue is quiesced.
+ * Discard merges rise by one when the second bio joins the first request.
+ */
+static int stat_field(const char *disk, int index)
 {
 	char path[128];
 	FILE *f;
-	int reads = 0;
-	int writes = 0;
+	unsigned long field[17];
+	int i;
 
-	snprintf(path, sizeof(path), "/sys/block/%s/inflight", disk);
+	snprintf(path, sizeof(path), "/sys/block/%s/stat", disk);
 	f = fopen(path, "r");
 	if (!f)
 		return -1;
-	if (fscanf(f, "%d %d", &reads, &writes) != 2) {
-		fclose(f);
-		return -1;
+	for (i = 0; i < 17; i++) {
+		if (fscanf(f, "%lu", &field[i]) != 1) {
+			fclose(f);
+			return -1;
+		}
 	}
 	fclose(f);
-	return reads + writes;
+	return (int)field[index];
 }
 
 static int since(const struct timespec *start)
@@ -140,80 +108,6 @@ static int since(const struct timespec *start)
 
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	return (int)(now.tv_sec - start->tv_sec);
-}
-
-static int wait_state(pid_t pid, char want, int seconds)
-{
-	struct timespec start;
-
-	clock_gettime(CLOCK_MONOTONIC, &start);
-	for (;;) {
-		char state = '?';
-
-		if (task_state(pid, &state) == 0 && state == want)
-			return 0;
-		if (since(&start) > seconds)
-			return -1;
-		nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL);
-	}
-}
-
-static int wait_flag(volatile int *flag, int seconds)
-{
-	struct timespec start;
-
-	clock_gettime(CLOCK_MONOTONIC, &start);
-	while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
-		if (since(&start) > seconds)
-			return -1;
-		nanosleep(&(struct timespec){.tv_nsec = 20000000}, NULL);
-	}
-	return 0;
-}
-
-struct shared {
-	int go[2];
-	int ready[2];
-	int done[2];
-	int err[2];
-};
-
-static struct shared *mmap_shared(void)
-{
-	void *p = mmap(NULL, sizeof(struct shared), PROT_READ | PROT_WRITE,
-		       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-
-	if (p == MAP_FAILED)
-		return NULL;
-	memset(p, 0, sizeof(struct shared));
-	return p;
-}
-
-static void pin(int cpu)
-{
-	cpu_set_t set;
-
-	CPU_ZERO(&set);
-	CPU_SET(cpu, &set);
-	if (sched_setaffinity(0, sizeof(set), &set) != 0)
-		fail("sched_setaffinity");
-}
-
-static void discard_child(struct shared *sh, int which, int fd)
-{
-	uint64_t range[2];
-	int rc;
-
-	pin(0);
-	__atomic_store_n(&sh->ready[which], 1, __ATOMIC_RELEASE);
-	while (!__atomic_load_n(&sh->go[which], __ATOMIC_ACQUIRE))
-		;
-	range[0] = which == 0 ? 0 : (uint64_t)2 * RANGE;
-	range[1] = RANGE;
-	rc = ioctl(fd, BLKDISCARD, range);
-	sh->err[which] = rc == 0 ? 0 : errno;
-	__atomic_store_n(&sh->done[which], 1, __ATOMIC_RELEASE);
-	_exit(0);
 }
 
 static int dm_open(void)
@@ -398,6 +292,40 @@ static void count_bytes(const unsigned char *p, size_t n, int *n5a, int *n00, in
 	}
 }
 
+static int write_text(const char *path, const char *text)
+{
+	int fd;
+	size_t len = strlen(text);
+	ssize_t n;
+
+	fd = open(path, O_WRONLY);
+	if (fd < 0)
+		return -1;
+	n = write(fd, text, len);
+	close(fd);
+	return n == (ssize_t)len ? 0 : -1;
+}
+
+static void read_text(const char *path, char *buf, size_t len)
+{
+	int fd;
+	ssize_t n;
+
+	buf[0] = '\0';
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return;
+	n = read(fd, buf, len - 1);
+	close(fd);
+	if (n < 0)
+		n = 0;
+	buf[n] = '\0';
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) {
+		buf[n - 1] = '\0';
+		n--;
+	}
+}
+
 static int segments(const char *disk)
 {
 	char path[160];
@@ -409,6 +337,51 @@ static int segments(const char *disk)
 	return value;
 }
 
+static int submit_gap(unsigned int maj, unsigned int min)
+{
+	char cmd[128];
+	int fd;
+	int len;
+
+	len = snprintf(cmd, sizeof(cmd), "%u:%u 0 %d %d %d\n", maj, min,
+		       RANGE, 2 * RANGE, RANGE);
+	fd = open("/proc/discard-gap", O_WRONLY);
+	if (fd < 0) {
+		fail("open /proc/discard-gap");
+		return -1;
+	}
+	if (write(fd, cmd, (size_t)len) != len) {
+		printf("FAIL  submit discard errno %d\n", errno);
+		fflush(stdout);
+		checks++;
+		close(fd);
+		return -1;
+	}
+	close(fd);
+	return 0;
+}
+
+static int reap_gap(int *errno_a, int *errno_b)
+{
+	FILE *f;
+	int n;
+
+	f = fopen("/proc/discard-gap", "r");
+	if (!f) {
+		printf("FAIL  read /proc/discard-gap errno %d\n", errno);
+		fflush(stdout);
+		checks++;
+		return -1;
+	}
+	n = fscanf(f, "errno_a=%d errno_b=%d", errno_a, errno_b);
+	fclose(f);
+	if (n != 2) {
+		fail("discard result");
+		return -1;
+	}
+	return 0;
+}
+
 int main(void)
 {
 	int control;
@@ -418,15 +391,17 @@ int main(void)
 	unsigned int nvme_min = 0;
 	unsigned int vda_maj = 0;
 	unsigned int vda_min = 0;
+	unsigned int dm_maj = 0;
+	unsigned int dm_min = 0;
 	char disk[32] = "";
 	char devnode[64];
 	unsigned char *buf = NULL;
 	unsigned char *pattern = NULL;
-	struct shared *sh;
-	pid_t pids[2];
 	int i;
 	int live = -1;
+	int merges = -1;
 	int merged = 0;
+	int submitted = 0;
 	int vda_seg;
 	int nvme_seg;
 	int dm_before = -1;
@@ -434,14 +409,17 @@ int main(void)
 	int pre_5a = 0;
 	int pre_00 = 0;
 	int pre_other = 0;
+	int errno_a = -1;
+	int errno_b = -1;
 	int count5a[3];
 	int count00[3];
 	int count_other[3];
 	char prefix[17];
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	pin(1);
 
+	if (access("/proc/discard-gap", F_OK) != 0)
+		fail("discard-gap submitter is missing");
 	if (read_dev("nvme0n1", &nvme_maj, &nvme_min) != 0)
 		fail("nvme0n1 dev");
 	if (read_dev("vda", &vda_maj, &vda_min) != 0)
@@ -504,77 +482,35 @@ int main(void)
 	snprintf(devnode, sizeof(devnode), "/sys/block/%s/mq", disk);
 	if (access(devnode, F_OK) != 0)
 		fail("dm queue is not request based");
-	snprintf(devnode, sizeof(devnode), "/dev/%s", disk);
+	snprintf(devnode, sizeof(devnode), "/sys/block/%s/queue/scheduler", disk);
+	if (write_text(devnode, "none") != 0)
+		fail("set scheduler none");
+	{
+		char sched[128];
 
-	dmfd = open(devnode, O_RDWR);
-	if (dmfd < 0) {
-		fail("open dm");
-		goto out;
+		read_text(devnode, sched, sizeof(sched));
+		printf("discard-gap: scheduler=%s\n", sched);
+		if (!strstr(sched, "[none]"))
+			fail("scheduler is not none");
 	}
+	if (read_dev(disk, &dm_maj, &dm_min) != 0)
+		fail("dm dev");
+	snprintf(devnode, sizeof(devnode), "/dev/%s", disk);
+	dmfd = open(devnode, O_RDWR);
+	if (dmfd < 0)
+		fail("open dm");
+	if (checks)
+		goto out;
+
 	if (dm_simple(control, DM_DEV_SUSPEND, DM_SUSPEND_FLAG, "DM_DEV_SUSPEND") != 0)
 		goto out;
-
-	sh = mmap_shared();
-	if (!sh) {
-		fail("shared map");
-		dm_simple(control, DM_DEV_SUSPEND, 0, "DM_DEV_RESUME after map");
-		goto out;
-	}
-	pids[0] = fork();
-	if (pids[0] == 0)
-		discard_child(sh, 0, dmfd);
-	pids[1] = fork();
-	if (pids[1] == 0)
-		discard_child(sh, 1, dmfd);
-	if (pids[0] < 0 || pids[1] < 0) {
-		fail("fork");
-		__atomic_store_n(&sh->go[0], 1, __ATOMIC_RELEASE);
-		__atomic_store_n(&sh->go[1], 1, __ATOMIC_RELEASE);
-		dm_simple(control, DM_DEV_SUSPEND, 0, "DM_DEV_RESUME after fork");
-		if (pids[0] > 0)
-			waitpid(pids[0], NULL, 0);
-		if (pids[1] > 0)
-			waitpid(pids[1], NULL, 0);
-		goto out;
-	}
-	if (wait_flag(&sh->ready[0], 5) != 0 || wait_flag(&sh->ready[1], 5) != 0)
-		fail("discard task did not get ready");
-
-	__atomic_store_n(&sh->go[0], 1, __ATOMIC_RELEASE);
-	if (wait_state(pids[0], 'D', 20) != 0) {
-		char state = '?';
-		char wchan[128];
-
-		task_state(pids[0], &state);
-		task_wchan(pids[0], wchan, sizeof(wchan));
-		printf("FAIL  first discard state %c wchan %s done %d\n", state, wchan,
-		       __atomic_load_n(&sh->done[0], __ATOMIC_ACQUIRE));
-		fflush(stdout);
-		checks++;
-	}
-	live = inflight_of(disk);
-	printf("discard-gap: after_first inflight=%d\n", live);
-
-	__atomic_store_n(&sh->go[1], 1, __ATOMIC_RELEASE);
-	if (wait_state(pids[1], 'D', 20) != 0) {
-		char state = '?';
-		char wchan[128];
-
-		task_state(pids[1], &state);
-		task_wchan(pids[1], wchan, sizeof(wchan));
-		printf("FAIL  second discard state %c wchan %s done %d\n", state, wchan,
-		       __atomic_load_n(&sh->done[1], __ATOMIC_ACQUIRE));
-		fflush(stdout);
-		checks++;
-	}
-	nanosleep(&(struct timespec){.tv_nsec = 200000000}, NULL);
-	live = inflight_of(disk);
-	merged = live == 1 &&
-		 !__atomic_load_n(&sh->done[0], __ATOMIC_ACQUIRE) &&
-		 !__atomic_load_n(&sh->done[1], __ATOMIC_ACQUIRE);
-	printf("discard-gap: merged=%d inflight=%d done_a=%d done_b=%d\n", merged, live,
-	       __atomic_load_n(&sh->done[0], __ATOMIC_ACQUIRE),
-	       __atomic_load_n(&sh->done[1], __ATOMIC_ACQUIRE));
+	if (submit_gap(dm_maj, dm_min) == 0)
+		submitted = 1;
+	live = stat_field(disk, 8);
+	merges = stat_field(disk, 12);
+	merged = submitted && live == 1 && merges >= 1;
+	printf("discard-gap: merged=%d inflight=%d discard_merges=%d\n",
+	       merged, live, merges);
 	if (!merged)
 		fail("the two discards did not stay queued as one request");
 
@@ -584,11 +520,9 @@ int main(void)
 	dm_after = segments(disk);
 	printf("discard-gap: dm_segments_after=%d\n", dm_after);
 
-	if (wait_flag(&sh->done[0], 30) != 0 || wait_flag(&sh->done[1], 30) != 0)
+	if (submitted && reap_gap(&errno_a, &errno_b) != 0)
 		fail("discard did not finish after resume");
-	waitpid(pids[0], NULL, 0);
-	waitpid(pids[1], NULL, 0);
-	printf("discard-gap: discard_errno_a=%d discard_errno_b=%d\n", sh->err[0], sh->err[1]);
+	printf("discard-gap: discard_errno_a=%d discard_errno_b=%d\n", errno_a, errno_b);
 
 	if (ioctl(vda, BLKFLSBUF) != 0)
 		fail("flush vda after discard");

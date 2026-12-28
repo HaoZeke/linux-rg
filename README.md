@@ -235,6 +235,20 @@ of 300000, so one such reservation fits beside the fair servers and two
 do not. `5582a6d907c9` can leave real-time and fair tasks on that CPU
 waiting until an rtmutex owner unlocks. `ci/sched-deadline` checks both.
 
+`0113` counts a gapped discard as more than one segment on a queue that
+takes a single range. Only `block/blk-merge.c` changes. A request merged
+on dm-multipath, whose origin was nvme, was cloned onto virtio-blk after
+a table reload. Without the patch the 65536-byte gap between two
+65536-byte discards came back as zeros, and the second range stayed
+`0x5A`. With the patch the clone was rejected (`2 > 1` segments) and all
+196608 bytes stayed `0x5A`. Both discards returned 0 without the patch
+and 5 with it. `BLKDISCARD` holds the inode lock until it returns, so
+this guest submits both bios under one plug. That submitter is not part
+of the package. One QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic
+KASAN and lockdep, reported no KASAN fault and no lockdep warning.
+`block/blk-merge.o` has no warning with `W=1`. `ci/discard-gap` runs
+that guest.
+
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
@@ -519,6 +533,8 @@ billion instructions).
 | `0110`, reset of an unpushed dirty ring entry, then one logged guest page | `kvm_dirty_ring_push` warns once, harvest clears 0 | no warning, harvest clears 1 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs; the page is slot 1, offset 0 |
 | `0111`, a throttled deadline task switched out and back, alive 2 s after `SIGKILL` | still alive at 2 s, eight boots | exited in 10 ms to 996 ms | QEMU TCG, `qemu64`, 4 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0111`, a second 3.1 s/4 s reservation after the first leaves the class | `EBUSY`, 289 us to 715 us | 0, 231 us to 649 us | the same guest, eight boots, `sched_rt_runtime_us` 300000 |
+| `0113`, bytes of `0x5A` left in the gap between two merged discards | 0 | 65536 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
+| `0113`, errno of each of the two discards after the clone | 0 and 0 | 5 and 5 | the same guest; the first and second ranges were 0 then 65536, and 65536 then 65536, bytes of `0x5A` |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
