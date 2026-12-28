@@ -88,6 +88,48 @@ reason for each patch.
   - `virt/kvm/dirty_ring.c` has no warning with `W=1`. The `w1` job checks
     that build. Drop `0110` when the base kernel is 7.5.
 
+- `0111` backports six `sched/deadline` fixes that mainline merged for
+  Linux 7.5. The commits change only `kernel/sched/deadline.c`, and each
+  hunk applies with no change to a line. `a1c968bb8079` skips the
+  bandwidth update when a root domain has no active CPU.
+  `78bb39f82062` replenishes a throttled task when its timer fires while
+  the task is out of the class, so a switch back before the 0-lag time
+  leaves a task that can run. `630bfd48a4a8` does not refill a boost from
+  parameters a donor has already cleared. `dbb46475fc1e` resets the
+  deadline and the runtime when those parameters are cleared, so a later
+  entry into the class starts a new period. `5582a6d907c9` needs
+  `630bfd48a4a8` first: a task that leaves the class asleep gives its
+  bandwidth back. Clearing that donor's parameters exposes an rtmutex
+  chain-walk bug. The walk can stop before the end of a chain, and the
+  owner keeps a deadline waiter that has left the class. Until the owner
+  unlocks, each refill gives the owner no runtime and a deadline of about
+  now. Other deadline tasks keep their bandwidth but run late, and
+  real-time and fair tasks on that CPU can starve. Two later rtmutex
+  fixes cure it. The newest commit in `kernel/locking/rtmutex.c` is
+  `9cd2f4e304d9` from 2026-09-19, which is older than this series, so
+  those fixes are not in that file to backport. `155b9a1bced5` computes
+  the 0-lag time without an overflow, so a task of 3.1s every 4s that
+  leaves the class at once does not keep the bandwidth for about 6s.
+  develop had already published `0108` for the qdisc size table,
+  `0109` for the btrfs evict fsync, and `0110` for the KVM dirty-ring
+  reset, so this backport is `0111`. Drop
+  this patch when the base kernel is 7.5.
+  - A QEMU TCG guest, `qemu64`, 4 vCPUs, 2 GiB, generic KASAN and
+    lockdep. The throttled task is 10 ms every 500 ms. One millisecond
+    of runtime never reaches the spinner on this kernel. The period is
+    500 ms so a `SIGKILL` that lands at the next replenishment is inside
+    2 s. The switch back uses a lower bound of the deadline, and the
+    clock is read again after the switch. A late switch is retried.
+    Eight boots without the patch left the task alive 2 s after
+    `SIGKILL`. Eight boots with the patch exited in 10 ms to 996 ms,
+    each under 2 s. `sched_rt_runtime_us` is 300000, so one reservation
+    of 3.1 s every 4 s fits beside the fair servers and two do not. The
+    second `sched_setattr` returned `EBUSY` without the patch, in 289 us
+    to 715 us, and 0 with it, in 231 us to 649 us. On the unpatched
+    kernel the same call returned 0 after another 8 s. No boot reported
+    a KASAN fault or a lockdep warning. `ci/sched-deadline` runs that
+    guest.
+
 ## 7.4-14 - 2026-12-28
 
 - `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu

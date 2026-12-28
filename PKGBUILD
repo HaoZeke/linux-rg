@@ -128,6 +128,7 @@ _patches=(
   0108-net-sched-validate-size-table.patch
   0109-btrfs-evict-fsync-subvol-sync.patch
   0110-kvm-dirty-ring-unpushed-reset.patch
+  0111-sched-deadline-admission-and-lost-tasks.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

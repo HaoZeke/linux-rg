@@ -1,0 +1,25 @@
+#!/bin/sh
+# First process of the deadline guest. deadline-probe prints RESULT lines.
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev /tmp
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+echo '=== the guest'
+uname -rv
+echo "processors $(nproc)"
+if [ -e /proc/lockdep_stats ]; then
+	echo "lock classes $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats)"
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'kasan is on'
+fi
+/bin/deadline-probe
+status=$?
+if [ "$status" -ne 0 ]; then
+	echo "FAIL deadline-probe status $status"
+fi
+echo '=== the guest done'
+# The serial port sends on its own time, and "Power down" can cut into the line.
+sleep 1
+poweroff -f

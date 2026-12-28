@@ -174,6 +174,7 @@ block does not match.
 | 0108 | net/sched: validate the size table before a qdisc change | Jamal Hadi Salim <jhs@mojatatu.com>: Backport of commit 9a03520119de, which Linux 7.4 does not contain. commit 9a03520119de |
 | 0109 | btrfs: fix fsync of an evicted file and subvolume sync peeks | Miroslav Cimerman <mc@raidlab.org>: Backport of three commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit cdf31e7ac250 |
 | 0110 | KVM: Don't reset dirty ring entries that KVM hasn't pushed | James Houghton <jthoughton@google.com>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 2f64289f7ced |
+| 0111 | sched/deadline: do not lose a throttled task or its bandwidth | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of six commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit a1c968bb8079 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -221,6 +222,16 @@ the harvest cleared 0. With it there was no warning and the harvest
 cleared 1. The page was slot 1, offset 0. `virt/kvm/dirty_ring.c` has no
 warning with `W=1`. The `w1` job checks that build. `ci/kvm-dirty-ring`
 runs the guest.
+
+`0111` is six deadline fixes from Linux 7.5, and only
+`kernel/sched/deadline.c` changes. A throttled task switched out and
+back before its 0-lag time was still alive 2 s after `SIGKILL` in each
+of eight boots, and with the patch it exited in 10 ms to 996 ms.
+A second reservation of 3.1 s every 4 s returned `EBUSY` without the
+patch and 0 with it. The guest has 4 vCPUs and `sched_rt_runtime_us`
+of 300000, so one such reservation fits beside the fair servers and two
+do not. `5582a6d907c9` can leave real-time and fair tasks on that CPU
+waiting until an rtmutex owner unlocks. `ci/sched-deadline` checks both.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -504,6 +515,8 @@ billion instructions).
 | `0107`, returns of `KVM_RUN` to the VMM for 10000 doorbells whose value a device thread gets | 10000 | 0 | 10 alternating KVM boots, AMD EPYC 7763; QEMU TCG with KASAN and lockdep gave 1000 and 0 for 1000. The guest still exits for each doorbell |
 | `0108`, delay left on `lo` after a rejected `netem` change with an empty size table | 100 ms | 20 ms | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs; both calls returned `-EINVAL` and `lo` sent no packet |
 | `0110`, reset of an unpushed dirty ring entry, then one logged guest page | `kvm_dirty_ring_push` warns once, harvest clears 0 | no warning, harvest clears 1 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs; the page is slot 1, offset 0 |
+| `0111`, a throttled deadline task switched out and back, alive 2 s after `SIGKILL` | still alive at 2 s, eight boots | exited in 10 ms to 996 ms | QEMU TCG, `qemu64`, 4 vCPUs, 2 GiB, generic KASAN and lockdep |
+| `0111`, a second 3.1 s/4 s reservation after the first leaves the class | `EBUSY`, 289 us to 715 us | 0, 231 us to 649 us | the same guest, eight boots, `sched_rt_runtime_us` 300000 |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
@@ -611,6 +624,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through `/dev/uhid`, with Rust and without it, in a virtual machine
 - `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox, Landlock ABI 12, and `mseal`, in a virtual machine
+- `.github/workflows/sched-deadline.yml` -- a throttled `SCHED_DEADLINE` task switched out and back, and a second 3.1 s/4 s reservation, with `0111` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/scx-fair-wake-node.yml` -- fair load at the switch to `sched_ext`, the CPU-selected flag of queued wakeups, and idle searches past a node without CPUs, with `0103` and without it, with KASAN+lockdep, in a virtual machine
 - `.github/workflows/scx-idle-accounting.yml` -- `sched_ext` idle-throttled cgroup `cpu.stat` and `cpu.max` accounting with `0089` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/scx-rg-seat.yml` -- `cpu.weight`, `cpu.max`, and the longest stall of a task under `scx_rg_seat`, plain and with KASAN+lockdep, in a virtual machine

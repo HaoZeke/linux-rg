@@ -1,0 +1,305 @@
+From a1c968bb807920de58deaab75fc2be7fe1fb327e Mon Sep 17 00:00:00 2001
+From: Mathieu Desnoyers <mathieu.desnoyers@efficios.com>
+Date: Thu, 19 Nov 2026 14:07:01 -0500
+Subject: [PATCH] sched/deadline: do not lose a throttled task or its bandwidth
+
+Backport of six commits that mainline merged for Linux 7.5 and that
+Linux 7.4 does not contain. They apply to kernel/sched/deadline.c with
+no change to a line, in this order:
+
+a1c968bb8079 ("sched/deadline: Do not divide by zero active CPUs of a
+root domain"). __dl_sub() and __dl_add() divide by the number of active
+CPUs. During hotplug that number can be 0.
+
+78bb39f82062 ("sched/deadline: Do not lose a throttled task switched out
+and back"). A throttled task that leaves the class and returns before
+its 0-lag time is left on no runqueue, with no timer, so it never runs
+again. A fatal signal does not kill it.
+
+630bfd48a4a8 ("sched/deadline: Do not replenish a boost from cleared
+parameters"). Replenishing a boosted owner from a donor whose parameters
+were cleared loops with the runqueue lock held.
+
+dbb46475fc1e ("sched/deadline: Reset the deadline and the runtime with
+the parameters"). A task that comes back after its parameters were
+cleared can be enqueued on its old deadline and runtime. Clearing the
+parameters now also resets those two fields.
+
+5582a6d907c9 ("sched/deadline: Release the bandwidth of a task that
+leaves the class asleep"). A task that leaves the class with no timer
+keeps its bandwidth until the root domain is rebuilt. This commit needs
+630bfd48a4a8 first. It clears the parameters of a donor that an rtmutex
+chain walk can still hold. Until the owner unlocks, real-time and fair
+tasks on that CPU can starve. The rtmutex fixes for that walk are not
+in this file.
+
+155b9a1bced5 ("sched/deadline: Fix an overflow of the 0-lag time with
+long periods"). The 0-lag product overflows once the runtime left is
+above about 2.3s with a 4s period. A task of 3.1s every 4s that leaves
+the class at once holds its bandwidth for about 6s, and the next
+reservation gets EBUSY.
+
+Nothing else in this series edits kernel/sched/deadline.c. Drop this
+patch when the base kernel is 7.5.
+
+---
+diff --git a/kernel/sched/deadline.c b/kernel/sched/deadline.c
+index dfae086..e988fa8 100644
+--- a/kernel/sched/deadline.c
++++ b/kernel/sched/deadline.c
+@@ -189,18 +189,25 @@ void __dl_update(struct dl_bw *dl_b, s64 bw)
+ 	}
+ }
+ 
++/*
++ * Spread a change of total_bw over the extra_bw of the active CPUs of the
++ * root domain. @cpus is their number. With no active CPU, as can happen
++ * during CPU hotplug, change total_bw alone.
++ */
+ static inline
+ void __dl_sub(struct dl_bw *dl_b, u64 tsk_bw, int cpus)
+ {
+ 	dl_b->total_bw -= tsk_bw;
+-	__dl_update(dl_b, (s32)tsk_bw / cpus);
++	if (cpus)
++		__dl_update(dl_b, (s32)tsk_bw / cpus);
+ }
+ 
+ static inline
+ void __dl_add(struct dl_bw *dl_b, u64 tsk_bw, int cpus)
+ {
+ 	dl_b->total_bw += tsk_bw;
+-	__dl_update(dl_b, -((s32)tsk_bw / cpus));
++	if (cpus)
++		__dl_update(dl_b, -((s32)tsk_bw / cpus));
+ }
+ 
+ static inline bool
+@@ -345,6 +352,76 @@ static void dl_change_utilization(struct task_struct *p, u64 new_bw)
+ 
+ static void __dl_clear_params(struct sched_dl_entity *dl_se);
+ 
++/*
++ * Return the time from now to the 0-lag time of @dl_se, or a negative
++ * value if the 0-lag time has passed.
++ *
++ * The 0-lag time is when a task running at its reserved bandwidth would
++ * use up the runtime it has left:
++ *
++ *   0-lag = deadline - runtime * dl_period / dl_runtime
++ *
++ * Example: 30ms every 100ms, blocking 10ms into its period with 20ms
++ * left. 0-lag = 100 - 20 * 100 / 30 = 33ms. From there to the deadline,
++ * 30% of the CPU is exactly the 20ms left.
++ *
++ * The product can overflow 64 bits, so mul_u64_u64_div_u64() multiplies
++ * on 128 bits. Its quotient must still fit: on x86-64 it traps
++ * otherwise. Usually |runtime| <= dl_runtime and the quotient is at most
++ * dl_period.
++ *
++ * Each check compares against the bound scaled by dl_runtime / dl_period.
++ * That quotient cannot overflow, as dl_runtime <= dl_period.
++ */
++static s64 dl_time_to_zerolag(struct sched_dl_entity *dl_se, struct rq *rq)
++{
++	/* Time to the deadline. Negative if the deadline has passed. */
++	s64 left = dl_se->deadline - rq_clock(rq);
++
++	if (dl_se->runtime < 0) {
++		/*
++		 * Overrun: the 0-lag time is after the deadline, by the time
++		 * needed to pay the overrun back at the reserved bandwidth.
++		 */
++		u64 overrun = -dl_se->runtime;
++		u64 room = S64_MAX - max(left, 0LL);
++
++		/*
++		 * overrun * dl_period / dl_runtime > room: the result would
++		 * overflow s64. The 0-lag time is centuries away, for a
++		 * negligible bandwidth. Release it now.
++		 */
++		if (overrun > mul_u64_u64_div_u64(room, dl_se->dl_runtime,
++						  dl_se->dl_period)) {
++			return -1;
++		}
++
++		return left + mul_u64_u64_div_u64(overrun, dl_se->dl_period,
++						  dl_se->dl_runtime);
++	}
++
++	/*
++	 * Runtime left: the 0-lag time is before the deadline. It has
++	 * passed if the deadline has.
++	 */
++	if (left < 0)
++		return -1;
++
++	/*
++	 * runtime * dl_period / dl_runtime > left: the 0-lag time has
++	 * passed. The runtime left is more than the bandwidth gives until
++	 * the deadline, as a wakeup would find with dl_entity_overflow().
++	 */
++	if (dl_se->runtime > mul_u64_u64_div_u64(left, dl_se->dl_runtime,
++						 dl_se->dl_period)) {
++		return -1;
++	}
++
++	/* The quotient is at most @left here. */
++	return left - mul_u64_u64_div_u64(dl_se->runtime, dl_se->dl_period,
++					  dl_se->dl_runtime);
++}
++
+ /*
+  * The utilization of a task cannot be immediately removed from
+  * the rq active utilization (running_bw) when the task blocks.
+@@ -418,15 +495,7 @@ static void task_non_contending(struct sched_dl_entity *dl_se, bool dl_task)
+ 
+ 	WARN_ON(dl_se->dl_non_contending);
+ 
+-	zerolag_time = dl_se->deadline -
+-		 div64_long((dl_se->runtime * dl_se->dl_period),
+-			dl_se->dl_runtime);
+-
+-	/*
+-	 * Using relative times instead of the absolute "0-lag time"
+-	 * allows to simplify the code
+-	 */
+-	zerolag_time -= rq_clock(rq);
++	zerolag_time = dl_time_to_zerolag(dl_se, rq);
+ 
+ 	/*
+ 	 * If the "0-lag time" already passed, decrease the active
+@@ -800,8 +869,38 @@ static void replenish_dl_entity(struct sched_dl_entity *dl_se)
+ {
+ 	struct dl_rq *dl_rq = dl_rq_of_se(dl_se);
+ 	struct rq *rq = rq_of_dl_rq(dl_rq);
++	struct sched_dl_entity *pi_se = pi_of(dl_se);
++	u64 runtime = READ_ONCE(pi_se->dl_runtime);
++	u64 deadline = READ_ONCE(pi_se->dl_deadline);
++	u64 period = READ_ONCE(pi_se->dl_period);
+ 
+-	WARN_ON_ONCE(pi_of(dl_se)->dl_runtime <= 0);
++	/*
++	 * A boosted entity runs on the parameters of its donor, the top
++	 * waiter of an rt_mutex. The donor can leave the class and have them
++	 * cleared before the chain walk deboosts this entity. They are
++	 * cleared under the donor's rq lock, which can be another one. So
++	 * read each of them once, and check all three. Refilling from a
++	 * runtime of 0 would loop forever. Leave the entity runnable
++	 * instead: the walk deboosts it, or its task releases the lock.
++	 *
++	 * Add no runtime. Do not keep a negative one: the overrun comes
++	 * from the boost, and the entity's own reservation does not pay for
++	 * it. A task with no parameters of its own gets a deadline of now,
++	 * as a donor's relative deadline of 0 would give. A deadline of 0
++	 * means an empty dl_rq to inc_dl_deadline().
++	 */
++	if (unlikely(!runtime || !deadline || !period)) {
++		WARN_ON_ONCE(!is_dl_boosted(dl_se));
++		if (!dl_se->dl_deadline) {
++			dl_se->deadline = rq_clock(rq);
++			dl_se->runtime = 0;
++		}
++		if (dl_se->runtime < 0 || dl_se->dl_yielded)
++			dl_se->runtime = 0;
++		dl_se->dl_yielded = 0;
++		dl_se->dl_throttled = 0;
++		return;
++	}
+ 
+ 	/*
+ 	 * This could be the case for a !-dl task that is boosted.
+@@ -815,8 +914,8 @@ static void replenish_dl_entity(struct sched_dl_entity *dl_se)
+ 	 */
+ 	if (dl_se->dl_deadline == 0 ||
+ 	    (dl_se->dl_defer_armed && dl_entity_overflow(dl_se, rq_clock(rq)))) {
+-		dl_se->deadline = rq_clock(rq) + pi_of(dl_se)->dl_deadline;
+-		dl_se->runtime = pi_of(dl_se)->dl_runtime;
++		dl_se->deadline = rq_clock(rq) + deadline;
++		dl_se->runtime = runtime;
+ 	}
+ 
+ 	if (dl_se->dl_yielded && dl_se->runtime > 0)
+@@ -829,8 +928,8 @@ static void replenish_dl_entity(struct sched_dl_entity *dl_se)
+ 	 * arbitrary large.
+ 	 */
+ 	while (dl_se->runtime <= 0) {
+-		dl_se->deadline += pi_of(dl_se)->dl_period;
+-		dl_se->runtime += pi_of(dl_se)->dl_runtime;
++		dl_se->deadline += period;
++		dl_se->runtime += runtime;
+ 	}
+ 
+ 	/*
+@@ -1226,9 +1325,18 @@ static enum hrtimer_restart dl_task_timer(struct hrtimer *timer)
+ 	/*
+ 	 * The task might have changed its scheduling policy to something
+ 	 * different than SCHED_DEADLINE (through switched_from_dl()).
++	 * It keeps its parameters until its 0-lag time. If it comes back
++	 * before then, nothing else would lift its throttle. So replenish
++	 * it now, as the !queued case below does. Its return enqueues it.
+ 	 */
+-	if (!dl_task(p))
++	if (!dl_task(p)) {
++		if (dl_se->dl_throttled && !is_dl_boosted(dl_se)) {
++			sched_clock_tick();
++			update_rq_clock(rq);
++			replenish_dl_entity(dl_se);
++		}
+ 		goto unlock;
++	}
+ 
+ 	/*
+ 	 * The task might have been boosted by someone else and might be in the
+@@ -3523,6 +3631,16 @@ static void switched_from_dl(struct rq *rq, struct task_struct *p)
+ 	if (task_on_rq_queued(p) && p->dl.dl_runtime)
+ 		task_non_contending(&p->dl, false);
+ 
++	/*
++	 * A task with no parameters of its own was boosted into the class.
++	 * Its deadline and runtime are the donor's. Reset them, so that its
++	 * next entry into the class starts a new period.
++	 */
++	if (!p->dl.dl_runtime) {
++		p->dl.deadline = 0;
++		p->dl.runtime = 0;
++	}
++
+ 	/*
+ 	 * In case a task is setscheduled out from SCHED_DEADLINE we need to
+ 	 * keep track of that on its cpuset (for correct bandwidth tracking).
+@@ -3539,6 +3657,14 @@ static void switched_from_dl(struct rq *rq, struct task_struct *p)
+ 		if (p->dl.dl_non_contending)
+ 			sub_running_bw(&p->dl, &rq->dl);
+ 		sub_rq_bw(&p->dl, &rq->dl);
++		/*
++		 * Without an armed timer, nothing releases total_bw. Do as for
++		 * a queued task: arm the timer if the 0-lag time is ahead, or
++		 * release the bandwidth and clear the parameters now. Call
++		 * task_non_contending() after sub_rq_bw(), which needs dl_bw.
++		 */
++		if (!p->dl.dl_non_contending)
++			task_non_contending(&p->dl, false);
+ 	}
+ 
+ 	/*
+@@ -3938,7 +4064,8 @@ bool __checkparam_dl(const struct sched_attr *attr)
+ }
+ 
+ /*
+- * This function clears the sched_dl_entity static params.
++ * Clear the static parameters of @dl_se. Also reset its deadline and its
++ * runtime, so that its next enqueue starts a new period.
+  */
+ static void __dl_clear_params(struct sched_dl_entity *dl_se)
+ {
+@@ -3949,6 +4076,9 @@ static void __dl_clear_params(struct sched_dl_entity *dl_se)
+ 	dl_se->dl_bw			= 0;
+ 	dl_se->dl_density		= 0;
+ 
++	dl_se->deadline			= 0;
++	dl_se->runtime			= 0;
++
+ 	dl_se->dl_throttled		= 0;
+ 	dl_se->dl_yielded		= 0;
+ 	dl_se->dl_non_contending	= 0;
