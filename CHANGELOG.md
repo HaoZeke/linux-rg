@@ -104,6 +104,42 @@ reason for each patch.
   - `ci/scx-fair-wake-node` has the checks. Drop `0103` when the base kernel is
     7.5.
 
+- `0104` moves `tclassid` off the cache line of `__rcuref` in
+  `struct dst_entry`. It is mainline commit 24f23927ee6d, which Linux 7.4
+  does not contain. The edit is `include/net/dst.h` only. `net/ipv4/route.c`
+  stays as `0038` left it.
+  On x86-64, `__rcuref` is at byte 64 and `tclassid` sat further along that
+  same 64-byte line. With `CONFIG_IP_ROUTE_CLASSID=y`, which `config.x86_64`
+  sets, `ip_rcv_finish_core()` reads `tclassid` while another CPU updates
+  the reference count. Swapping `expires` with `error`, `__pad` and
+  `tclassid` puts `tclassid` on the first line and leaves `__rcuref` at
+  byte 64. The struct does not grow.
+  - Five alternating QEMU TCG boots (`qemu64`, 4 vCPUs, 3 GiB) with generic
+    KASAN and lockdep. The guest has `CONFIG_IP_ROUTE_CLASSID=y`, as
+    `config.x86_64` does. The running kernel prints the field offsets.
+    Before, `tclassid` is at byte 100 and `__rcuref` at byte 64, both on
+    cache line 1, and the struct is 136 bytes. After, `tclassid` is at byte
+    28 on line 0 and `__rcuref` stays at byte 64 on line 1. The struct stays
+    136 bytes. Every boot printed those offsets.
+  - Four TCP connections to 127.0.0.1 echo a 32-byte payload for 5 seconds.
+    Operations per second, median of the five boots: 1098 (1077 to 1127)
+    before and 1096 (1092 to 1100) after. The ranges overlap. A later boot
+    of the same images printed 1116 before and 1054 after, one sample each.
+    Each of these boots finished with no KASAN fault, no lockdep warning,
+    and no BUG or WARNING. These rates are QEMU TCG.
+  - One KVM boot of each kernel, on an Intel Xeon 6975P-C, ran the same
+    5 second load. It printed 33332 operations per second before and
+    31685 after. The patched sample is 1647 lower. Both boots printed
+    the same offsets as the QEMU TCG boots, and neither reported a KASAN
+    fault, a lockdep warning, a BUG, or a WARNING. That is one sample of
+    each kernel.
+  - The upstream message describes a memcached run on another machine. This
+    package did not repeat that run, and these notes do not repeat its rate.
+  - `net/core/dst.o` and `net/ipv4/route.o` build with `W=1` and no warning
+    under `config.x86_64`, and again with generic KASAN and lockdep.
+  - `ci/dst-cacheline` checks the lines and the loopback load. Drop `0104`
+    when the base kernel has 24f23927ee6d.
+
 ## 7.4-12 - 2026-12-27
 
 ### Tools

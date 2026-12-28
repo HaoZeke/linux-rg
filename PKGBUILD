@@ -121,6 +121,7 @@ _patches=(
   0101-block-dont-take-i_rwsem-in-blkdev_llseek.patch
   0102-mm-gup-fast-pte-batch.patch
   0103-sched-ext-fair-load-wake-flag-idle-node.patch
+  0104-net-dst-avoid-tclassid-rcuref-false-sharing.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

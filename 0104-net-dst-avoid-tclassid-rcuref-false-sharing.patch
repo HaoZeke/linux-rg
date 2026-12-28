@@ -1,0 +1,47 @@
+From 24f23927ee6db7c10c23e17b35362651125f21a0 Mon Sep 17 00:00:00 2001
+From: Jiebin Sun <jiebin.sun@intel.com>
+Date: Fri, 20 Nov 2026 14:16:04 +0800
+Subject: [PATCH] net: dst: avoid false sharing between tclassid and __rcuref
+
+Backport of commit 24f23927ee6d, which Linux 7.4 does not contain.
+The hunks apply with no context edit. No other patch in this series
+edits include/net/dst.h. net/ipv4/route.c stays as 0038 left it.
+
+On x86-64, __rcuref is at byte 64 of struct dst_entry and tclassid
+follows on that same 64-byte line. With CONFIG_IP_ROUTE_CLASSID=y,
+ip_rcv_finish_core() reads tclassid while another CPU updates the
+reference count. The two fields share a line, so the read bounces it.
+
+Swap expires with error, __pad and tclassid. tclassid moves into the
+first line and __rcuref stays at byte 64. The struct does not grow, so
+the structures that embed it keep their sizes. config.x86_64 already
+sets CONFIG_IP_ROUTE_CLASSID=y.
+
+Drop this patch when the base kernel has 24f23927ee6d.
+
+diff --git a/include/net/dst.h b/include/net/dst.h
+index dbedfe72e1fd15..a692fe85f4bccd 100644
+--- a/include/net/dst.h
++++ b/include/net/dst.h
+@@ -30,7 +30,9 @@ struct dst_entry {
+ 	};
+ 	struct  dst_ops	        *ops;
+ 	unsigned long		_metrics;
+-	unsigned long           expires;
++	short			error;
++	short			__pad;
++	__u32			tclassid;
+ #ifdef CONFIG_XFRM
+ 	struct xfrm_state	*xfrm;
+ #else
+@@ -74,9 +76,7 @@ struct dst_entry {
+ 	int			__use;
+ 	unsigned long		lastuse;
+ 	struct rcu_head		rcu_head;
+-	short			error;
+-	short			__pad;
+-	__u32			tclassid;
++	unsigned long		expires;
+ #ifndef CONFIG_64BIT
+ 	struct lwtunnel_state   *lwtstate;
+ 	rcuref_t		__rcuref;	/* 32-bit offset 64 */

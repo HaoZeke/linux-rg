@@ -1,0 +1,101 @@
+#!/bin/sh
+# First process of the guest that run.sh starts. dst.kernel is new when
+# 0104 is applied and old when it is not. The probe line is printed by
+# the kernel from the struct it was built with.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo "release $(uname -r)"
+
+opt() {
+	sed -n "s/.*dst\\.$1=\\([^ ]*\\).*/\\1/p" /proc/cmdline | head -n 1
+}
+
+field() {
+	printf '%s\n' "$1" | sed -n "s/.* $2=\\([0-9][0-9]*\\).*/\\1/p" | head -n 1
+}
+
+check() {
+	text=$1
+	shift
+	if [ "$#" -gt 0 ] && [ "$1" = 1 ]; then
+		echo "ok    $text"
+	else
+		echo "FAIL  $text"
+		failed=$((failed + 1))
+	fi
+}
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_IP_ROUTE_CLASSID=y'; then
+	classid=1
+else
+	classid=0
+fi
+check 'CONFIG_IP_ROUTE_CLASSID=y' "$classid"
+
+if [ -f /proc/lockdep_stats ]; then
+	lockdep=1
+	echo "lock classes $(sed -n 's/^ *lock-classes: *//p' /proc/lockdep_stats)"
+else
+	lockdep=0
+fi
+check 'lockdep is on' "$lockdep"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	kasan=1
+else
+	kasan=0
+fi
+check 'KASAN is on' "$kasan"
+
+probe=$(dmesg | grep dst_line_probe | tail -n 1)
+echo "$probe"
+tclassid=$(field "$probe" tclassid)
+rcuref=$(field "$probe" __rcuref)
+t_line=$(field "$probe" t_line)
+r_line=$(field "$probe" r_line)
+same=$(field "$probe" same)
+cache=$(field "$probe" cache)
+size=$(field "$probe" sizeof)
+echo "LAYOUT sizeof=$size tclassid=$tclassid __rcuref=$rcuref t_line=$t_line r_line=$r_line same=$same cache=$cache"
+
+if [ "$cache" = 64 ] && [ -n "$t_line" ] && [ -n "$r_line" ]; then
+	cache_ok=1
+else
+	cache_ok=0
+fi
+check '64-byte cache lines' "$cache_ok"
+
+kernel=$(opt kernel)
+if [ "$kernel" = new ] && [ "$same" = 0 ] && [ "$t_line" != "$r_line" ]; then
+	split=1
+elif [ "$kernel" = old ] && [ "$same" = 1 ] && [ "$t_line" = "$r_line" ]; then
+	split=1
+else
+	split=0
+fi
+check "layout for $kernel" "$split"
+
+ip link set lo up
+# The address is already present once lo is up. A second add says it exists.
+ip addr add 127.0.0.1/8 dev lo >/dev/null 2>&1 || true
+ip -4 addr show dev lo
+
+threads=$(opt threads)
+seconds=$(opt seconds)
+[ -n "$threads" ] || threads=4
+[ -n "$seconds" ] || seconds=5
+echo "\$ loopback-load $threads $seconds"
+if loopback-load "$threads" "$seconds"; then
+	load=1
+else
+	load=0
+fi
+check 'loopback-load finished' "$load"
+
+echo "dst-cacheline test: $failed checks failed"
+poweroff -f

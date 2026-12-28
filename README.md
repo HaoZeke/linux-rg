@@ -167,6 +167,7 @@ block does not match.
 | 0101 | block: don't take i_rwsem in blkdev_llseek() | Frederic Nass <frederic.nass@clyso.com>: Backport of commit 755f95521055, which Linux 7.4 does not contain. commit 755f95521055 |
 | 0102 | mm: gup: batch PTE-mapped large folios in GUP-fast | Yeoreum Yun <yeoreum.yun@arm.com>: Backport of five commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit 3d738020eaa6 |
 | 0103 | sched_ext: flush removed fair load, keep the CPU-selected flag, skip nodes without CPUs | Peng Huang <penghuang@google.com>: Backport of three commits of the branch for-7.5 of tj/sched_ext, tip afaeb6719b9a, which Linux 7.4 does not contain. commit 822f7ebbcd14 |
+| 0104 | net: dst: avoid false sharing between tclassid and __rcuref | Jiebin Sun <jiebin.sun@intel.com>: Backport of commit 24f23927ee6d, which Linux 7.4 does not contain. commit 24f23927ee6d |
 <!-- linux-rg-patch-table:end -->
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
@@ -505,6 +506,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and `/proc/net`, with `0084` and without it, in a virtual machine
 - `.github/workflows/dmcrypt-bench.yml` -- the default dm-crypt write workqueue against `no_write_workqueue` on a virtio disk; a push runs the short smoke on the runner's installed kernel
 - `.github/workflows/drm-dmem-cgroup.yml` -- `drm.weight` and the size of device-memory regions, in a virtual machine
+- `.github/workflows/dst-cacheline.yml` -- `dst_entry` cache lines and a multi-thread IPv4 loopback, with `0104` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
 - `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
 - `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and uncompressed EROFS images with a memory limit, with `0100` and without it, in a virtual machine
