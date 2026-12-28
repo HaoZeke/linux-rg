@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-13 - 2026-12-28
+
 ### Kernel
 
 - `0101` stops `blkdev_llseek()` from taking the block-device inode lock.
