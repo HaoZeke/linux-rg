@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-14 - 2026-12-28
+
 - `0105` calculates data checksums off `CONFIG_BTRFS_EXPERIMENTAL`, from Qu
   Wenruo's series of 2026-11-27, and waits for ordered IO in a fast fsync,
   from Josef Bacik. The option stays off in `config.x86_64`. The checksum
