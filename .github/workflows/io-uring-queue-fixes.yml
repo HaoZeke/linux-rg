@@ -1,0 +1,81 @@
+name: io-uring-queue-fixes
+
+# Boot this series without patch 0106 and with it, both with KASAN and lockdep,
+# and run a reproducer for each io_uring bug that a program can see. GCC and
+# Clang build io_uring/ with W=1.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0106-io-uring-queue-7-4-bugfixes.patch
+      - 'ci/io-uring-queue-fixes/**'
+      - .github/workflows/io-uring-queue-fixes.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: io-uring-queue-fixes-${{ hashFiles('0106-io-uring-queue-7-4-bugfixes.patch', 'ci/io-uring-queue-fixes/*.config') }}
+          restore-keys: io-uring-queue-fixes-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            cpio rsync busybox-static e2fsprogs qemu-system-x86 \
+            clang lld llvm ccache
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo udevadm settle
+          sudo chmod 666 /dev/kvm
+      - name: Replay the series, with 0106 and without it
+        run: |
+          scripts/linux-rg-ci-replay "$HOME/linux-rg-srcdest" "$HOME/iouq-patched-tree"
+          cp -a "$HOME/iouq-patched-tree" "$HOME/iouq-base-tree"
+          patch -d "$HOME/iouq-base-tree/linux-${{ steps.key.outputs.pkgver }}" \
+            -R -Np1 -F0 --batch < 0106-io-uring-queue-7-4-bugfixes.patch
+      - name: Check GCC and Clang W=1 on io_uring/
+        run: |
+          ci/io-uring-queue-fixes/w1.sh \
+            "$HOME/iouq-patched-tree/linux-${{ steps.key.outputs.pkgver }}" \
+            "$HOME/iouq-w1"
+      - name: Verify that the series without 0106 has the bugs
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/io-uring-queue-fixes/run.sh \
+            "$HOME/iouq-base-tree/linux-${{ steps.key.outputs.pkgver }}" \
+            "$HOME/iouq-work-base" bug
+      - name: Verify the series with 0106
+        run: |
+          PATH=/usr/lib/ccache:$PATH ci/io-uring-queue-fixes/run.sh \
+            "$HOME/iouq-patched-tree/linux-${{ steps.key.outputs.pkgver }}" \
+            "$HOME/iouq-work-patched" fixed
+      - name: Keep guest logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: io-uring-queue-fixes-logs
+          path: |
+            ~/iouq-work-*/serial.log
+            ~/iouq-w1/*/w1.log
+          if-no-files-found: warn

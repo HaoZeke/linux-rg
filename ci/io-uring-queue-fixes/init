@@ -1,0 +1,86 @@
+#!/bin/sh
+# Init inside the QEMU guest for patch 0106. queue.expect=bug is a kernel
+# without the patch, where each reproducer has to show its bug. queue.tests and
+# queue.polls limit the tests and the processes of iopoll_exit.
+set -eu
+
+export PATH=/bin
+mount -t proc none /proc
+mount -t sysfs none /sys
+mount -t devtmpfs none /dev
+mount -t debugfs none /sys/kernel/debug
+mount -t tmpfs none /tmp
+ulimit -l unlimited
+
+expect=fixed
+polls=1000
+tests='waitid_cancel zcrx_align iopoll_exit min_events seqpacket_waitall
+  recv_limit recv_cap buffer_2g pipe_rollback fdinfo_sqe128 compat_cmsg
+  worker_cpus send_bundle exit_writes reissue zcrx_reclaim waitid_many'
+for arg in $(cat /proc/cmdline); do
+  case $arg in
+    queue.expect=*) expect=${arg#*=} ;;
+    queue.polls=*) polls=${arg#*=} ;;
+    queue.tests=*) tests=$(echo "${arg#*=}" | tr , ' ') ;;
+  esac
+done
+
+echo '=== the guest is up ==='
+uname -r
+printf 'KASAN: %s, lockdep: %s, io_uring fixes expected: %s\n' \
+  "$(grep -q ' kasan_report$' /proc/kallsyms && echo on || echo off)" \
+  "$([ -e /proc/lockdep ] && echo on || echo off)" \
+  "$([ "$expect" = fixed ] && echo yes || echo no)"
+
+ip link set lo up
+echo 4 > /proc/sys/vm/nr_hugepages
+mount -t ext4 /dev/vda /disk
+
+failed=0
+run() {
+  name=$1
+  shift
+  echo "--- $name"
+  status=0
+  timeout -s KILL 900 probe "$name" "$@" || status=$?
+  case $status in
+    0) got=fixed ;;
+    1) got=bug ;;
+    *) got="error $status" ;;
+  esac
+  want=$expect
+  # The requests of waitid_many are right on both kernels. Only the rate differs.
+  [ "$name" != waitid_many ] || want=fixed
+  if [ "$got" = "$want" ]; then
+    echo "PASS: $name: $got"
+  else
+    echo "FAIL: $name: $got, expected $want"
+    failed=$((failed + 1))
+  fi
+}
+
+for test in $tests; do
+  case $test in
+    zcrx_align) run "$test" eth0 ;;
+    iopoll_exit) run "$test" "$polls" ;;
+    exit_writes) run "$test" /disk/writes ;;
+    waitid_many) run "$test" 1000 ;;
+    reissue)
+      faults=/sys/kernel/debug/nvme0n1/fault_inject
+      echo 0x02 > $faults/opcode 2> /dev/null || true
+      echo 0x01 > $faults/status
+      echo 1 > $faults/dont_retry
+      echo 20 > $faults/times
+      echo 0 > $faults/verbose
+      echo 100 > $faults/probability
+      run "$test" nvme0n1
+      echo 0 > $faults/probability
+      ;;
+    *) run "$test" ;;
+  esac
+done
+
+echo "lockdep still on: $(sed -n 's/.*debug_locks: *//p' /proc/lockdep_stats 2> /dev/null)"
+echo "io-uring-queue-fixes test: $failed checks failed"
+umount /disk
+poweroff -f

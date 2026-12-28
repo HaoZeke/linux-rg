@@ -40,6 +40,49 @@ reason for each patch.
     bad 0. Each fsync during the writes returned 0, and all 16 writes had
     finished by the time it returned. No checksum failure was reported.
 
+- `0106` takes the 24 io_uring fixes that are queued for Linux 7.4 stable, from
+  `queue-7.4` at `e82fed8294d1`. They apply without a change to a line.
+  - A process whose threads share a polled ring could stay in its exit for
+    ever, when one thread reaped the last read of another. With 4 threads and
+    `null_blk`, one of the first 5 processes hung in each of 4 boots. After the
+    patch all 1000 exited. Nothing was added to the kernel to widen the race.
+  - Canceling a `waitid` request that another process had submitted wrote 24
+    bytes of `siginfo` into the process that canceled. Now it writes none.
+  - A zero-copy receive area that is not aligned to its buffer size gives
+    `ERANGE`. Before, the check was missing and the registration went on to the
+    driver. The guest's e1000 has no zero-copy receive, so it ended there with
+    `EOPNOTSUPP`. No card that has it was tested.
+  - `O_DIRECT` writes that a program queued to io-wq before it exited are done.
+    Before, 2 of 512 reached the file, and now all do. Buffered writes still get
+    lost, 0 of 512 in the worst round with the patch and without it, because the
+    page cache gives up when the exit's `SIGKILL` is pending.
+  - A device that kept failing a read got it again until it stopped failing, 20
+    times in the test. Now the request fails after 2 attempts.
+  - A multishot receive with a limit of 100 bytes took 4096, and one with a cap
+    of 1024 bytes took 33792 in a row from one socket. Both now keep to it.
+    `MSG_WAITALL` joined two `SOCK_SEQPACKET` records, and no longer does.
+  - Eight more bugs show without the patch and not with it: a wait for more
+    than `INT_MAX` events that returns at once, one 2 GiB ring buffer that is
+    handed out twice, fixed files that a failed `IORING_OP_PIPE` removes, a
+    request that `fdinfo` leaves out, a 32-bit `sendmsg` that fails when it is
+    retried, workers that leave their CPUs after a CPU hotplug, a bundled send
+    that stops early, and a zero-copy receive that runs out of buffers that
+    were given back.
+  - Three of the 24 change nothing on x86_64. `ffec39621f40` (`min_wait_usec`)
+    and `2428ce599707` (napi busy polling) fix an overflow of a 32-bit `long`,
+    and `cf36347b2896` is for data caches that alias.
+  - Four have no reproducer here: `0ec58253028f`, `90101b16b003`,
+    `67597874f250` and `ebb178754d2d`. For `d245d78696c9`, 1300 `waitid`
+    requests reported the right child on both kernels. It should make many such
+    requests cheaper, and no gain was measured.
+  - All numbers are from QEMU TCG guests with 4 vCPUs, KASAN and lockdep, which
+    reported no fault. A KVM guest showed the same 16 bugs without the patch
+    and none with it. There 3 of 512 writes were done before, and 512 after.
+    `0099` passes its own checks on such a kernel with `0106`.
+  - `IORING_WAITID_MULTISHOT` is not part of this.
+  - `ci/io-uring-queue-fixes` has the checks. Drop `0106` when the base kernel
+    is a 7.4 stable release that has these commits, or 7.5.
+
 ## 7.4-13 - 2026-12-28
 
 ### Kernel

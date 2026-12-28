@@ -123,6 +123,7 @@ _patches=(
   0103-sched-ext-fair-load-wake-flag-idle-node.patch
   0104-net-dst-avoid-tclassid-rcuref-false-sharing.patch
   0105-btrfs-async-data-csum-off-experimental.patch
+  0106-io-uring-queue-7-4-bugfixes.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

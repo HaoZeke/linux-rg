@@ -169,6 +169,7 @@ block does not match.
 | 0103 | sched_ext: flush removed fair load, keep the CPU-selected flag, skip nodes without CPUs | Peng Huang <penghuang@google.com>: Backport of three commits of the branch for-7.5 of tj/sched_ext, tip afaeb6719b9a, which Linux 7.4 does not contain. commit 822f7ebbcd14 |
 | 0104 | net: dst: avoid false sharing between tclassid and __rcuref | Jiebin Sun <jiebin.sun@intel.com>: Backport of commit 24f23927ee6d, which Linux 7.4 does not contain. commit 24f23927ee6d |
 | 0105 | btrfs: calculate data checksums outside the experimental option | Qu Wenruo <wqu@suse.com>: Backport of Qu Wenruo's data checksum series and Josef Bacik's fast fsync waits from Linux 7.5. |
+| 0106 | io_uring: 24 fixes queued for Linux 7.4 stable | Hang Zhengyang <hang.zhengyang1010@gmail.com>: Backport of the 24 io_uring fixes in queue-7.4 of the stable-queue tree at e82fed8294d154d1d5fd7be111db494307b601e4. commit d7b3d59c8d1e |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -468,6 +469,9 @@ billion instructions).
 | `0103`, exits that left fair load on an isolated CPU when a `sched_ext` scheduler took over | 13 of 28 | 0 of 25 | QEMU TCG with KASAN and lockdep; KVM gave 11 of 26 and 0 of 26, and 8 of 10 and 0 of 10 on a CPU that is not isolated |
 | `0103`, queued wakeups that tell `ops.enqueue()` that `ops.select_cpu()` ran | 0 of 469 | 477 of 477 | the same guest |
 | `0103`, looks at a node without CPUs in 500 searches for an idle CPU | 500 | 0 | the same guest |
+| `0106`, processes that shared a polled io_uring ring between 4 threads and did not finish their exit | hung within the first 5 of 1000, in each of 4 boots | 0 of 1000 | QEMU TCG with KASAN and lockdep, `null_blk`; KVM hung at the first process, and at none with the patch |
+| `0106`, bytes of `siginfo` written into a process that cancels the `waitid` request of another one | 24 | 0 | the same guest |
+| `0106`, a 1 MiB zero-copy receive area 64 KiB off its 128 KiB buffer size | not checked, `EOPNOTSUPP` from the later driver step | `ERANGE` | the same guest with an e1000, which has no zero-copy receive |
 | 1 MiB `F_SETPIPE_SZ` under a 64 MiB pipe hog | `EPERM`, size 8192 | size 1048576 | `fs.pipe-user-pages-soft=262144` |
 | UDP `SO_RCVBUF` of 2 MiB | 425984 | 4194304 | `rmem_max` 4194304 on all four net profiles |
 | herdr stand-in while an agent allocates | killed after the agent, when both are in the agent slice | agent killed, stand-in survives | guest with systemd-oomd |
@@ -540,6 +544,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
 - `.github/workflows/io-uring-copy-file-range.yml` -- `IORING_OP_COPY_FILE_RANGE` (patch `0099`) on btrfs reflink vs two-stage splice, ext4, cross-fs, fixed files, and error paths in plain and KASAN+lockdep virtual machines
+- `.github/workflows/io-uring-queue-fixes.yml` -- reproducers for 16 of the 24 io_uring fixes of `0106`, with it and without it, in virtual machines with KASAN and lockdep
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
 - `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine
 - `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval jitter, in a virtual machine
