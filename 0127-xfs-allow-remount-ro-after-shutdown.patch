@@ -1,0 +1,66 @@
+From 6a985960bac7e83088c4445188c77b74bec851cd Mon Sep 17 00:00:00 2001
+From: Christian Brauner <brauner@kernel.org>
+Date: Sun, 11 Oct 2026 12:06:54 +0200
+Subject: [PATCH] xfs: allow remounting read-only after a shutdown
+
+Backport of commit 6a985960bac7, which mainline merged for Linux 7.5 and
+which Linux 7.4 does not contain. The hunks apply with no edit. Only
+fs/xfs/xfs_super.c changes. 0117 edits fs/xfs/xfs_file.c and is not
+touched. Nothing else in the series edits fs/xfs/xfs_super.c.
+
+xfs_remount_ro() starts with sync_filesystem(), which returns EIO after
+a shutdown. A shut down filesystem then cannot be remounted read-only,
+and an emergency remount warns in reconfigure_super(). Going read-only
+does not need to write. Errors from the flush and from freeing the COW
+and post-EOF blocks are ignored once the filesystem is shut down,
+including when the flush itself shut it down. The rest of
+xfs_remount_ro() handles a shutdown the way unmount does.
+xfs_remount_rw() now returns EIO when the filesystem is shut down, so a
+later remount read-write is refused.
+
+develop had already published 0124, so this backport is 0127. Drop it
+when the base kernel has 6a985960bac7.
+
+---
+ fs/xfs/xfs_super.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/fs/xfs/xfs_super.c b/fs/xfs/xfs_super.c
+index 2f6999b6947e..107599e30abb 100644
+--- a/fs/xfs/xfs_super.c
++++ b/fs/xfs/xfs_super.c
+@@ -2041,6 +2041,10 @@ xfs_remount_rw(
+ 	struct xfs_sb		*sbp = &mp->m_sb;
+ 	int error;
+ 
++	/* Nothing can be written anymore after a shutdown. */
++	if (xfs_is_shutdown(mp))
++		return -EIO;
++
+ 	if (mp->m_logdev_targp && mp->m_logdev_targp != mp->m_ddev_targp &&
+ 	    xfs_readonly_buftarg(mp->m_logdev_targp)) {
+ 		xfs_warn(mp,
+@@ -2115,9 +2119,12 @@ xfs_remount_ro(
+ 	};
+ 	int			error;
+ 
+-	/* Flush all the dirty data to disk. */
++	/*
++	 * Flush all the dirty data to disk. That fails after a shutdown, also
++	 * one the flush itself caused, but going read-only still has to work.
++	 */
+ 	error = sync_filesystem(mp->m_super);
+-	if (error)
++	if (error && !xfs_is_shutdown(mp))
+ 		return error;
+ 
+ 	/*
+@@ -2133,7 +2140,7 @@ xfs_remount_ro(
+ 	 * cached inode, so this requires a synchronous cache scan.
+ 	 */
+ 	error = xfs_blockgc_free_space(mp, &icw);
+-	if (error) {
++	if (error && !xfs_is_shutdown(mp)) {
+ 		xfs_force_shutdown(mp, SHUTDOWN_CORRUPT_INCORE);
+ 		return error;
+ 	}

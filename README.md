@@ -83,8 +83,8 @@ v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
 `CHANGELOG.md`.
 The before and after for `0119` through `0124`, which shipped in v7.4-17:
-`CHANGELOG.md`. `0126` is not in a tag yet. Its before and after are in
-`CHANGELOG.md` under Unreleased.
+`CHANGELOG.md`. `0126` and `0127` are not in a tag yet. Their before
+and after are in `CHANGELOG.md` under Unreleased.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -196,6 +196,7 @@ block does not match.
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
 | 0124 | tcp: restore IPv6 operations when reconnecting a reused dual-stack socket | Eric Dumazet <edumazet@kernel.org>: Backport of a970e67a3d50 ("tcp: restore IPv6 operations when reconnecting a reused dual-stack socket"). commit a970e67a3d50 |
 | 0126 | KVM: coalesced_mmio: reject zone sizes that don't fit in an int | Hang Nan <2122295973@qq.com>: Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int"). commit 9afe49408a4e |
+| 0127 | xfs: allow remounting read-only after a shutdown | Christian Brauner <brauner@kernel.org>: Backport of commit 6a985960bac7, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 6a985960bac7 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -411,6 +412,23 @@ had `kasan=0 lockdep=0`. `debug_locks` stayed 1.
 `0125` is not in this
 series. This patch is not in a release tag. Only `virt/kvm/coalesced_mmio.c`
 changes. `ci/kvm-coalesced-mmio` runs the guest.
+
+`0127` lets a shut down XFS filesystem remount read-only. `xfs_remount_ro()`
+no longer fails the remount when `sync_filesystem()` returns `EIO` after
+the shutdown, and `xfs_remount_rw()` returns `EIO` while the filesystem
+is shut down. Only `fs/xfs/xfs_super.c` changes. `0117` still owns
+`fs/xfs/xfs_file.c`. This patch is not in a release tag yet. One QEMU TCG
+boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs,
+2 GiB, virtio-blk, generic KASAN and lockdep. Both guests reported
+`write_errno=5`. Without the patch `remount,ro` returned -1 with errno 5
+and the mount stayed `rw`. The following `remount,rw` returned 0 because
+the mount was still read-write, so that call did not run
+`xfs_remount_rw()`. With the patch `remount,ro` returned 0 and the
+mount was `ro`, and `remount,rw` returned -1 with errno 5 while the mount
+stayed `ro`. The patched log does not contain `reserving per-AG metadata`.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. `fs/xfs/xfs_super.o` has no warning with
+`W=1` for GCC or Clang. `ci/xfs-shutdown-remount` runs that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -699,7 +717,7 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
-`0126` is not in that tag.
+`0126` and `0127` are not in that tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -748,6 +766,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0124`, `tcp_v4_do_rcv` hits, `tcp_v6_send_reset` hits, and the KASAN report | 24, 0, write of size 47 at `ffff8880030af958` | 0, 24, no report | the same boots; `sent` was 24 on both |
 | `0126`, `KVM_REGISTER_COALESCED_MMIO` and `KVM_UNREGISTER_COALESCED_MMIO` with size `0x80000000` | 0 and 0 | -22 and -22 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `uname` prints 7.4.0 |
 | `0126`, the same calls for a 4-byte zone, and the KASAN and lockdep counts | 0 and 0, `kasan=0 lockdep=0` | 0 and 0, `kasan=0 lockdep=0` | the same boots; `debug_locks` stayed 1 and neither guest reported a fault |
+| `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -888,6 +907,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth peer, in a virtual machine
 - `.github/workflows/warp-userspace.yml` -- the sealed Warp session, plain and with KASAN
 - `.github/workflows/warp-vm.yml` -- the warp guest launcher in a virtual machine
+- `.github/workflows/xfs-shutdown-remount.yml` -- shut down a mounted XFS filesystem, then `mount -o remount,ro` and `mount -o remount,rw`, with `0127` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/xfs-willneed.yml` -- 40 `POSIX_FADV_WILLNEED` calls on an XFS file while a buffered write loops, with `0117` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/zram-streams.yml` -- zram in every configuration with GCC and Clang, then checked and measured with `0086` and without it, in a virtual machine
