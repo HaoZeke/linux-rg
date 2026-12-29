@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# The guest captures its console, drains the summary line, and the host
+# matches that whole line. A QEMU timeout and a KASAN report fail the run.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+bash -n ci/btrfs-shrink-enospc/run.sh
+bash -n ci/btrfs-shrink-enospc/init
+bash -n ci/btrfs-shrink-enospc/w1.sh
+gcc -O2 -Wall -Wextra -Werror -o "${TMPDIR:-/tmp}/btrfs-shrink-console-drain" \
+	ci/btrfs-shrink-enospc/console-drain.c
+
+grep -q 'console-drain' ci/btrfs-shrink-enospc/init || fail 'guest does not drain the console'
+grep -q 'console-drain.c' ci/btrfs-shrink-enospc/run.sh || fail 'initramfs has no console drain'
+grep -q -- '-serial "file:' ci/btrfs-shrink-enospc/run.sh || fail 'serial is not captured to a file'
+grep -q "tr -d '\\\\r'" ci/btrfs-shrink-enospc/run.sh || fail 'carriage returns are not stripped'
+grep -q 'earlyprintk=serial,ttyS0,115200 console=ttyS0,115200' ci/btrfs-shrink-enospc/run.sh ||
+	fail 'the serial console is not earlyprintk plus ttyS0'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/btrfs-shrink-enospc/run.sh; then
+	fail 'earlyprintk keeps a second console on the same UART'
+fi
+grep -q 'dmesg -n 1' ci/btrfs-shrink-enospc/init || fail 'the guest does not quiet the console'
+grep -q 'dmesg -n 5' ci/btrfs-shrink-enospc/init || fail 'the guest does not restore the console'
+grep -q 'kasan_report' ci/btrfs-shrink-enospc/init || fail 'the guest does not check KASAN'
+grep -q 'debug_locks' ci/btrfs-shrink-enospc/init || fail 'the guest does not check lockdep'
+grep -q "grep -qx 'btrfs-shrink test: 0 checks failed'" ci/btrfs-shrink-enospc/run.sh ||
+	fail 'the summary is no longer matched as a whole line'
+grep -q 'QEMU timed out' ci/btrfs-shrink-enospc/run.sh || fail 'a QEMU timeout is not a failure'
+grep -q 'timeout --kill-after=20' ci/btrfs-shrink-enospc/run.sh ||
+	fail 'QEMU is not wrapped in timeout'
+grep -q 'KASAN:' ci/btrfs-shrink-enospc/run.sh || fail 'a KASAN report is not a failure'
+grep -q '0122-btrfs-refresh-space-info-failed-shrink.patch' PKGBUILD ||
+	fail 'PKGBUILD does not list 0122'
+grep -q '=0122-btrfs-refresh-space-info-failed-shrink.patch=' docs/patches.org ||
+	fail 'docs/patches.org has no 0122 row'
+if grep -q '^Signed-off-by:' 0122-btrfs-refresh-space-info-failed-shrink.patch; then
+	fail '0122 carries a Signed-off-by trailer'
+fi
+grep -q $'+\t\tbtrfs_clear_space_info_full(fs_info);' \
+	0122-btrfs-refresh-space-info-failed-shrink.patch ||
+	fail '0122 does not clear the full flag'
+grep -q $'+\t\tbtrfs_update_per_profile_avail(fs_info);' \
+	0122-btrfs-refresh-space-info-failed-shrink.patch ||
+	fail '0122 does not refresh per-profile space'
+grep -qx 'CONFIG_KASAN_GENERIC=y' ci/btrfs-shrink-enospc/guest.config ||
+	fail 'guest.config leaves generic KASAN unset'
+grep -qx 'CONFIG_PROVE_LOCKING=y' ci/btrfs-shrink-enospc/guest.config ||
+	fail 'guest.config leaves lockdep unset'
+grep -qx 'CONFIG_BTRFS_FS=y' ci/btrfs-shrink-enospc/guest.config ||
+	fail 'guest.config leaves btrfs unset'
+
+ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
+	0122-btrfs-refresh-space-info-failed-shrink.patch \
+	ci/btrfs-shrink-enospc/shrink.c \
+	ci/btrfs-shrink-enospc/init \
+	ci/btrfs-shrink-enospc/run.sh \
+	ci/btrfs-shrink-enospc/w1.sh \
+	ci/btrfs-shrink-enospc/guest.config \
+	ci/btrfs-shrink-enospc/console-drain.c \
+	.github/workflows/btrfs-shrink-enospc.yml || true)
+[[ -z $ascii ]] || fail "non-ascii byte: $ascii"
+echo 'btrfs-shrink harness selftest: passed'

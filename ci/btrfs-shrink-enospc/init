@@ -1,0 +1,78 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# shrink.kernel on the command line is new with 0122 and old without it.
+# The lines that begin with RESULT and btrfs-shrink are the result. A line
+# that begins with FAIL or DIE is a broken setup.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mkdir -p /mnt
+
+echo '=== the guest'
+uname -rv
+if [ -r /proc/lockdep_stats ]; then
+	echo 'btrfs-shrink: lockdep on'
+else
+	echo 'btrfs-shrink: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'btrfs-shrink: kasan on'
+else
+	echo 'btrfs-shrink: kasan off'
+	fail 'kasan is off'
+fi
+
+i=0
+while [ ! -b /dev/vda ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 30 ]; then
+		fail 'vda did not appear'
+		break
+	fi
+	sleep 1
+done
+
+mounted=0
+if [ -b /dev/vda ]; then
+	if mount -t btrfs /dev/vda /mnt; then
+		mounted=1
+	else
+		fail 'could not mount btrfs'
+	fi
+fi
+
+if [ "$mounted" -eq 1 ] && [ -x /bin/shrink ]; then
+	# Relocation and the write both print on this UART. Keep those
+	# messages in the ring buffer until the result line is finished.
+	dmesg -n 1 || fail 'could not lower the console log level'
+	/bin/shrink /mnt /mnt/fill /mnt/probe || fail 'shrink returned nonzero'
+	console-drain || fail 'console drain failed'
+else
+	fail 'shrink did not run'
+fi
+
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+# The snapshot above missed nothing that was already logged. Later
+# warnings still have to reach the serial line, after the result lines.
+dmesg -n 5 || fail 'could not restore the console log level'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "btrfs-shrink: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
+console-drain || fail 'console drain failed'
+echo "btrfs-shrink test: $failed checks failed"
+console-drain || fail 'console drain failed'
+poweroff -f
