@@ -311,10 +311,13 @@ static void child_connect(int fd, uint16_t port)
 
 struct counts {
 	int v4rst;
+	int v4do;
 	int v6do;
+	int v6rst;
 	int ipe;
 	int kasan;
 	int sent;
+	int native;
 	int state;
 };
 
@@ -519,7 +522,8 @@ static int one_attempt(int v4, uint16_t port4, int v6, uint16_t port6,
 			break;
 		usleep(5000);
 	}
-	printf("tcp-v6-reconnect: native state %d port %d\n", c->state,
+	c->native = c->state;
+	printf("tcp-v6-reconnect: native state %d port %d\n", c->native,
 	       local_port);
 
 	if (c->state == TCP_ESTABLISHED) {
@@ -603,12 +607,18 @@ static int one_attempt(int v4, uint16_t port4, int v6, uint16_t port6,
 
 	trace = read_trace();
 	c->v4rst = count_tag(trace, " v4rst:");
+	c->v4do = count_tag(trace, " v4do:");
 	c->v6do = count_tag(trace, " v6do:");
+	c->v6rst = count_tag(trace, " v6rst:");
 	c->ipe = count_tag(trace, " ipe:");
 	if (c->v4rst)
 		print_trace_line(trace, " v4rst:");
-	else if (c->v6do)
+	if (c->v4do)
+		print_trace_line(trace, " v4do:");
+	if (c->v6do)
 		print_trace_line(trace, " v6do:");
+	if (c->v6rst)
+		print_trace_line(trace, " v6rst:");
 	free(trace);
 	c->kasan = 0;
 	for (i = 0; i < 30; i++) {
@@ -627,7 +637,7 @@ static int one_attempt(int v4, uint16_t port4, int v6, uint16_t port6,
 		close(cfd);
 	if (a6 >= 0)
 		close(a6);
-	return (sent > 0 || c->kasan || c->v6do > 0) ? 0 : -1;
+	return 0;
 
 fail:
 	*stop_flag = 1;
@@ -651,16 +661,22 @@ static int setup_probes(void)
 {
 	static const char *events[] = {
 		"p:v4rst tcp_v4_send_reset\n",
+		"p:v4do tcp_v4_do_rcv\n",
 		"p:v6do tcp_v6_do_rcv\n",
+		"p:v6rst tcp_v6_send_reset\n",
 		"p:ipe __ip_options_echo\n",
 	};
 	static const char *enable[] = {
 		"/sys/kernel/tracing/events/kprobes/v4rst/enable",
+		"/sys/kernel/tracing/events/kprobes/v4do/enable",
 		"/sys/kernel/tracing/events/kprobes/v6do/enable",
+		"/sys/kernel/tracing/events/kprobes/v6rst/enable",
 		"/sys/kernel/tracing/events/kprobes/ipe/enable",
 	};
-	int i, fd;
+	int i, fd, n = (int)(sizeof(events) / sizeof(events[0]));
 
+	if ((int)(sizeof(enable) / sizeof(enable[0])) != n)
+		return -1;
 	write_sys("/proc/sys/debug/kprobes-optimization", "0\n");
 	write_sys("/sys/kernel/tracing/tracing_on", "0\n");
 	fd = open("/sys/kernel/tracing/kprobe_events", O_WRONLY | O_TRUNC);
@@ -669,13 +685,13 @@ static int setup_probes(void)
 		return -1;
 	}
 	close(fd);
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < n; i++) {
 		if (write_sys("/sys/kernel/tracing/kprobe_events", events[i]) != 0) {
 			printf("FAIL  could not arm %s\n", events[i]);
 			return -1;
 		}
 	}
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < n; i++) {
 		if (write_sys(enable[i], "1\n") != 0) {
 			printf("FAIL  could not enable %s\n", enable[i]);
 			return -1;
@@ -759,32 +775,37 @@ int main(int argc, char **argv)
 	setsockopt(raw, IPPROTO_IPV6, IPV6_HDRINCL_OPT, &one, sizeof(one));
 
 	memset(&last, 0, sizeof(last));
-	max_attempts = old ? 40 : 8;
-	rc = 1;
+	/* The base kernel stops at the first overflow. The patched kernel
+	 * runs every attempt: one clean pass is not enough.
+	 */
+	max_attempts = old ? 40 : 4;
+	rc = old ? 1 : 0;
 	for (attempt = 1; attempt <= max_attempts; attempt++) {
 		if (one_attempt(v4, port4, v6, port6, raw, &c) != 0) {
 			printf("tcp-v6-reconnect: attempt %d setup failed, state %d\n",
 			       attempt, c.state);
 			last = c;
+			rc = 1;
 			continue;
 		}
 		last = c;
-		printf("tcp-v6-reconnect: attempt %d kasan=%d v4_reset=%d v6_do_rcv=%d ipe=%d sent=%d state=%d\n",
-		       attempt, c.kasan, c.v4rst, c.v6do, c.ipe, c.sent, c.state);
+		printf("tcp-v6-reconnect: attempt %d kasan=%d v4_reset=%d v4_do_rcv=%d v6_do_rcv=%d v6_send_reset=%d ipe=%d sent=%d native=%d state=%d\n",
+		       attempt, c.kasan, c.v4rst, c.v4do, c.v6do, c.v6rst,
+		       c.ipe, c.sent, c.native, c.state);
 		if (old) {
 			if (c.kasan) {
 				rc = 0;
 				break;
 			}
-		} else if (c.kasan || c.v4rst > 0) {
+		} else if (c.kasan || c.v4do != 0 || c.v6rst < 1 || c.sent != 24 ||
+			   c.native != TCP_ESTABLISHED ||
+			   c.state != TCP_CLOSE_WAIT) {
 			rc = 1;
-			break;
-		} else if (c.v6do > 0) {
-			rc = 0;
-			break;
 		}
 	}
-	printf("tcp-v6-reconnect: result kasan=%d v4_reset=%d v6_do_rcv=%d ipe=%d attempts=%d\n",
-	       last.kasan, last.v4rst, last.v6do, last.ipe, attempt > max_attempts ? max_attempts : attempt);
+	printf("tcp-v6-reconnect: result kasan=%d v4_reset=%d v4_do_rcv=%d v6_do_rcv=%d v6_send_reset=%d ipe=%d sent=%d native=%d state=%d attempts=%d\n",
+	       last.kasan, last.v4rst, last.v4do, last.v6do, last.v6rst, last.ipe,
+	       last.sent, last.native, last.state,
+	       attempt > max_attempts ? max_attempts : attempt);
 	return rc;
 }

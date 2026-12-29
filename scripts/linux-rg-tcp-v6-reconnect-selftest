@@ -75,14 +75,79 @@ grep -q 'sleep 1' "$dir/init" || fail "init does not wait before poweroff"
 grep -q '::ffff:127.0.0.1' "$dir/reconnect.c" || fail "reconnect.c does not use the mapped address"
 grep -q 'AF_UNSPEC' "$dir/reconnect.c" || fail "reconnect.c does not disconnect"
 grep -q '::1' "$dir/reconnect.c" || fail "reconnect.c does not reconnect to ::1"
+grep -q 'p:v4do tcp_v4_do_rcv' "$dir/reconnect.c" || fail "reconnect.c does not probe tcp_v4_do_rcv"
+grep -q 'p:v6rst tcp_v6_send_reset' "$dir/reconnect.c" || fail "reconnect.c does not probe tcp_v6_send_reset"
+grep -q 'max_attempts = old ? 40 : 4;' "$dir/reconnect.c" ||
+	fail "the patched kernel does not run 4 attempts"
+grep -q 'CHECK_ONLY' "$dir/run.sh" || fail "run.sh cannot check a log on its own"
+grep -q 'v4_do_rcv' "$dir/run.sh" || fail "run.sh does not require tcp_v4_do_rcv=0"
+grep -q 'v6_send_reset' "$dir/run.sh" || fail "run.sh does not require tcp_v6_send_reset"
+grep -q 'sent -eq 24' "$dir/run.sh" || fail "run.sh does not require sent=24"
+grep -q 'native -eq 1' "$dir/run.sh" || fail "run.sh does not require native state 1"
+grep -q 'state -eq 8' "$dir/run.sh" || fail "run.sh does not require final state 8"
+grep -q 'want 4' "$dir/run.sh" || fail "run.sh accepts a single patched attempt"
+! grep -q 'hung_task_timeout_secs' "$dir/run.sh" ||
+	fail "run.sh still passes hung_task_timeout_secs on the kernel command line"
+grep -q 'hung_task_timeout_secs' "$dir/init" ||
+	fail "init does not set hung_task_timeout_secs"
 grep -q '0124' docs/patches.org || fail "0124 missing from docs/patches.org"
 grep -q '| 0124 |' README.md || fail "0124 missing from README.md patch table"
 grep -q '0124' CHANGELOG.md || fail "0124 missing from CHANGELOG.md"
 
-gcc -O2 -Wall -Wextra -Werror -o "${TMPDIR:-/tmp}/tcp-v6-reconnect-layout" \
-	"$dir/reconnect.c"
-RECONNECT_LAYOUT=1 "${TMPDIR:-/tmp}/tcp-v6-reconnect-layout"
-rm -f "${TMPDIR:-/tmp}/tcp-v6-reconnect-layout"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+gcc -O2 -Wall -Wextra -Werror -o "$work/reconnect" "$dir/reconnect.c"
+RECONNECT_LAYOUT=1 "$work/reconnect"
+
+attempt='tcp-v6-reconnect: attempt %d kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8'
+{
+	echo '=== the guest'
+	echo 'tcp-v6-reconnect: kasan on'
+	echo 'tcp-v6-reconnect: lockdep on'
+	for n in 1 2 3 4; do
+		echo "tcp-v6-reconnect: native state 1 port $n"
+		# shellcheck disable=SC2059
+		printf "$attempt\n" "$n"
+	done
+	echo 'tcp-v6-reconnect: trace v6rst: (tcp_v6_send_reset+0x4/0x100)'
+	echo 'tcp-v6-reconnect: result kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8 attempts=4'
+	echo 'tcp-v6-reconnect test: 0 checks failed'
+} >"$work/good.log"
+CHECK_ONLY=1 KERNEL=new LOG="$work/good.log" "$dir/run.sh" >/dev/null
+
+expect_fail() {
+	local name=$1
+	if CHECK_ONLY=1 KERNEL=new LOG="$work/$name.log" "$dir/run.sh" >/dev/null 2>"$work/$name.err"; then
+		fail "$name log was accepted"
+	fi
+}
+
+cp "$work/good.log" "$work/state.log"
+sed -i 's/attempt 2 kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8/attempt 2 kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=2 state=2/' \
+	"$work/state.log"
+expect_fail state
+
+cp "$work/good.log" "$work/sent.log"
+sed -i 's/attempt 3 kasan=0\(.*\)sent=24/attempt 3 kasan=0\1sent=0/' "$work/sent.log"
+expect_fail sent
+
+cp "$work/good.log" "$work/v4.log"
+sed -i 's/attempt 4 kasan=0 v4_reset=0 v4_do_rcv=0/attempt 4 kasan=0 v4_reset=0 v4_do_rcv=2/' \
+	"$work/v4.log"
+expect_fail v4
+
+# One clean attempt is the bug the patched verdict used to miss.
+{
+	echo '=== the guest'
+	echo 'tcp-v6-reconnect: kasan on'
+	echo 'tcp-v6-reconnect: lockdep on'
+	echo 'tcp-v6-reconnect: native state 1 port 1'
+	printf "$attempt\n" 1
+	echo 'tcp-v6-reconnect: trace v6rst: (tcp_v6_send_reset+0x4/0x100)'
+	echo 'tcp-v6-reconnect: result kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8 attempts=1'
+	echo 'tcp-v6-reconnect test: 0 checks failed'
+} >"$work/one.log"
+expect_fail one
 
 bash -n "$dir/init" "$dir/run.sh" "$dir/w1.sh" scripts/linux-rg-tcp-v6-reconnect-selftest
 

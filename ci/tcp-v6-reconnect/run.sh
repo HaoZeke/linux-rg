@@ -17,12 +17,16 @@
 #   IMAGE   boot this bzImage and do not build
 #   BUILD_ONLY  1 does not start the guest
 #   BOOT_ONLY   1 takes the kernel in WORKDIR, or IMAGE
+#   CHECK_ONLY  1 reads LOG and does not build or boot. KERNEL selects
+#               the verdict. TREE and WORKDIR are not used.
 #
 # An existing WORKDIR/build/.config is kept, so a second build of the
 # same tree only recompiles what changed. Delete .config to configure
 # again. The old kernel must report the stack overflow in
-# __ip_options_echo from tcp_v4_send_reset. The new kernel must not
-# report KASAN, and the reset must be taken by tcp_v6_do_rcv.
+# __ip_options_echo from tcp_v4_send_reset. The new kernel must finish
+# 4 attempts, each with tcp_v4_do_rcv=0, tcp_v6_send_reset at least once,
+# native state 1, final state 8, and sent=24, and no KASAN or lockdep
+# report.
 set -euo pipefail
 
 export KBUILD_BUILD_USER=linux-rg
@@ -32,12 +36,7 @@ export KBUILD_BUILD_TIMESTAMP
 KBUILD_BUILD_TIMESTAMP=$(date -Ru -d "@${SOURCE_DATE_EPOCH}")
 export KBUILD_BUILD_TIMESTAMP
 
-usage='usage: ci/tcp-v6-reconnect/run.sh TREE WORKDIR'
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-tree=$(cd -- "${1:?$usage}" && pwd)
-mkdir -p -- "${2:?$usage}/build"
-work=$(cd -- "$2" && pwd)
-log=${LOG:-$work/serial.log}
 kernel_kind=${KERNEL:-new}
 
 die() {
@@ -116,7 +115,6 @@ boot() {
 	local append image accel cpu
 	append="earlyprintk=serial,ttyS0,115200,keep console=ttyS0,115200"
 	append+=" panic=0 loglevel=7 tsc=reliable mitigations=off"
-	append+=" hung_task_timeout_secs=600"
 	append+=" reconnect.kernel=${kernel_kind}"
 	accel=$ACCEL
 	cpu=$CPU
@@ -138,9 +136,19 @@ boot() {
 		-append "$append"
 }
 
+field() {
+	local value
+
+	value=$(sed -n "s/.*$2=\\([0-9][0-9]*\\).*/\\1/p" <<<"$1")
+	[[ -n $value ]] || die "missing $2 in: $1"
+	printf '%s' "$value"
+}
+
 check_log() {
-	local result kasan v4 v6 other bugs
+	local result kasan other bugs line attempts
+	local v4do v6rst sent native state
 	local expect='KASAN: stack-out-of-bounds in __ip_options_echo'
+	local -a lines
 	if [[ $kernel_kind == old ]]; then
 		grep -q "$expect" "$log" ||
 			die "old kernel did not report the stack overflow, see $log"
@@ -166,21 +174,47 @@ check_log() {
 	grep -q '^tcp-v6-reconnect: lockdep on$' "$log" || die 'lockdep was off'
 	result=$(grep -m 1 '^tcp-v6-reconnect: result ' "$log" || true)
 	[[ -n $result ]] || die 'the guest printed no result'
-	kasan=$(sed -n 's/.*kasan=\([0-9][0-9]*\).*/\1/p' <<<"$result")
-	v4=$(sed -n 's/.*v4_reset=\([0-9][0-9]*\).*/\1/p' <<<"$result")
-	v6=$(sed -n 's/.*v6_do_rcv=\([0-9][0-9]*\).*/\1/p' <<<"$result")
-	[[ -n $kasan && -n $v4 && -n $v6 ]] || die "the result line is incomplete: $result"
+	kasan=$(field "$result" kasan)
 	if [[ $kernel_kind == old ]]; then
 		[[ $kasan -ge 1 ]] ||
 			die "old kernel did not report the overflow on its result line: $result"
 	else
-		[[ $kasan -eq 0 && $v4 -eq 0 && $v6 -ge 1 ]] ||
-			die "patched kernel did not stay on tcp_v6_do_rcv: $result"
-		grep -q 'tcp_v6_do_rcv' "$log" ||
-			die 'patched kernel log has no tcp_v6_do_rcv'
+		mapfile -t lines < <(grep -E '^tcp-v6-reconnect: attempt [0-9]+ kasan=' "$log" || true)
+		[[ ${#lines[@]} -eq 4 ]] ||
+			die "patched kernel printed ${#lines[@]} attempts, want 4"
+		for line in "${lines[@]}"; do
+			kasan=$(field "$line" kasan)
+			v4do=$(field "$line" v4_do_rcv)
+			v6rst=$(field "$line" v6_send_reset)
+			sent=$(field "$line" sent)
+			native=$(field "$line" native)
+			state=$(field "$line" state)
+			[[ $kasan -eq 0 && $v4do -eq 0 && $v6rst -ge 1 && $sent -eq 24 &&
+				$native -eq 1 && $state -eq 8 ]] ||
+				die "patched attempt is not clean: $line"
+		done
+		attempts=$(field "$result" attempts)
+		[[ $attempts -eq 4 ]] ||
+			die "patched result did not finish 4 attempts: $result"
+		[[ $(grep -c '^tcp-v6-reconnect: native state 1 ' "$log" || true) -eq 4 ]] ||
+			die "patched kernel native state was not ESTABLISHED on every attempt"
+		grep -q 'tcp_v6_send_reset' "$log" ||
+			die 'patched kernel log has no tcp_v6_send_reset'
 	fi
 	echo "tcp-v6-reconnect guest: passed ($result)"
 }
+
+if [[ ${CHECK_ONLY:-} == 1 ]]; then
+	log=${LOG:?LOG is required with CHECK_ONLY}
+	check_log
+	exit 0
+fi
+
+usage='usage: ci/tcp-v6-reconnect/run.sh TREE WORKDIR'
+tree=$(cd -- "${1:?$usage}" && pwd)
+mkdir -p -- "${2:?$usage}/build"
+work=$(cd -- "$2" && pwd)
+log=${LOG:-$work/serial.log}
 
 if [[ -z ${IMAGE:-} && -z ${BOOT_ONLY:-} ]]; then
 	build
