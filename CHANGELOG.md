@@ -11,9 +11,9 @@ reason for each patch.
   Only `drivers/block/virtio_blk.c` changes. The hunk applies with no
   edit. Nothing else in the series edits that file. A store to
   `cache_type` updates the device `wce` field and the queue limits.
-  Suspend and a PCI function reset both run `virtblk_restore_priv()`,
-  which resets the device, so `wce` returns to the default while the
-  queue limits keep the mode that was stored. The restore path writes
+  Suspend and a PCI function reset both reset the device and then run
+  `virtblk_restore_priv()`. The reset returns `wce` to the default
+  while the queue limits keep the mode that was stored. The restore path writes
   that mode from `BLK_FEAT_WRITE_CACHE` before the queue restarts.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
     no KVM, 2 vCPUs, 2 GiB, virtio-blk-pci on a `q35` PCIe root port,
@@ -37,11 +37,8 @@ reason for each patch.
     Clang, with generic KASAN and lockdep.
     `ci/virtio-blk-cache-restore` runs the guest. A conventional
     virtio-blk device on the root bus does not expose `reset`, so the
-    device is modern-only on a root port. A second unpatched boot read
-    `/sys/power/state` as `freeze mem`, armed the CMOS RTC 60 seconds
-    ahead, and then printed no further line. The host stopped QEMU at
-    the 700 second limit. That boot does not show `cache_type` after
-    s2idle. The numbers above are the PCI function reset. Drop it when
+    device is modern-only on a root port. s2idle is not measured here.
+    The numbers above are the PCI function reset. Drop it when
     the base kernel has fe225321b902.
 
 - `0136` reports the bytes queued by a passive MPTCP Fast Open instead of

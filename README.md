@@ -528,10 +528,7 @@ With this patch the result was
 `queue/write_cache` stayed write through on both. Neither guest reported
 a KASAN fault or a lockdep warning, and debug_locks stayed 1.
 `drivers/block/virtio_blk.o` has no warning with `W=1` for GCC or Clang.
-`ci/virtio-blk-cache-restore` runs that guest. A second unpatched boot
-read `/sys/power/state` as `freeze mem`, armed the CMOS RTC 60 seconds
-ahead, and then printed no further line. The host stopped QEMU at the
-700 second limit. That boot does not show `cache_type` after s2idle.
+`ci/virtio-blk-cache-restore` runs that guest. s2idle is not measured here.
 
 `0136` reads `mptcp_data_avail()` from a passive MPTCP Fast Open instead
 of subtracting a 32-bit negated map sequence from `ack_seq`. One QEMU
