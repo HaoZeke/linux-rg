@@ -96,9 +96,10 @@ reason for each patch.
   as inode64. `xfs_fs_reconfigure()` then sees inode32 mounted and
   inode64 requested, and clears `XFS_FEAT_SMALL_INUMS`. `mount(8)` hides
   this when it is given only the mount point, because it passes the
-  current options again. The fix copies the mounted inode32 flag into
-  the remount context when the user named neither option. develop had
-  already published `0131`, so this backport is `0135`.
+  current options again. The code copies `XFS_FEAT_SMALL_INUMS` on
+  every remount, before option parsing, and an explicit `inode64`
+  overrides that copy afterward. develop had already published
+  `0131`, so this backport is `0135`.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
     no KVM, 2 vCPUs, 2 GiB, virtio-blk, a 512 MiB disk, generic KASAN
     and lockdep. The guest calls `mount(2)` with source `/dev/vda`,
