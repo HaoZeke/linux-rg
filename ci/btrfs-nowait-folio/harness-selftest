@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0134 and ci/btrfs-nowait-folio. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# 0134 may sit under ## Unreleased, or under a later tagged heading
+# after a release moves the entry. Either place names the patch.
+names_patch() {
+	local file=$1
+	grep -q '0134' "$file"
+}
+
+patch=0134-btrfs-nowait-folio.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+if ! python3 - "$patch" ci/btrfs-nowait-folio/probe.c ci/btrfs-nowait-folio/init \
+	ci/btrfs-nowait-folio/run.sh ci/btrfs-nowait-folio/w1.sh \
+	ci/btrfs-nowait-folio/guest.config ci/btrfs-nowait-folio/harness-selftest \
+	.github/workflows/btrfs-nowait-folio.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII"
+fi
+grep -q 'Signed-off-by: Filipe Manana <fdmanana@suse.com>' "$patch" ||
+	fail "patch dropped the upstream Signed-off-by"
+grep -q 'Signed-off-by: David Sterba <dsterba@suse.com>' "$patch" ||
+	fail "patch dropped the maintainer Signed-off-by"
+grep -q 'Fixes: 304e45acdb8f ("btrfs: plumb NOWAIT through the write path")' "$patch" ||
+	fail "patch dropped the Fixes trailer"
+grep -q 'Reviewed-by: Qu Wenruo <wqu@suse.com>' "$patch" ||
+	fail "patch dropped the Reviewed-by trailer"
+grep -q 'prepare_one_folio(&inode->vfs_inode, &folio, start, write_bytes, nowait);' "$patch" ||
+	fail "patch does not pass nowait"
+grep -q 'prepare_one_folio(&inode->vfs_inode, &folio, start, write_bytes, false);' "$patch" ||
+	fail "patch does not replace the false argument"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/fs/btrfs/file.c b/fs/btrfs/file.c' ]] ||
+	fail "patch does not edit only file.c"
+! grep -q '^diff --git a/fs/btrfs/extent_io.c' "$patch" || fail "patch edits extent_io.c"
+! grep -q '^diff --git a/fs/btrfs/inode.c' "$patch" || fail "patch edits inode.c"
+! grep -q '^diff --git a/fs/btrfs/ioctl.c' "$patch" || fail "patch edits ioctl.c"
+! grep -q '^diff --git a/fs/btrfs/volumes.c' "$patch" || fail "patch edits volumes.c"
+
+dir=ci/btrfs-nowait-folio
+wf=.github/workflows/btrfs-nowait-folio.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/probe.c "$dir"/run.sh "$dir"/w1.sh "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'EXPECT=fixed' "$wf" || fail "$wf does not expect the fixed result"
+grep -q 'EXPECT=bug' "$wf" || fail "$wf does not expect the unpatched result"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_BTRFS_FS=y' "$dir/guest.config" || fail "guest.config has no btrfs"
+grep -q 'CONFIG_DM_DELAY=y' "$dir/guest.config" || fail "guest.config has no dm-delay"
+grep -q 'CONFIG_BLK_DEV_DM=y' "$dir/guest.config" || fail "guest.config has no device mapper"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'panic=0' "$dir/run.sh" || fail "run.sh does not keep panic off"
+grep -q 'kasan_multi_shot' "$dir/run.sh" || fail "run.sh does not enable every KASAN report"
+! grep -q 'oops=panic' "$dir/run.sh" || fail "run.sh panics on oops"
+grep -q 'ACCEL=kvm' "$dir/run.sh" || fail "run.sh cannot use kvm"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not look for a KASAN report"
+grep -q 'RWF_NOWAIT' "$dir/run.sh" || fail "run.sh does not name RWF_NOWAIT"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'fs/btrfs/file.o' "$dir/w1.sh" || fail "w1.sh does not build file.o"
+grep -q 'FS_NOCOW_FL' "$dir/probe.c" || fail "probe does not mark the file nocow"
+grep -q 'pwritev2' "$dir/probe.c" || fail "probe does not call pwritev2"
+grep -q 'RWF_NOWAIT' "$dir/probe.c" || fail "probe does not pass RWF_NOWAIT"
+grep -q 'POSIX_FADV_DONTNEED' "$dir/probe.c" || fail "probe does not drop the page"
+grep -q 'DM_TABLE_LOAD' "$dir/probe.c" || fail "probe does not load a dm table"
+grep -q '/dev/vda 0 %u /dev/vda 0 %u' "$dir/probe.c" || fail "probe does not split read and write delay"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "/bin/probe",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'init $failed checks failed',
+    "sleep 1",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit("missing " + key)
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+for marker in ("echo '=== the guest'", "echo '=== dmesg'", "btrfs-nowait-folio:"):
+    at = text.find(marker)
+    if at >= 0 and at < text.find("dmesg -n 1"):
+        raise SystemExit(marker + " is before dmesg -n 1")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fixed_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+7.4.0
+btrfs-nowait-folio: lockdep on
+btrfs-nowait-folio: kasan on
+btrfs-nowait-folio: dm-delay on
+btrfs-nowait-folio: result delay_ms=3000 read_ms=3010 write_ms=4 write_ret=-1 write_errno=11 read_ret=4096 read_errno=0 read_alive=1 read_state=D read_wchan=folio_wait_bit_killable data=a1 read_data=a1 follow_ret=4096 follow_errno=0 follow_ms=3
+btrfs-nowait-folio: probe 0 checks failed
+=== dmesg
+btrfs-nowait-folio: debug_locks=1
+btrfs-nowait-folio: init 0 checks failed
+EOF
+}
+
+bug_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+7.4.0
+btrfs-nowait-folio: lockdep on
+btrfs-nowait-folio: kasan on
+btrfs-nowait-folio: dm-delay on
+btrfs-nowait-folio: result delay_ms=3000 read_ms=3022 write_ms=2980 write_ret=4096 write_errno=0 read_ret=4096 read_errno=0 read_alive=0 read_state=Z read_wchan=gone data=b2 read_data=a1 follow_ret=4096 follow_errno=0 follow_ms=5
+btrfs-nowait-folio: probe 0 checks failed
+=== dmesg
+btrfs-nowait-folio: debug_locks=1
+btrfs-nowait-folio: init 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+fixed_log "$tmp/fixed.log"
+bug_log "$tmp/bug.log"
+out=$(REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 KERNEL=new EXPECT=fixed \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=fixed' <<<"$out" || fail "a fixed log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "a bug log was rejected: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=124 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in btrfs_buffered_write\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan on fixed' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/bug.log" "$tmp/kasan-bug.log"
+printf 'KASAN: slab-out-of-bounds in prepare_one_folio\n' >>"$tmp/kasan-bug.log"
+out=$(expect_fail 'kasan on bug' env REPLAY_LOG="$tmp/kasan-bug.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN on the old kernel was accepted: $out"
+
+cp "$tmp/fixed.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+out=$(expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "lockdep was not reported: $out"
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/fixed.log" >"$tmp/locks.log"
+out=$(expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'debug_locks is not 1' <<<"$out" || fail "debug_locks=0 was accepted: $out"
+
+out=$(expect_fail 'swapped fixed' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'blocking write returned' <<<"$out" || fail "a fixed log was accepted as the bug: $out"
+out=$(expect_fail 'swapped bug' env REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'nowait write returned' <<<"$out" || fail "a blocking log was accepted as fixed: $out"
+
+sed 's/write_ms=2980/write_ms=20/' "$tmp/bug.log" >"$tmp/fast.log"
+out=$(expect_fail 'fast bug' env REPLAY_LOG="$tmp/fast.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'blocking write took' <<<"$out" || fail "a fast blocking write was accepted: $out"
+
+sed 's/write_ms=4/write_ms=2000/' "$tmp/fixed.log" >"$tmp/slow.log"
+out=$(expect_fail 'slow fixed' env REPLAY_LOG="$tmp/slow.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'nowait write took' <<<"$out" || fail "a slow nowait write was accepted: $out"
+
+sed 's/read_state=D/read_state=S/' "$tmp/fixed.log" >"$tmp/state.log"
+out=$(expect_fail 'not disk sleep' env REPLAY_LOG="$tmp/state.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'not still in disk sleep' <<<"$out" || fail "a running reader was accepted: $out"
+
+sed 's/follow_ret=4096/follow_ret=-1/' "$tmp/fixed.log" >"$tmp/follow.log"
+out=$(expect_fail 'follow eagain' env REPLAY_LOG="$tmp/follow.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'later nowait write returned' <<<"$out" || fail "a failed later write was accepted: $out"
+sed 's/follow_ret=4096/follow_ret=-1/' "$tmp/bug.log" >"$tmp/follow-bug.log"
+out=$(REPLAY_LOG="$tmp/follow-bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "a later EAGAIN on the old kernel was rejected: $out"
+
+sed 's/data=a1/data=b2/' "$tmp/fixed.log" >"$tmp/changed.log"
+out=$(expect_fail 'changed page' env REPLAY_LOG="$tmp/changed.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'changed the page' <<<"$out" || fail "a modified page was accepted: $out"
+
+python3 - "$tmp/fixed.log" "$tmp/early-kasan.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+text = text.replace("=== dmesg\n", "KASAN: slab-out-of-bounds in prepare_one_folio\n=== dmesg\n", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+out=$(expect_fail 'early kasan' env REPLAY_LOG="$tmp/early-kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'before the dmesg dump' <<<"$out" || fail "an early KASAN line was accepted: $out"
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "fs/btrfs/file.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC fs/btrfs/file.o\n"' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+names_patch CHANGELOG.md || fail "CHANGELOG.md does not name 0134"
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- 0134 passes nowait into folio preparation.
+
+## 7.4-19 - 2026-12-30
+
+- other work
+EOF
+cat >"$tmp/tagged.md" << 'EOF'
+## Unreleased
+
+## 7.4-19 - 2026-12-30
+
+- 0134 passes nowait into folio preparation.
+EOF
+cat >"$tmp/absent.md" << 'EOF'
+## Unreleased
+
+- nothing here
+
+## 7.4-19 - 2026-12-30
+
+- other work
+EOF
+names_patch "$tmp/unreleased.md" || fail "an Unreleased entry was rejected"
+names_patch "$tmp/tagged.md" || fail "a tagged release entry was rejected"
+if names_patch "$tmp/absent.md"; then
+	fail "a changelog without 0134 was accepted"
+fi
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'ok: patch 0134 metadata, console capture, swapped kernels, edited logs, and W=1'

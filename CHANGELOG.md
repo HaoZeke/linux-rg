@@ -86,6 +86,19 @@ reason for each patch.
     device is modern-only on a root port. s2idle is not measured here.
     The numbers above are the PCI function reset. Drop it when
     the base kernel has fe225321b902.
+- `0134` passes the `nowait` argument of `copy_one_range()` into
+  `prepare_one_folio()`. It is Filipe Manana's `31ac0b8de66b`
+  ("btrfs: fix folio preparation for nowait buffered writes"), which
+  Linux 7.4 does not contain. Only `fs/btrfs/file.c` changes. The hunk
+  applies at line 1231, 11 lines earlier than upstream, and the call
+  that changes is the one that passed `false`. Nothing else in the
+  series edits that line. `0105` edits other parts of `file.c`. This
+  patch does not edit `fs/btrfs/extent_io.c`, `fs/btrfs/inode.c`,
+  `fs/btrfs/ioctl.c`, or `fs/btrfs/volumes.c`. A buffered
+  `RWF_NOWAIT` write blocked in folio preparation while a read held
+  that folio. The guest result line is the measurement of that race.
+  `ci/btrfs-nowait-folio` runs the guest. Drop it when the base kernel
+  has 31ac0b8de66b.
 - `0135` keeps inode32 across a remount that names neither inode32 nor
   inode64. It is Yifan Feng's `20aad2c2cca73c7fcc87d586f6d76dbdfa955856`
   ("xfs: don't drop inode32 on a remount without inode32 or inode64"),
@@ -131,7 +144,6 @@ reason for each patch.
     `W=1` for GCC or Clang, with generic KASAN and lockdep.
     `ci/xfs-inode32-remount` runs the guest. Drop the patch when the
     base kernel has `20aad2c2cca73c7fcc87d586f6d76dbdfa955856`.
-
 - `0136` reports the bytes queued by a passive MPTCP Fast Open instead of
   `INT_MAX`. It is Geliang Tang's `4d7816260f9e` ("mptcp: fix TFO
   SIOCINQ overflow in mptcp_inq_hint"), developed with Matthieu Baerts.
