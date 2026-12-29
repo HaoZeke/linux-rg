@@ -171,13 +171,42 @@ PY
 note_present "$tmp/tagged.md" || fail "a tagged release section was rejected"
 # The moved copy must not depend on the note staying under Unreleased.
 python3 - "$tmp/tagged.md" << 'PY' || fail "the tagged copy still hides 0137 under Unreleased"
-import pathlib, sys
+import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text()
-unreleased = text.split("## Unreleased\n", 1)[1].split("\n## ", 1)[0]
-if "0137-kvm-set-vcpu-events.patch" in unreleased:
+# A blank line is not required between an empty Unreleased heading and
+# the next release. Prepend a newline so that heading still splits off.
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+bullet = re.compile(r"(?m)^- `0137-kvm-set-vcpu-events\.patch`")
+if bullet.search(unreleased):
     raise SystemExit("0137 stayed under Unreleased")
+if not bullet.search(text):
+    raise SystemExit("0137 changelog bullet is missing")
 if "nmi_after=0" not in text or "nmi_after=1" not in text:
     raise SystemExit("measured values were dropped")
+PY
+# The layout a release uses: empty Unreleased, then the tagged section.
+# A mention of 0137 that is not the changelog bullet stays allowed.
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0137 only as a number here.
+
+## 7.4-19 - 2026-12-29
+
+- `0137-kvm-set-vcpu-events.patch` backports 6aadc7e0642e
+  nmi_after=1 and nmi_after=0
+EOF
+python3 - "$tmp/promoted.md" << 'PY' || fail "an empty Unreleased heading above 7.4-19 was rejected"
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+bullet = re.compile(r"(?m)^- `0137-kvm-set-vcpu-events\.patch`")
+if bullet.search(unreleased):
+    raise SystemExit("0137 stayed under Unreleased")
+if "0137" not in unreleased:
+    raise SystemExit("the decoy mention was dropped")
+if not bullet.search(text):
+    raise SystemExit("0137 changelog bullet is missing")
 PY
 
 old_log() {
@@ -192,7 +221,7 @@ kvm-set-vcpu-events: cap=1
 kvm-set-vcpu-events: triple fault event enabled=0
 kvm-set-vcpu-events: set ret=-22
 kvm-set-vcpu-events: nmi.pending before=0 after=1
-kvm-set-vcpu-events: result api=12 cap=1 enabled=0 set=-22 nmi_before=0 nmi_after=1 exc_nr_before=0 exc_nr_after=0 exc_pending_before=0 exc_pending_after=0 triple_before=0 triple_after=0 flags_before=13 flags_after=13 same=0 kasan=0 lockdep=0
+kvm-set-vcpu-events: result api=12 cap=1 enabled=0 set=-22 nmi_before=0 nmi_after=1 exc_nr_before=0 exc_nr_after=13 exc_pending_before=0 exc_pending_after=0 triple_before=0 triple_after=0 flags_before=13 flags_after=13 same=0 kasan=0 lockdep=0
 === dmesg
 kvm-set-vcpu-events: debug_locks=1
 kvm-set-vcpu-events test: 0 checks failed
