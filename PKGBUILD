@@ -150,6 +150,7 @@ _patches=(
   0130-net-sched-qfq-bound-backward-slot-rotation.patch
   0131-net-sched-choke-ring-wrap.patch
   0132-loop-short-write.patch
+  0136-mptcp-tfo-siocinq.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

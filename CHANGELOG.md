@@ -51,6 +51,43 @@ reason for each patch.
     timing test. The measured boots used TCG, not KVM. Drop this patch
     when the base kernel has 59c18a860a42.
 
+- `0136` reports the bytes queued by a passive MPTCP Fast Open instead of
+  `INT_MAX`. It is Geliang Tang's `4d7816260f9e` ("mptcp: fix TFO
+  SIOCINQ overflow in mptcp_inq_hint"), developed with Matthieu Baerts.
+  Linux 7.4 does not contain it. Only `net/mptcp/protocol.c` changes.
+  The hunk applies 13 lines earlier than upstream and needs no edit.
+  Nothing else in the series edits that file. On a passive Fast Open
+  the map sequence of the skb that carries the SYN data is set to
+  `-skb->len`, computed in 32 bits. `mptcp_inq_hint()` subtracted that
+  map sequence from `ack_seq`. The difference is above `INT_MAX` while
+  the skb is still queued, so `SIOCINQ`, `FIONREAD`, and `TCP_CM_INQ`
+  returned 2147483647. The hint is now `mptcp_data_avail()`, which is
+  `bytes_received` minus `bytes_consumed`. v7.4-18 shipped through
+  `0131`. This backport is `0136` and is not in a release tag.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. The guest printed `tcp_fastopen=3`. That sysctl still
+    asks for a cookie, and this guest has none cached, so the listener
+    and the client set `TCP_FASTOPEN_NO_COOKIE`. The client sends 500
+    bytes with `MSG_FASTOPEN`. The accept waits until `MPTCP_INFO`
+    shows the remote key, then calls `ioctl(FIONREAD)` before `read`.
+    `TCPFastOpenPassive` rose by 1. `TCP_IS_MPTCP` was 1,
+    `SO_PROTOCOL` was 262, `bytes_received` was 500, the fallback flag
+    was clear, and the token was not 0. `uname` printed 7.4.0. The log
+    printed `BORE CPU Scheduler modification 7.0.6`.
+  - Without this patch the result was
+    `kernel=old fionread=2147483647 read=500 sent=500 mptcp=1 proto=262 passive=1 flags=2 fastopen=3 bytes=500 info_errno=0 token=4028039729`.
+  - With this patch the result was
+    `kernel=new fionread=500 read=500 sent=500 mptcp=1 proto=262 passive=1 flags=2 fastopen=3 bytes=500 info_errno=0 token=137040766`.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0.
+    `net/mptcp/protocol.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep. `ci/mptcp-tfo-siocinq` runs the
+    guest. This guest does not call `TCP_CM_INQ` and does not measure
+    `mptcp_rcv_space_adjust()` or a queued `DATA_FIN`. The hint no
+    longer counts a `DATA_FIN` while data are still queued. Drop the
+    patch when the base kernel has `4d7816260f9e`.
+
 ## 7.4-18 - 2026-12-29
 
 - `0125` keeps the HTB dequeue scan start in the active row when a leaf
