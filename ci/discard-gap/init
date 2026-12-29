@@ -44,12 +44,25 @@ done
 echo "discard-gap: vda_dev=$(cat /sys/block/vda/dev 2>/dev/null) nvme_dev=$(cat /sys/block/nvme0n1/dev 2>/dev/null)"
 
 if [ -x /bin/gap ]; then
+	# The clone rejection is logged after resume, on the same serial
+	# line the result is using. Keep those messages in the ring buffer
+	# until the result lines are finished.
+	dmesg -n 1 || fail 'could not lower the console log level'
 	/bin/gap || fail 'gap returned nonzero'
 else
 	fail 'gap is missing'
 fi
 
-dmesg | grep -E 'over max segments|Failing path|device-mapper:' | tail -n 40 || true
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+# The snapshot above missed nothing that was already logged. Later
+# warnings still have to reach the serial line, after the result lines.
+dmesg -n 5 || fail 'could not restore the console log level'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "discard-gap: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
 echo "discard-gap: init $failed checks failed"
 sleep 1
 poweroff -f

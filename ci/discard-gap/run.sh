@@ -7,8 +7,10 @@
 # TREE is the source tree that scripts/linux-rg-ci-replay leaves. WORKDIR
 # keeps the build and serial.log. BUILD=0 boots IMAGE, or the bzImage an
 # earlier run left in WORKDIR. EXPECT=kept requires the byte pattern in the
-# gap to stay. EXPECT=wiped requires that gap to be zero and the second
-# range to keep the pattern. ACCEL is kvm or tcg.
+# gap to stay, the clone to be rejected for its segment count, and both
+# discards to return errno 5. EXPECT=wiped requires that gap to be zero
+# and the second range to keep the pattern. ACCEL is kvm or tcg. A QEMU
+# timeout fails the run.
 #
 # build() copies submit.c into the tree. BLKDISCARD holds the inode lock
 # until the ioctl returns, so the guest cannot merge two discards itself.
@@ -103,7 +105,7 @@ boot() {
 		-drive "file=$work/nvme.img,if=none,id=nvme,format=raw,discard=unmap" \
 		-device nvme,drive=nvme,serial=gapnvme \
 		-kernel "$image" -initrd "$work/initramfs.gz" \
-		-append "console=ttyS0 panic=1 oops=panic loglevel=5 hung_task_timeout_secs=600 rcupdate.rcu_cpu_stall_suppress=1" || status=$?
+		-append "console=ttyS0 panic=1 oops=panic loglevel=5 sysctl.kernel.hung_task_timeout_secs=600" || status=$?
 	rm -f -- "$work/vda.img" "$work/nvme.img"
 	tr -d '\r' <"$work/serial.raw" >"$log"
 	rm -f -- "$work/serial.raw"
@@ -126,12 +128,14 @@ pack
 boot_status=0
 boot "$image" || boot_status=$?
 sed -n '/^=== the guest/,$p' "$log"
-hard='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible)|\] WARNING:'
+hard='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:'
 if grep -qE "$hard" "$log"; then
 	grep -nE -m 1 -A 40 "$hard" "$log" >&2
 	die "the kernel reported a fault, see $log"
 fi
+[[ $boot_status == 0 ]] || die "qemu exited $boot_status, see $log"
 grep -q '^discard-gap: lockdep on$' "$log" || die "lockdep was off"
+grep -q '^discard-gap: debug_locks=1$' "$log" || die "lockdep turned off during the run"
 grep -q '^discard-gap: kasan on$' "$log" || die "kasan was off"
 grep -qx 'discard-gap: 0 checks failed' "$log" ||
 	die "the guest setup failed (QEMU exit status $boot_status), see $log"
@@ -149,11 +153,12 @@ range_b_5a=$(field range_b_5a "$(grep -m 1 '^discard-gap: range_a_5a=' "$log")")
 range_b_00=$(field range_b_00 "$(grep -m 1 '^discard-gap: range_a_5a=' "$log")")
 errno_a=$(field discard_errno_a "$(grep -m 1 '^discard-gap: discard_errno_a=' "$log")")
 errno_b=$(field discard_errno_b "$(grep -m 1 '^discard-gap: discard_errno_a=' "$log")")
+dm_after=$(field dm_segments_after "$(grep -m 1 '^discard-gap: dm_segments_after=' "$log")")
 vda_seg=$(field vda_segments "$(grep -m 1 '^discard-gap: vda_segments=' "$log")")
 nvme_seg=$(field nvme_segments "$(grep -m 1 '^discard-gap: vda_segments=' "$log")")
 [[ -n $merged && -n $inflight && -n $pre && -n $gap_5a && -n $gap_00 &&
 	-n $range_a_5a && -n $range_a_00 && -n $range_b_5a && -n $range_b_00 &&
-	-n $errno_a && -n $errno_b && -n $vda_seg && -n $nvme_seg ]] ||
+	-n $errno_a && -n $errno_b && -n $dm_after && -n $vda_seg && -n $nvme_seg ]] ||
 	die "the result lines are incomplete, see $log"
 [[ $vda_seg == 1 && $nvme_seg -gt 1 ]] || die "discard segment limits are wrong, see $log"
 [[ $pre == 196608 ]] || die "the pattern was not on the disk before the discard"
@@ -163,8 +168,12 @@ case $expect in
 kept)
 	[[ $gap_5a == 65536 && $range_a_5a == 65536 && $range_b_5a == 65536 ]] ||
 		die "the gap was not left intact"
-	[[ $errno_a != 0 && $errno_b != 0 ]] ||
-		die "the discard was accepted on the single-range queue"
+	[[ $errno_a == 5 && $errno_b == 5 ]] ||
+		die "the discard returned $errno_a and $errno_b, want 5 and 5"
+	[[ $dm_after == 1 ]] ||
+		die "dm reported $dm_after discard segments after the reload, want 1"
+	grep -q 'over max segments limit' "$log" ||
+		die "the clone was not rejected for its segment count"
 	;;
 wiped)
 	[[ $gap_00 == 65536 && $range_a_00 == 65536 && $range_b_5a == 65536 && $range_b_00 == 0 ]] ||
