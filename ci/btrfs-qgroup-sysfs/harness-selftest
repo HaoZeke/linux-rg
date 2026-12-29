@@ -1,0 +1,306 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0129 and ci/btrfs-qgroup-sysfs. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0129-btrfs-qgroup-sysfs-race.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+if ! python3 - "$patch" ci/btrfs-qgroup-sysfs/probe.c ci/btrfs-qgroup-sysfs/init \
+	ci/btrfs-qgroup-sysfs/run.sh ci/btrfs-qgroup-sysfs/w1.sh \
+	ci/btrfs-qgroup-sysfs/guest.config ci/btrfs-qgroup-sysfs/harness-selftest \
+	.github/workflows/btrfs-qgroup-sysfs.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+	raw = pathlib.Path(name).read_bytes()
+	if any(b > 127 for b in raw):
+		print(name, file=sys.stderr)
+		bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII"
+fi
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == $'diff --git a/fs/btrfs/qgroup.c b/fs/btrfs/qgroup.c\ndiff --git a/fs/btrfs/sysfs.c b/fs/btrfs/sysfs.c\ndiff --git a/fs/btrfs/sysfs.h b/fs/btrfs/sysfs.h' ]] ||
+	fail "patch does not edit only qgroup.c, sysfs.c, and sysfs.h"
+grep -q 'btrfs_sysfs_init_qgroup' "$patch" || fail "patch does not init the qgroup kobject"
+grep -q 'kobject_put(&qgroup->kobj)' "$patch" || fail "patch does not put the qgroup kobject"
+grep -q $'+\tkfree(qgroup);' "$patch" || fail "patch does not free the qgroup from its release"
+! grep -q '^diff --git a/fs/btrfs/volumes.c' "$patch" || fail "patch edits volumes.c"
+! grep -q '^diff --git a/fs/btrfs/ioctl.c' "$patch" || fail "patch edits ioctl.c"
+! grep -q '^diff --git a/fs/btrfs/inode.c' "$patch" || fail "patch edits inode.c"
+! grep -q '^diff --git a/fs/btrfs/bio.c' "$patch" || fail "patch edits bio.c"
+
+dir=ci/btrfs-qgroup-sysfs
+wf=.github/workflows/btrfs-qgroup-sysfs.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/probe.c "$dir"/run.sh "$dir"/w1.sh "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'EXPECT=fixed' "$wf" || fail "$wf does not expect the fixed result"
+grep -q 'EXPECT=bug' "$wf" || fail "$wf does not expect the unpatched result"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_BTRFS_FS=y' "$dir/guest.config" || fail "guest.config has no btrfs"
+grep -q 'CONFIG_DEBUG_KOBJECT_RELEASE=y' "$dir/guest.config" || fail "guest.config has no delayed kobject release"
+grep -q '# CONFIG_DEBUG_OBJECTS_FREE is not set' "$dir/guest.config" || fail "guest.config enables DEBUG_OBJECTS_FREE"
+grep -q 'CONFIG_LOG_BUF_SHIFT=23' "$dir/guest.config" || fail "guest.config log buffer is short"
+grep -q 'KCFLAGS=-fno-optimize-sibling-calls' "$dir/run.sh" || fail "run.sh drops the qgroup_release frame"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'panic=0' "$dir/run.sh" || fail "run.sh does not keep panic off"
+grep -q 'kasan_multi_shot' "$dir/run.sh" || fail "run.sh does not enable every KASAN report"
+! grep -q 'oops=panic' "$dir/run.sh" || fail "run.sh panics on oops"
+grep -q 'ACCEL:-tcg' "$dir/run.sh" || fail "run.sh does not default to TCG"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not look for a KASAN report"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'fs/btrfs/qgroup.o' "$dir/w1.sh" || fail "w1.sh does not build qgroup.o"
+grep -q 'fs/btrfs/sysfs.o' "$dir/w1.sh" || fail "w1.sh does not build sysfs.o"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+	"dmesg -n 1",
+	"echo '=== the guest'",
+	"/bin/probe",
+	"dmesg -n 5",
+	"echo '=== dmesg'",
+	"debug_locks",
+	'init $failed checks failed',
+	"sleep 1",
+	"poweroff -f",
+]
+pos = []
+for key in keys:
+	at = text.find(key)
+	if at < 0:
+		raise SystemExit("missing " + key)
+	pos.append(at)
+if pos != sorted(pos):
+	raise SystemExit("console steps are out of order")
+guest = text.find("echo '=== the guest'")
+# No guest marker is printed before the console is lowered.
+for marker in ("echo '=== the guest'", "echo '=== dmesg'", "btrfs-qgroup-sysfs:"):
+	at = text.find(marker)
+	if at >= 0 and at < text.find("dmesg -n 1"):
+		raise SystemExit(marker + " is before dmesg -n 1")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fixed_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+7.4.0
+btrfs-qgroup-sysfs: lockdep on
+btrfs-qgroup-sysfs: kasan on
+btrfs-qgroup-sysfs: delayed-release on
+btrfs-qgroup-sysfs: result cycles=4 reads=40 span=36 ms=800 id=5 referenced=4096 paths=3
+btrfs-qgroup-sysfs: probe 0 checks failed
+=== dmesg
+kobject: '0_5' (ffff88800abc0000): kobject_release, parent ffff88800abd0000 (delayed 250)
+btrfs-qgroup-sysfs: debug_locks=1
+btrfs-qgroup-sysfs: init 0 checks failed
+EOF
+}
+
+bug_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+7.4.0
+btrfs-qgroup-sysfs: lockdep on
+btrfs-qgroup-sysfs: kasan on
+btrfs-qgroup-sysfs: delayed-release on
+btrfs-qgroup-sysfs: result cycles=4 reads=40 span=36 ms=800 id=5 referenced=4096 paths=3
+btrfs-qgroup-sysfs: probe 0 checks failed
+=== dmesg
+kobject: '0_5' (ffff88800abc0000): kobject_release, parent ffff88800abd0000 (delayed 250)
+BUG: KASAN: use-after-free in delayed_work_timer_fn+0x20/0x80
+BUG: KASAN: use-after-free in kobject_cleanup+0x40/0x200
+BUG: KASAN: use-after-free in qgroup_release+0x14/0x40
+Write of size 8 at addr ffff88800abc0080 by task kworker/0:1/42
+Freed by task 84:
+ kfree
+ btrfs_free_qgroup_config
+Disabling lock debugging due to kernel taint
+btrfs-qgroup-sysfs: debug_locks=0
+btrfs-qgroup-sysfs: init 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+fixed_log "$tmp/fixed.log"
+bug_log "$tmp/bug.log"
+out=$(REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 KERNEL=new EXPECT=fixed \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=fixed' <<<"$out" || fail "a fixed log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "a bug log was rejected: $out"
+sed 's/debug_locks=0/debug_locks=1/' "$tmp/bug.log" >"$tmp/bug-locks.log"
+out=$(REPLAY_LOG="$tmp/bug-locks.log" REPLAY_STATUS=0 KERNEL=old \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "debug_locks=1 on the old kernel was rejected: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=124 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in btrfs_show_u64\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan on fixed' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+out=$(expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "lockdep was not reported: $out"
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/fixed.log" >"$tmp/locks.log"
+out=$(expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'debug_locks is not 1' <<<"$out" || fail "debug_locks=0 was accepted: $out"
+
+out=$(expect_fail 'swapped fixed' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'did not report KASAN use-after-free in qgroup_release' <<<"$out" ||
+	fail "a clean log was accepted as the bug: $out"
+out=$(expect_fail 'swapped bug' env REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "a KASAN log was accepted as fixed: $out"
+
+sed 's/span=36/span=2/' "$tmp/bug.log" >"$tmp/span.log"
+out=$(expect_fail 'short span' env REPLAY_LOG="$tmp/span.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'the race span is' <<<"$out" || fail "a short span was accepted: $out"
+
+sed 's/cycles=4/cycles=3/' "$tmp/fixed.log" >"$tmp/cycles.log"
+out=$(expect_fail 'short cycles' env REPLAY_LOG="$tmp/cycles.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'cycles is' <<<"$out" || fail "a short cycle count was accepted: $out"
+
+sed 's/in qgroup_release/in other_func/' "$tmp/bug.log" >"$tmp/other.log"
+out=$(expect_fail 'other function' env REPLAY_LOG="$tmp/other.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'qgroup_release' <<<"$out" || fail "a different KASAN frame was accepted: $out"
+
+sed 's/btrfs_free_qgroup_config/other_free/' "$tmp/bug.log" >"$tmp/freelog.log"
+out=$(expect_fail 'other free' env REPLAY_LOG="$tmp/freelog.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'a free was not a qgroup' <<<"$out" || fail "another free was accepted: $out"
+
+cp "$tmp/bug.log" "$tmp/extra.log"
+printf 'BUG: KASAN: slab-out-of-bounds in btrfs_show_u64+0x10/0x40\n' >>"$tmp/extra.log"
+out=$(expect_fail 'extra kasan' env REPLAY_LOG="$tmp/extra.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'outside the qgroup release' <<<"$out" || fail "an extra KASAN report was accepted: $out"
+
+cp "$tmp/bug.log" "$tmp/warn.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/warn.log"
+out=$(expect_fail 'bug warning' env REPLAY_LOG="$tmp/warn.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'outside the qgroup release' <<<"$out" || fail "a warning on the old kernel was accepted: $out"
+
+python3 - "$tmp/fixed.log" "$tmp/early-kasan.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+text = text.replace("=== dmesg\n", "KASAN: use-after-free in qgroup_release\n=== dmesg\n", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+out=$(expect_fail 'early kasan' env REPLAY_LOG="$tmp/early-kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'before the dmesg dump' <<<"$out" || fail "an early KASAN line was accepted: $out"
+
+python3 - "$tmp/fixed.log" "$tmp/nodelay.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().replace("(delayed 250)", "(soon)", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+out=$(expect_fail 'no delay' env REPLAY_LOG="$tmp/nodelay.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'delayed qgroup release did not run' <<<"$out" || fail "a log without the delay was accepted: $out"
+
+python3 - "$tmp/fixed.log" "$tmp/broken.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().replace("cycles=4", "cyc\nles=4", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+out=$(expect_fail 'split line' env REPLAY_LOG="$tmp/broken.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'no cycles' <<<"$out" || fail "a split result line was accepted: $out"
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "fs/btrfs/qgroup.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC fs/btrfs/qgroup.o\nCC fs/btrfs/sysfs.o\n"' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+for doc in docs/patches.org README.md CHANGELOG.md; do
+	grep -q 'ms=2994' "$doc" || fail "ms=2994 missing from $doc"
+	grep -q 'ms=2379' "$doc" || fail "ms=2379 missing from $doc"
+	grep -q 'ffff888071d5e4e0' "$doc" || fail "qgroup address missing from $doc"
+done
+grep -q '=0129-btrfs-qgroup-sysfs-race.patch=' docs/patches.org ||
+	fail "docs/patches.org has no 0129 row"
+unreleased=$(awk '/^## Unreleased$/,/^## 7\.4-17/' CHANGELOG.md)
+grep -q '0129' <<<"$unreleased" ||
+	fail "CHANGELOG.md Unreleased does not name 0129"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'ok: patch 0129 metadata, console capture, swapped kernels, edited logs, and W=1'

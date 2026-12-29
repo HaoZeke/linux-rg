@@ -1,0 +1,132 @@
+From b64271a138d6044cde2c3e2fd7f80007a31fa992 Mon Sep 17 00:00:00 2001
+From: Filipe Manana <fdmanana@suse.com>
+Date: Thu, 10 Dec 2026 17:15:50 +0000
+Subject: [PATCH] btrfs: fix race between removing a qgroup and sysfs access
+
+Backport of b64271a138d6 ("btrfs: fix race between removing a qgroup
+and sysfs access"). Linux 7.4 does not contain it. The added and
+removed lines are that commit's. fs/btrfs/qgroup.c matches its line
+numbers. The context in fs/btrfs/sysfs.c is 22 lines earlier, and
+fs/btrfs/sysfs.h is 2 lines earlier. Nothing else in the series edits
+those files. fs/btrfs/volumes.c, fs/btrfs/ioctl.c, fs/btrfs/inode.c,
+and fs/btrfs/bio.c are not touched. CONFIG_BTRFS_EXPERIMENTAL stays
+off.
+
+btrfs_free_qgroup_config() and btrfs_remove_qgroup() drop the sysfs
+entry and then call kfree() on the qgroup. The kobject is embedded in
+that struct. qgroup_release() runs when the last reference is dropped,
+and on this base it only zeroes the kobject. The qgroup can be freed
+while that release is still to come.
+
+The kobject is initialized when the qgroup is inserted.
+btrfs_sysfs_add_one_qgroup() only adds the sysfs entry, and
+btrfs_sysfs_del_one_qgroup() only removes it. The callers drop the
+reference with kobject_put() instead of kfree(). qgroup_release()
+frees the qgroup when the reference count reaches 0.
+---
+ fs/btrfs/qgroup.c |  5 +++--
+ fs/btrfs/sysfs.c  | 24 ++++++++++++------------
+ fs/btrfs/sysfs.h  |  1 +
+ 3 files changed, 16 insertions(+), 14 deletions(-)
+
+diff --git a/fs/btrfs/qgroup.c b/fs/btrfs/qgroup.c
+--- a/fs/btrfs/qgroup.c
++++ b/fs/btrfs/qgroup.c
+@@ -219,6 +219,7 @@ static struct btrfs_qgroup *add_qgroup_r
+ 	INIT_LIST_HEAD(&prealloc->dirty);
+ 	INIT_LIST_HEAD(&prealloc->iterator);
+ 	INIT_LIST_HEAD(&prealloc->nested_iterator);
++	btrfs_sysfs_init_qgroup(prealloc);
+ 
+ 	return prealloc;
+ }
+@@ -683,7 +684,7 @@ void btrfs_free_qgroup_config(struct btr
+ 		__del_qgroup_rb(qgroup);
+ 		spin_unlock(&fs_info->qgroup_lock);
+ 		btrfs_sysfs_del_one_qgroup(fs_info, qgroup);
+-		kfree(qgroup);
++		kobject_put(&qgroup->kobj);
+ 		spin_lock(&fs_info->qgroup_lock);
+ 	}
+ 	spin_unlock(&fs_info->qgroup_lock);
+@@ -1923,7 +1924,7 @@ int btrfs_remove_qgroup(struct btrfs_tra
+ 	 * the mutex kernfs_mutex through kernfs_remove_by_name_ns().
+ 	 */
+ 	btrfs_sysfs_del_one_qgroup(fs_info, qgroup);
+-	kfree(qgroup);
++	kobject_put(&qgroup->kobj);
+ out:
+ 	mutex_unlock(&fs_info->qgroup_ioctl_lock);
+ 	return ret;
+diff --git a/fs/btrfs/sysfs.c b/fs/btrfs/sysfs.c
+--- a/fs/btrfs/sysfs.c
++++ b/fs/btrfs/sysfs.c
+@@ -2417,7 +2417,7 @@ static void qgroup_release(struct kobjec
+ {
+ 	struct btrfs_qgroup *qgroup = container_of(kobj, struct btrfs_qgroup, kobj);
+ 
+-	memset(&qgroup->kobj, 0, sizeof(*kobj));
++	kfree(qgroup);
+ }
+ 
+ static const struct kobj_type qgroup_ktype = {
+@@ -2426,26 +2426,28 @@ static const struct kobj_type qgroup_kty
+ 	.default_groups = qgroup_groups,
+ };
+ 
++void btrfs_sysfs_init_qgroup(struct btrfs_qgroup *qgroup)
++{
++	kobject_init(&qgroup->kobj, &qgroup_ktype);
++}
++
+ int btrfs_sysfs_add_one_qgroup(struct btrfs_fs_info *fs_info,
+ 				struct btrfs_qgroup *qgroup)
+ {
+ 	struct kobject *qgroups_kobj = fs_info->qgroups_kobj;
+-	int ret;
+ 
+ 	if (btrfs_is_testing(fs_info))
+ 		return 0;
+-	if (qgroup->kobj.state_initialized)
++	if (qgroup->kobj.state_in_sysfs)
+ 		return 0;
+ 	if (!qgroups_kobj)
+ 		return -EINVAL;
+ 
+-	ret = kobject_init_and_add(&qgroup->kobj, &qgroup_ktype, qgroups_kobj,
+-			"%hu_%llu", btrfs_qgroup_level(qgroup->qgroupid),
+-			btrfs_qgroup_subvolid(qgroup->qgroupid));
+-	if (ret < 0)
+-		kobject_put(&qgroup->kobj);
++	ASSERT(qgroup->kobj.state_initialized);
+ 
+-	return ret;
++	return kobject_add(&qgroup->kobj, qgroups_kobj, "%hu_%llu",
++			   btrfs_qgroup_level(qgroup->qgroupid),
++			   btrfs_qgroup_subvolid(qgroup->qgroupid));
+ }
+ 
+ void btrfs_sysfs_del_qgroups(struct btrfs_fs_info *fs_info)
+@@ -2509,10 +2511,8 @@ void btrfs_sysfs_del_one_qgroup(struct b
+ 	if (btrfs_is_testing(fs_info))
+ 		return;
+ 
+-	if (qgroup->kobj.state_initialized) {
++	if (qgroup->kobj.state_in_sysfs)
+ 		kobject_del(&qgroup->kobj);
+-		kobject_put(&qgroup->kobj);
+-	}
+ }
+ 
+ /*
+diff --git a/fs/btrfs/sysfs.h b/fs/btrfs/sysfs.h
+--- a/fs/btrfs/sysfs.h
++++ b/fs/btrfs/sysfs.h
+@@ -41,6 +41,7 @@ int btrfs_sysfs_add_space_info_type(stru
+ void btrfs_sysfs_remove_space_info(struct btrfs_space_info *space_info);
+ void btrfs_sysfs_update_devid(struct btrfs_device *device);
+ 
++void btrfs_sysfs_init_qgroup(struct btrfs_qgroup *qgroup);
+ int btrfs_sysfs_add_one_qgroup(struct btrfs_fs_info *fs_info,
+ 				struct btrfs_qgroup *qgroup);
+ void btrfs_sysfs_del_qgroups(struct btrfs_fs_info *fs_info);

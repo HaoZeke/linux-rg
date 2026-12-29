@@ -73,38 +73,6 @@ reason for each patch.
     `small unregister ret=0` on both kernels.
   - `virt/kvm/coalesced_mmio.o` has no warning with `W=1` for GCC or
     Clang, with generic KASAN and lockdep.
-- `0131` packs the CHOKe ring before an admit that would step `tail` onto
-  `head`. It is Junyoung Jang's `e6e7752ec141` ("net/sched: sch_choke: fix
-  skb leak on packet ring wrap"), which Linux 7.4 does not contain. Only
-  `net/sched/sch_choke.c` changes. The hunks apply with no edit. Nothing
-  else in the series edits that file. `0098` edits the dequeue loops of
-  `fq`, `fq_codel`, `fq_pie`, `sfq` and `drr`. `0108` edits
-  `net/sched/sch_api.c`. This patch does not. CHOKe treats an empty ring
-  as `head == tail`. An interior match clears that slot and decrements
-  `qlen` without shrinking the span. With `limit` 4 the unpatched mask is
-  7. Enough holes let the span reach the mask while `qlen` is still below
-  the limit, and the next admit steps `tail` onto `head`. Dequeue then
-  returns nothing, so the queued packet is not delivered. The ring is now
-  sized to at least `2 * limit + 1` slots. When the span reaches the mask,
-  the live packets are packed in order before the packet is admitted.
-  develop had already published `0124`, so this backport is `0131`. It is
-  not in a tag yet.
-  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
-    KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
-    lockdep. The guest stopped the single transmit queue and matched a
-    flow that was not at the head until the span reached the mask.
-  - Without this patch the result was
-    `kernel=old head=0 tail=0 qlen=4 span=0 mask=7 limit=4 matched=4 live=4 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
-    Dequeue delivered nothing.
-  - With this patch the result was
-    `kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=49`.
-    All 4 queued packets were delivered, including the anchor. Neither
-    guest reported a KASAN fault or a lockdep warning, and `debug_locks`
-    stayed 1.
-  - `net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
-    `ci/choke-ring-wrap` runs the guest. Drop the patch when the base
-    kernel has e6e7752ec141.
-
 - `0127` lets a shut down XFS filesystem remount read-only, and refuses
   the return to read-write with `EIO`. It is Christian Brauner's
   `6a985960bac7` ("xfs: allow remounting read-only after a shutdown"),
@@ -142,6 +110,50 @@ reason for each patch.
     `ci/xfs-shutdown-remount` runs the guest. Drop the patch when the
     base kernel has `6a985960bac7`.
 
+- `0129` frees a qgroup from `qgroup_release()` instead of calling
+  `kfree()` after the sysfs entry is removed. It is Filipe Manana's
+  `b64271a138d6` ("btrfs: fix race between removing a qgroup and sysfs
+  access"), which Linux 7.4 does not contain. `fs/btrfs/qgroup.c`,
+  `fs/btrfs/sysfs.c` and `fs/btrfs/sysfs.h` change. The `qgroup.c` hunks
+  match the upstream lines. `sysfs.c` is 22 lines earlier and `sysfs.h`
+  is 2 lines earlier. This patch does not edit `fs/btrfs/volumes.c`,
+  `fs/btrfs/ioctl.c`, `fs/btrfs/inode.c` or `fs/btrfs/bio.c`. `0122`
+  edits `fs/btrfs/volumes.c` and this patch does not. `btrfs_free_qgroup_config()` and
+  `btrfs_remove_qgroup()` removed the sysfs entry and then freed the
+  qgroup. `qgroup_release()` only cleared the embedded kobject. The
+  qgroup is now freed when the last reference drops.
+  `kobject_release()` in this guest waits 1 to 4 seconds
+  (`CONFIG_DEBUG_KOBJECT_RELEASE`), so the free and the release overlap.
+  Delayed kobject release is enough to trigger the use-after-free when
+  quota is turned off. The concurrent read of `qgroups/0_<id>/referenced`
+  exercises that race for the whole window.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and
+    lockdep. The guest enables quota, creates two subvolumes, and turns
+    quota off and on four times while another task reads
+    `qgroups/0_<id>/referenced`.
+  - Without this patch the result was `cycles=4 reads=421 span=421
+    ms=2994 id=5 referenced=0 paths=3`. `debug_locks` was 0. The log had
+    564 `BUG: KASAN:` lines. The first was a write of size 8 in
+    `enqueue_timer` at `ffff888071f46d70` by task `probe/85`. 12 were
+    `BUG: KASAN: slab-use-after-free in qgroup_release+0x10/0x20`. The
+    first of those was a write of size 232 at `ffff888071d5e4e0` by task
+    `kworker/1:0/26`. The call chain was
+    `__asan_memset`, `qgroup_release`, `kobject_delayed_cleanup`,
+    `process_one_work`, `worker_thread`. The object was allocated by
+    `btrfs_quota_enable+0x5ac/0xff0` and freed by `kfree` from
+    `btrfs_free_qgroup_config+0x7e/0xb0` and
+    `btrfs_quota_disable+0x2ac/0x7a0`. The log printed
+    `kobject: '0_257' ((____ptrval____)): kobject_release, parent 0000000000000000 (delayed 2000)`.
+  - With this patch the result was `cycles=4 reads=250 span=247 ms=2379
+    id=5 referenced=0 paths=3`. `debug_locks` stayed 1. The log had no
+    KASAN report and no lockdep warning. It printed
+    `kobject: '0_257' ((____ptrval____)): kobject_release, parent 0000000000000000 (delayed 3000)`.
+  - `fs/btrfs/qgroup.o` and `fs/btrfs/sysfs.o` have no warning with
+    `W=1` for GCC or Clang, with generic KASAN and lockdep.
+    `ci/btrfs-qgroup-sysfs` runs the guest. This patch is not in a release tag.
+    Drop it when the base kernel has b64271a138d6.
+
 - `0130` bounds a backward QFQ slot rotation. It is Lin Jiapeng's
   `00f3452069c904` ("net/sched: sch_qfq: bound backward slot rotation"),
   which Linux 7.4 does not contain. Only `net/sched/sch_qfq.c` changes.
@@ -173,6 +185,38 @@ reason for each patch.
     line, no oops, and no lockdep warning.
   - `net/sched/sch_qfq.o` has no warning with `W=1` for GCC or Clang,
     with generic KASAN and lockdep. `ci/qfq-slot-rotation` runs the guest.
+
+- `0131` packs the CHOKe ring before an admit that would step `tail` onto
+  `head`. It is Junyoung Jang's `e6e7752ec141` ("net/sched: sch_choke: fix
+  skb leak on packet ring wrap"), which Linux 7.4 does not contain. Only
+  `net/sched/sch_choke.c` changes. The hunks apply with no edit. Nothing
+  else in the series edits that file. `0098` edits the dequeue loops of
+  `fq`, `fq_codel`, `fq_pie`, `sfq` and `drr`. `0108` edits
+  `net/sched/sch_api.c`. This patch does not. CHOKe treats an empty ring
+  as `head == tail`. An interior match clears that slot and decrements
+  `qlen` without shrinking the span. With `limit` 4 the unpatched mask is
+  7. Enough holes let the span reach the mask while `qlen` is still below
+  the limit, and the next admit steps `tail` onto `head`. Dequeue then
+  returns nothing, so the queued packet is not delivered. The ring is now
+  sized to at least `2 * limit + 1` slots. When the span reaches the mask,
+  the live packets are packed in order before the packet is admitted.
+  develop had already published `0124`, so this backport is `0131`. It is
+  not in a tag yet.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+    lockdep. The guest stopped the single transmit queue and matched a
+    flow that was not at the head until the span reached the mask.
+  - Without this patch the result was
+    `kernel=old head=0 tail=0 qlen=4 span=0 mask=7 limit=4 matched=4 live=4 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
+    Dequeue delivered nothing.
+  - With this patch the result was
+    `kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=49`.
+    All 4 queued packets were delivered, including the anchor. Neither
+    guest reported a KASAN fault or a lockdep warning, and `debug_locks`
+    stayed 1.
+  - `net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
+    `ci/choke-ring-wrap` runs the guest. Drop the patch when the base
+    kernel has e6e7752ec141.
 
 ## 7.4-17 - 2026-12-29
 
