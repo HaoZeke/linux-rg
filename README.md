@@ -83,7 +83,7 @@ v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
 `CHANGELOG.md`.
 The before and after for `0119` through `0124`, which shipped in v7.4-17:
-`CHANGELOG.md`. `0125`, `0126`, `0127`, `0129`, `0130`, and `0131` are not in a tag
+`CHANGELOG.md`. `0125`, `0126`, `0127`, `0128`, `0129`, `0130`, and `0131` are not in a tag
 yet. Their before and after are in `CHANGELOG.md` under Unreleased.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
@@ -198,6 +198,7 @@ block does not match.
 | 0125 | net/sched: htb: keep dequeue start in the active row | Dickson Wu <dickson.wu@certik.com>: Backport of 23f91f156659 ("net/sched: htb: keep dequeue start in the active row"). commit 23f91f156659 |
 | 0126 | KVM: coalesced_mmio: reject zone sizes that don't fit in an int | Hang Nan <2122295973@qq.com>: Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int"). commit 9afe49408a4e |
 | 0127 | xfs: allow remounting read-only after a shutdown | Christian Brauner <brauner@kernel.org>: Backport of commit 6a985960bac7, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 6a985960bac7 |
+| 0128 | io_uring/loop: add timeout support for BPF event loops | Artem Andreenko <miolini@gmail.com>: Backport of 96eacb802b8515b38c6c958e3f60e9520f7e6829 ("io_uring/loop: add timeout support for BPF event loops"). commit 96eacb802b85 |
 | 0129 | btrfs: fix race between removing a qgroup and sysfs access | Filipe Manana <fdmanana@suse.com>: Backport of b64271a138d6 ("btrfs: fix race between removing a qgroup and sysfs access"). commit b64271a138d6 |
 | 0130 | net/sched: sch_qfq: bound backward slot rotation | Lin Jiapeng <jiapenglin@tencent.com>: Backport of 00f3452069c904 ("net/sched: sch_qfq: bound backward slot rotation"). commit 00f3452069c9 |
 | 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
@@ -446,6 +447,24 @@ stayed `ro`. The patched log does not contain `reserving per-AG metadata`.
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `fs/xfs/xfs_super.o` has no warning with
 `W=1` for GCC or Clang. `ci/xfs-shutdown-remount` runs that guest.
+
+`0128` arms an absolute deadline on a BPF event loop. The patched
+`loop_step` sets `timeout_ns` 100000000 ns ahead and submits nothing, so
+no completion is pending. The unpatched program sets no deadline
+(`armed=0`, `timeout_ns=0`) and waits for a completion that never
+arrives, until the 3 s alarm. One QEMU TCG boot of each kernel, `qemu64`
+with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and
+lockdep. Without the patch the enter returned on that alarm:
+`steps=1 wait_res_n=0 wake=none etime=0 enter=-4 elapsed_ns=3005626392
+bpf_elapsed_ns=0 delta_ns=0 armed=0 timeout_ns=0 cq_tail=0 sq_tail=0`.
+With the patch the enter returned on the deadline and the next step
+ran: `steps=2 wait_res_n=-62 wake=ETIME etime=1 enter=0
+elapsed_ns=101259992 bpf_elapsed_ns=100526315 delta_ns=100000000
+armed=1 timeout_ns=13686840456 cq_tail=0 sq_tail=0`. Neither guest
+reported a KASAN fault or a lockdep warning, and `debug_locks` stayed
+1. `io_uring/loop.o` and `io_uring/bpf-ops.o` have no warning with
+`W=1` for GCC or Clang. This patch is not in a release tag yet.
+`ci/io-uring-bpf-loop-timeout` runs that guest.
 
 `0129` frees a qgroup from `qgroup_release()` when the last kobject
 reference drops. The guest delays that release by 1 to 4 seconds.
@@ -774,7 +793,7 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
-`0125`, `0126`, `0127`, `0129`, `0130`, and `0131` are not in a tag yet.
+`0125`, `0126`, `0127`, `0128`, `0129`, `0130`, and `0131` are not in a tag yet.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -825,6 +844,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0126`, `KVM_REGISTER_COALESCED_MMIO` and `KVM_UNREGISTER_COALESCED_MMIO` with size `0x80000000` | 0 and 0 | -22 and -22 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `uname` prints 7.4.0 |
 | `0126`, the same calls for a 4-byte zone, and the KASAN and lockdep counts | 0 and 0, `kasan=0 lockdep=0` | 0 and 0, `kasan=0 lockdep=0` | the same boots; `debug_locks` stayed 1 and neither guest reported a fault |
 | `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
+| `0128`, BPF loop with no completion pending | steps 1, `wait_res_n` 0, wake none, enter -4, elapsed 3005626392 ns | steps 2, `wait_res_n` -62, wake ETIME, enter 0, elapsed 101259992 ns, bpf elapsed 100526315 ns | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the unpatched program set no deadline and waited for the 3 s alarm; the patched program set `timeout_ns` 100000000 ns ahead; `delta_ns` was 0 then 100000000, and `cq_tail` and `sq_tail` stayed 0 |
 | `0129`, `BUG: KASAN:` lines, and the write in `qgroup_release` | 564 lines; the first is a write of size 8 in `enqueue_timer` at `ffff888071f46d70`; 12 are `qgroup_release+0x10/0x20`, and the first of those is a write of size 232 at `ffff888071d5e4e0` | 0 lines, no report | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN, lockdep, and delayed kobject release; quota off and on while another task reads `qgroups/0_<id>/referenced` |
 | `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
@@ -924,6 +944,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
+- `.github/workflows/io-uring-bpf-loop-timeout.yml` -- a BPF loop with no completion pending; without `0128` the program sets no deadline and waits for the 3 s alarm, and with `0128` `loop_step` sets `timeout_ns`, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/io-uring-copy-file-range.yml` -- `IORING_OP_COPY_FILE_RANGE` (patch `0099`) on btrfs reflink vs two-stage splice, ext4, cross-fs, fixed files, and error paths in plain and KASAN+lockdep virtual machines
 - `.github/workflows/io-uring-epoll-fixed.yml` -- `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on a registered epoll fd, with `0118` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/io-uring-queue-fixes.yml` -- reproducers for 16 of the 24 io_uring fixes of `0106`, with it and without it, in virtual machines with KASAN and lockdep

@@ -110,6 +110,37 @@ reason for each patch.
     `ci/xfs-shutdown-remount` runs the guest. Drop the patch when the
     base kernel has `6a985960bac7`.
 
+- `0128` lets a BPF event loop sleep until an absolute deadline. It is
+  Artem Andreenko's `96eacb802b8515b38c6c958e3f60e9520f7e6829`
+  ("io_uring/loop: add timeout support for BPF event loops"), which Linux
+  7.4 does not contain. The hunks apply with no edit. Only `io_uring/loop.c`,
+  `io_uring/loop.h`, and `io_uring/bpf-ops.c` change. `0106` does not edit
+  those files, and `0118` does not either. develop had already published
+  `0124`, so this backport is `0128`. `flags` must be 0. `timeout_ns` is an
+  absolute deadline on the ring clock, and 0 leaves the wait unchanged. The
+  kernel writes `wait_res`: 0 when the wait does not expire, and -ETIME when
+  it does. The sleep uses `schedule_hrtimeout_range_clock()` on the ring
+  clockid. This patch is not in a release tag yet.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The patched `loop_step`
+    sets `timeout_ns` 100000000 ns ahead and submits nothing. The unpatched
+    program sets no deadline (`armed=0`, `timeout_ns=0`) and waits for a
+    completion that never arrives, until the 3 s alarm. `cq_tail` and
+    `sq_tail` stayed 0.
+  - Without this patch the enter returned on that alarm:
+    `steps=1 wait_res_n=0 wake=none etime=0 enter=-4
+    elapsed_ns=3005626392 bpf_elapsed_ns=0 delta_ns=0 armed=0 timeout_ns=0
+    cq_tail=0 sq_tail=0`.
+  - With this patch the enter returned on the deadline and the next step
+    ran: `steps=2 wait_res_n=-62 wake=ETIME etime=1 enter=0
+    elapsed_ns=101259992 bpf_elapsed_ns=100526315 delta_ns=100000000
+    armed=1 timeout_ns=13686840456 cq_tail=0 sq_tail=0`.
+  - Neither guest reported a KASAN fault or a lockdep warning, and
+    `debug_locks` stayed 1. `io_uring/loop.o` and `io_uring/bpf-ops.o` have
+    no warning with `W=1` for GCC or Clang. `ci/io-uring-bpf-loop-timeout`
+    runs the guest. Drop the patch when the base kernel has
+    96eacb802b8515b38c6c958e3f60e9520f7e6829.
+
 - `0129` frees a qgroup from `qgroup_release()` instead of calling
   `kfree()` after the sysfs entry is removed. It is Filipe Manana's
   `b64271a138d6` ("btrfs: fix race between removing a qgroup and sysfs

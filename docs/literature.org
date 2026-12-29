@@ -8,7 +8,7 @@ Before and after for the shipped series are in
 =docs/v74-11-evidence.org= for 7.4-11, =docs/v74-15-evidence.org= for
 7.4-13 through 7.4-15, and =CHANGELOG.md= for =0113= through =0118=,
 which shipped in 7.4-16, and for =0119= through =0124=, which shipped
-in 7.4-17. =0125=, =0126=, =0127=, =0129=, =0130=, and =0131= are not in a tag
+in 7.4-17. =0125=, =0126=, =0127=, =0128=, =0129=, =0130=, and =0131= are not in a tag
 yet. Their before and after are under Unreleased in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
@@ -616,3 +616,26 @@ carried. =0013= is not applied, so the migration-cost default stays 500 us.
 =CONFIG_SCHED_CACHE=y= enables the base kernel's cache-aware placement; the old
 =0020= patch is not in the source array. The same frame threads under the
 sched_ext schedulers are in =docs/scheduler-userspace.org=.
+
+* Andreenko, 2026, io_uring BPF loop timeout
+
+Reference: Artem Andreenko, commit 96eacb802b8515b38c6c958e3f60e9520f7e6829
+("io_uring/loop: add timeout support for BPF event loops"), 15 Dec 2026.
+Linux 7.4 does not contain it. This package carries it as =0128=. =0128=
+is not in a release tag yet.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The
+patched =loop_step= sets =timeout_ns= 100000000 ns ahead and submits
+nothing. The unpatched program sets no deadline (=armed=0=, =timeout_ns=0=)
+and waits for a completion that never arrives, until the 3 s alarm.
+=cq_tail= and =sq_tail= stayed 0. Without the patch the result was
+=steps=1 wait_res_n=0 wake=none etime=0 enter=-4 elapsed_ns=3005626392
+bpf_elapsed_ns=0 delta_ns=0 armed=0 timeout_ns=0 cq_tail=0 sq_tail=0=.
+With the patch the result was =steps=2 wait_res_n=-62 wake=ETIME etime=1
+enter=0 elapsed_ns=101259992 bpf_elapsed_ns=100526315 delta_ns=100000000
+armed=1 timeout_ns=13686840456 cq_tail=0 sq_tail=0=. Neither guest
+reported a KASAN fault or a lockdep warning, and =debug_locks= stayed 1.
+
+For this package: =ci/io-uring-bpf-loop-timeout= runs that guest. Drop
+=0128= when the base kernel has 96eacb802b8515b38c6c958e3f60e9520f7e6829.

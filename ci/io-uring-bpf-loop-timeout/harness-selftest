@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Offline checks for 0128. No root and no kernel build.
+# A good log, an edited log, and the two kernels swapped each have to
+# come out the way the guest verdict says.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0128-io-uring-bpf-loop-timeout.patch
+dir=ci/io-uring-bpf-loop-timeout
+wf=.github/workflows/io-uring-bpf-loop-timeout.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+python3 - "$patch" << 'PY' || fail "patch is not ASCII"
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+bad = [i for i, b in enumerate(raw) if b > 127]
+raise SystemExit(1 if bad else 0)
+PY
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+expected=$(printf '%s\n' \
+	'diff --git a/io_uring/bpf-ops.c b/io_uring/bpf-ops.c' \
+	'diff --git a/io_uring/loop.c b/io_uring/loop.c' \
+	'diff --git a/io_uring/loop.h b/io_uring/loop.h')
+[[ $files == "$expected" ]] || fail "patch does not edit only loop.c, loop.h, and bpf-ops.c"
+grep -q 'schedule_hrtimeout_range_clock' "$patch" || fail "patch does not arm the deadline"
+grep -q 'timeout_ns' "$patch" || fail "patch does not add timeout_ns"
+grep -q 'wait_res = -ETIME' "$patch" || fail "patch does not record -ETIME"
+for banned in io_uring/epoll.c io_uring/opdef.c io_uring/napi.c io_uring/io_uring.c \
+	io_uring/waitid.c include/uapi/linux/io_uring.h
+do
+	if grep -q "^diff --git a/${banned} " "$patch"; then
+		fail "patch edits ${banned}"
+	fi
+done
+grep -q 'CONFIG_IO_URING_BPF=y' config.x86_64 || fail "config.x86_64 lacks IO_URING_BPF"
+grep -q 'CONFIG_IO_URING_BPF_OPS=y' config.x86_64 || fail "config.x86_64 lacks IO_URING_BPF_OPS"
+
+for f in "$dir"/{guest.config,init,run.sh,w1.sh,harness-selftest,probe.c,timeout.bpf.c,timeout.h,console-drain.c} "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail "init, run.sh, w1.sh, and harness-selftest must be executable"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "$wf does not pin checkout"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "$wf does not pin cache"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "$wf does not pin upload-artifact"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+grep -q 'SMP=2' "$wf" || fail "$wf does not request 2 vCPUs"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'CHECK_ONLY' "$wf" || fail "$wf does not swap the kernel logs"
+# olddefconfig drops DEBUG_INFO_BTF, and IO_URING_BPF_OPS with it, when
+# pahole is absent. Both jobs ask for that BTF.
+n=$(grep -c 'pahole' "$wf" || true)
+[[ $n -ge 2 ]] || fail "$wf does not install pahole for both jobs"
+
+grep -q 'CONFIG_KASAN=y' "$dir/guest.config" || fail "guest.config has no KASAN"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_KASAN_STACK=y' "$dir/guest.config" || fail "guest.config has no KASAN stack instrumentation"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_IO_URING_BPF=y' "$dir/guest.config" || fail "guest.config has no IO_URING_BPF"
+grep -q 'CONFIG_IO_URING_BPF_OPS=y' "$dir/guest.config" || fail "guest.config has no IO_URING_BPF_OPS"
+grep -q 'CONFIG_DEBUG_INFO_BTF=y' "$dir/guest.config" || fail "guest.config has no BTF"
+
+grep -q 'set -euo pipefail' "$dir/run.sh" || fail "run.sh has no pipefail"
+grep -q 'set -euo pipefail' "$dir/w1.sh" || fail "w1.sh has no pipefail"
+grep -q 'timeout --kill-after' "$dir/run.sh" || fail "run.sh has no QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "run.sh does not fail a nonzero QEMU status"
+grep -q 'file:' "$dir/run.sh" || fail "run.sh does not capture the serial console"
+grep -q "tr -d '\\\\r'" "$dir/run.sh" || fail "run.sh does not strip carriage returns"
+grep -q 'warning:' "$dir/w1.sh" || fail "w1.sh does not fail on a compiler warning"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'KASAN:' "$dir/run.sh" || fail "a KASAN report is ignored"
+grep -q 'CHECK_ONLY' "$dir/run.sh" || fail "run.sh cannot check a log on its own"
+grep -q 'wake=ETIME' "$dir/run.sh" || fail "run.sh does not require -ETIME"
+grep -q 'deadline' "$dir/run.sh" || fail "run.sh does not check the deadline"
+! grep -q 'hung_task_timeout_secs' "$dir/run.sh" ||
+	fail "run.sh still passes hung_task_timeout_secs on the kernel command line"
+grep -q 'hung_task_timeout_secs' "$dir/init" ||
+	fail "init does not set hung_task_timeout_secs"
+grep -q 'console-drain' "$dir/init" || fail "init does not drain the console"
+grep -q 'sleep 1' "$dir/init" || fail "init does not wait before poweroff"
+grep -q 'dmesg -n 1' "$dir/init" || fail "init does not lower the console"
+grep -q 'dmesg -n 5' "$dir/init" || fail "init does not restore the console"
+
+dmesg_line=$(grep -n 'dmesg -n 1' "$dir/init" | head -1 | cut -d: -f1)
+marker_line=$(grep -n '=== the guest' "$dir/init" | head -1 | cut -d: -f1)
+first_echo=$(grep -n 'echo ' "$dir/init" | head -1 | cut -d: -f1)
+[[ -n $dmesg_line && -n $marker_line && -n $first_echo ]] || fail "init markers were not found"
+[[ $dmesg_line -lt $marker_line ]] || fail "dmesg -n 1 is not before the guest marker"
+[[ $dmesg_line -lt $first_echo ]] || fail "a guest line is printed before dmesg -n 1"
+
+grep -q 'lp->timeout_ns' "$dir/timeout.bpf.c" || fail "the program does not set timeout_ns"
+grep -q 'lp->cq_wait_idx = 1' "$dir/timeout.bpf.c" || fail "the program does not wait with no completion"
+if grep -q 'bpf_io_uring_submit_sqes' "$dir/timeout.bpf.c"; then
+	fail "the program submits an SQE"
+fi
+grep -q 'wait_res' "$dir/timeout.bpf.c" || fail "the program does not read wait_res"
+if grep -q 'IORING_OP_' "$dir/probe.c"; then
+	fail "the probe submits an opcode"
+fi
+grep -q 'RG_TIMEOUT_NS' "$dir/timeout.h" || fail "timeout.h has no deadline"
+grep -q 'RG_ALARM_SEC' "$dir/timeout.h" || fail "timeout.h has no alarm"
+
+grep -q '0128' docs/patches.org || fail "0128 missing from docs/patches.org"
+grep -q '| 0128 |' README.md || fail "0128 missing from README.md patch table"
+grep -q '0128' CHANGELOG.md || fail "0128 missing from CHANGELOG.md"
+grep -q '0128' docs/literature.org || fail "0128 missing from docs/literature.org"
+grep -q '0128' README.md || fail "README does not mention 0128"
+
+bash -n "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+bash "$dir/run.sh" --selftest
+bash "$dir/w1.sh" --selftest
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'uring-bpf-timeout harness selftest: passed'

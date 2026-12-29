@@ -1,0 +1,133 @@
+From 96eacb802b8515b38c6c958e3f60e9520f7e6829 Mon Sep 17 00:00:00 2001
+From: Artem Andreenko <miolini@gmail.com>
+Date: Tue, 15 Dec 2026 15:46:59 -0800
+Subject: [PATCH] io_uring/loop: add timeout support for BPF event loops
+
+Backport of 96eacb802b8515b38c6c958e3f60e9520f7e6829 ("io_uring/loop: add
+timeout support for BPF event loops"). Linux 7.4 does not contain it.
+The hunks apply with no edit. Only io_uring/loop.c, io_uring/loop.h, and
+io_uring/bpf-ops.c change. 0106 does not edit those files, and 0118 does
+not either. develop had already published 0124, so this backport is 0128.
+
+io_loop_wait() sleeps in schedule() until a completion, local work, or a
+signal. A BPF loop_step that has no completion queued cannot wake on a
+deadline, and posting IORING_OP_TIMEOUT would put an extra completion on
+the ring. struct iou_loop_params gains flags, timeout_ns, and wait_res.
+flags must be 0. timeout_ns is an absolute deadline on the ring clock, and
+0 leaves the wait unchanged. The kernel writes wait_res: 0 when the wait
+does not sleep or is woken by an event, and -ETIME when the deadline
+passes. The deadline is read under uring_lock, after local work and a
+ready completion have already been noticed, and the sleep uses
+schedule_hrtimeout_range_clock() on the ring clockid.
+
+---
+diff --git a/io_uring/bpf-ops.c b/io_uring/bpf-ops.c
+index 419a515a3a0df9..6dd69dd172594e 100644
+--- a/io_uring/bpf-ops.c
++++ b/io_uring/bpf-ops.c
+@@ -107,7 +107,7 @@ static int bpf_io_btf_struct_access(struct bpf_verifier_log *log,
+ 	const struct btf_type *t = btf_type_by_id(reg->btf, reg->btf_id);
+ 
+ 	if (t == loop_params_type) {
+-		if (off + size <= offsetofend(struct iou_loop_params, cq_wait_idx))
++		if (off + size <= offsetofend(struct iou_loop_params, timeout_ns))
+ 			return SCALAR_VALUE;
+ 	}
+ 
+diff --git a/io_uring/loop.c b/io_uring/loop.c
+index 2340459164a1ad..3420c63c403b15 100644
+--- a/io_uring/loop.c
++++ b/io_uring/loop.c
+@@ -1,4 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/hrtimer.h>
++
+ #include "io_uring.h"
+ #include "wait.h"
+ #include "loop.h"
+@@ -19,6 +21,10 @@ static inline void io_loop_wait_finish(struct io_ring_ctx *ctx)
+ static void io_loop_wait(struct io_ring_ctx *ctx, struct iou_loop_params *lp,
+ 			 unsigned nr_wait)
+ {
++	clockid_t clockid = ctx->clockid;
++	ktime_t expires;
++	int ret = -EINTR;
++
+ 	io_cq_wait_arm(ctx, nr_wait);
+ 
+ 	if (unlikely(io_local_work_pending(ctx) ||
+@@ -28,10 +34,26 @@ static void io_loop_wait(struct io_ring_ctx *ctx, struct iou_loop_params *lp,
+ 		return;
+ 	}
+ 
++	if (lp->timeout_ns) {
++		expires = ns_to_ktime(min_t(u64, lp->timeout_ns, KTIME_MAX));
++		if (ktime_compare(io_get_time(ctx), expires) >= 0) {
++			io_loop_wait_finish(ctx);
++			lp->wait_res = -ETIME;
++			return;
++		}
++	}
++
+ 	mutex_unlock(&ctx->uring_lock);
+-	schedule();
++	if (lp->timeout_ns)
++		ret = schedule_hrtimeout_range_clock(&expires, 0,
++						     HRTIMER_MODE_ABS, clockid);
++	else
++		schedule();
+ 	io_loop_wait_finish(ctx);
+ 	mutex_lock(&ctx->uring_lock);
++
++	if (!ret)
++		lp->wait_res = -ETIME;
+ }
+ 
+ static int __io_run_loop(struct io_ring_ctx *ctx)
+@@ -50,6 +72,10 @@ static int __io_run_loop(struct io_ring_ctx *ctx)
+ 		if (step_res != IOU_LOOP_CONTINUE)
+ 			return -EINVAL;
+ 
++		if (unlikely(lp.flags & ~IOU_LOOP_F_MASK))
++			return -EINVAL;
++
++		lp.wait_res = 0;
+ 		nr_wait = io_loop_nr_cqes(ctx, &lp);
+ 		if (nr_wait > 0)
+ 			io_loop_wait(ctx, &lp, nr_wait);
+diff --git a/io_uring/loop.h b/io_uring/loop.h
+index 4dd4fb3aefefca..a9d7bd4fc38e0f 100644
+--- a/io_uring/loop.h
++++ b/io_uring/loop.h
+@@ -4,12 +4,31 @@
+ 
+ #include <linux/io_uring_types.h>
+ 
++#define IOU_LOOP_F_MASK			0U
++
+ struct iou_loop_params {
+ 	/*
+ 	 * The CQE index to wait for. Only serves as a hint and can still be
+ 	 * woken up earlier.
+ 	 */
+ 	__u32			cq_wait_idx;
++	/*
++	 * Wait control flags (must be 0).
++	 */
++	__u32			flags;
++	/*
++	 * Optional absolute wait deadline in nanoseconds on the ring's clock
++	 * (host time, matching bpf_ktime_get_*). Zero disables the timeout.
++	 * Persists across loop_step() iterations until modified by the BPF
++	 * program.
++	 */
++	__u64			timeout_ns;
++	/*
++	 * Output status from the previous wait (read-only for BPF):
++	 * 0 if woken by events/work or no wait occurred, -ETIME if the wait
++	 * expired due to @timeout_ns.
++	 */
++	__s32			wait_res;
+ };
+ 
+ enum {
