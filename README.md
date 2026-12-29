@@ -86,8 +86,9 @@ The before and after for `0119` through `0124`, which shipped in v7.4-17:
 `CHANGELOG.md`.
 The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
-`0132`, `0133`, `0135`, and `0136` are not in a release tag. Their before and after are under
-`## Unreleased` in `CHANGELOG.md`.
+`0132`, `0133`, and `0135` are unreleased. Their before and after are in `CHANGELOG.md`.
+`0134` is not in a tagged release. Its before and after are in `CHANGELOG.md`.
+`0136` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -207,6 +208,7 @@ block does not match.
 | 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
 | 0132 | loop: retry short writes | Ville Baillie <ville@vmb-tech.com>: Backport of 59c18a860a42 ("loop: retry short writes"). commit 59c18a860a42 |
 | 0133 | virtio_blk: restore the cache mode after a device reset | Haishuang Yan <yanhaishuang@cmss.chinamobile.com>: Backport of fe225321b902 ("virtio_blk: restore the cache mode after a device reset"). commit fe225321b902 |
+| 0134 | btrfs: fix folio preparation for nowait buffered writes | Filipe Manana <fdmanana@suse.com>: If we have a nowait buffered write, in copy_one_range(), we are always passing false as the nowait argument to prepare_one_folio(), instead of passing the value of the nowait argument that copy_one_range() receives. commit 31ac0b8de66b |
 | 0135 | xfs: don't drop inode32 on a remount without inode32 or inode64 | Yifan Feng <evanfengff@gmail.com>: Backport of 20aad2c2cca73c7fcc87d586f6d76dbdfa955856 ("xfs: don't drop inode32 on a remount without inode32 or inode64"). commit 20aad2c2cca7 |
 | 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
 <!-- linux-rg-patch-table:end -->
@@ -550,6 +552,29 @@ With this patch the result was
 a KASAN fault or a lockdep warning, and debug_locks stayed 1.
 `drivers/block/virtio_blk.o` has no warning with `W=1` for GCC or Clang.
 `ci/virtio-blk-cache-restore` runs that guest. s2idle is not measured here.
+`0134` passes the `nowait` argument of `copy_one_range()` into
+`prepare_one_folio()`. A buffered `RWF_NOWAIT` write of a plain COW
+file returns `EAGAIN` before that function. The guest marks the empty
+file `FS_NOCOW_FL` and fallocates one page, drops it with
+`POSIX_FADV_DONTNEED`, and checks `mincore`. A read of that page on
+btrfs over `dm-delay` holds the folio lock for a 3000 ms read delay
+while `pwritev2` of the same page uses `RWF_NOWAIT`. One QEMU TCG boot
+of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs,
+2 GiB, virtio-blk, a 256 MiB image, crc32c, generic KASAN and lockdep.
+This machine has no KVM device. The read delay is 3000 ms and the write
+delay is 0. Both boots printed `reader state=D wchan=folio_wait_bit_common`
+before the racing write. Without this patch the result was
+`btrfs-nowait-folio: result delay_ms=3000 read_ms=3140 write_ms=1779 write_ret=4096 write_errno=0 read_ret=4096 read_errno=0 read_alive=1 read_state=R read_wchan=0 data=b2 read_data=b2 follow_ret=4096 follow_errno=0 follow_ms=2`.
+The write returned 4096 after 1779 ms and the page became `b2`. With
+this patch the result was
+`btrfs-nowait-folio: result delay_ms=3000 read_ms=3166 write_ms=14 write_ret=-1 write_errno=11 read_ret=4096 read_errno=0 read_alive=1 read_state=D read_wchan=folio_wait_bit_common data=a1 read_data=a1 follow_ret=4096 follow_errno=0 follow_ms=47`.
+The write returned -1 with errno 11 after 14 ms, the page stayed `a1`,
+and the read was still in disk sleep. A later nowait write returned
+4096 on both kernels, in 2 ms and in 47 ms. Neither guest reported a
+KASAN fault or a lockdep warning, and `debug_locks` stayed 1. A TCG
+time is not a time on a machine. The guest is one 4096-byte page.
+`fs/btrfs/file.o` has no warning with `W=1` for GCC or Clang.
+`ci/btrfs-nowait-folio` runs that guest.
 
 `0135` keeps inode32 when a remount names neither inode32 nor inode64.
 A remount context starts as inode64, so `xfs_fs_reconfigure()` clears
@@ -883,8 +908,9 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
-v7.4-18 shipped `0125` through `0131`. `0132`, `0133`, `0135`, and `0136` are measured
-below and are not in a release tag.
+v7.4-18 shipped `0125` through `0131`.
+`0132`, `0133`, and `0135` are unreleased. Their rows are below.
+`0134` and `0136` are measured below and are not in a release tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -942,6 +968,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0132`, buffered loop write of 8192 bytes whose FUSE backing file returns 4096 | `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0`, one write `offset=0 length=8192 reply=4096` | `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0`, retry `offset=4096 length=4096 reply=4096` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `FOPEN_DIRECT_IO`, `dio=0` |
 | `0133` (unreleased), virtio-blk `cache_type` after a PCI function reset | `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0` | `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep; debug_locks stayed 1 |
+| `0134`, `RWF_NOWAIT` `pwritev2` while a read holds the folio | `write_ms=1779 write_ret=4096 data=b2 read_ms=3140` | `write_ms=14 write_ret=-1 write_errno=11 data=a1 read_state=D read_ms=3166` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep, `dm-delay` read 3000 ms |
 | `0135`, inode32 XFS remounted by `/dev/vda` with noatime and neither inode width named | `before=inode32`, `after=inode64`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0` | `before=inode32`, `after=inode32`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, 512 MiB, generic KASAN and lockdep; before the remount both read `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`; `named=inode32` on both, and that named remount is not the gate |
 | `0136`, `FIONREAD` on a passive MPTCP Fast Open with 500 SYN bytes | `fionread=2147483647`, `read=500`, `token=4028039729` | `fionread=500`, `read=500`, `token=137040766` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep, `tcp_fastopen=3`, `TCP_FASTOPEN_NO_COOKIE` |
 
@@ -1011,6 +1038,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an OOM policy and with one, in a virtual machine
 - `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
 - `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the ends of the subvolume sync queue, with `0109` and without it, in a virtual machine
+- `.github/workflows/btrfs-nowait-folio.yml` -- a delayed btrfs read holding a folio while another task calls `pwritev2` with `RWF_NOWAIT`, with `0134` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/btrfs-qgroup-sysfs.yml` -- quota off and on while another task reads `qgroups/0_<id>/referenced`, with `0129` and without it, with KASAN, lockdep, and delayed kobject release, in a virtual machine
 - `.github/workflows/btrfs-shrink-enospc.yml` -- a device shrink that fails relocation with `-ENOSPC`, then a write that needs a new chunk, with `0122` and without it, in a virtual machine
 - `.github/workflows/btrfs-subvol-wait.yml` -- `BTRFS_IOC_SUBVOL_SYNC_WAIT` after a subvolume deletion, and `FS_IOC_GETFSLABEL` into a buffer filled with `X`, with `0121` and without it, with KASAN and lockdep, in a virtual machine

@@ -86,6 +86,44 @@ reason for each patch.
     device is modern-only on a root port. s2idle is not measured here.
     The numbers above are the PCI function reset. Drop it when
     the base kernel has fe225321b902.
+- `0134` passes the `nowait` argument of `copy_one_range()` into
+  `prepare_one_folio()`. It is Filipe Manana's `31ac0b8de66b`
+  ("btrfs: fix folio preparation for nowait buffered writes"), which
+  Linux 7.4 does not contain. Only `fs/btrfs/file.c` changes. The hunk
+  applies at line 1231, 11 lines earlier than upstream, and the call
+  that changes is the one that passed `false`. Nothing else in the
+  series edits that line. `0105` edits other parts of `file.c`. This
+  patch does not edit `fs/btrfs/extent_io.c`, `fs/btrfs/inode.c`,
+  `fs/btrfs/ioctl.c`, or `fs/btrfs/volumes.c`. A buffered
+  `RWF_NOWAIT` write of a plain COW file returns `EAGAIN` from
+  `btrfs_write_check()` before `copy_one_range()`. The guest marks the
+  empty file `FS_NOCOW_FL` (`flags=0x800000`) and fallocates the page,
+  which leaves the prealloc inode flag set, so the nowait write reaches
+  folio preparation. The page is then dropped with `POSIX_FADV_DONTNEED`
+  and checked with `mincore`. A read of that page on btrfs over
+  `dm-delay` holds the folio lock until a 3000 ms read delay completes.
+  `pwritev2` of the same page uses `RWF_NOWAIT`. One QEMU TCG boot of
+  each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB,
+  virtio-blk, a 256 MiB image, crc32c, generic KASAN and lockdep. This
+  machine has no KVM device. The read delay is 3000 ms and the write
+  delay is 0. Both boots printed
+  `reader state=D wchan=folio_wait_bit_common` before the racing write.
+  Without this patch the result was
+  `btrfs-nowait-folio: result delay_ms=3000 read_ms=3140 write_ms=1779 write_ret=4096 write_errno=0 read_ret=4096 read_errno=0 read_alive=1 read_state=R read_wchan=0 data=b2 read_data=b2 follow_ret=4096 follow_errno=0 follow_ms=2`.
+  The write returned 4096 after 1779 ms and the page became `b2`. The
+  read was still alive and finished at 3140 ms. With this patch the
+  result was
+  `btrfs-nowait-folio: result delay_ms=3000 read_ms=3166 write_ms=14 write_ret=-1 write_errno=11 read_ret=4096 read_errno=0 read_alive=1 read_state=D read_wchan=folio_wait_bit_common data=a1 read_data=a1 follow_ret=4096 follow_errno=0 follow_ms=47`.
+  The write returned -1 with errno 11 after 14 ms, the page stayed
+  `a1`, and the read was still in disk sleep. The read finished at
+  3166 ms. A later nowait write, after the read, returned 4096 on both
+  kernels, in 2 ms without the patch and in 47 ms with it. Neither
+  guest reported a KASAN fault or a lockdep warning, and `debug_locks`
+  stayed 1. The log has the QEMU ACPI method abort. A TCG time is not a
+  time on a machine. The guest is one 4096-byte page. `fs/btrfs/file.o`
+  has no warning with `W=1` for GCC or Clang. `ci/btrfs-nowait-folio`
+  runs the guest. Drop it when the base kernel has 31ac0b8de66b.
+
 - `0135` keeps inode32 across a remount that names neither inode32 nor
   inode64. It is Yifan Feng's `20aad2c2cca73c7fcc87d586f6d76dbdfa955856`
   ("xfs: don't drop inode32 on a remount without inode32 or inode64"),
@@ -131,7 +169,6 @@ reason for each patch.
     `W=1` for GCC or Clang, with generic KASAN and lockdep.
     `ci/xfs-inode32-remount` runs the guest. Drop the patch when the
     base kernel has `20aad2c2cca73c7fcc87d586f6d76dbdfa955856`.
-
 - `0136` reports the bytes queued by a passive MPTCP Fast Open instead of
   `INT_MAX`. It is Geliang Tang's `4d7816260f9e` ("mptcp: fix TFO
   SIOCINQ overflow in mptcp_inq_hint"), developed with Matthieu Baerts.
