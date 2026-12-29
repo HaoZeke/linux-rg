@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-18 - 2026-12-29
+
 - `0125` keeps the HTB dequeue scan start in the active row when a leaf
   drops its last packet from dequeue. It is Dickson Wu's `23f91f156659`
   ("net/sched: htb: keep dequeue start in the active row"), which Linux
@@ -35,7 +37,7 @@ reason for each patch.
     or a lockdep warning. `debug_locks` stayed 1, and the init check
     count was 0. `net/sched/sch_htb.o` has no warning with `W=1` for GCC
     or Clang, with generic KASAN and lockdep. `ci/htb-dequeue-spin` runs
-    the guest. This patch is not in a release tag. Drop it when the
+    the guest. Drop it when the
     base kernel has 23f91f156659.
 
 - `0126-kvm-coalesced-mmio-reject-zone-size.patch` backports 9afe49408a4e
@@ -43,8 +45,7 @@ reason for each patch.
   Linux 7.4 does not contain it. Only `virt/kvm/coalesced_mmio.c` changes,
   and the hunks apply with no edit. `0107` edits `virt/kvm/eventfd.c` and
   `virt/kvm/kvm_main.c`. `0110` edits `virt/kvm/dirty_ring.c`. This patch
-  does not. This patch is not in a release
-  tag.
+  does not.
   - `zone->size` is a `u32`. `kvm_io_bus_register_dev()` stores that value
     as an `int`. A size of `0x80000000` or more becomes negative.
     `coalesced_mmio_in_range()` returns 0 for a negative length, so the
@@ -87,7 +88,7 @@ reason for each patch.
   the flush itself shut it down. `xfs_remount_rw()` returns `EIO` when
   the filesystem is shut down. v7.4-17 shipped through `0124`. `0125`
   is the HTB dequeue backport and `0126` is the coalesced MMIO
-  backport, so this backport is `0127`. It is not in a release tag yet.
+  backport, so this backport is `0127`.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
     KVM, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. The guest
     writes one dirty page, shuts the filesystem down with
@@ -120,7 +121,7 @@ reason for each patch.
   absolute deadline on the ring clock, and 0 leaves the wait unchanged. The
   kernel writes `wait_res`: 0 when the wait does not expire, and -ETIME when
   it does. The sleep uses `schedule_hrtimeout_range_clock()` on the ring
-  clockid. This patch is not in a release tag yet.
+  clockid.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
     KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The patched `loop_step`
     sets `timeout_ns` 100000000 ns ahead and submits nothing. The unpatched
@@ -182,7 +183,7 @@ reason for each patch.
     `kobject: '0_257' ((____ptrval____)): kobject_release, parent 0000000000000000 (delayed 3000)`.
   - `fs/btrfs/qgroup.o` and `fs/btrfs/sysfs.o` have no warning with
     `W=1` for GCC or Clang, with generic KASAN and lockdep.
-    `ci/btrfs-qgroup-sysfs` runs the guest. This patch is not in a release tag.
+    `ci/btrfs-qgroup-sysfs` runs the guest.
     Drop it when the base kernel has b64271a138d6.
 
 - `0130` bounds a backward QFQ slot rotation. It is Lin Jiapeng's
@@ -197,7 +198,7 @@ reason for each patch.
   and damages the following slot-list pointer. The next dequeue reads
   that pointer in `qfq_choose_next_agg()`. The backward step is now
   limited by the highest occupied slot. develop had already published
-  `0125`. This backport is `0130`. It is not in a release tag. Drop it
+  `0125`. This backport is `0130`. Drop it
   when the base kernel has `00f3452069c904`.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`, 1
     vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep. The guest puts
@@ -231,8 +232,7 @@ reason for each patch.
   returns nothing, so the queued packet is not delivered. The ring is now
   sized to at least `2 * limit + 1` slots. When the span reaches the mask,
   the live packets are packed in order before the packet is admitted.
-  develop had already published `0124`, so this backport is `0131`. It is
-  not in a tag yet.
+  develop had already published `0124`, so this backport is `0131`.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
     KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
     lockdep. The guest stopped the single transmit queue and matched a

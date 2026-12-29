@@ -83,8 +83,9 @@ v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
 `CHANGELOG.md`.
 The before and after for `0119` through `0124`, which shipped in v7.4-17:
-`CHANGELOG.md`. `0125`, `0126`, `0127`, `0128`, `0129`, `0130`, and `0131` are not in a tag
-yet. Their before and after are in `CHANGELOG.md` under Unreleased.
+`CHANGELOG.md`.
+The before and after for `0125` through `0131`, which shipped in v7.4-18:
+`CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -413,7 +414,7 @@ With it the result was
 `magic=1 peer=1 drop_seen=0 other=0 early=19879628 late=75028108 magic_ms=2154 stack=0`.
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `net/sched/sch_htb.o` has no warning with `W=1`
-for GCC or Clang. This patch is not in a release tag.
+for GCC or Clang.
 `ci/htb-dequeue-spin` runs that guest.
 
 `0126` rejects a coalesced MMIO zone whose size does not fit in an `int`.
@@ -428,14 +429,14 @@ when `pio` is not 0 or 1. One QEMU TCG boot of each kernel, 2 vCPUs and
 A 4-byte zone stayed `small_reg=0 small_unreg=0` on both, and both results
 had `kasan=0 lockdep=0`. `debug_locks` stayed 1.
 `virt/kvm/coalesced_mmio.o` has no warning with `W=1` for GCC or Clang.
-This patch is not in a release tag. Only `virt/kvm/coalesced_mmio.c`
+Only `virt/kvm/coalesced_mmio.c`
 changes. `ci/kvm-coalesced-mmio` runs the guest.
 
 `0127` lets a shut down XFS filesystem remount read-only. `xfs_remount_ro()`
 no longer fails the remount when `sync_filesystem()` returns `EIO` after
 the shutdown, and `xfs_remount_rw()` returns `EIO` while the filesystem
 is shut down. Only `fs/xfs/xfs_super.c` changes. `0117` still owns
-`fs/xfs/xfs_file.c`. This patch is not in a release tag yet. One QEMU TCG
+`fs/xfs/xfs_file.c`. One QEMU TCG
 boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs,
 2 GiB, virtio-blk, generic KASAN and lockdep. Both guests reported
 `write_errno=5`. Without the patch `remount,ro` returned -1 with errno 5
@@ -463,7 +464,7 @@ elapsed_ns=101259992 bpf_elapsed_ns=100526315 delta_ns=100000000
 armed=1 timeout_ns=13686840456 cq_tail=0 sq_tail=0`. Neither guest
 reported a KASAN fault or a lockdep warning, and `debug_locks` stayed
 1. `io_uring/loop.o` and `io_uring/bpf-ops.o` have no warning with
-`W=1` for GCC or Clang. This patch is not in a release tag yet.
+`W=1` for GCC or Clang.
 `ci/io-uring-bpf-loop-timeout` runs that guest.
 
 `0129` frees a qgroup from `qgroup_release()` when the last kobject
@@ -479,7 +480,7 @@ id=5 referenced=0 paths=3`, `debug_locks` was 0, and the log had 564
 first of those was a write of size 232 at `ffff888071d5e4e0`. With the patch
 the result was `cycles=4 reads=250 span=247 ms=2379 id=5 referenced=0
 paths=3`, `debug_locks` stayed 1, and the log had no KASAN report.
-This patch is not in a release tag. `ci/btrfs-qgroup-sysfs` runs
+`ci/btrfs-qgroup-sysfs` runs
 that guest.
 
 `0130` bounds a backward QFQ slot rotation. The guest puts TBF over QFQ
@@ -488,7 +489,7 @@ and sends 512-byte frames. Without the patch the log reports
 `tbf_dequeue` and `packet_sendmsg`. With the patch the same guest prints
 `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, and no KASAN or
 lockdep report. `net/sched/sch_qfq.o` has no warning with `W=1` for GCC
-or Clang. This patch is not in a release tag.
+or Clang.
 `ci/qfq-slot-rotation` runs that guest.
 `0131` packs the CHOKe ring before an admit that would step `tail` onto
 `head`. An interior match clears a slot and leaves the span in place.
@@ -504,7 +505,7 @@ result was
 All 4 queued packets were delivered, including the anchor. Neither guest
 reported a KASAN fault or a lockdep warning, and `debug_locks` stayed 1.
 `net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
-This patch is not in the 7.4-17 tag. `ci/choke-ring-wrap` runs that guest.
+`ci/choke-ring-wrap` runs that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -787,13 +788,13 @@ foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
 effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
 does not apply to a child scope.
 
-## What v7.4-13 through v7.4-17 measured
+## What v7.4-13 through v7.4-18 measured
 
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
-`0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
-`0125`, `0126`, `0127`, `0128`, `0129`, `0130`, and `0131` are not in a tag yet.
+`0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
+v7.4-18 shipped `0125` through `0131`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -848,7 +849,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0129`, `BUG: KASAN:` lines, and the write in `qgroup_release` | 564 lines; the first is a write of size 8 in `enqueue_timer` at `ffff888071f46d70`; 12 are `qgroup_release+0x10/0x20`, and the first of those is a write of size 232 at `ffff888071d5e4e0` | 0 lines, no report | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN, lockdep, and delayed kobject release; quota off and on while another task reads `qgroups/0_<id>/referenced` |
 | `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
-| `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; not in a tag yet |
+| `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
