@@ -34,7 +34,6 @@ log=${LOG:-$work/serial.log}
 kernel_kind=${KERNEL:-new}
 njobs=${JOBS:-$(nproc)}
 hard='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:'
-frames='qgroup_release|delayed_work_timer_fn|kobject_delayed_cleanup|kobject_cleanup|kobject_release|kobject_put|__queue_work|process_one_work|__run_timers|call_timer_fn|get_work_pool|enqueue_timer|__list_del_entry_valid_or_report|__list_add_valid_or_report|move_linked_works|assign_work'
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -62,6 +61,28 @@ field() {
 
 is_uint() {
 	[[ $1 =~ ^[0-9]+$ ]]
+}
+
+check_frees() {
+	local log_path=$1 msg rc
+	set +e
+	msg=$(python3 - "$log_path" << 'PY'
+import sys
+
+lines = open(sys.argv[1], errors="replace").read().splitlines()
+start = lines.index("=== dmesg")
+for i, line in enumerate(lines[start + 1:], start + 1):
+    if "Freed by task" not in line:
+        continue
+    window = "\n".join(lines[i:i + 18])
+    if "btrfs_free_qgroup_config" not in window and "btrfs_remove_qgroup" not in window:
+        print("a free was not a qgroup")
+        raise SystemExit(1)
+PY
+)
+	rc=$?
+	set -e
+	[[ $rc -eq 0 ]] || die "${msg:-a free was not a qgroup}"
 }
 
 check_order() {
@@ -147,7 +168,6 @@ check_log() {
 	[[ $paths -ge 1 ]] || die "qgroup path count is $paths"
 	check_order "$log_path"
 
-	kasan_re="(slab-)?use-after-free in (${frames})"
 	case $expect in
 	fixed)
 		if grep -qE "$hard" "$log_path"; then
@@ -164,17 +184,18 @@ check_log() {
 		if ! grep -qE 'KASAN: (slab-)?use-after-free in qgroup_release' "$log_path"; then
 			die 'old kernel did not report KASAN use-after-free in qgroup_release'
 		fi
-		bad=$(grep 'KASAN:' "$log_path" | grep -Ev "$kasan_re" || true)
+		bad=$(grep 'KASAN:' "$log_path" | grep -Ev 'KASAN: (slab-)?use-after-free' || true)
 		if [[ -n $bad ]]; then
 			printf '%s\n' "$bad" >&2
 			die 'old kernel has a KASAN report outside the qgroup release'
 		fi
 		other=$(grep -E 'UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:' "$log_path" |
-			grep -Ev "BUG: KASAN: ${kasan_re}" || true)
+			grep -Ev 'BUG: KASAN: (slab-)?use-after-free' || true)
 		if [[ -n $other ]]; then
 			printf '%s\n' "$other" >&2
 			die 'old kernel has a warning outside the qgroup release'
 		fi
+		check_frees "$log_path"
 		grep -qE '^btrfs-qgroup-sysfs: debug_locks=(0|1)$' "$log_path" ||
 			die 'debug_locks is missing'
 		;;

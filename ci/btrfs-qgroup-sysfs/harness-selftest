@@ -149,6 +149,9 @@ BUG: KASAN: use-after-free in delayed_work_timer_fn+0x20/0x80
 BUG: KASAN: use-after-free in kobject_cleanup+0x40/0x200
 BUG: KASAN: use-after-free in qgroup_release+0x14/0x40
 Write of size 8 at addr ffff88800abc0080 by task kworker/0:1/42
+Freed by task 84:
+ kfree
+ btrfs_free_qgroup_config
 Disabling lock debugging due to kernel taint
 btrfs-qgroup-sysfs: debug_locks=0
 btrfs-qgroup-sysfs: init 0 checks failed
@@ -223,6 +226,11 @@ sed 's/in qgroup_release/in other_func/' "$tmp/bug.log" >"$tmp/other.log"
 out=$(expect_fail 'other function' env REPLAY_LOG="$tmp/other.log" REPLAY_STATUS=0 \
 	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
 grep -q 'qgroup_release' <<<"$out" || fail "a different KASAN frame was accepted: $out"
+
+sed 's/btrfs_free_qgroup_config/other_free/' "$tmp/bug.log" >"$tmp/freelog.log"
+out=$(expect_fail 'other free' env REPLAY_LOG="$tmp/freelog.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'a free was not a qgroup' <<<"$out" || fail "another free was accepted: $out"
 
 cp "$tmp/bug.log" "$tmp/extra.log"
 printf 'BUG: KASAN: slab-out-of-bounds in btrfs_show_u64+0x10/0x40\n' >>"$tmp/extra.log"
