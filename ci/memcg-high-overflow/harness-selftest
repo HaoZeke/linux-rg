@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# The overflow patch is listed, and the guest harness names its checks.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0120-mm-memcg-memory-high-throttle-overflow.patch
+grep -q "$patch" PKGBUILD || fail 'PKGBUILD does not list 0120'
+grep -q 'check_mul_overflow(max_overage, max_overage, &penalty_jiffies)' "$patch" ||
+	fail 'missing the first overflow check'
+grep -q 'check_mul_overflow(penalty_jiffies, (u64)HZ, &penalty_jiffies)' "$patch" ||
+	fail 'missing the HZ overflow check'
+grep -q 'return MEMCG_MAX_HIGH_DELAY_JIFFIES;' "$patch" || fail 'missing the cap return'
+if grep -q 'Signed-off-by\|Co-authored-by\|Kitline-Change' "$patch"; then
+	fail 'the patch carries a trailer'
+fi
+if grep -q '^diff --git a/[^m]' "$patch"; then
+	fail 'the patch edits a file other than mm/memcontrol.c'
+fi
+python3 - << 'PY'
+product = ((2049 - 1) << 20) ** 2 * 1000
+low = product & ((1 << 64) - 1)
+if low != 0 or product == 0:
+    raise SystemExit('the published product does not wrap to 0')
+PY
+
+# The patch file is ASCII.
+python3 - "$patch" << 'PY'
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+if any(b > 127 for b in raw):
+    raise SystemExit('the patch is not ASCII')
+PY
+
+wf=.github/workflows/memcg-high-overflow.yml
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail 'workflow branches'
+grep -q 'ubuntu-24.04' "$wf" || fail 'workflow runner'
+grep -q 'cancel-in-progress: ${{ github.ref != '"'"'refs/heads/main'"'"' }}' "$wf" ||
+	fail 'workflow concurrency'
+
+bash -n ci/memcg-high-overflow/run.sh
+bash -n ci/memcg-high-overflow/w1.sh
+bash -n ci/memcg-high-overflow/init
+grep -q 'console-drain' ci/memcg-high-overflow/init || fail 'guest does not drain the console'
+grep -q 'console-drain.c' ci/memcg-high-overflow/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/memcg-high-overflow/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/memcg-high-overflow/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'QEMU timed out' ci/memcg-high-overflow/run.sh || fail 'no QEMU timeout check'
+grep -q 'status -eq 124' ci/memcg-high-overflow/run.sh || fail 'timeout status 124 is not checked'
+grep -q 'status -eq 137' ci/memcg-high-overflow/run.sh || fail 'timeout status 137 is not checked'
+grep -q 'CONFIG_KASAN' ci/memcg-high-overflow/run.sh || fail 'KASAN is not checked'
+grep -q 'kasan on' ci/memcg-high-overflow/run.sh || fail 'the guest KASAN line is not checked'
+grep -q 'pipefail' ci/memcg-high-overflow/w1.sh || fail 'W=1 does not use pipefail'
+grep -q 'warning:' ci/memcg-high-overflow/w1.sh || fail 'W=1 does not look for warnings'
+grep -q 'schedule_timeout_killable' ci/memcg-high-overflow/high-touch.c ||
+	fail 'the guest does not trace schedule_timeout_killable'
+grep -q 'memory.high' ci/memcg-high-overflow/high-touch.c || fail 'the guest does not set memory.high'
+grep -q '2049' ci/memcg-high-overflow/high-touch.c || fail 'the guest does not target 2049 pages'
+grep -q '4096' ci/memcg-high-overflow/high-touch.c || fail 'the guest does not set a one-page high limit'
+
+gcc -O2 -Wall -Wextra -Werror -c -o /tmp/high-touch.o ci/memcg-high-overflow/high-touch.c
+gcc -O2 -Wall -Wextra -Werror -c -o /tmp/console-drain.o ci/memcg-high-overflow/console-drain.c
+rm -f /tmp/high-touch.o /tmp/console-drain.o
+echo 'memcg-high-overflow harness selftest: passed'

@@ -5,6 +5,29 @@ reason for each patch.
 
 ## Unreleased
 
+- `0120` returns the `2*HZ` cap from `calculate_high_delay()` when
+  `max_overage * max_overage * HZ` wraps. It is Hui Zhu's `8c39188733b1`
+  ("mm: memcg: fix memory.high throttle lost to u64 overflow"), which
+  Linux 7.4 does not contain. The diff is that commit with no edit. It
+  applies on top of `0075`, `0085`, `0087` and `0097`. Only
+  `mm/memcontrol.c` changes. `memory.high` has no lower bound. At HZ
+  1000 the product wraps once a cgroup is about 130 times over its
+  limit, and the wrapped value can be 0. With `memory.high` of one page
+  and usage of 2049 pages, `max_overage` is 2^31, the product is 0, and
+  the caller takes the `penalty_jiffies <= HZ / 100` exit. That skips
+  the sleep and the reclaim retry. `check_mul_overflow()` returns
+  `MEMCG_MAX_HIGH_DELAY_JIFFIES` (`2*HZ`) when the product wraps.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep, HZ 1000. The
+    guest put a user task in a cgroup, set `memory.high` to 4096 bytes
+    and `memory.max` to 2049 pages, and touched one page so usage became
+    2049.
+  - Without this patch `schedule_timeout_killable` was not entered:
+    calls 0, timeout none.
+  - With this patch it was entered once, with timeout 2000.
+  - Usage was 2049 pages and `memory.high` was 4096 bytes on both.
+    Neither guest reported a KASAN fault or a lockdep warning.
+    `mm/memcontrol.o` has no warning with `W=1` for GCC or Clang.
 - `0121` returns 0 from `BTRFS_IOC_SUBVOL_SYNC_WAIT` with
   `BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE` once the cleaner has dropped the deleted
   subvolume, and `FS_IOC_GETFSLABEL` writes the terminating NUL. It is
@@ -58,7 +81,7 @@ reason for each patch.
   completion then drops its block from the bitmap, so `bd_count` can read 1
   while the page was written twice. The scan now skips a slot that already
   has `ZRAM_PP_SLOT`, while the slot lock is held. develop had already
-  published `0118`. `0119`, `0120`, and `0122` are not in the series. `0121` is the subvolume wait. This
+  published `0118`. `0119` and `0122` are not in the series. This
   backport is `0123`. Drop it when the base kernel is 7.5.
   - `ci/zram-writeback` writes one page at index 7, marks every slot idle,
     and stores `page_index=7` twice. The backing device is a 1 MiB file on

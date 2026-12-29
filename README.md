@@ -81,8 +81,8 @@ the guest and the limits of the run: `docs/v74-11-evidence.org`.
 The before and after for `0101` through `0112`, which shipped in v7.4-13,
 v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
-`CHANGELOG.md`. `0123` is not in a tag yet. Its before and after are in
-`CHANGELOG.md`.
+`CHANGELOG.md`. `0120`, `0121`, and `0123` are not in a tag yet. Their
+before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -187,6 +187,7 @@ block does not match.
 | 0116 | tick/nohz: stop the tick on user return and on polling idle | Marco Crivellari <marco.crivellari@suse.com>: Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 726f0bebc686 |
 | 0117 | xfs: don't take the IOLOCK for POSIX_FADV_WILLNEED | Josef Bacik <josef@bacik.io>: Backport of commit 4544bb18ff1c, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 4544bb18ff1c |
 | 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
+| 0120 | mm: memcg: fix memory.high throttle lost to u64 overflow | Hui Zhu <zhuhui@kylinos.cn>: Backport of commit 8c39188733b1, which Linux 7.4 does not contain. commit 8c39188733b1 |
 | 0121 | btrfs: succeed a finished subvolume wait and NUL-terminate the label | Shao Mingyin <shao.mingyin@zte.com.cn>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit aa897643068d |
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
 <!-- linux-rg-patch-table:end -->
@@ -314,6 +315,25 @@ closed fd 0, registered the epoll fd at fixed slot 0, and submitted the
 control with the fixed-file flag. The completion was -9 without the patch
 and 0 with it. `epoll_wait` saw the pipe only with the patch.
 `ci/io-uring-epoll-fixed` runs that guest.
+
+`0120` returns the `2*HZ` cap from `calculate_high_delay()` when the
+64-bit product of `max_overage` and `HZ` wraps. Only `mm/memcontrol.c`
+changes. It applies on top of `0075`, `0085`, `0087` and `0097`.
+`memory.high` has no lower bound. At HZ 1000 the product wraps once a
+cgroup is about 130 times over its limit, and the wrapped value can be
+0. With `memory.high` at one page and usage at 2049 pages,
+`max_overage` is 2^31, the product is 0, and the caller takes the
+`penalty_jiffies <= HZ / 100` exit. That skips the sleep and the
+reclaim retry. One QEMU TCG boot of each kernel, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep.
+A user task touched one more page. Without the patch
+`schedule_timeout_killable` was not entered (`calls=0`, `timeout=none`).
+With the patch it was entered once, with `timeout=2000`, which is
+`2*HZ` at HZ 1000. Usage was 2049 pages and `memory.high` was 4096
+bytes on both. Neither guest reported a KASAN fault or a lockdep
+warning. `mm/memcontrol.o` has no warning with `W=1` for GCC or Clang.
+This patch is not in the 7.4-16 tag.
+`ci/memcg-high-overflow` runs that guest.
 
 `0121` returns 0 from a `WAIT_FOR_ONE` subvolume sync once the cleaner
 drops the deleted subvolume, and writes the NUL at the end of the label.
@@ -622,8 +642,9 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, and v7.4-16 shipped
-`0113` through `0118`. `0121` and `0123` are not in that tag. The `0121` rows are one boot of v7.4-16 without that patch and one boot with it. `CHANGELOG.md` has
-the same before and after.
+`0113` through `0118`. `0120`, `0121`, and `0123` are not in that tag.
+The `0121` rows are one boot of v7.4-16 without that patch and one boot
+with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
 
 | Change | Before | After | Guest |
@@ -658,6 +679,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0116`, the same count during the following 1 s userspace spin | 12 | 12 | the same guest |
 | `0117`, sum of 40 `POSIX_FADV_WILLNEED` calls while a buffered write loops | 6.839 s (6.274-7.209) | 0.628 s (0.608-0.686) | five alternating QEMU TCG boots, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, 6 MiB XFS file, generic KASAN and lockdep |
 | `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB |
+| `0120`, entries of `schedule_timeout_killable` when a user task reaches 2049 pages with `memory.high` of 4096 | 0, timeout none | 1, timeout 2000 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, HZ 1000 |
 | `0121`, `WAIT_FOR_ONE` after deleting subvolume 256 | -1, errno 2, 61424145 us | 0, errno 0, 60400155 us, copied id 256 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep; the dead-root count went from 0 to 1 on the only attempt |
 | `0121`, `FS_IOC_GETFSLABEL` of `rg121` into a buffer filled with `X` | `7267313231585858`, byte 5 and byte 6 are 88 | `7267313231005858`, byte 5 is 0 and byte 6 is 88 | the same guest |
 | `0121`, `WAIT_FOR_ONE` of id 999999, which never existed | errno 2 in 111 us | errno 2 in 122 us | the same guest |
@@ -680,6 +702,16 @@ filesystem stays as it was, and so do `pread()` and `O_DIRECT`. The eight
 processes finish in 4.684 s, beside 2.857 s for one process, because the
 100 ms delays overlap. The time above one process fits CPU work under TCG
 and KASAN, and this run did not time the CPU separately.
+
+`0120` is not in the 7.4-16 tag. One QEMU TCG boot of each kernel,
+`qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN
+and lockdep, HZ 1000, put a user task in its own cgroup. `memory.high`
+was 4096 bytes and `memory.max` was 2049 pages. The task touched one
+page. Usage was 2049 pages on both kernels.
+`schedule_timeout_killable` was not entered without the patch. With the
+patch it was entered once, and the delay argument was 2000. That is
+`2*HZ` at HZ 1000. Neither guest reported a KASAN fault or a lockdep
+warning. `ci/memcg-high-overflow` runs that guest.
 
 ## Where the rest is
 
@@ -758,6 +790,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` and `kernel.yama.mdwe_privileged`, in a virtual machine
 - `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
+- `.github/workflows/memcg-high-overflow.yml` -- a user task 2048 pages over `memory.high` of one page, with `0120` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup rotation, with `0097` and without it, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then file-cache reads in a 512 MiB guest
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
