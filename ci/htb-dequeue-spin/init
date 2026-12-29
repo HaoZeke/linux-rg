@@ -1,0 +1,72 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# dmesg -n 1 runs before any guest marker. A printk stays in the ring
+# buffer until the dmesg dump, so it cannot split a marker line.
+export PATH=/bin
+failed=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs -o size=32M tmpfs /tmp
+
+dmesg -n 1
+console_rc=$?
+
+echo '=== the guest'
+if [ "$console_rc" -ne 0 ]; then
+	echo 'FAIL could not lower the console log level'
+	failed=$((failed + 1))
+fi
+
+if [ -r /proc/lockdep_stats ]; then
+	echo 'htb-dequeue-spin: lockdep on'
+else
+	echo 'htb-dequeue-spin: lockdep off'
+	failed=$((failed + 1))
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'htb-dequeue-spin: kasan on'
+else
+	echo 'htb-dequeue-spin: kasan off'
+	failed=$((failed + 1))
+fi
+
+if [ -w /proc/sys/kernel/kptr_restrict ]; then
+	echo 0 > /proc/sys/kernel/kptr_restrict || {
+		echo 'FAIL could not relax kptr_restrict'
+		failed=$((failed + 1))
+	}
+fi
+
+if [ -x /bin/htb-spin ]; then
+	/bin/htb-spin || {
+		echo 'FAIL htb-spin returned nonzero'
+		failed=$((failed + 1))
+	}
+else
+	echo 'FAIL htb-spin is missing'
+	failed=$((failed + 1))
+fi
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 5 || {
+	echo 'FAIL could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "htb-dequeue-spin: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "htb-dequeue-spin: init $failed checks failed"
+# "reboot: Power down" is a printk on this UART. Wait until the sentinel
+# has left the transmitter, or that printk can land in the middle of it.
+console-drain || sleep 1
+poweroff -f

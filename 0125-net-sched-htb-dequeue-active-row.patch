@@ -1,0 +1,47 @@
+From 23f91f156659afbd7a816d1695ea2a515262ef36 Mon Sep 17 00:00:00 2001
+From: Dickson Wu <dickson.wu@certik.com>
+Date: Thu, 4 Dec 2026 20:27:14 +0000
+Subject: [PATCH] net/sched: htb: keep dequeue start in the active row
+
+Backport of 23f91f156659 ("net/sched: htb: keep dequeue start in the
+active row"). Linux 7.4 does not contain it. Only net/sched/sch_htb.c
+changes, and the hunk applies with no edit. Nothing else in the series
+edits that file. This patch does not edit net/sched/sch_fq.c,
+net/sched/sch_fq_codel.c, or net/sched/sch_api.c.
+
+A leaf qdisc can drop its last queued packet from its dequeue callback.
+The backlog notification deactivates the HTB class while
+htb_dequeue_tree() still holds that class as the start of the scan. The
+scan already repairs start when the class is empty before dequeue. It
+does not repair start when dequeue itself empties the class. If another
+class in the row is not ready, the walk never returns to the removed
+start and spins with the root qdisc lock held.
+
+When the child returns NULL after the class has lost prio_activity, look
+up the next active leaf and move the scan start if the removed class was
+the start. The scan then continues, so a later dequeue can still send
+from a class that was not ready on this pass.
+
+---
+ net/sched/sch_htb.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/net/sched/sch_htb.c b/net/sched/sch_htb.c
+--- a/net/sched/sch_htb.c
++++ b/net/sched/sch_htb.c
+@@ -917,6 +917,15 @@
+ 		if (likely(skb != NULL))
+ 			break;
+ 
++		if (unlikely(!cl->prio_activity)) {
++			struct htb_class *next = htb_lookup_leaf(hprio, prio);
++
++			if (cl == start)
++				start = next;
++			cl = next;
++			goto next;
++		}
++
+ 		qdisc_warn_nonwc("htb", cl->leaf.q);
+ 		htb_next_rb_node(level ? &cl->parent->inner.clprio[prio].ptr:
+ 					 &q->hlevel[0].hprio[prio].ptr);

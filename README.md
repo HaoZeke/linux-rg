@@ -83,8 +83,8 @@ v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
 `CHANGELOG.md`.
 The before and after for `0119` through `0124`, which shipped in v7.4-17:
-`CHANGELOG.md`. `0126` and `0127` are not in a tag yet. Their before
-and after are in `CHANGELOG.md` under Unreleased.
+`CHANGELOG.md`. `0125`, `0126`, and `0127` are not in a tag yet. Their
+before and after are in `CHANGELOG.md` under Unreleased.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -195,6 +195,7 @@ block does not match.
 | 0122 | btrfs: refresh space info after undoing a failed device shrink | Qu Wenruo <wqu@suse.com>: Backport of commit b6064073f5e3, which Linux 7.4 does not contain. commit b6064073f5e3 |
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
 | 0124 | tcp: restore IPv6 operations when reconnecting a reused dual-stack socket | Eric Dumazet <edumazet@kernel.org>: Backport of a970e67a3d50 ("tcp: restore IPv6 operations when reconnecting a reused dual-stack socket"). commit a970e67a3d50 |
+| 0125 | net/sched: htb: keep dequeue start in the active row | Dickson Wu <dickson.wu@certik.com>: Backport of 23f91f156659 ("net/sched: htb: keep dequeue start in the active row"). commit 23f91f156659 |
 | 0126 | KVM: coalesced_mmio: reject zone sizes that don't fit in an int | Hang Nan <2122295973@qq.com>: Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int"). commit 9afe49408a4e |
 | 0127 | xfs: allow remounting read-only after a shutdown | Christian Brauner <brauner@kernel.org>: Backport of commit 6a985960bac7, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 6a985960bac7 |
 <!-- linux-rg-patch-table:end -->
@@ -397,6 +398,20 @@ builds with MPTCP off, so that build does not compile the MPTCP branch.
 MPTCP-on builds compiled with 0 warnings. `ci/tcp-v6-reconnect` runs
 that guest.
 
+`0125` keeps the HTB scan start in the active row when a leaf drops its
+last packet during dequeue. Class 1:10 is netem with a 500 ms delay and
+an inner blackhole qdisc. Class 1:20 is plug. A helper on the sender's
+CPU releases that plug 1500 ms after the two sends. One QEMU TCG boot of
+each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB,
+generic KASAN and lockdep. Without this patch the result was
+`magic=0 peer=0 drop_seen=0 other=0 early=13897693 late=0 magic_ms=none stack=0`.
+With it the result was
+`magic=1 peer=1 drop_seen=0 other=0 early=19879628 late=75028108 magic_ms=2154 stack=0`.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. `net/sched/sch_htb.o` has no warning with `W=1`
+for GCC or Clang. This patch is not in a release tag.
+`ci/htb-dequeue-spin` runs that guest.
+
 `0126` rejects a coalesced MMIO zone whose size does not fit in an `int`.
 `zone->size` is a `u32` and `kvm_io_bus_register_dev()` takes an `int`, so
 `0x80000000` becomes negative. `coalesced_mmio_in_range()` returns 0 for a
@@ -409,8 +424,7 @@ when `pio` is not 0 or 1. One QEMU TCG boot of each kernel, 2 vCPUs and
 A 4-byte zone stayed `small_reg=0 small_unreg=0` on both, and both results
 had `kasan=0 lockdep=0`. `debug_locks` stayed 1.
 `virt/kvm/coalesced_mmio.o` has no warning with `W=1` for GCC or Clang.
-`0125` is not in this
-series. This patch is not in a release tag. Only `virt/kvm/coalesced_mmio.c`
+This patch is not in a release tag. Only `virt/kvm/coalesced_mmio.c`
 changes. `ci/kvm-coalesced-mmio` runs the guest.
 
 `0127` lets a shut down XFS filesystem remount read-only. `xfs_remount_ro()`
@@ -717,7 +731,7 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
-`0126` and `0127` are not in that tag.
+`0125`, `0126`, and `0127` are not in that tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -764,6 +778,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0123`, copies of page index 7 after `page_index=7` twice | 2 copies, 16 sectors, `bd_writes` 2 | 1 copy, 8 sectors, `bd_writes` 1 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `bd_count` stayed 1 on both |
 | `0124`, state after reconnecting from `::ffff:127.0.0.1` to `::1` | native 2, final 2, seq 0 ack 0 | native 1, final 8, on each of four attempts | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the patched boot ran four attempts and injected 24 segments |
 | `0124`, `tcp_v4_do_rcv` hits, `tcp_v6_send_reset` hits, and the KASAN report | 24, 0, write of size 47 at `ffff8880030af958` | 0, 24, no report | the same boots; `sent` was 24 on both |
+| `0125`, sibling delivery after a leaf drops its last packet | magic 0, peer 0, late 0, magic_ms none, early 13897693 | magic 1, peer 1, late 75028108, magic_ms 2154, early 19879628 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `stack` was 0 on both |
 | `0126`, `KVM_REGISTER_COALESCED_MMIO` and `KVM_UNREGISTER_COALESCED_MMIO` with size `0x80000000` | 0 and 0 | -22 and -22 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `uname` prints 7.4.0 |
 | `0126`, the same calls for a 4-byte zone, and the KASAN and lockdep counts | 0 and 0, `kasan=0 lockdep=0` | 0 and 0, `kasan=0 lockdep=0` | the same boots; `debug_locks` stayed 1 and neither guest reported a fault |
 | `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
@@ -856,6 +871,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/fuse-writeback.yml` -- a short writeback `FUSE_WRITE` and a store into a bad inode, with `0119` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
 - `.github/workflows/gup-fast-batch.yml` -- `O_DIRECT` writes and `vmsplice` from 64 KiB folios, with `0102` and without it, in a virtual machine
+- `.github/workflows/htb-dequeue-spin.yml` -- an HTB leaf drops its last packet while a plug sibling is queued, with `0125` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
