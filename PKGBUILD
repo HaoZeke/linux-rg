@@ -136,6 +136,7 @@ _patches=(
   0116-tick-nohz-user-enter-poll-idle.patch
   0117-xfs-dont-take-iolock-for-willneed.patch
   0118-io-uring-epoll-fixed-file.patch
+  0119-fuse-short-writeback-bad-inode.patch
   0120-mm-memcg-memory-high-throttle-overflow.patch
   0121-btrfs-subvol-sync-wait-and-fslabel.patch
   0123-zram-avoid-duplicate-writeback-slots.patch

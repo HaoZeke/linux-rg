@@ -5,6 +5,28 @@ reason for each patch.
 
 ## Unreleased
 
+- `0119` reports a short writeback `FUSE_WRITE` and refuses a store into a
+  bad inode. It is Miklos Szeredi's `7eb8743b0639` ("fuse: report
+  short FUSE_WRITE replies from the writeback path"), `2bb86348b073`
+  ("fuse: torn read of i_size in __fuse_copy_file_range()"), and
+  `2e8bc2927fa5` ("fuse: check for bad inode in fuse_page_mkwrite()").
+  Mainline merged them for Linux 7.5 in that order. Linux 7.4 does not
+  contain them. The hunks do not depend on one another. Only
+  `fs/fuse/file.c` changes. `0115` edits readahead in the same file and
+  is not touched. develop had already published `0118`, so this backport
+  is `0119`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`, 2
+    vCPUs, 2 GiB, generic KASAN and lockdep. The daemon answered one
+    writeback `FUSE_WRITE` of `short` at offset 0, length 4096, with
+    reply size 2048. `pwrite` returned 4096 and `pread` of `bad` returned
+    4096 on both kernels. The forced `statx` returned errno 5 on both.
+    Neither kernel sent the tail: one write, `tail=0`.
+  - Without this patch `fsync` returned 0 and the store into the bad
+    inode completed (`sigbus=0`).
+  - With this patch `fsync` returned 5 and the store raised `SIGBUS`
+    (`sigbus=1`). Neither guest reported a KASAN fault or a lockdep
+    warning. `fs/fuse/file.o` has no warning with `W=1` for GCC or Clang.
+
 - `0120` returns the `2*HZ` cap from `calculate_high_delay()` when
   `max_overage * max_overage * HZ` wraps. It is Hui Zhu's `8c39188733b1`
   ("mm: memcg: fix memory.high throttle lost to u64 overflow"), which
@@ -28,6 +50,7 @@ reason for each patch.
   - Usage was 2049 pages and `memory.high` was 4096 bytes on both.
     Neither guest reported a KASAN fault or a lockdep warning.
     `mm/memcontrol.o` has no warning with `W=1` for GCC or Clang.
+
 - `0121` returns 0 from `BTRFS_IOC_SUBVOL_SYNC_WAIT` with
   `BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE` once the cleaner has dropped the deleted
   subvolume, and `FS_IOC_GETFSLABEL` writes the terminating NUL. It is
@@ -66,6 +89,7 @@ reason for each patch.
     `fs/btrfs/ioctl.o` has no warning with `W=1` under GCC in that
     configuration. The w1 job checks GCC and Clang.
     `ci/btrfs-subvol-wait` runs the guest.
+
 - `0123` does not queue a zram slot that writeback has already queued. It is
   Xu Rao's `a8869aa1c361` ("zram: avoid duplicate slots in batched
   writeback"), which mainline merged for Linux 7.5 and which Linux 7.4 does
@@ -81,7 +105,7 @@ reason for each patch.
   completion then drops its block from the bitmap, so `bd_count` can read 1
   while the page was written twice. The scan now skips a slot that already
   has `ZRAM_PP_SLOT`, while the slot lock is held. develop had already
-  published `0118`. `0119` and `0122` are not in the series. This
+  published `0118`. `0122` is not in the series. This
   backport is `0123`. Drop it when the base kernel is 7.5.
   - `ci/zram-writeback` writes one page at index 7, marks every slot idle,
     and stores `page_index=7` twice. The backing device is a 1 MiB file on
