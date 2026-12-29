@@ -1,0 +1,58 @@
+#!/bin/sh
+# First process of the guest. The console is quiet during the run, so a
+# KASAN report stays in the ring until dmesg below. dmesg -n 1 is before
+# any marker line.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+if [ -w /proc/sys/kernel/panic_on_warn ]; then
+	echo 0 >/proc/sys/kernel/panic_on_warn || fail 'panic_on_warn'
+fi
+if [ -w /proc/sys/kernel/panic_on_oops ]; then
+	echo 0 >/proc/sys/kernel/panic_on_oops || fail 'panic_on_oops'
+fi
+if [ -w /proc/sys/kernel/hung_task_timeout_secs ]; then
+	echo 600 >/proc/sys/kernel/hung_task_timeout_secs || fail 'hung task timeout'
+fi
+
+echo '=== the guest'
+uname -rv
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'qfq-slot-rotation: kasan on'
+else
+	echo 'qfq-slot-rotation: kasan off'
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'qfq-slot-rotation: lockdep on'
+else
+	echo 'qfq-slot-rotation: lockdep off'
+	fail 'lockdep is off'
+fi
+
+qfq-rotate || fail 'repro returned nonzero'
+
+dmesg -n 7 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "qfq-slot-rotation: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
+echo "qfq-slot-rotation test: $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f

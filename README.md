@@ -83,7 +83,7 @@ v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
 `CHANGELOG.md`.
 The before and after for `0119` through `0124`, which shipped in v7.4-17:
-`CHANGELOG.md`. `0125`, `0126`, and `0127` are not in a tag yet. Their
+`CHANGELOG.md`. `0125`, `0126`, `0127`, and `0130` are not in a tag yet. Their
 before and after are in `CHANGELOG.md` under Unreleased.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
@@ -198,6 +198,7 @@ block does not match.
 | 0125 | net/sched: htb: keep dequeue start in the active row | Dickson Wu <dickson.wu@certik.com>: Backport of 23f91f156659 ("net/sched: htb: keep dequeue start in the active row"). commit 23f91f156659 |
 | 0126 | KVM: coalesced_mmio: reject zone sizes that don't fit in an int | Hang Nan <2122295973@qq.com>: Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int"). commit 9afe49408a4e |
 | 0127 | xfs: allow remounting read-only after a shutdown | Christian Brauner <brauner@kernel.org>: Backport of commit 6a985960bac7, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 6a985960bac7 |
+| 0130 | net/sched: sch_qfq: bound backward slot rotation | Lin Jiapeng <jiapenglin@tencent.com>: Backport of 00f3452069c904 ("net/sched: sch_qfq: bound backward slot rotation"). commit 00f3452069c9 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -443,6 +444,15 @@ stayed `ro`. The patched log does not contain `reserving per-AG metadata`.
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `fs/xfs/xfs_super.o` has no warning with
 `W=1` for GCC or Clang. `ci/xfs-shutdown-remount` runs that guest.
+
+`0130` bounds a backward QFQ slot rotation. The guest puts TBF over QFQ
+and sends 512-byte frames. Without the patch the log reports
+`KASAN: slab-out-of-bounds in qfq_choose_next_agg` and the trace includes
+`tbf_dequeue` and `packet_sendmsg`. With the patch the same guest prints
+`done pre=62 gap=6 final=80 tx=151`, `debug_locks=1`, and no KASAN or
+lockdep report. `net/sched/sch_qfq.o` has no warning with `W=1` for GCC
+or Clang. This patch is not in a release tag.
+`ci/qfq-slot-rotation` runs that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -731,7 +741,7 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
-`0125`, `0126`, and `0127` are not in that tag.
+`0125`, `0126`, `0127`, and `0130` are not in that tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -782,6 +792,8 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0126`, `KVM_REGISTER_COALESCED_MMIO` and `KVM_UNREGISTER_COALESCED_MMIO` with size `0x80000000` | 0 and 0 | -22 and -22 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `uname` prints 7.4.0 |
 | `0126`, the same calls for a 4-byte zone, and the KASAN and lockdep counts | 0 and 0, `kasan=0 lockdep=0` | 0 and 0, `kasan=0 lockdep=0` | the same boots; `debug_locks` stayed 1 and neither guest reported a fault |
 | `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
+| `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006780a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
+| `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=151`, `debug_locks=1`, 0 checks failed | the same boots |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -904,6 +916,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
 - `.github/workflows/qdisc-stab.yml` -- a rejected netem change that carries an empty size table, with `0108` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/qfq-slot-rotation.yml` -- TBF over QFQ, with `0130` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with the open file that minted them, in a virtual machine
 - `.github/workflows/rg-shmring.yml` -- `/dev/rg_shmring`, including a 1000000-message run and the unload, in a virtual machine
 - `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through `/dev/uhid`, with Rust and without it, in a virtual machine

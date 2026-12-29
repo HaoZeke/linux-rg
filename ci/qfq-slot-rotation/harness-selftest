@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0130 and ci/qfq-slot-rotation. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0130-net-sched-qfq-bound-backward-slot-rotation.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+if ! python3 - "$patch" ci/qfq-slot-rotation/qfq-rotate.c ci/qfq-slot-rotation/init \
+	ci/qfq-slot-rotation/run.sh ci/qfq-slot-rotation/w1.sh \
+	ci/qfq-slot-rotation/guest.config ci/qfq-slot-rotation/console-drain.c \
+	.github/workflows/qfq-slot-rotation.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII"
+fi
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/net/sched/sch_qfq.c b/net/sched/sch_qfq.c' ]] ||
+	fail "patch does not edit net/sched/sch_qfq.c alone"
+grep -q 'max_back = QFQ_MAX_SLOTS - 1 - __fls(grp->full_slots);' "$patch" ||
+	fail "patch does not bound the rotation"
+! grep -q '^diff --git a/net/sched/sch_htb.c' "$patch" || fail "patch edits sch_htb.c"
+! grep -q '^diff --git a/net/sched/sch_choke.c' "$patch" || fail "patch edits sch_choke.c"
+! grep -q '^diff --git a/net/sched/sch_fq.c' "$patch" || fail "patch edits sch_fq.c"
+! grep -q '^diff --git a/net/sched/sch_fq_codel.c' "$patch" || fail "patch edits sch_fq_codel.c"
+! grep -q '^diff --git a/net/sched/sch_api.c' "$patch" || fail "patch edits sch_api.c"
+
+dir=ci/qfq-slot-rotation
+wf=.github/workflows/qfq-slot-rotation.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/qfq-rotate.c "$dir"/run.sh \
+	"$dir"/w1.sh "$dir"/console-drain.c "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "$wf does not pin checkout"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "$wf does not pin cache"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "$wf does not pin upload-artifact"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'EXPECT=fixed' "$wf" || fail "$wf does not expect the fixed result"
+grep -q 'EXPECT=bug' "$wf" || fail "$wf does not expect the unpatched result"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+grep -q 'SMP=1' "$wf" || fail "$wf does not request 1 vCPU"
+grep -q 'nokaslr' "$dir/run.sh" || fail "run.sh does not disable KASLR"
+grep -q 'panic=1' "$dir/run.sh" || fail "run.sh does not reboot after a panic"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_KASAN_STACK=y' "$dir/guest.config" || fail "guest.config has no KASAN stack instrumentation"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_NET_SCH_QFQ=y' "$dir/guest.config" || fail "guest.config has no QFQ"
+grep -q 'CONFIG_NET_SCH_TBF=y' "$dir/guest.config" || fail "guest.config has no TBF"
+grep -q 'set -euo pipefail' "$dir/run.sh" || fail "run.sh has no pipefail"
+grep -q 'set -euo pipefail' "$dir/w1.sh" || fail "w1.sh has no pipefail"
+grep -q 'timeout --kill-after' "$dir/run.sh" || fail "run.sh has no QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "run.sh does not fail a nonzero QEMU status"
+grep -q 'file:' "$dir/run.sh" || fail "run.sh does not capture the serial console"
+grep -q "tr -d '\\\\r'" "$dir/run.sh" || fail "run.sh does not strip carriage returns"
+grep -q 'warning:' "$dir/w1.sh" || fail "w1.sh does not fail on a compiler warning"
+grep -q 'pipefail' "$dir/w1.sh" || fail "w1.sh does not use pipefail around W=1"
+grep -q 'dmesg -n 1' "$dir/init" || fail "init does not lower the console"
+grep -q 'dmesg -n 7' "$dir/init" || fail "init does not restore the console"
+grep -q 'console-drain' "$dir/init" || fail "init does not drain the console"
+grep -q 'sleep 1' "$dir/init" || fail "init does not wait before poweroff"
+grep -q 'qfq_choose_next_agg' "$dir/qfq-rotate.c" || fail "repro does not name the reader"
+grep -q 'tbf' "$dir/qfq-rotate.c" || fail "repro does not build a TBF parent"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "qfq-rotate",
+    "dmesg -n 7",
+    "echo '=== dmesg'",
+    "debug_locks",
+    "qfq-slot-rotation test:",
+    "sleep 1",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit(f"missing {key}")
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+# No guest marker before the console is lowered.
+head = text.split("dmesg -n 1", 1)[0]
+if "echo " in head:
+    raise SystemExit("a marker is printed before dmesg -n 1")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fixed_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+qfq-slot-rotation: kasan on
+qfq-slot-rotation: lockdep on
+qfq-slot-rotation: unshare
+qfq-slot-rotation: phase prime tx=3
+qfq-slot-rotation: phase preload tx=3
+qfq-slot-rotation: phase advance tx=63
+qfq-slot-rotation: phase purge-a tx=63
+qfq-slot-rotation: phase gap tx=69
+qfq-slot-rotation: phase reactivate tx=69
+qfq-slot-rotation: phase drop-b tx=69
+qfq-slot-rotation: phase final tx=120
+qfq-slot-rotation: done pre=60 gap=6 final=80 tx=120
+=== dmesg
+qfq-slot-rotation: debug_locks=1
+qfq-slot-rotation test: 0 checks failed
+EOF
+}
+
+bug_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+qfq-slot-rotation: kasan on
+qfq-slot-rotation: lockdep on
+qfq-slot-rotation: unshare
+qfq-slot-rotation: phase prime tx=3
+qfq-slot-rotation: phase preload tx=3
+qfq-slot-rotation: phase advance tx=63
+qfq-slot-rotation: phase purge-a tx=63
+qfq-slot-rotation: phase gap tx=69
+qfq-slot-rotation: phase reactivate tx=69
+qfq-slot-rotation: phase drop-b tx=69
+qfq-slot-rotation: phase final tx=69
+=== dmesg
+BUG: KASAN: slab-out-of-bounds in qfq_choose_next_agg+0xd04/0xd90
+Read of size 8 at addr ff11000103386010 by task qfq-rotate/72
+qfq_choose_next_agg+0xd04/0xd90
+qfq_dequeue+0x365/0x14b0
+qdisc_peek_dequeued+0x91/0x280
+tbf_dequeue+0x91/0xcd0
+__qdisc_run+0x184/0x1830
+__dev_queue_xmit+0x27f7/0x3a50
+packet_sendmsg+0x2270/0x4dd0
+__sys_sendto+0x430/0x480
+qfq-slot-rotation: debug_locks=1
+qfq-slot-rotation test: 1 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+fixed_log "$tmp/fixed.log"
+bug_log "$tmp/bug.log"
+out=$(REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 KERNEL=new EXPECT=fixed \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=fixed' <<<"$out" || fail "a fixed log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "a bug log was rejected: $out"
+
+# The unpatched guest panics in interrupt context and QEMU exits nonzero.
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=1 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "a rebooted bug log was rejected: $out"
+
+out=$(expect_fail 'nonzero fixed' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=1 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'qemu exited' <<<"$out" || fail "a nonzero fixed run was accepted: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=124 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+out=$(expect_fail 'swapped fixed as bug' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'did not report' <<<"$out" || fail "a clean log passed as the bug: $out"
+
+out=$(expect_fail 'swapped bug as fixed' env REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "a KASAN log passed as fixed: $out"
+
+# An edited clean log that grows a KASAN line is not a fixed run.
+cp "$tmp/fixed.log" "$tmp/injected.log"
+printf 'KASAN: slab-out-of-bounds in qfq_choose_next_agg\n' >>"$tmp/injected.log"
+out=$(expect_fail 'injected kasan' env REPLAY_LOG="$tmp/injected.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "an edited KASAN line was accepted: $out"
+
+# An edited bug log with the KASAN line removed is not the bug.
+grep -v 'KASAN: slab-out-of-bounds' "$tmp/bug.log" >"$tmp/stripped.log"
+out=$(expect_fail 'stripped kasan' env REPLAY_LOG="$tmp/stripped.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'did not report' <<<"$out" || fail "a stripped bug log was accepted: $out"
+
+cp "$tmp/fixed.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/fixed.log" >"$tmp/locks.log"
+expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "net/sched/sch_qfq.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC net/sched/sch_qfq.o\n"' "$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+echo 'ok: patch 0130 metadata, console capture, W=1, QEMU timeout, and KASAN'
