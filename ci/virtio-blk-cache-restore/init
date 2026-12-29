@@ -1,0 +1,55 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# Result lines use one prefix. The console is lowered before any of them,
+# so a kernel message cannot split one. It is raised again before the
+# kernel log is copied out, and that copy is before the init sentinel.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+
+# Boot messages are already in the ring. Keep later ones there until the
+# result lines have been printed as whole lines.
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -r
+if [ -r /proc/lockdep_stats ]; then
+	echo 'virtio-blk-cache: lockdep on'
+else
+	echo 'virtio-blk-cache: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'virtio-blk-cache: kasan on'
+else
+	echo 'virtio-blk-cache: kasan off'
+	fail 'kasan is off'
+fi
+
+if [ -x /bin/probe ]; then
+	/bin/probe || fail 'probe returned nonzero'
+else
+	fail 'probe is missing'
+fi
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "virtio-blk-cache: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
+echo "virtio-blk-cache: init $failed checks failed"
+sleep 1
+poweroff -f
