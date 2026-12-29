@@ -265,19 +265,26 @@ reason for each patch.
   `ucred.pid` is the sending thread's tid. On `SOCK_STREAM`, `recvmsg`
   also stops merging data at a thread boundary once the option is set.
   This guest does not exercise that stream boundary.
-  - One QEMU boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN with
-    stack instrumentation, and lockdep. `CONFIG_UNIX=y`. An `AF_UNIX`
-    `SOCK_DGRAM` pair. The receiver calls `setsockopt(SO_PASSCRED_THREAD)`
-    with the asm-generic value 88, then `getsockopt` of the same option.
-    A thread that is not the group leader (`gettid() != getpid()`) is
-    created on both kernels. Only the patched kernel sends one datagram,
-    with `SO_PASSCRED` set as well, and `recvmsg` reads both cmsgs.
-  - Without this patch the result was `PENDING_OLD`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation,
+    and lockdep. `CONFIG_UNIX=y`. An `AF_UNIX` `SOCK_DGRAM` pair. The
+    receiver calls `setsockopt(SO_PASSCRED_THREAD)` with the asm-generic
+    value 88, then `getsockopt` of the same option. A thread that is
+    not the group leader (`gettid() != getpid()`) is created on both
+    kernels. Only the patched kernel sends one datagram, with
+    `SO_PASSCRED` set as well, and `recvmsg` reads both cmsgs. The
+    unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec
+    2025 00:00:00 +0000`. The patched `uname -rv` was `7.4.0 #2 SMP
+    PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - Without this patch the result was `so-passcred-thread: result kernel=old opt=88 setsockopt=-1 errno=92 getsockopt=-1 tid=57 pid=56 leader_type=0 leader_ucred=0 thread_type=0 thread_ucred=0 trunc=0`.
     `setsockopt` failed with `ENOPROTOOPT` (errno 92). No cmsg was read.
-  - With this patch the result was `PENDING_NEW`.
-    `setsockopt` returned 0. `SCM_CREDENTIALS` carried the leader pid.
-    `SCM_CREDENTIALS_THREAD` (cmsg type 6) carried the sender tid, and
-    that tid was not the leader.
+    The sender tid was 57 and the leader pid was 56.
+  - With this patch the result was `so-passcred-thread: result kernel=new opt=88 setsockopt=0 errno=0 getsockopt=1 tid=58 pid=57 leader_type=2 leader_ucred=57 thread_type=6 thread_ucred=58 trunc=0`.
+    `setsockopt` returned 0. `SCM_CREDENTIALS` (cmsg type 2) carried
+    the leader pid 57. `SCM_CREDENTIALS_THREAD` (cmsg type 6) carried
+    the sender tid 58, and that tid was not the leader. The cmsg lines
+    were `level=1 type=2 pid=57 uid=0 gid=0` and `level=1 type=6 pid=58
+    uid=0 gid=0`.
   - Neither guest reported a KASAN fault or a lockdep warning.
     `debug_locks` stayed 1, and the init check count was 0.
     `net/core/scm.o`, `net/core/sock.o`, and `net/unix/af_unix.o` have no

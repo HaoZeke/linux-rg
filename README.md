@@ -653,22 +653,26 @@ still carries the thread-group leader. `SCM_CREDENTIALS_THREAD` carries
 the sending thread's tid. x86 uses option number 88 from
 `asm-generic/socket.h`. `0045` and `0057` already edit `net/core/scm.c`
 and `net/core/sock.c`. This patch does not edit `net/socket.c`. One QEMU
-boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN with stack
-instrumentation and lockdep. An `AF_UNIX` `SOCK_DGRAM` pair. The
-receiver calls `setsockopt(SO_PASSCRED_THREAD)`. A thread that is not
-the group leader is created on both kernels. Without this patch the
-result was `PENDING_OLD`. `setsockopt` failed with `ENOPROTOOPT`. With
-this patch the result was `PENDING_NEW`. `SCM_CREDENTIALS_THREAD` carried
-the sender tid, and `SCM_CREDENTIALS` carried the leader pid. Neither
-guest reported a KASAN fault or a lockdep warning, and `debug_locks`
-stayed 1. `net/core/scm.o`, `net/core/sock.o`, and `net/unix/af_unix.o`
-have no warning with `W=1` for GCC or Clang. The guest is `SOCK_DGRAM`
-only and does not call the option on a socket that is not `AF_UNIX`.
-`ci/so-passcred-thread` runs that guest.
+TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2
+vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep. An
+`AF_UNIX` `SOCK_DGRAM` pair. The receiver calls
+`setsockopt(SO_PASSCRED_THREAD)`. A thread that is not the group leader
+is created on both kernels. The unpatched `uname -rv` was `7.4.0 #1 SMP
+PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the
+result was `so-passcred-thread: result kernel=old opt=88 setsockopt=-1 errno=92 getsockopt=-1 tid=57 pid=56 leader_type=0 leader_ucred=0 thread_type=0 thread_ucred=0 trunc=0`.
+`setsockopt` failed with `ENOPROTOOPT`. The patched `uname -rv` was
+`7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. With
+this patch the result was `so-passcred-thread: result kernel=new opt=88 setsockopt=0 errno=0 getsockopt=1 tid=58 pid=57 leader_type=2 leader_ucred=57 thread_type=6 thread_ucred=58 trunc=0`.
+`SCM_CREDENTIALS_THREAD` carried tid 58, and `SCM_CREDENTIALS` carried
+leader pid 57. Neither guest reported a KASAN fault or a lockdep
+warning, and `debug_locks` stayed 1. `net/core/scm.o`, `net/core/sock.o`,
+and `net/unix/af_unix.o` have no warning with `W=1` for GCC or Clang.
+The guest is `SOCK_DGRAM` only and does not call the option on a socket
+that is not `AF_UNIX`. `ci/so-passcred-thread` runs that guest.
 
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
-| `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `PENDING_OLD` | `PENDING_NEW` | one QEMU boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
+| `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `setsockopt=-1 errno=92 tid=57 pid=56` | `setsockopt=0 thread_type=6 thread_ucred=58 tid=58 pid=57` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
