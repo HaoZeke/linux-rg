@@ -89,6 +89,7 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `0132`, `0133`, and `0135` are unreleased. Their before and after are in `CHANGELOG.md`.
 `0134` is not in a tagged release. Its before and after are in `CHANGELOG.md`.
 `0136` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
+`0137` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -211,6 +212,7 @@ block does not match.
 | 0134 | btrfs: fix folio preparation for nowait buffered writes | Filipe Manana <fdmanana@suse.com>: If we have a nowait buffered write, in copy_one_range(), we are always passing false as the nowait argument to prepare_one_folio(), instead of passing the value of the nowait argument that copy_one_range() receives. commit 31ac0b8de66b |
 | 0135 | xfs: don't drop inode32 on a remount without inode32 or inode64 | Yifan Feng <evanfengff@gmail.com>: Backport of 20aad2c2cca73c7fcc87d586f6d76dbdfa955856 ("xfs: don't drop inode32 on a remount without inode32 or inode64"). commit 20aad2c2cca7 |
 | 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
+| 0137 | KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating state | Daolong Zhang <dlzhangak@isoftstone.com>: In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is not enabled) are performed after mutating vCPU state. commit 6aadc7e0642e |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -621,6 +623,30 @@ no warning with `W=1` for GCC or Clang. This guest does not call
 `TCP_CM_INQ` and does not measure receive-buffer autotuning or a queued
 `DATA_FIN`. `ci/mptcp-tfo-siocinq` runs that guest.
 
+`0137-kvm-set-vcpu-events.patch` rejects `KVM_SET_VCPU_EVENTS` before it
+changes vCPU state. The triple-fault check used to run after
+`process_nmi()` and after the write of exception, interrupt, NMI, and
+SIPI state. `CONFIG_KVM_SMM=y` here, so the SMM half of that check is
+compiled out. The guest creates a VM and a vCPU and does not enable
+`KVM_CAP_X86_TRIPLE_FAULT_EVENT`. `KVM_CHECK_EXTENSION` returns 1. The
+set uses flags 33, `nmi.pending` 1, `triple_fault.pending` 1,
+`exception.pending` 1, and exception vector 13. One QEMU TCG boot of
+each kernel, `max,+svm,vendor=AuthenticAMD` with `thread=multi`, 2
+vCPUs, 2 GiB, generic KASAN and lockdep. The host has no `/dev/kvm`.
+The CI job requires `/dev/kvm`. `uname` prints 7.4.0. The log prints
+`BORE CPU Scheduler modification 7.0.6`. Both guests printed
+`kvm_amd npt Y` and `debug_locks=1`. `kvm_amd` reported nested paging.
+`kvm_intel` reported `VMX not supported by CPU`, and its `ept`
+parameter still read Y. Without the patch the result was
+`api=12 cap=1 enabled=0 set=-22 nmi_before=0 nmi_after=1 exc_nr_before=0 exc_nr_after=13 exc_pending_before=0 exc_pending_after=0 triple_before=0 triple_after=0 flags_before=13 flags_after=13 same=0 kasan=0 lockdep=0`.
+With it the result was
+`api=12 cap=1 enabled=0 set=-22 nmi_before=0 nmi_after=0 exc_nr_before=0 exc_nr_after=0 exc_pending_before=0 exc_pending_after=0 triple_before=0 triple_after=0 flags_before=13 flags_after=13 same=1 kasan=0 lockdep=0`.
+Both calls returned `-EINVAL`. Neither guest reported a KASAN fault or
+a lockdep warning. `arch/x86/kvm/x86.o` has no warning with `W=1` for
+GCC or Clang, with generic KASAN and lockdep. Only `arch/x86/kvm/x86.c` changes.
+`0051` and `0062` edit other parts of that file. The hunks apply at an
+offset of 9 lines, with fuzz 0. `ci/kvm-set-vcpu-events` runs the guest.
+
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
@@ -910,7 +936,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
 v7.4-18 shipped `0125` through `0131`.
 `0132`, `0133`, and `0135` are unreleased. Their rows are below.
-`0134` and `0136` are measured below and are not in a release tag.
+`0134`, `0136`, and `0137` are measured below and are not in a release tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -971,6 +997,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0134`, `RWF_NOWAIT` `pwritev2` while a read holds the folio | `write_ms=1779 write_ret=4096 data=b2 read_ms=3140` | `write_ms=14 write_ret=-1 write_errno=11 data=a1 read_state=D read_ms=3166` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep, `dm-delay` read 3000 ms |
 | `0135`, inode32 XFS remounted by `/dev/vda` with noatime and neither inode width named | `before=inode32`, `after=inode64`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0` | `before=inode32`, `after=inode32`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, 512 MiB, generic KASAN and lockdep; before the remount both read `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`; `named=inode32` on both, and that named remount is not the gate |
 | `0136`, `FIONREAD` on a passive MPTCP Fast Open with 500 SYN bytes | `fionread=2147483647`, `read=500`, `token=4028039729` | `fionread=500`, `read=500`, `token=137040766` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep, `tcp_fastopen=3`, `TCP_FASTOPEN_NO_COOKIE` |
+| `0137`, `nmi.pending` after a rejected `KVM_SET_VCPU_EVENTS` with flags 33 and `triple_fault.pending` 1 | `nmi_after=1`, `exc_nr_after=13`, `same=0`, `set=-22` | `nmi_after=0`, `exc_nr_after=0`, `same=1`, `set=-22` | one QEMU TCG boot of each kernel, `max,+svm,vendor=AuthenticAMD`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the cap stays disabled; `kasan=0 lockdep=0` and `debug_locks` stayed 1 |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -1077,6 +1104,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/kvm-coalesced-mmio.yml` -- a coalesced MMIO zone of size `0x80000000` and a 4-byte zone, with `0126` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/kvm-dirty-ring.yml` -- an unpushed dirty ring entry and one guest page, with `0110` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/kvm-ioeventfd-post-write.yml` -- doorbells of a small VM whose value a device thread gets, with `0107` and without it, plain and with KASAN+lockdep, in a virtual machine
+- `.github/workflows/kvm-set-vcpu-events.yml` -- `KVM_SET_VCPU_EVENTS` with `KVM_VCPUEVENT_VALID_TRIPLE_FAULT` on a VM that did not enable `KVM_CAP_X86_TRIPLE_FAULT_EVENT`, with `0137` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
 - `.github/workflows/large-files.yml` -- the history for a file over 1 MiB, on every push and every pull request

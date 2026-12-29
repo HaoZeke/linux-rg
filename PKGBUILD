@@ -154,6 +154,7 @@ _patches=(
   0134-btrfs-nowait-folio.patch
   0135-xfs-inode32-remount.patch
   0136-mptcp-tfo-siocinq.patch
+  0137-kvm-set-vcpu-events.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

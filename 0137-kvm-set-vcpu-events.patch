@@ -1,0 +1,72 @@
+From 6aadc7e0642e1d8355eff8d9f2cc43e9b5261312 Mon Sep 17 00:00:00 2001
+From: Daolong Zhang <dlzhangak@isoftstone.com>
+Date: Wed, 2 Dec 2026 17:35:26 +0800
+Subject: [PATCH] KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before
+ mutating state
+
+In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for
+KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and
+KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is
+not enabled) are performed after mutating vCPU state.
+
+As a result, when KVM_SET_VCPU_EVENTS (or KVM_RUN with
+KVM_SYNC_X86_EVENTS) fails with -EINVAL on either check, KVM has already
+executed process_nmi(), overwritten exception/interrupt/NMI/SIPI state,
+and, in the triple fault case, even left nested virtualization and
+toggled SMM via kvm_smm_changed(), while returning early without queuing
+KVM_REQ_EVENT.
+
+Move both checks to the top of kvm_vcpu_ioctl_x86_set_vcpu_events()
+before process_nmi() so that rejected calls leave the vCPU state
+untouched.
+
+Fixes: ed2351174e38 ("KVM: x86: Extend KVM_{G,S}ET_VCPU_EVENTS to support pending triple fault")
+Fixes: 4b8e1b32013d ("KVM: allow compiling out SMM support")
+Signed-off-by: Daolong Zhang <dlzhangak@isoftstone.com>
+Link: https://patch.msgid.link/1796204126.6B0FE65E.001.4jfXg23kdKz5Z5R@fangwg01
+Signed-off-by: Sean Christopherson <seanjc@google.com>
+---
+ arch/x86/kvm/x86.c | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 500ed7625c3127..1afd48b987d0fa 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -3079,6 +3079,15 @@ static int kvm_vcpu_ioctl_x86_set_vcpu_events(struct kvm_vcpu *vcpu,
+ 	    (events->exception.nr > 31 || events->exception.nr == NMI_VECTOR))
+ 		return -EINVAL;
+ 
++	if (!IS_ENABLED(CONFIG_KVM_SMM) &&
++	    (events->flags & KVM_VCPUEVENT_VALID_SMM) &&
++	    (events->smi.smm || events->smi.pending || events->smi.smm_inside_nmi))
++		return -EINVAL;
++
++	if ((events->flags & KVM_VCPUEVENT_VALID_TRIPLE_FAULT) &&
++	    !vcpu->kvm->arch.triple_fault_event)
++		return -EINVAL;
++
+ 	process_nmi(vcpu);
+ 
+ 	/*
+@@ -3136,11 +3145,6 @@ static int kvm_vcpu_ioctl_x86_set_vcpu_events(struct kvm_vcpu *vcpu,
+ 			else
+ 				vcpu->arch.hflags &= ~HF_SMM_INSIDE_NMI_MASK;
+ 		}
+-
+-#else
+-		if (events->smi.smm || events->smi.pending ||
+-		    events->smi.smm_inside_nmi)
+-			return -EINVAL;
+ #endif
+ 
+ 		if (lapic_in_kernel(vcpu)) {
+@@ -3152,8 +3156,6 @@ static int kvm_vcpu_ioctl_x86_set_vcpu_events(struct kvm_vcpu *vcpu,
+ 	}
+ 
+ 	if (events->flags & KVM_VCPUEVENT_VALID_TRIPLE_FAULT) {
+-		if (!vcpu->kvm->arch.triple_fault_event)
+-			return -EINVAL;
+ 		if (events->triple_fault.pending)
+ 			kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+ 		else
