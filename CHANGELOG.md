@@ -73,6 +73,37 @@ reason for each patch.
     `small unregister ret=0` on both kernels.
   - `virt/kvm/coalesced_mmio.o` has no warning with `W=1` for GCC or
     Clang, with generic KASAN and lockdep.
+- `0131` packs the CHOKe ring before an admit that would step `tail` onto
+  `head`. It is Junyoung Jang's `e6e7752ec141` ("net/sched: sch_choke: fix
+  skb leak on packet ring wrap"), which Linux 7.4 does not contain. Only
+  `net/sched/sch_choke.c` changes. The hunks apply with no edit. Nothing
+  else in the series edits that file. `0098` edits the dequeue loops of
+  `fq`, `fq_codel`, `fq_pie`, `sfq` and `drr`. `0108` edits
+  `net/sched/sch_api.c`. This patch does not. CHOKe treats an empty ring
+  as `head == tail`. An interior match clears that slot and decrements
+  `qlen` without shrinking the span. With `limit` 4 the unpatched mask is
+  7. Enough holes let the span reach the mask while `qlen` is still below
+  the limit, and the next admit steps `tail` onto `head`. Dequeue then
+  returns nothing, so the queued packet is not delivered. The ring is now
+  sized to at least `2 * limit + 1` slots. When the span reaches the mask,
+  the live packets are packed in order before the packet is admitted.
+  develop had already published `0124`, so this backport is `0131`. It is
+  not in a tag yet.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+    lockdep. The guest stopped the single transmit queue and matched a
+    flow that was not at the head until the span reached the mask.
+  - Without this patch the result was
+    `kernel=old head=0 tail=0 qlen=4 span=0 mask=7 limit=4 matched=4 live=4 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
+    Dequeue delivered nothing.
+  - With this patch the result was
+    `kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=49`.
+    All 4 queued packets were delivered, including the anchor. Neither
+    guest reported a KASAN fault or a lockdep warning, and `debug_locks`
+    stayed 1.
+  - `net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
+    `ci/choke-ring-wrap` runs the guest. Drop the patch when the base
+    kernel has e6e7752ec141.
 
 - `0127` lets a shut down XFS filesystem remount read-only, and refuses
   the return to read-write with `EIO`. It is Christian Brauner's

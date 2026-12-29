@@ -83,8 +83,8 @@ v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
 `CHANGELOG.md`.
 The before and after for `0119` through `0124`, which shipped in v7.4-17:
-`CHANGELOG.md`. `0125`, `0126`, `0127`, and `0130` are not in a tag yet. Their
-before and after are in `CHANGELOG.md` under Unreleased.
+`CHANGELOG.md`. `0125`, `0126`, `0127`, `0130`, and `0131` are not in a tag
+yet. Their before and after are in `CHANGELOG.md` under Unreleased.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -199,6 +199,7 @@ block does not match.
 | 0126 | KVM: coalesced_mmio: reject zone sizes that don't fit in an int | Hang Nan <2122295973@qq.com>: Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int"). commit 9afe49408a4e |
 | 0127 | xfs: allow remounting read-only after a shutdown | Christian Brauner <brauner@kernel.org>: Backport of commit 6a985960bac7, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 6a985960bac7 |
 | 0130 | net/sched: sch_qfq: bound backward slot rotation | Lin Jiapeng <jiapenglin@tencent.com>: Backport of 00f3452069c904 ("net/sched: sch_qfq: bound backward slot rotation"). commit 00f3452069c9 |
+| 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -453,6 +454,21 @@ and sends 512-byte frames. Without the patch the log reports
 lockdep report. `net/sched/sch_qfq.o` has no warning with `W=1` for GCC
 or Clang. This patch is not in a release tag.
 `ci/qfq-slot-rotation` runs that guest.
+`0131` packs the CHOKe ring before an admit that would step `tail` onto
+`head`. An interior match clears a slot and leaves the span in place.
+With `limit` 4 the unpatched ring has mask 7. One QEMU TCG boot of each
+kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic
+KASAN with stack instrumentation and lockdep. The guest stopped the
+single transmit queue and matched a flow that was not at the head until
+the span reached the mask. Without this patch the result was
+`kernel=old head=0 tail=0 qlen=4 span=0 mask=7 limit=4 matched=4 live=4 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
+Dequeue delivered nothing. With this patch the ring is mask 15. The
+result was
+`kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=49`.
+All 4 queued packets were delivered, including the anchor. Neither guest
+reported a KASAN fault or a lockdep warning, and `debug_locks` stayed 1.
+`net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
+This patch is not in the 7.4-17 tag. `ci/choke-ring-wrap` runs that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -741,7 +757,7 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
-`0125`, `0126`, `0127`, and `0130` are not in that tag.
+`0125`, `0126`, `0127`, `0130`, and `0131` are not in a tag yet.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -794,6 +810,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
 | `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
+| `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; not in a tag yet |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -863,6 +880,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the ends of the subvolume sync queue, with `0109` and without it, in a virtual machine
 - `.github/workflows/btrfs-shrink-enospc.yml` -- a device shrink that fails relocation with `-ENOSPC`, then a write that needs a new chunk, with `0122` and without it, in a virtual machine
 - `.github/workflows/btrfs-subvol-wait.yml` -- `BTRFS_IOC_SUBVOL_SYNC_WAIT` after a subvolume deletion, and `FS_IOC_GETFSLABEL` into a buffer filled with `X`, with `0121` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/choke-ring-wrap.yml` -- interior CHOKe drops that wrap the packet ring, with `0131` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
