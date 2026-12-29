@@ -15,6 +15,8 @@ in a tagged release. Its before and after are in =CHANGELOG.md=. =0136=
 is not in a release tag. Its before and after are under Unreleased in
 =CHANGELOG.md=. =0137= is not in a release tag. Its before and after are
 under Unreleased in =CHANGELOG.md=.
+=0138= is not in a release tag. Its before and after are under
+Unreleased in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
 
@@ -838,3 +840,33 @@ generic KASAN and lockdep.
 
 For this package: =ci/kvm-set-vcpu-events= runs that guest. Drop
 =0137= when the base kernel has 6aadc7e0642e.
+* Halaney, 2026, thread credentials
+
+Reference: Andrew Halaney, commit d006eac7b09948f04af116555bdaabe41ac0bdc0
+("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"),
+2 Nov 2026. Linux 7.4 does not contain it. This package carries it as
+=0138=, which is unreleased.
+
+Recorded: =SCM_CREDENTIALS= carries the pid of the thread-group leader
+even when the uid and gid are those of the sending thread.
+=SO_PASSPIDFD_THREAD= names that thread only as a pidfd.
+
+Measured here: one QEMU boot of each kernel, 2 vCPUs, 2 GiB, generic
+KASAN with stack instrumentation, and lockdep. =CONFIG_UNIX=y=. An
+=AF_UNIX= =SOCK_DGRAM= pair. The receiver calls
+=setsockopt(SO_PASSCRED_THREAD)= with the asm-generic value 88. A thread
+that is not the group leader (=gettid()= differs from =getpid()=) is
+created on both kernels. Without the patch the result was PENDING_OLD.
+=setsockopt= failed with =ENOPROTOOPT= (errno 92), and no cmsg was read.
+With the patch the result was PENDING_NEW. =setsockopt= returned 0.
+=SCM_CREDENTIALS= carried the leader pid. =SCM_CREDENTIALS_THREAD=
+(cmsg type 6) carried the sender tid, and that tid was not the leader.
+Neither guest reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1. The guest does not exercise the =SOCK_STREAM=
+rule that stops merging data at a thread boundary. It does not call the
+option on a socket that is not =AF_UNIX=, and it does not boot alpha,
+mips, parisc, or sparc, which use different option numbers. The shipping
+config leaves KASAN and lockdep off.
+
+For this package: =ci/so-passcred-thread= runs that guest. Drop =0138=
+when the base kernel has d006eac7b099.

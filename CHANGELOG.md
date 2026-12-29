@@ -254,6 +254,41 @@ reason for each patch.
   - `arch/x86/kvm/x86.o` has no warning with `W=1` for GCC or Clang,
     with generic KASAN and lockdep.
 
+- `0138` adds `SO_PASSCRED_THREAD`. It is Andrew Halaney's `d006eac7b099`
+  ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"),
+  which Linux 7.4 does not contain. The hunks apply with no edit. x86 takes
+  the number 88 from `include/uapi/asm-generic/socket.h`. `0045` edits
+  `net/core/scm.c` and `net/core/sock.c`. `0057` edits `net/core/sock.c`.
+  This patch does not edit `net/socket.c`. `SO_PASSCRED` still reports the
+  thread-group leader in `SCM_CREDENTIALS`. `SO_PASSCRED_THREAD` is a
+  separate option. `recvmsg` adds `SCM_CREDENTIALS_THREAD`, and
+  `ucred.pid` is the sending thread's tid. On `SOCK_STREAM`, `recvmsg`
+  also stops merging data at a thread boundary once the option is set.
+  This guest does not exercise that stream boundary.
+  - One QEMU boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN with
+    stack instrumentation, and lockdep. `CONFIG_UNIX=y`. An `AF_UNIX`
+    `SOCK_DGRAM` pair. The receiver calls `setsockopt(SO_PASSCRED_THREAD)`
+    with the asm-generic value 88, then `getsockopt` of the same option.
+    A thread that is not the group leader (`gettid() != getpid()`) is
+    created on both kernels. Only the patched kernel sends one datagram,
+    with `SO_PASSCRED` set as well, and `recvmsg` reads both cmsgs.
+  - Without this patch the result was `PENDING_OLD`.
+    `setsockopt` failed with `ENOPROTOOPT` (errno 92). No cmsg was read.
+  - With this patch the result was `PENDING_NEW`.
+    `setsockopt` returned 0. `SCM_CREDENTIALS` carried the leader pid.
+    `SCM_CREDENTIALS_THREAD` (cmsg type 6) carried the sender tid, and
+    that tid was not the leader.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0.
+    `net/core/scm.o`, `net/core/sock.o`, and `net/unix/af_unix.o` have no
+    warning with `W=1` for GCC or Clang, with generic KASAN and lockdep.
+    `ci/so-passcred-thread` runs the guest. The shipping `config.x86_64`
+    leaves `CONFIG_KASAN` and `CONFIG_PROVE_LOCKING` unset; this guest
+    turns both on. The guest is `SOCK_DGRAM` only, one boot of each
+    kernel, x86 option number 88, and it does not try the option on a
+    socket that is not `AF_UNIX`. Drop it when the base kernel has
+    d006eac7b099.
+
 ## 7.4-18 - 2026-12-29
 
 - `0125` keeps the HTB dequeue scan start in the active row when a leaf
