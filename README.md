@@ -461,10 +461,10 @@ kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic
 KASAN with stack instrumentation and lockdep. The guest stopped the
 single transmit queue and matched a flow that was not at the head until
 the span reached the mask. Without this patch the result was
-`kernel=old head=0 tail=0 qlen=3 span=0 mask=7 limit=4 matched=5 live=3 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
+`kernel=old head=0 tail=0 qlen=4 span=0 mask=7 limit=4 matched=4 live=4 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
 Dequeue delivered nothing. With this patch the ring is mask 15. The
 result was
-`kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=48`.
+`kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=49`.
 All 4 queued packets were delivered, including the anchor. Neither guest
 reported a KASAN fault or a lockdep warning, and `debug_locks` stayed 1.
 `net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
@@ -810,7 +810,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
 | `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
-| `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=3 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=48` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; not in a tag yet |
+| `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; not in a tag yet |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that

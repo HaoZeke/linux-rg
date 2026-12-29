@@ -94,10 +94,10 @@ reason for each patch.
     lockdep. The guest stopped the single transmit queue and matched a
     flow that was not at the head until the span reached the mask.
   - Without this patch the result was
-    `kernel=old head=0 tail=0 qlen=3 span=0 mask=7 limit=4 matched=5 live=3 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
+    `kernel=old head=0 tail=0 qlen=4 span=0 mask=7 limit=4 matched=4 live=4 delivered=0 wrapped=1 compress=0 anchor=0 steps=13`.
     Dequeue delivered nothing.
   - With this patch the result was
-    `kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=48`.
+    `kernel=new head=0 tail=4 qlen=4 span=4 mask=15 limit=4 matched=12 live=4 delivered=4 wrapped=0 compress=1 anchor=1 steps=49`.
     All 4 queued packets were delivered, including the anchor. Neither
     guest reported a KASAN fault or a lockdep warning, and `debug_locks`
     stayed 1.
