@@ -1,0 +1,35 @@
+From 8c39188733b12c60285db69b81f319d7def43c18 Mon Sep 17 00:00:00 2001
+From: Hui Zhu <zhuhui@kylinos.cn>
+Date: Fri, 4 Dec 2026 15:18:20 +0800
+Subject: [PATCH] mm: memcg: fix memory.high throttle lost to u64 overflow
+
+Backport of commit 8c39188733b1, which Linux 7.4 does not contain. The
+diff is that commit with no edit. It applies on top of 0075, 0085, 0087
+and 0097. Only mm/memcontrol.c changes. calculate_high_delay() squares
+max_overage and multiplies by HZ in a 64-bit product. memory.high has
+no lower bound, so at HZ 1000 the product wraps once a cgroup is about
+130 times over its limit, and the wrapped value can be 0. The caller
+then takes the penalty_jiffies <= HZ / 100 exit and skips the sleep and
+the reclaim retry. check_mul_overflow() returns the 2*HZ cap when the
+product wraps.
+
+---
+ mm/memcontrol.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/mm/memcontrol.c b/mm/memcontrol.c
+index 137b22f62a3b6..df17a0a7430b8 100644
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -2634,7 +2634,11 @@ static u64 calculate_high_delay(unsigned int nr_pages,
+ 	 * its crazy behaviour, so we exponentially increase the delay based on
+ 	 * overage amount.
+ 	 */
+-	penalty_jiffies = max_overage * max_overage * HZ;
++	/* An overflow puts the delay far past the cap the caller applies. */
++	if (check_mul_overflow(max_overage, max_overage, &penalty_jiffies) ||
++	    check_mul_overflow(penalty_jiffies, (u64)HZ, &penalty_jiffies))
++		return MEMCG_MAX_HIGH_DELAY_JIFFIES;
++
+ 	penalty_jiffies >>= MEMCG_DELAY_PRECISION_SHIFT;
+ 	penalty_jiffies >>= MEMCG_DELAY_SCALING_SHIFT;

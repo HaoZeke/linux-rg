@@ -1,0 +1,72 @@
+#!/bin/sh
+# First process. high-touch is the user task that crosses memory.high.
+export PATH=/bin
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mkdir -p /sys/fs/cgroup /sys/kernel/debug
+mount -t cgroup2 none /sys/fs/cgroup
+mount -t debugfs none /sys/kernel/debug
+echo "release $(uname -r)"
+
+# Quiet the console for the run. The ring buffer still keeps every line,
+# and the fault scan below prints the ones the host looks for.
+dmesg -n 1
+
+if [ -f /proc/lockdep_stats ]; then
+	echo 'memcg-high-overflow: lockdep on'
+else
+	echo 'memcg-high-overflow: lockdep off'
+fi
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'memcg-high-overflow: kasan on'
+else
+	echo 'memcg-high-overflow: kasan off'
+fi
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_HZ=1000'; then
+	echo 'memcg-high-overflow: hz=1000'
+else
+	echo 'memcg-high-overflow: hz=other'
+fi
+
+if zcat /proc/config.gz | grep -qx 'CONFIG_MEMCG=y'; then
+	echo 'memcg-high-overflow: memcg on'
+else
+	echo 'memcg-high-overflow: memcg off'
+fi
+
+if zcat /proc/config.gz | grep -qx '# CONFIG_SWAP is not set'; then
+	echo 'memcg-high-overflow: swap off'
+else
+	echo 'memcg-high-overflow: swap on'
+fi
+
+if zcat /proc/config.gz | grep -qx '# CONFIG_TRANSPARENT_HUGEPAGE is not set'; then
+	echo 'memcg-high-overflow: thp off'
+else
+	echo 'memcg-high-overflow: thp on'
+fi
+
+echo 'memcg-high-overflow: stage=program'
+if high-touch; then
+	echo 'memcg-high-overflow: guest exit 0'
+else
+	echo "memcg-high-overflow: guest exit $?"
+fi
+
+dmesg > /tmp/boot.log
+if grep -E 'KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu)|possible .*deadlock|\] WARNING:' /tmp/boot.log; then
+	echo 'memcg-high-overflow: fault in ring buffer'
+fi
+
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "memcg-high-overflow: debug_locks=${locks:-missing}"
+
+dmesg -n 7
+console-drain || sleep 1
+sleep 1
+poweroff -f
