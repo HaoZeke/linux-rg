@@ -124,6 +124,9 @@ reason for each patch.
   qgroup is now freed when the last reference drops.
   `kobject_release()` in this guest waits 1 to 4 seconds
   (`CONFIG_DEBUG_KOBJECT_RELEASE`), so the free and the release overlap.
+  Delayed kobject release is enough to trigger the use-after-free when
+  quota is turned off. The concurrent read of `qgroups/0_<id>/referenced`
+  exercises that race for the whole window.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
     no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and
     lockdep. The guest enables quota, creates two subvolumes, and turns
@@ -131,9 +134,11 @@ reason for each patch.
     `qgroups/0_<id>/referenced`.
   - Without this patch the result was `cycles=4 reads=421 span=421
     ms=2994 id=5 referenced=0 paths=3`. `debug_locks` was 0. The log had
-    564 `BUG: KASAN:` lines. 12 were `BUG: KASAN: slab-use-after-free in
-    qgroup_release+0x10/0x20`. The first was a write of size 232 at
-    `ffff888071d5e4e0` by task `kworker/1:0/26`. The call chain was
+    564 `BUG: KASAN:` lines. The first was a write of size 8 in
+    `enqueue_timer` at `ffff888071f46d70` by task `probe/85`. 12 were
+    `BUG: KASAN: slab-use-after-free in qgroup_release+0x10/0x20`. The
+    first of those was a write of size 232 at `ffff888071d5e4e0` by task
+    `kworker/1:0/26`. The call chain was
     `__asan_memset`, `qgroup_release`, `kobject_delayed_cleanup`,
     `process_one_work`, `worker_thread`. The object was allocated by
     `btrfs_quota_enable+0x5ac/0xff0` and freed by `kfree` from

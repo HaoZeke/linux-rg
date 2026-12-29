@@ -449,11 +449,15 @@ Neither guest reported a KASAN fault or a lockdep warning, and
 
 `0129` frees a qgroup from `qgroup_release()` when the last kobject
 reference drops. The guest delays that release by 1 to 4 seconds.
+Delayed kobject release is enough to trigger the use-after-free when
+quota is turned off. The concurrent read of `qgroups/0_<id>/referenced`
+exercises that race for the whole window.
 Without the patch the result was `cycles=4 reads=421 span=421 ms=2994
 id=5 referenced=0 paths=3`, `debug_locks` was 0, and the log had 564
-`BUG: KASAN:` lines, 12 of them
+`BUG: KASAN:` lines. The first of those was a write of size 8 in
+`enqueue_timer` at `ffff888071f46d70`. 12 were
 `BUG: KASAN: slab-use-after-free in qgroup_release+0x10/0x20`. The
-first was a write of size 232 at `ffff888071d5e4e0`. With the patch
+first of those was a write of size 232 at `ffff888071d5e4e0`. With the patch
 the result was `cycles=4 reads=250 span=247 ms=2379 id=5 referenced=0
 paths=3`, `debug_locks` stayed 1, and the log had no KASAN report.
 This patch is not in a release tag. `ci/btrfs-qgroup-sysfs` runs
@@ -821,7 +825,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0126`, `KVM_REGISTER_COALESCED_MMIO` and `KVM_UNREGISTER_COALESCED_MMIO` with size `0x80000000` | 0 and 0 | -22 and -22 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `uname` prints 7.4.0 |
 | `0126`, the same calls for a 4-byte zone, and the KASAN and lockdep counts | 0 and 0, `kasan=0 lockdep=0` | 0 and 0, `kasan=0 lockdep=0` | the same boots; `debug_locks` stayed 1 and neither guest reported a fault |
 | `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
-| `0129`, `BUG: KASAN:` lines, and the write in `qgroup_release` | 564 lines, 12 of them `qgroup_release+0x10/0x20`, write of size 232 at `ffff888071d5e4e0` | 0 lines, no report | the same boots |
+| `0129`, `BUG: KASAN:` lines, and the write in `qgroup_release` | 564 lines; the first is a write of size 8 in `enqueue_timer` at `ffff888071f46d70`; 12 are `qgroup_release+0x10/0x20`, and the first of those is a write of size 232 at `ffff888071d5e4e0` | 0 lines, no report | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN, lockdep, and delayed kobject release; quota off and on while another task reads `qgroups/0_<id>/referenced` |
 | `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; not in a tag yet |
