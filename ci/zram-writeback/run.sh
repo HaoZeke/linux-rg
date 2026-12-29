@@ -105,7 +105,7 @@ verdict() {
 }
 
 selftest() {
-	local tmp good bad st
+	local tmp bad st
 	tmp=$(mktemp -d)
 	gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/console-drain" \
 		"$here/console-drain.c"

@@ -131,19 +131,19 @@ reason for each patch.
   Xu Rao's `a8869aa1c361` ("zram: avoid duplicate slots in batched
   writeback"), which mainline merged for Linux 7.5 and which Linux 7.4 does
   not contain. The hunk applies on top of `0086` with no edit. Only
-  `drivers/block/zram/zram_drv.c` changes. Nothing else in the series edits
-  that file. This patch does not edit `drivers/block/zram/zcomp.c`.
+  `drivers/block/zram/zram_drv.c` changes. Besides `0086`, nothing else
+  in the series edits that file. This patch does not edit
+  `drivers/block/zram/zcomp.c`.
   `writeback_store()` calls `scan_slots_for_writeback()` once for each
   `page_index` or `page_indexes` argument and keeps going. The first range
   sets `ZRAM_PP_SLOT` and queues the slot. A later range that covers that
   slot did not look at the flag, so the slot was queued again. Each queued
-  entry reserves its own block of the backing device, and both writes are
-  submitted before the first completion clears the flag. The second
-  completion then drops its block from the bitmap, so `bd_count` can read 1
-  while the page was written twice. The scan now skips a slot that already
-  has `ZRAM_PP_SLOT`, while the slot lock is held. develop had already
-  published `0118`. This
-  backport is `0123`. Drop it when the base kernel is 7.5.
+  entry reserves its own block of the backing device, and for the tested
+  request both writes are submitted before the first completion clears
+  the flag. The second completion then drops its block from the bitmap,
+  so `bd_count` can read 1 while the page was written twice. The scan now
+  skips a slot that already has `ZRAM_PP_SLOT`, while the slot lock is
+  held. This backport is `0123`. Drop it when the base kernel is 7.5.
   - `ci/zram-writeback` writes one page at index 7, marks every slot idle,
     and stores `page_index=7` twice. The backing device is a 1 MiB file on
     tmpfs, attached with `losetup` before `disksize` is set to 4 MiB. The
@@ -180,8 +180,9 @@ reason for each patch.
     disconnects with `AF_UNSPEC`, connects to `::1`, and injects 24 TCP
     segments that carry a 384-byte destination options header. The patched
     guest repeats that four times and does not stop at the first one.
-    `mptcpv6_handle_mapped()` is compile-tested only: the guest leaves
-    MPTCP off, and `ci/tcp-v6-reconnect/w1.sh` builds with MPTCP off.
+    The guest leaves MPTCP off. `ci/tcp-v6-reconnect/w1.sh` builds with
+    MPTCP off, so that build does not compile the MPTCP branch.
+    MPTCP-on builds compiled with 0 warnings.
   - Without this patch the native connect stayed in SYN_SENT (state 2)
     on port 47854. The injected segment was sport 46063, dport 47854,
     seq 0 and ack 0. The attempt reported

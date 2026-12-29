@@ -311,7 +311,7 @@ this patch and one without it. `uname` prints 7.4.0.
 `fs/xfs/xfs_file.c` has no warning with `W=1`. The harness defaults to
 an 18 MiB file, because a faster host finished this 6 MiB file in 3.130 s
 without the patch. A patched run must finish in under 3 s and the
-unpatched sum must be at least 4 times that.
+unpatched sum must be at least 4 times the patched sum.
 
 `0118` resolves the epoll instance through the registered file. The guest
 closed fd 0, registered the epoll fd at fixed slot 0, and submitted the
@@ -389,9 +389,10 @@ with a 384-byte destination options header. Without the patch the native
 connect stayed in state 2 and the log reported a KASAN write of size 47
 in `__ip_options_echo` at `ffff8880030af958`. With the patch each of four
 attempts reached state 1, then state 8, with `tcp_v4_do_rcv` at 0 and
-`tcp_v6_send_reset` at 24. The MPTCP branch is compile-tested only: the
-guest leaves MPTCP off, and `w1.sh` builds with MPTCP off. This patch is
-not in the 7.4-16 tag. `ci/tcp-v6-reconnect` runs that guest.
+`tcp_v6_send_reset` at 24. The guest leaves MPTCP off, and `w1.sh`
+builds with MPTCP off, so that build does not compile the MPTCP branch.
+MPTCP-on builds compiled with 0 warnings. This patch is not in the
+7.4-16 tag. `ci/tcp-v6-reconnect` runs that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -754,6 +755,7 @@ page. Usage was 2049 pages on both kernels.
 patch it was entered once, and the delay argument was 2000. That is
 `2*HZ` at HZ 1000. Neither guest reported a KASAN fault or a lockdep
 warning. `ci/memcg-high-overflow` runs that guest.
+
 ## Where the rest is
 
 - `CHANGELOG.md` -- what each tagged version brings
