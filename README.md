@@ -187,6 +187,7 @@ block does not match.
 | 0116 | tick/nohz: stop the tick on user return and on polling idle | Marco Crivellari <marco.crivellari@suse.com>: Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 726f0bebc686 |
 | 0117 | xfs: don't take the IOLOCK for POSIX_FADV_WILLNEED | Josef Bacik <josef@bacik.io>: Backport of commit 4544bb18ff1c, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 4544bb18ff1c |
 | 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
+| 0121 | btrfs: succeed a finished subvolume wait and NUL-terminate the label | Shao Mingyin <shao.mingyin@zte.com.cn>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit aa897643068d |
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
 <!-- linux-rg-patch-table:end -->
 
@@ -702,6 +703,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an OOM policy and with one, in a virtual machine
 - `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
 - `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the ends of the subvolume sync queue, with `0109` and without it, in a virtual machine
+- `.github/workflows/btrfs-subvol-wait.yml` -- `BTRFS_IOC_SUBVOL_SYNC_WAIT` after a subvolume deletion, and `FS_IOC_GETFSLABEL` into a buffer filled with `X`, with `0121` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one

@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0121 and ci/btrfs-subvol-wait. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0121-btrfs-subvol-sync-wait-and-fslabel.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+if ! python3 - "$patch" ci/btrfs-subvol-wait/probe.c ci/btrfs-subvol-wait/init \
+	ci/btrfs-subvol-wait/run.sh ci/btrfs-subvol-wait/w1.sh \
+	ci/btrfs-subvol-wait/guest.config .github/workflows/btrfs-subvol-wait.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII"
+fi
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c' ]] ||
+	fail "patch does not edit fs/btrfs/ioctl.c alone"
+grep -q 'wait_for_deletion' "$patch" || fail "patch does not mention the wait"
+grep -q 'copy_to_user(arg, label, len + 1)' "$patch" || fail "patch does not copy the NUL"
+! grep -q '^diff --git a/fs/btrfs/inode.c' "$patch" || fail "patch edits inode.c"
+! grep -q '^diff --git a/fs/btrfs/bio.c' "$patch" || fail "patch edits bio.c"
+
+dir=ci/btrfs-subvol-wait
+wf=.github/workflows/btrfs-subvol-wait.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/probe.c "$dir"/run.sh "$dir"/w1.sh "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q '/dev/kvm' "$wf" || fail "$wf does not require /dev/kvm"
+grep -q 'EXPECT=fixed' "$wf" || fail "$wf does not expect the fixed result"
+grep -q 'EXPECT=bug' "$wf" || fail "$wf does not expect the unpatched result"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_BTRFS_FS=y' "$dir/guest.config" || fail "guest.config has no btrfs"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not fail a KASAN report"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "/bin/probe",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'init $failed checks failed',
+    "sleep 1",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit(f"missing {key}")
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fixed_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+btrfs-subvol-wait: lockdep on
+btrfs-subvol-wait: kasan on
+btrfs-subvol-wait: label-set ret=0 errno=0
+btrfs-subvol-wait: label ret=0 errno=0 term=0 next=88 hex=7267313231005858
+btrfs-subvol-wait: wait id=257 queued_before=0 queued_after=1 attempts=1 ret=0 errno=0 copied=257 usec=1000000
+btrfs-subvol-wait: missing id=999999 ret=-1 errno=2 usec=12
+btrfs-subvol-wait: probe 0 checks failed
+=== dmesg
+btrfs-subvol-wait: debug_locks=1
+btrfs-subvol-wait: init 0 checks failed
+EOF
+}
+
+bug_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+btrfs-subvol-wait: lockdep on
+btrfs-subvol-wait: kasan on
+btrfs-subvol-wait: label-set ret=0 errno=0
+btrfs-subvol-wait: label ret=0 errno=0 term=88 next=88 hex=7267313231585858
+btrfs-subvol-wait: wait id=257 queued_before=0 queued_after=1 attempts=1 ret=-1 errno=2 copied=257 usec=1000000
+btrfs-subvol-wait: missing id=999999 ret=-1 errno=2 usec=12
+btrfs-subvol-wait: probe 0 checks failed
+=== dmesg
+btrfs-subvol-wait: debug_locks=1
+btrfs-subvol-wait: init 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+fixed_log "$tmp/fixed.log"
+bug_log "$tmp/bug.log"
+out=$(REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 KERNEL=new EXPECT=fixed \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=fixed' <<<"$out" || fail "a fixed log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "a bug log was rejected: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=124 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in btrfs_ioctl_get_fslabel\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/fixed.log" >"$tmp/locks.log"
+expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+expect_fail 'swapped' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/queued_after=1/queued_after=0/' "$tmp/bug.log" >"$tmp/split.log"
+expect_fail 'not queued' env REPLAY_LOG="$tmp/split.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+# A kernel line that splits the wait result is not a whole field list.
+python3 - "$tmp/fixed.log" "$tmp/broken.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().replace(
+    "queued_after=1", "que\nued_after=1", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+expect_fail 'split line' env REPLAY_LOG="$tmp/broken.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+# W=1: a warning with exit 0, an error: line with exit 0, a silent
+# non-zero compile, and a clean log.
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "fs/btrfs/ioctl.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC fs/btrfs/ioctl.o\n"' "$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'ok: patch 0121 metadata, console capture, W=1, QEMU timeout, and KASAN'
