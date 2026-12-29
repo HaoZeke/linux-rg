@@ -1,0 +1,36 @@
+From b6064073f5e337e6d33e46aa67035ef4bf6a0c17 Mon Sep 17 00:00:00 2001
+From: Qu Wenruo <wqu@suse.com>
+Date: Thu, 10 Dec 2026 16:56:28 +1030
+Subject: [PATCH] btrfs: refresh space info after undoing a failed device shrink
+
+Backport of commit b6064073f5e3, which Linux 7.4 does not contain. The
+diff is that commit with no edit. Only fs/btrfs/volumes.c changes.
+Nothing else in the series edits that file. 0105 and 0109 do not edit
+volumes.c.
+
+btrfs_shrink_device() updates the per-profile available space when it
+shrinks the in-memory device size. If relocation then fails with
+-ENOSPC, the undo path restores total_bytes, total_rw_bytes and
+free_chunk_space, and leaves the per-profile numbers and space_info->full
+as they were at the smaller size. The next chunk allocation returns
+-ENOSPC until something else clears the flag, even though the bytes came
+back. The undo path now clears the full flag and refreshes the
+per-profile available space, as btrfs_grow_device() already does.
+
+---
+ fs/btrfs/volumes.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/fs/btrfs/volumes.c b/fs/btrfs/volumes.c
+index 88a337e3d38e7..e7d3f7dd18a67 100644
+--- a/fs/btrfs/volumes.c
++++ b/fs/btrfs/volumes.c
+@@ -5567,6 +5567,8 @@ done:
+ 			device->fs_devices->total_rw_bytes += diff;
+ 			atomic64_add(free_diff, &fs_info->free_chunk_space);
+ 		}
++		btrfs_clear_space_info_full(fs_info);
++		btrfs_update_per_profile_avail(fs_info);
+ 		mutex_unlock(&fs_info->chunk_mutex);
+ 	}
+ 	return ret;

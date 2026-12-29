@@ -139,6 +139,7 @@ _patches=(
   0119-fuse-short-writeback-bad-inode.patch
   0120-mm-memcg-memory-high-throttle-overflow.patch
   0121-btrfs-subvol-sync-wait-and-fslabel.patch
+  0122-btrfs-refresh-space-info-failed-shrink.patch
   0123-zram-avoid-duplicate-writeback-slots.patch
   0124-tcp-restore-ipv6-ops-reused-dual-stack.patch
 )

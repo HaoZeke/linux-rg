@@ -89,7 +89,44 @@ reason for each patch.
     `fs/btrfs/ioctl.o` has no warning with `W=1` under GCC in that
     configuration. The w1 job checks GCC and Clang.
     `ci/btrfs-subvol-wait` runs the guest.
-
+- `0122` refreshes space info after a shrink undoes a failed relocation.
+  It is Qu Wenruo's `b6064073f5e3` ("btrfs: refresh space info after
+  undoing a failed device shrink"), which Linux 7.4 does not contain.
+  Only `fs/btrfs/volumes.c` changes, and the hunk applies with no edit.
+  Nothing else in the series edits that file. `0105` and `0109` do not
+  edit `volumes.c`. `btrfs_shrink_device()` updates the per-profile
+  available space when it shrinks the in-memory device size. If
+  relocation then fails with `-ENOSPC`, the undo path restores
+  `total_bytes`, `total_rw_bytes` and `free_chunk_space`, and leaves
+  the per-profile numbers and `space_info->full` set for the smaller
+  size. The next chunk allocation returns `-ENOSPC` until something
+  else clears the flag, even though the bytes came back. The undo path
+  now calls `btrfs_clear_space_info_full()` and
+  `btrfs_update_per_profile_avail()`, as `btrfs_grow_device()` already
+  does. This backport is `0122`. It is not in a release yet.
+  - `ci/btrfs-shrink-enospc` fills a 2 GiB single-profile filesystem
+    until the data chunks are full and the device can still hold
+    another chunk, then resizes the device to 268435456. The following
+    write asks for 33554432 bytes. That is more than the 25165824 bytes
+    free in the data chunks.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`,
+    2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. Those boots
+    ran the v7.4-16 series through `0118`, one kernel with this patch
+    and one without it. `uname` prints 7.4.0. The log prints
+    `BORE CPU Scheduler modification 7.0.6`. Both boots returned errno 28
+    from the resize and
+    restored the device size to 2147483648. Unallocated
+    space was 1472200704. Data chunks were 444596224 bytes, with
+    419430400 used and 25165824 free. The chunk size was 218103808.
+    `fsync` returned 0. `debug_locks` stayed 1. Neither guest reported
+    a KASAN fault or a lockdep warning.
+  - Without this patch the write returned errno 28 after storing
+    25100288 bytes, and the data chunks stayed 444596224.
+  - With this patch the write returned 0 after storing 33554432 bytes,
+    and the data chunks grew from 444596224 to 662700032. That is one
+    more chunk of 218103808 bytes.
+  - `fs/btrfs/volumes.o` has no warning with `W=1` for GCC or Clang,
+    under generic KASAN and lockdep.
 - `0123` does not queue a zram slot that writeback has already queued. It is
   Xu Rao's `a8869aa1c361` ("zram: avoid duplicate slots in batched
   writeback"), which mainline merged for Linux 7.5 and which Linux 7.4 does
@@ -105,7 +142,7 @@ reason for each patch.
   completion then drops its block from the bitmap, so `bd_count` can read 1
   while the page was written twice. The scan now skips a slot that already
   has `ZRAM_PP_SLOT`, while the slot lock is held. develop had already
-  published `0118`. `0122` is not in the series. This
+  published `0118`. This
   backport is `0123`. Drop it when the base kernel is 7.5.
   - `ci/zram-writeback` writes one page at index 7, marks every slot idle,
     and stores `page_index=7` twice. The backing device is a 1 MiB file on

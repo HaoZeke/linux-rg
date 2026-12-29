@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# W=1 of fs/btrfs/volumes.o keeps make's status through tee and fails on a
+# compiler diagnostic. The object is built with generic KASAN.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+bash -n ci/btrfs-shrink-enospc/w1.sh
+grep -q 'set -euo pipefail' ci/btrfs-shrink-enospc/w1.sh || fail 'w1 does not set pipefail'
+grep -q 'KCFLAGS=-Werror' ci/btrfs-shrink-enospc/w1.sh || fail 'w1 does not pass KCFLAGS=-Werror'
+grep -q 'fs/btrfs/volumes.o' ci/btrfs-shrink-enospc/w1.sh || fail 'w1 does not build volumes.o'
+grep -q '| tee ' ci/btrfs-shrink-enospc/w1.sh || fail 'w1 does not tee the compiler log'
+grep -q "warning:|error:" ci/btrfs-shrink-enospc/w1.sh || fail 'w1 does not fail on a diagnostic'
+grep -q 'fsanitize=kernel-address' ci/btrfs-shrink-enospc/w1.sh ||
+	fail 'w1 does not require KASAN in the object command'
+grep -q 'btrfs-shrink-enospc/w1.sh' .github/workflows/btrfs-shrink-enospc.yml ||
+	fail 'the workflow does not run w1.sh'
+echo 'btrfs-shrink W=1 selftest: passed'
