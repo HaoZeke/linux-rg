@@ -113,8 +113,16 @@ reason for each patch.
     option and is not the gate.
   - Both kernels reported
     `mount_ret=0 mount_errno=0 before=inode32 remount_ret=0 remount_errno=0 noatime=1 named_ret=0 named_errno=0 named=inode32`.
-  - Without this patch the result was `after=inode64`.
-  - With this patch the result was `after=inode32`.
+  - Without this patch the result was `after=inode64`. `/proc/mounts`
+    read
+    `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0`.
+  - With this patch the result was `after=inode32`. `/proc/mounts`
+    read
+    `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+  - Before the remount both kernels read
+    `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+  - The named remount on both kernels read
+    `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
   - The 512 MiB disk does not show an inode number above 32 bits. The
     gate is the `inode32` or `inode64` token in `/proc/mounts`.
   - Neither guest reported a KASAN fault or a lockdep warning, and

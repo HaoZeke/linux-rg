@@ -561,9 +561,16 @@ with source `/dev/vda` and data `inode32`, then again with source
 `/dev/vda`, `MS_REMOUNT|MS_NOATIME`, and no filesystem data. That is
 `mount -o remount,noatime /dev/vda /mnt`. Both guests reported
 `before=inode32` and `noatime=1`. Without the patch the result was
-`after=inode64`. With the patch the result was `after=inode32`. A
-later remount that passes data `inode32` reported `named=inode32` on
-both kernels. That named remount is not the gate. `mount(8)` given
+`after=inode64`, and `/proc/mounts` read
+`/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0`.
+With the patch the result was `after=inode32`, and `/proc/mounts` read
+`/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+Before the remount both kernels read
+`/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+A later remount that passes data `inode32` reported `named=inode32` on
+both kernels, and `/proc/mounts` read
+`/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+That named remount is not the gate. `mount(8)` given
 only the mount point resends the current options and hides the bug.
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. This disk does not show an inode number above
@@ -934,7 +941,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0132`, buffered loop write of 8192 bytes whose FUSE backing file returns 4096 | `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0`, one write `offset=0 length=8192 reply=4096` | `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0`, retry `offset=4096 length=4096 reply=4096` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `FOPEN_DIRECT_IO`, `dio=0` |
 | `0133` (unreleased), virtio-blk `cache_type` after a PCI function reset | `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0` | `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep; debug_locks stayed 1 |
-| `0135`, inode32 XFS remounted by `/dev/vda` with noatime and neither inode width named | `before=inode32`, `after=inode64`, `noatime=1` | `before=inode32`, `after=inode32`, `noatime=1` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, 512 MiB, generic KASAN and lockdep; `named=inode32` on both, and that named remount is not the gate |
+| `0135`, inode32 XFS remounted by `/dev/vda` with noatime and neither inode width named | `before=inode32`, `after=inode64`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0` | `before=inode32`, `after=inode32`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, 512 MiB, generic KASAN and lockdep; before the remount both read `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`; `named=inode32` on both, and that named remount is not the gate |
 | `0136`, `FIONREAD` on a passive MPTCP Fast Open with 500 SYN bytes | `fionread=2147483647`, `read=500`, `token=4028039729` | `fionread=500`, `read=500`, `token=137040766` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep, `tcp_fastopen=3`, `TCP_FASTOPEN_NO_COOKIE` |
 
 `0108` parses a qdisc size table before it commits a change. The guest
