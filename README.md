@@ -81,8 +81,8 @@ the guest and the limits of the run: `docs/v74-11-evidence.org`.
 The before and after for `0101` through `0112`, which shipped in v7.4-13,
 v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
-`CHANGELOG.md`. `0119`, `0120`, `0121`, and `0123` are not in a tag yet. Their
-before and after are in `CHANGELOG.md`.
+`CHANGELOG.md`. `0119`, `0120`, `0121`, `0123`, and `0124` are not in a tag
+yet. Their before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -368,6 +368,17 @@ reported 16 sectors without the patch and 8 with it. `bd_writes` was 2
 and then 1. `bd_count` stayed 1 on both kernels, because the second
 completion drops the block it reserved. `ci/zram-writeback` runs that
 guest.
+
+`0124` restores the IPv6 operations when a socket reconnects after an
+IPv4-mapped connection. The guest connects to `::ffff:127.0.0.1`,
+disconnects with `AF_UNSPEC`, connects to `::1`, and injects 24 segments
+with a 384-byte destination options header. Without the patch the native
+connect stayed in state 2 and the log reported a KASAN write of size 47
+in `__ip_options_echo` at `ffff8880030af958`. With the patch each of four
+attempts reached state 1, then state 8, with `tcp_v4_do_rcv` at 0 and
+`tcp_v6_send_reset` at 24. The MPTCP branch is compile-tested only: the
+guest leaves MPTCP off, and `w1.sh` builds with MPTCP off. This patch is
+not in the 7.4-16 tag. `ci/tcp-v6-reconnect` runs that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -655,7 +666,7 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, and v7.4-16 shipped
-`0113` through `0118`. `0119`, `0120`, `0121`, and `0123` are not in that tag.
+`0113` through `0118`. `0119`, `0120`, `0121`, `0123`, and `0124` are not in that tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -699,6 +710,8 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0121`, `FS_IOC_GETFSLABEL` of `rg121` into a buffer filled with `X` | `7267313231585858`, byte 5 and byte 6 are 88 | `7267313231005858`, byte 5 is 0 and byte 6 is 88 | the same guest |
 | `0121`, `WAIT_FOR_ONE` of id 999999, which never existed | errno 2 in 111 us | errno 2 in 122 us | the same guest |
 | `0123`, copies of page index 7 after `page_index=7` twice | 2 copies, 16 sectors, `bd_writes` 2 | 1 copy, 8 sectors, `bd_writes` 1 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `bd_count` stayed 1 on both |
+| `0124`, state after reconnecting from `::ffff:127.0.0.1` to `::1` | native 2, final 2, seq 0 ack 0 | native 1, final 8, on each of four attempts | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the patched boot ran four attempts and injected 24 segments |
+| `0124`, `tcp_v4_do_rcv` hits, `tcp_v6_send_reset` hits, and the KASAN report | 24, 0, write of size 47 at `ffff8880030af958` | 0, 24, no report | the same boots; `sent` was 24 on both |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -830,6 +843,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
+- `.github/workflows/tcp-v6-reconnect.yml` -- an IPv6 socket reconnects from `::ffff:127.0.0.1` through `AF_UNSPEC` to `::1` and injects 24 segments, with `0124` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk regressions, multi-run benchmark against `none` and `mq-deadline`, and live attach/detach stress, in a virtual machine
 - `.github/workflows/usb-deny.yml` -- new USB devices, a gadget, and alternate modes with `kernel.deny_new_usb` at 0 and at 1
 - `.github/workflows/vm-guest.yml` -- the `rgx1gen11` profile as a guest: virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`, and `binfmt_misc`

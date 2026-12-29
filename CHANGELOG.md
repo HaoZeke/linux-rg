@@ -140,23 +140,35 @@ reason for each patch.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
     KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
     lockdep. The guest connects an IPv6 socket to `::ffff:127.0.0.1`,
-    disconnects with `AF_UNSPEC`, connects to `::1`, and injects a TCP
-    segment that carries a 384-byte destination options header.
-  - Without this patch the native connect stayed in SYN_SENT (state 2).
-    The segment was seq 0 and ack 0. The first attempt reported
-    `kasan=1 v4_reset=26 v6_do_rcv=4 ipe=24 sent=24 state=2`. The log said
+    disconnects with `AF_UNSPEC`, connects to `::1`, and injects 24 TCP
+    segments that carry a 384-byte destination options header. The patched
+    guest repeats that four times and does not stop at the first one.
+    `mptcpv6_handle_mapped()` is compile-tested only: the guest leaves
+    MPTCP off, and `ci/tcp-v6-reconnect/w1.sh` builds with MPTCP off.
+  - Without this patch the native connect stayed in SYN_SENT (state 2)
+    on port 47854. The injected segment was sport 46063, dport 47854,
+    seq 0 and ack 0. The attempt reported
+    `kasan=1 v4_reset=28 v4_do_rcv=24 v6_do_rcv=0 v6_send_reset=0 ipe=26 sent=24 native=2 state=2`.
+    The result was
+    `kasan=1 v4_reset=28 v4_do_rcv=24 v6_do_rcv=0 v6_send_reset=0 ipe=26 sent=24 native=2 state=2 attempts=1`.
+    The log said
     `BUG: KASAN: stack-out-of-bounds in __ip_options_echo+0x4b8/0x650` and
-    `Write of size 47 at addr ffff888003557958 by task reconnect/62`. The
+    `Write of size 47 at addr ffff8880030af958 by task reconnect/62`. The
     call chain was `__ip_options_echo`, `ip_send_unicast_reply`,
     `tcp_v4_send_reset`, `tcp_v4_do_rcv`, `__release_sock`, `release_sock`,
-    `do_tcp_setsockopt`. The trace line was
-    `v4rst: (tcp_v4_send_reset+0x4/0x1640)`.
-  - With this patch the native connect reached ESTABLISHED (state 1). The
-    peer FIN moved the socket to CLOSE_WAIT (state 8). The segment was seq
-    832981578 and ack 3771469199. The first attempt reported
-    `kasan=0 v4_reset=0 v6_do_rcv=29 ipe=0 sent=24 state=8`. The trace line
-    was `v6do: (tcp_v6_do_rcv+0x4/0xaa0)`. The log had no KASAN report and
-    no lockdep warning.
+    `do_tcp_setsockopt`. The trace lines were
+    `v4rst: (tcp_v4_send_reset+0x4/0x1640)` and
+    `v4do: (tcp_v4_do_rcv+0x4/0x5d0)`.
+  - With this patch each of the four attempts reached ESTABLISHED
+    (native state 1) and the peer FIN moved the socket to CLOSE_WAIT
+    (state 8). The first injected segment was sport 44955, dport 52426,
+    seq 683708953 and ack 3167195635. Each attempt reported
+    `kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8`.
+    The result was
+    `kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8 attempts=4`.
+    The trace lines were `v6do: (tcp_v6_do_rcv+0x4/0xaa0)` and
+    `v6rst: (tcp_v6_send_reset+0x4/0xa20)`. The log had no KASAN report
+    and no lockdep warning.
   - `net/ipv6/tcp_ipv6.o` has no warning with `W=1` for GCC or Clang, with
     generic KASAN and lockdep. `ci/tcp-v6-reconnect` runs the guest. Drop
     the patch when the base kernel has a970e67a3d50.
