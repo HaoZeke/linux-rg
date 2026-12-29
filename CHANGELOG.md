@@ -5,6 +5,44 @@ reason for each patch.
 
 ## Unreleased
 
+- `0121` returns 0 from `BTRFS_IOC_SUBVOL_SYNC_WAIT` with
+  `BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE` once the cleaner has dropped the deleted
+  subvolume, and `FS_IOC_GETFSLABEL` writes the terminating NUL. It is
+  Shao Mingyin's `aa897643068d` ("btrfs: return success when the waited
+  subvolume is gone") and `871e7cab39fc` ("btrfs: return a NUL-terminated
+  label from FS_IOC_GETFSLABEL"), which mainline merged for Linux 7.5 and
+  which Linux 7.4 does not contain. Only `fs/btrfs/ioctl.c` changes, on
+  top of `0109`. The hunks apply with no edit. Nothing else in the series
+  edits that file. `fs/btrfs/inode.c` and `fs/btrfs/bio.c` are not touched.
+  `CONFIG_BTRFS_EXPERIMENTAL` stays off. The old success check is
+  `refs == -1`, which never happens: `refs` starts at -1 and is set only
+  when the root is found, and a missing root returned `-ENOENT` before
+  that check. A subvolume queued for cleaning has `refs == 0`. Once the
+  cleaner drops it, the ioctl returned `-ENOENT`, the same error as an id
+  that never existed. A missing root after the wait has started is now
+  success, and the waited id is copied back. An id that was never there
+  still returns `-ENOENT`. `FS_IOC_GETFSLABEL` copied `strnlen()` bytes
+  and left out the NUL. The copy is now `len + 1` bytes. A label that
+  fills the superblock is terminated at the last byte before that copy.
+  develop had already published `0118`, so this backport is `0121`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep.
+    The guest set the label `rg121` and filled an `FSLABEL_MAX` buffer
+    with `X` before `FS_IOC_GETFSLABEL`. It created subvolume 256, deleted
+    it, and called `WAIT_FOR_ONE`. The dead-root count went from 0 to 1,
+    and that was the only attempt.
+  - Without this patch the wait returned -1 with errno 2 after 61424145
+    us. The first eight label bytes were `7267313231585858`. Byte 5 and
+    byte 6 were both 88.
+  - With this patch the wait returned 0 with errno 0 after 60400155 us,
+    and the copied id was 256. The first eight label bytes were
+    `7267313231005858`. Byte 5 was 0 and byte 6 stayed 88.
+  - Id 999999, which never existed, returned -1 with errno 2 in 111 us
+    without the patch and in 122 us with it.
+  - Neither guest reported a KASAN fault. `debug_locks` stayed 1.
+    `fs/btrfs/ioctl.o` has no warning with `W=1` under GCC in that
+    configuration. The w1 job checks GCC and Clang.
+    `ci/btrfs-subvol-wait` runs the guest.
 - `0123` does not queue a zram slot that writeback has already queued. It is
   Xu Rao's `a8869aa1c361` ("zram: avoid duplicate slots in batched
   writeback"), which mainline merged for Linux 7.5 and which Linux 7.4 does
@@ -20,7 +58,7 @@ reason for each patch.
   completion then drops its block from the bitmap, so `bd_count` can read 1
   while the page was written twice. The scan now skips a slot that already
   has `ZRAM_PP_SLOT`, while the slot lock is held. develop had already
-  published `0118`. `0119` through `0122` are not in the series. This
+  published `0118`. `0119`, `0120`, and `0122` are not in the series. `0121` is the subvolume wait. This
   backport is `0123`. Drop it when the base kernel is 7.5.
   - `ci/zram-writeback` writes one page at index 7, marks every slot idle,
     and stores `page_index=7` twice. The backing device is a 1 MiB file on
