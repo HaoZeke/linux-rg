@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# The guest lowers the console before any marker, a swapped kernel log is
+# rejected, an edited result is rejected, and W=1 fails on a diagnostic.
+# 0136 may sit under ## Unreleased or under a later tagged release.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0136-mptcp-tfo-siocinq.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q 'From 4d7816260f9ed2a6bba0f87ee1f2a69e80bc139e ' "$patch" ||
+	fail 'the patch does not carry the upstream commit id'
+grep -q 'mptcp_data_avail(msk)' "$patch" ||
+	fail 'the patch does not use mptcp_data_avail'
+grep -q 'Signed-off-by: Geliang Tang <tanggeliang@kylinos.cn>' "$patch" ||
+	fail 'the patch dropped the upstream Signed-off-by'
+grep -q 'Co-developed-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>' "$patch" ||
+	fail 'the patch dropped the upstream Co-developed-by'
+grep -q 'Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>' "$patch" ||
+	fail 'the patch dropped the second upstream Signed-off-by'
+grep -q 'Signed-off-by: Jakub Kicinski <kuba@kernel.org>' "$patch" ||
+	fail 'the patch dropped the maintainer Signed-off-by'
+if grep -q -E 'Co-authored-by:|Kitline-Change:' "$patch"; then
+	fail 'the patch carries a trailer that was not in the upstream commit'
+fi
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/net/mptcp/protocol.c b/net/mptcp/protocol.c' ]] ||
+	fail 'the patch does not edit net/mptcp/protocol.c alone'
+python3 - "$patch" ci/mptcp-tfo-siocinq/probe.c ci/mptcp-tfo-siocinq/init \
+	ci/mptcp-tfo-siocinq/run.sh ci/mptcp-tfo-siocinq/w1.sh \
+	ci/mptcp-tfo-siocinq/guest.config ci/mptcp-tfo-siocinq/console-drain.c \
+	ci/mptcp-tfo-siocinq/harness-selftest \
+	.github/workflows/mptcp-tfo-siocinq.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+
+dir=ci/mptcp-tfo-siocinq
+wf=.github/workflows/mptcp-tfo-siocinq.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/probe.c "$dir"/run.sh \
+	"$dir"/w1.sh "$dir"/console-drain.c "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail 'init, run.sh, w1.sh, and harness-selftest must be executable'
+bash -n "$dir/run.sh"
+bash -n "$dir/init"
+bash -n "$dir/w1.sh"
+bash -n "$dir/harness-selftest"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "$wf does not pin checkout"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "$wf does not pin cache"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "$wf does not pin upload-artifact"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q '/dev/kvm' "$wf" || fail "$wf does not select KVM when it is present"
+grep -q 'chmod 666 /dev/kvm' "$wf" || fail "$wf does not make /dev/kvm usable"
+grep -q 'ACCEL=kvm' "$wf" || fail "$wf does not pass KVM to the harness"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf has no TCG fallback"
+grep -q 'SMP=2' "$wf" || fail "$wf does not request 2 vCPUs"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'ci/mptcp-tfo-siocinq' "$wf" || fail 'the workflow does not call the harness'
+grep -q 'CONFIG_MPTCP=y' "$dir/guest.config" || fail 'MPTCP is not built in'
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail 'generic KASAN is not requested'
+grep -q 'CONFIG_KASAN_STACK=y' "$dir/guest.config" || fail 'KASAN stack instrumentation is not requested'
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail 'lockdep is not requested'
+
+dmesg_at=$(grep -n 'dmesg -n 1' "$dir/init" | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' "$dir/init" | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+if grep -n 'mptcp-tfo-siocinq:' "$dir/init" | head -n 1 | cut -d: -f1 |
+	awk -v dmesg="$dmesg_at" 'NR == 1 && $1 < dmesg { exit 1 }'; then
+	:
+else
+	fail 'a guest marker precedes dmesg -n 1'
+fi
+grep -q 'console-drain' "$dir/init" || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' "$dir/init" || fail 'console is not restored'
+grep -q 'tcp_fastopen' "$dir/init" || fail 'guest does not set tcp_fastopen'
+grep -q 'console-drain.c' "$dir/run.sh" || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' "$dir/run.sh"; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' "$dir/run.sh" ||
+	fail 'early boot text is not captured'
+grep -q '/dev/kvm' "$dir/run.sh" || fail 'the run does not notice KVM'
+grep -q 'timeout --kill-after=' "$dir/run.sh" || fail 'qemu has no timeout'
+grep -q 'qemu exited' "$dir/run.sh" || fail 'a qemu timeout is ignored'
+grep -q 'KASAN:' "$dir/run.sh" || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' "$dir/run.sh" || fail 'a lockdep report is ignored'
+grep -q 'mptcp-tfo-siocinq: kasan on' "$dir/run.sh" || fail 'the run does not require kasan'
+grep -q '2147483647' "$dir/run.sh" || fail 'the run does not expect INT_MAX'
+grep -q 'FIONREAD' "$dir/probe.c" || fail 'the probe does not call FIONREAD'
+ioctl_at=$(grep -n 'FIONREAD' "$dir/probe.c" | head -n 1 | cut -d: -f1)
+read_at=$(grep -n 'read(acc,' "$dir/probe.c" | head -n 1 | cut -d: -f1)
+[[ -n $ioctl_at && -n $read_at && $ioctl_at -lt $read_at ]] ||
+	fail 'FIONREAD is not before read'
+grep -q 'TCP_FASTOPEN_NO_COOKIE' "$dir/probe.c" ||
+	fail 'the probe does not set TCP_FASTOPEN_NO_COOKIE'
+grep -q 'IPPROTO_MPTCP' "$dir/probe.c" || fail 'the probe does not use IPPROTO_MPTCP'
+grep -q 'set -euo pipefail' "$dir/w1.sh" || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' "$dir/w1.sh" || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' "$dir/w1.sh" || fail 'W=1 does not keep the compiler log'
+grep -q 'net/mptcp/protocol.o' "$dir/w1.sh" || fail 'W=1 does not build protocol.o'
+
+# 0 when a 0136 line sits under ## Unreleased or under a ## <version> heading.
+changelog_has_0136() {
+	python3 - "$1" << 'PY'
+import sys
+kind = ""
+ok = False
+for line in open(sys.argv[1], encoding="utf-8"):
+    if line.startswith("## Unreleased"):
+        kind = "unreleased"
+    elif line.startswith("## ") and line[3:4].isdigit():
+        kind = "release"
+    elif line.startswith("## "):
+        kind = "other"
+    elif "0136" in line and kind in ("unreleased", "release"):
+        ok = True
+raise SystemExit(0 if ok else 1)
+PY
+}
+
+tmp=$(mktemp -d)
+cat >"$tmp/unreleased.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- `0136` reports the queued TFO bytes. fionread=2147483647 then fionread=500.
+
+## 7.4-18 - 2026-12-29
+
+- older
+EOF
+cat >"$tmp/release.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+## 7.4-19 - 2026-12-30
+
+- `0136` reports the queued TFO bytes. fionread=2147483647 then fionread=500.
+
+## 7.4-18 - 2026-12-29
+
+- older
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- nothing here
+
+## 7.4-18 - 2026-12-29
+
+- older
+EOF
+cat >"$tmp/preamble.md" << 'EOF'
+0136 is named before any heading.
+## Unreleased
+EOF
+changelog_has_0136 "$tmp/unreleased.md" || fail 'Unreleased 0136 was rejected'
+changelog_has_0136 "$tmp/release.md" || fail 'a tagged 0136 was rejected'
+if changelog_has_0136 "$tmp/missing.md"; then
+	fail 'a changelog without 0136 was accepted'
+fi
+if changelog_has_0136 "$tmp/preamble.md"; then
+	fail '0136 outside a section was accepted'
+fi
+changelog_has_0136 CHANGELOG.md ||
+	fail 'CHANGELOG.md does not name 0136 under Unreleased or a release'
+
+python3 - CHANGELOG.md "$tmp/moved.md" << 'PY'
+import sys
+src, dest = sys.argv[1:]
+text = open(src, encoding="utf-8").read().splitlines(True)
+kind = ""
+blocks = []
+cur = ["", []]
+for line in text:
+    if line.startswith("## "):
+        blocks.append(cur)
+        if line.startswith("## Unreleased"):
+            kind = "unreleased"
+        elif len(line) > 3 and line[3].isdigit():
+            kind = "release"
+        else:
+            kind = "other"
+        cur = [kind, [line]]
+    else:
+        cur[1].append(line)
+blocks.append(cur)
+found = None
+for kind, lines in blocks:
+    if any("0136" in line for line in lines):
+        found = (kind, lines)
+        break
+if found is None:
+    raise SystemExit("live changelog has no 0136 section")
+kind, lines = found
+body = [line for line in lines if not line.startswith("## ")]
+if kind == "unreleased":
+    moved = ["## 7.4-99 - 2099-01-01\n", *body]
+elif kind == "release":
+    moved = ["## Unreleased\n", *body]
+else:
+    raise SystemExit("0136 is not in Unreleased or a release section")
+open(dest, "w", encoding="utf-8").writelines(moved)
+PY
+changelog_has_0136 "$tmp/moved.md" ||
+	fail '0136 was rejected after it moved to the other changelog section'
+rm -rf -- "$tmp"
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q '0136' "$doc" || fail "0136 missing from $doc"
+	grep -q 'fionread=2147483647' "$doc" || fail "fionread=2147483647 missing from $doc"
+	grep -q 'fionread=500' "$doc" || fail "fionread=500 missing from $doc"
+	grep -q 'tcp_fastopen=3' "$doc" || fail "tcp_fastopen=3 missing from $doc"
+done
+
+bash "$dir/run.sh" --selftest
+bash "$dir/w1.sh" --selftest
+echo 'mptcp-tfo-siocinq harness selftest: passed'

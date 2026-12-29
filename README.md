@@ -87,6 +87,8 @@ The before and after for `0119` through `0124`, which shipped in v7.4-17:
 The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
 `0133` is unreleased. Its before and after are in `CHANGELOG.md`.
+`0136` is not in a release tag. Its before and after are under
+`## Unreleased` in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -205,6 +207,7 @@ block does not match.
 | 0130 | net/sched: sch_qfq: bound backward slot rotation | Lin Jiapeng <jiapenglin@tencent.com>: Backport of 00f3452069c904 ("net/sched: sch_qfq: bound backward slot rotation"). commit 00f3452069c9 |
 | 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
 | 0133 | virtio_blk: restore the cache mode after a device reset | Haishuang Yan <yanhaishuang@cmss.chinamobile.com>: Backport of fe225321b902 ("virtio_blk: restore the cache mode after a device reset"). commit fe225321b902 |
+| 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -530,6 +533,24 @@ read `/sys/power/state` as `freeze mem`, armed the CMOS RTC 60 seconds
 ahead, and then printed no further line. The host stopped QEMU at the
 700 second limit. That boot does not show `cache_type` after s2idle.
 
+`0136` reads `mptcp_data_avail()` from a passive MPTCP Fast Open instead
+of subtracting a 32-bit negated map sequence from `ack_seq`. One QEMU
+TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2
+vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep.
+The guest printed `tcp_fastopen=3`. The listener and the client set
+`TCP_FASTOPEN_NO_COOKIE`, because that sysctl still asks for a cookie
+and this guest has none cached. The client sends 500 bytes in the SYN.
+`ioctl(FIONREAD)` runs before `read`. Without this patch the result was
+`kernel=old fionread=2147483647 read=500 sent=500 mptcp=1 proto=262 passive=1 flags=2 fastopen=3 bytes=500 info_errno=0 token=4028039729`.
+With this patch the result was
+`kernel=new fionread=500 read=500 sent=500 mptcp=1 proto=262 passive=1 flags=2 fastopen=3 bytes=500 info_errno=0 token=137040766`.
+`TCPFastOpenPassive` rose by 1 on both, the fallback flag was clear, and
+the remote key was present. Neither guest reported a KASAN fault or a
+lockdep warning, and `debug_locks` stayed 1. `net/mptcp/protocol.o` has
+no warning with `W=1` for GCC or Clang. This guest does not call
+`TCP_CM_INQ` and does not measure receive-buffer autotuning or a queued
+`DATA_FIN`. `ci/mptcp-tfo-siocinq` runs that guest.
+
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
@@ -819,6 +840,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
 v7.4-18 shipped `0125` through `0131`.
 `0133` is unreleased. Its row is below.
+`0136` is measured below and is not in a release tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -875,6 +897,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0133` (unreleased), virtio-blk `cache_type` after a PCI function reset | `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0` | `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep; debug_locks stayed 1 |
+| `0136`, `FIONREAD` on a passive MPTCP Fast Open with 500 SYN bytes | `fionread=2147483647`, `read=500`, `token=4028039729` | `fionread=500`, `read=500`, `token=137040766` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep, `tcp_fastopen=3`, `TCP_FASTOPEN_NO_COOKIE` |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -989,6 +1012,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
 - `.github/workflows/memcg-high-overflow.yml` -- a user task 2048 pages over `memory.high` of one page, with `0120` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/mptcp-tfo-siocinq.yml` -- `FIONREAD` on a passive MPTCP Fast Open socket, with `0136` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup rotation, with `0097` and without it, in a virtual machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then file-cache reads in a 512 MiB guest
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
