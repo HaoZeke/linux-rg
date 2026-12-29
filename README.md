@@ -187,6 +187,7 @@ block does not match.
 | 0116 | tick/nohz: stop the tick on user return and on polling idle | Marco Crivellari <marco.crivellari@suse.com>: Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 726f0bebc686 |
 | 0117 | xfs: don't take the IOLOCK for POSIX_FADV_WILLNEED | Josef Bacik <josef@bacik.io>: Backport of commit 4544bb18ff1c, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 4544bb18ff1c |
 | 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
+| 0119 | fuse: report a short writeback and a bad-inode store | Miklos Szeredi <mszeredi@redhat.com>: Backport of 2bb86348b073, 2e8bc2927fa5, and 7eb8743b0639, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 2bb86348b073 |
 | 0120 | mm: memcg: fix memory.high throttle lost to u64 overflow | Hui Zhu <zhuhui@kylinos.cn>: Backport of commit 8c39188733b1, which Linux 7.4 does not contain. commit 8c39188733b1 |
 | 0121 | btrfs: succeed a finished subvolume wait and NUL-terminate the label | Shao Mingyin <shao.mingyin@zte.com.cn>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit aa897643068d |
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
@@ -315,6 +316,15 @@ closed fd 0, registered the epoll fd at fixed slot 0, and submitted the
 control with the fixed-file flag. The completion was -9 without the patch
 and 0 with it. `epoll_wait` saw the pipe only with the patch.
 `ci/io-uring-epoll-fixed` runs that guest.
+
+`0119` reports a short writeback reply and refuses a store into a bad
+inode. The daemon answered one writeback `FUSE_WRITE` of `short` at
+offset 0, length 4096, with size 2048, and did not see the tail.
+`pwrite` returned 4096 on both kernels. `fsync` returned 0 without the
+patch and 5 with it. A forced `statx` of `bad` returned 5 on both, and
+the following store completed without the patch and raised `SIGBUS`
+with it. `fs/fuse/file.o` has no warning with `W=1` for GCC or Clang.
+`ci/fuse-writeback` runs that guest.
 
 `0120` returns the `2*HZ` cap from `calculate_high_delay()` when the
 64-bit product of `max_overage` and `HZ` wraps. Only `mm/memcontrol.c`
@@ -679,6 +689,8 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0116`, the same count during the following 1 s userspace spin | 12 | 12 | the same guest |
 | `0117`, sum of 40 `POSIX_FADV_WILLNEED` calls while a buffered write loops | 6.839 s (6.274-7.209) | 0.628 s (0.608-0.686) | five alternating QEMU TCG boots, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, 6 MiB XFS file, generic KASAN and lockdep |
 | `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB |
+| `0119`, `fsync` after a writeback `FUSE_WRITE` of 4096 bytes answered with 2048 | 0 | 5 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
+| `0119`, store into a shared mapping of a bad inode | completed | `SIGBUS` | the same guest; `statx` returned 5 on both, and the daemon logged one write |
 | `0120`, entries of `schedule_timeout_killable` when a user task reaches 2049 pages with `memory.high` of 4096 | 0, timeout none | 1, timeout 2000 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, HZ 1000 |
 | `0121`, `WAIT_FOR_ONE` after deleting subvolume 256 | -1, errno 2, 61424145 us | 0, errno 0, 60400155 us, copied id 256 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep; the dead-root count went from 0 to 1 on the only attempt |
 | `0121`, `FS_IOC_GETFSLABEL` of `rg121` into a buffer filled with `X` | `7267313231585858`, byte 5 and byte 6 are 88 | `7267313231005858`, byte 5 is 0 and byte 6 is 88 | the same guest |
@@ -769,6 +781,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
 - `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
 - `.github/workflows/fuse-async-ra.yml` -- a congested FUSE read across a split readahead window, with `0115` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/fuse-writeback.yml` -- a short writeback `FUSE_WRITE` and a store into a bad inode, with `0119` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
 - `.github/workflows/gup-fast-batch.yml` -- `O_DIRECT` writes and `vmsplice` from 64 KiB folios, with `0102` and without it, in a virtual machine
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine

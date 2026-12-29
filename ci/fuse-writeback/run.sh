@@ -16,8 +16,8 @@
 #   MEM      2G
 #   TIMEOUT  of the guest, 900 seconds
 #
-# The serial line is console=ttyS0 only. earlyprintk=...,keep splices
-# its bytes into the guest output, so it is not used. The guest lowers
+# The serial line is console=ttyS0 only. Keeping the early console mixes
+# its bytes into the guest output, so that console is not enabled. The guest lowers
 # the console log level before the result lines and restores it after
 # dmesg has been copied into the log. The log is read after QEMU exits.
 # A timeout is a failed run.
