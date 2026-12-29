@@ -9,9 +9,8 @@ Before and after for the shipped series are in
 7.4-13 through 7.4-15, and =CHANGELOG.md= for =0113= through =0118=,
 which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, and for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
-and =0131=, which shipped in 7.4-18. =0133= is unreleased.
-Its before and after are in =CHANGELOG.md=. =0136= is not in a release
-tag. Its before and after are under Unreleased in =CHANGELOG.md=.
+and =0131=, which shipped in 7.4-18. =0132=, =0133=, and =0136= are not in a
+release tag. Their before and after are under Unreleased in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
 
@@ -640,6 +639,36 @@ reported a KASAN fault or a lockdep warning, and =debug_locks= stayed 1.
 
 For this package: =ci/io-uring-bpf-loop-timeout= runs that guest. Drop
 =0128= when the base kernel has 96eacb802b8515b38c6c958e3f60e9520f7e6829.
+
+* Baillie, 2026, loop short writes
+
+Reference: Ville Baillie, commit 59c18a860a4235e63f116fbf433b75121cf26737
+("loop: retry short writes"), 9 Dec 2026. Linux 7.4 does not contain it.
+This package carries it as =0132=, which is unreleased.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation and lockdep. =uname= prints 7.4.0. The backing file is
+FUSE. =OPEN= answers with =FOPEN_DIRECT_IO=. =INIT= leaves writeback off,
+with =max_write= 65536 and =max_pages= 32. The loop direct-io flag stays
+off, so the driver uses the buffered completion path. The guest submits
+one 8192-byte =O_DIRECT= write of the loop device and reads it back the
+same way. =queue max_sectors_kb= was 1280 and the logical block size was
+512. Without the patch the daemon logged
+=offset=0 length=8192 reply=4096 cache=0= and =writes=1=.
+The result was =pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0 lbs=512=.
+The second 4096 bytes read back as zeros. With the patch the daemon also
+logged =offset=4096 length=4096 reply=4096 cache=0= and =writes=2=.
+The result was =pwrite=8192 pread=8192 match=8192 tail0=0 dio=0 lbs=512=.
+Neither guest reported a KASAN fault or a lockdep
+warning, and =debug_locks= stayed 1. The init check count was 0.
+=drivers/block/loop.o= has no warning with =W=1= for GCC or Clang when
+=CONFIG_FRAME_WARN= is 3072. Clang with the default of 2048 reports a
+2456-byte frame in =lo_ioctl=, which this patch does not edit. GCC did
+not report that frame. The measured boots used GCC at 2048.
+
+For this package: =ci/loop-short-write= runs that guest. Drop =0132= when
+the base kernel has 59c18a860a4235e63f116fbf433b75121cf26737.
 
 * Yan, 2026, virtio-blk cache mode after reset
 

@@ -1,0 +1,127 @@
+From 59c18a860a4235e63f116fbf433b75121cf26737 Mon Sep 17 00:00:00 2001
+From: Ville Baillie <ville@vmb-tech.com>
+Date: Wed, 9 Dec 2026 09:29:07 +0000
+Subject: [PATCH] loop: retry short writes
+
+Backport of 59c18a860a42 ("loop: retry short writes"). Linux 7.4 does
+not contain it. Only drivers/block/loop.c changes. The hunk is 67 lines
+earlier than upstream and applies with no edit. Nothing else in the
+series edits that file. 0128 edits io_uring/loop.c and does not edit
+drivers/block/loop.c.
+
+When writing to its backing file, the loop driver does not correctly
+handle short writes. If the backing file writes fewer bytes than
+requested, loop can incorrectly complete the entire block request
+successfully, resulting in silent data loss.
+
+Commit bc07c10a3603 ("block: loop: support DIO & AIO") introduced an
+asynchronous completion path that did not handle short reads/writes
+correctly.
+
+Commit f9de14bc7e7a ("loop: handle short DIO reads") added handling for
+short reads, but did not address short writes.
+
+Commit f2fed441c69b ("loop: stop using vfs_iter_{read,write} for
+buffered I/O") changed buffered I/O to use the asynchronous path, where
+short writes were incorrectly treated as successful.
+
+The patch moves short I/O handling to its own helper, and handles short
+writes in a similar way to short reads, advancing the request and
+retrying the remaining data.
+
+Zero-length, oversized or non-sector-aligned completions result in
+BLK_STS_IOERR. If a short read cannot be completed, the remaining read
+data is zeroed before failing the request.
+
+Fixes: bc07c10a3603 ("block: loop: support DIO & AIO")
+Fixes: f2fed441c69b ("loop: stop using vfs_iter_{read,write} for buffered I/O")
+Signed-off-by: Ville Baillie <ville@vmb-tech.com>
+Reviewed-by: Bart Van Assche <bvanassche@acm.org>
+Link: https://patch.msgid.link/20261209092903.806836-1-ville@vmb-tech.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ drivers/block/loop.c | 59 +++++++++++++++++++++++++++++---------------
+ 1 file changed, 39 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/block/loop.c b/drivers/block/loop.c
+index 08130d97437c4e..c491104e655a04 100644
+--- a/drivers/block/loop.c
++++ b/drivers/block/loop.c
+@@ -349,38 +349,57 @@ static int lo_req_flush(struct loop_device *lo, struct request *rq)
+ 	return ret;
+ }
+ 
+-static void lo_complete_rq(struct request *rq)
++/*
++ * Short read or write - if we get some data, advance our request and retry it.
++ * If we get no data, an oversized completion, or a non-sector-aligned
++ * completion, end the request with EIO and zero any remaining read data.
++ *
++ * Unaligned completions cannot be passed to blk_update_request(), which
++ * advances rq->__sector in SECTOR_SIZE units. Backing files can legitimately
++ * return unaligned counts, so reject these without a warning.
++ */
++static void lo_handle_short_io(struct request *rq)
+ {
+ 	struct loop_cmd *cmd = blk_mq_rq_to_pdu(rq);
+-	blk_status_t ret = BLK_STS_OK;
+ 
+-	if (cmd->ret < 0 || cmd->ret == blk_rq_bytes(rq) ||
+-	    req_op(rq) != REQ_OP_READ) {
+-		if (cmd->ret < 0)
+-			ret = errno_to_blk_status(cmd->ret);
+-		goto end_io;
+-	}
++	if (!cmd->ret || !IS_ALIGNED(cmd->ret, SECTOR_SIZE))
++		goto fail;
++	if (WARN_ON_ONCE(cmd->ret > blk_rq_bytes(rq)))
++		goto fail;
+ 
+-	/*
+-	 * Short READ - if we got some data, advance our request and
+-	 * retry it. If we got no data, end the rest with EIO.
+-	 */
+-	if (cmd->ret) {
+-		blk_update_request(rq, BLK_STS_OK, cmd->ret);
+-		cmd->ret = 0;
+-		blk_mq_requeue_request(rq, true);
+-	} else {
++	blk_update_request(rq, BLK_STS_OK, cmd->ret);
++	cmd->ret = 0;
++	blk_mq_requeue_request(rq, true);
++	return;
++
++fail:
++	if (req_op(rq) == REQ_OP_READ) {
+ 		struct bio *bio = rq->bio;
+ 
+ 		while (bio) {
+ 			zero_fill_bio(bio);
+ 			bio = bio->bi_next;
+ 		}
++	}
++	blk_mq_end_request(rq, BLK_STS_IOERR);
++}
++
++static void lo_complete_rq(struct request *rq)
++{
++	struct loop_cmd *cmd = blk_mq_rq_to_pdu(rq);
+ 
+-		ret = BLK_STS_IOERR;
+-end_io:
+-		blk_mq_end_request(rq, ret);
++	if (cmd->ret < 0) {
++		blk_mq_end_request(rq, errno_to_blk_status(cmd->ret));
++		return;
+ 	}
++
++	if (cmd->ret != blk_rq_bytes(rq) &&
++	    (req_op(rq) == REQ_OP_READ || req_op(rq) == REQ_OP_WRITE)) {
++		lo_handle_short_io(rq);
++		return;
++	}
++
++	blk_mq_end_request(rq, BLK_STS_OK);
+ }
+ 
+ static void lo_rw_aio_do_completion(struct loop_cmd *cmd)

@@ -1,0 +1,105 @@
+name: loop short write
+
+# One buffered loop write whose FUSE backing file returns 4096 bytes on
+# the first call of an 8192-byte sector-aligned request, with 0132 and
+# without it. QEMU, 2 vCPUs, 2 GiB, generic KASAN with stack
+# instrumentation, and lockdep. KVM when /dev/kvm exists, otherwise TCG.
+# Without 0132 the read tail is zeros. With 0132 the driver retries the
+# remainder and the read matches the payload. W=1 of drivers/block/loop.c.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0132-loop-short-write.patch
+      - 'ci/loop-short-write/**'
+      - .github/workflows/loop-short-write.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0132-loop-short-write.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: loop-short-write-${{ hashFiles('0132-loop-short-write.patch', 'ci/loop-short-write/guest.config') }}
+          restore-keys: loop-short-write-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+            echo ACCEL=kvm >> "$GITHUB_ENV"
+          else
+            echo ACCEL=tcg >> "$GITHUB_ENV"
+          fi
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0132 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/loop-short-write/run.sh "$tree" ~/work/new
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/loop-short-write/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 TIMEOUT=900 SMP=2 MEM=2G
+          KERNEL=new ci/loop-short-write/run.sh "$tree" ~/work/new
+          KERNEL=old ci/loop-short-write/run.sh "$tree" ~/work/old
+          grep -H -E '^(ok: KERNEL=|loop-short-write: result )' \
+            ~/work/new/serial.log ~/work/old/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loop-short-write
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/loop-short-write/w1.sh ~/replay/linux-* ~/loop-short-write-w1
