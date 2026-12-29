@@ -34,7 +34,7 @@ log=${LOG:-$work/serial.log}
 kernel_kind=${KERNEL:-new}
 njobs=${JOBS:-$(nproc)}
 hard='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:'
-frames='qgroup_release|delayed_work_timer_fn|kobject_delayed_cleanup|kobject_cleanup|kobject_release|kobject_put|__queue_work|process_one_work|__run_timers|call_timer_fn|get_work_pool|__list_del_entry_valid_or_report|move_linked_works|assign_work'
+frames='qgroup_release|delayed_work_timer_fn|kobject_delayed_cleanup|kobject_cleanup|kobject_release|kobject_put|__queue_work|process_one_work|__run_timers|call_timer_fn|get_work_pool|enqueue_timer|__list_del_entry_valid_or_report|__list_add_valid_or_report|move_linked_works|assign_work'
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -147,7 +147,7 @@ check_log() {
 	[[ $paths -ge 1 ]] || die "qgroup path count is $paths"
 	check_order "$log_path"
 
-	kasan_re="use-after-free in (${frames})"
+	kasan_re="(slab-)?use-after-free in (${frames})"
 	case $expect in
 	fixed)
 		if grep -qE "$hard" "$log_path"; then
@@ -161,7 +161,7 @@ check_log() {
 			die 'debug_locks is not 1'
 		;;
 	bug)
-		if ! grep -q 'KASAN: use-after-free in qgroup_release' "$log_path"; then
+		if ! grep -qE 'KASAN: (slab-)?use-after-free in qgroup_release' "$log_path"; then
 			die 'old kernel did not report KASAN use-after-free in qgroup_release'
 		fi
 		bad=$(grep 'KASAN:' "$log_path" | grep -Ev "$kasan_re" || true)
