@@ -1,0 +1,108 @@
+name: kvm-coalesced-mmio
+
+# KVM_REGISTER_COALESCED_MMIO and KVM_UNREGISTER_COALESCED_MMIO with
+# size 0x80000000, and a 4-byte zone, on the KVM without 0126 and with
+# it. QEMU, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The guest kernel
+# is the KVM under test, so the runner needs /dev/kvm. The harness can
+# boot the same guest with ACCEL=tcg, which emulates an AMD processor
+# with SVM. W=1 of virt/kvm/coalesced_mmio.o is piped under pipefail and
+# fails on a warning or an error.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0126-kvm-coalesced-mmio-reject-zone-size.patch
+      - 'ci/kvm-coalesced-mmio/**'
+      - .github/workflows/kvm-coalesced-mmio.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0126-kvm-coalesced-mmio-reject-zone-size.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: kvm-coalesced-mmio-${{ hashFiles('0126-kvm-coalesced-mmio-reject-zone-size.patch', 'ci/kvm-coalesced-mmio/guest.config') }}
+          restore-keys: kvm-coalesced-mmio-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch
+          sudo udevadm settle
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          grep -H . /sys/module/kvm_*/parameters/nested
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run with 0126
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/kvm-coalesced-mmio/run.sh "$tree" ~/work/new
+      - name: Build and run without 0126
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/kvm-coalesced-mmio/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-coalesced-mmio
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/kvm-coalesced-mmio/w1.sh ~/replay/linux-* ~/kvm-coalesced-mmio-w1
+      - name: Keep the compiler log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-coalesced-mmio-w1
+          path: ~/kvm-coalesced-mmio-w1/*.log
+          if-no-files-found: warn

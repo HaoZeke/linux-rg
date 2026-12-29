@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0126 and ci/kvm-coalesced-mmio. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0126-kvm-coalesced-mmio-reject-zone-size.patch
+dir=ci/kvm-coalesced-mmio
+wf=.github/workflows/kvm-coalesced-mmio.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/virt/kvm/coalesced_mmio.c b/virt/kvm/coalesced_mmio.c' ]] ||
+	fail "patch does not edit virt/kvm/coalesced_mmio.c alone"
+! grep -q '^diff --git a/virt/kvm/eventfd.c' "$patch" || fail "patch edits eventfd.c"
+! grep -q '^diff --git a/virt/kvm/kvm_main.c' "$patch" || fail "patch edits kvm_main.c"
+! grep -q '^diff --git a/virt/kvm/dirty_ring.c' "$patch" || fail "patch edits dirty_ring.c"
+grep -q 'kvm_is_valid_io_zone' "$patch" || fail "patch does not add the zone check"
+grep -q 'zone->size > INT_MAX' "$patch" || fail "patch does not reject a size above INT_MAX"
+
+for f in "$dir"/guest.config "$dir"/init "$dir"/zone.c "$dir"/run.sh "$dir"/w1.sh \
+	"$dir"/console-drain.c "$dir"/harness-selftest "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail "init, run.sh, w1.sh, and harness-selftest must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+bash -n "$dir/harness-selftest"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q '/dev/kvm' "$wf" || fail "$wf does not require /dev/kvm"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -qx 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -qx 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -qx 'CONFIG_KVM=y' "$dir/guest.config" || fail "guest.config has no KVM"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'max,+svm,vendor=AuthenticAMD' "$dir/run.sh" ||
+	fail "tcg does not emulate an AMD processor with SVM"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not fail a KASAN report"
+grep -q '0x80000000' "$dir/zone.c" || fail "the guest does not use size 0x80000000"
+grep -q 'SMALL_SIZE 4' "$dir/zone.c" || fail "the guest does not register a 4-byte zone"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'console-drain' "$dir/init" || fail "guest does not drain the console"
+grep -q 'dmesg -n 1' "$dir/init" || fail "guest does not quiet the console"
+grep -q 'dmesg -n 5' "$dir/init" || fail "guest does not restore the console"
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' "$dir/run.sh"; then
+	fail "earlyprintk stays registered beside the serial console"
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' "$dir/run.sh" ||
+	fail "early boot text is not captured"
+
+python3 - "$dir/init" << 'PY' || fail "dmesg -n 1 does not precede the guest marker"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "/bin/zone",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'test: $failed checks failed',
+    "console-drain",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit(f"missing {key}")
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+PY
+
+ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
+	"$patch" "$dir/zone.c" "$dir/init" "$dir/run.sh" "$dir/w1.sh" \
+	"$dir/guest.config" "$dir/console-drain.c" "$dir/harness-selftest" "$wf" || true)
+[[ -z $ascii ]] || fail "non-ascii byte: $ascii"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gcc -O2 -Wall -Wextra -Werror -c -o "$tmp/zone.o" "$dir/zone.c"
+gcc -O2 -Wall -Wextra -Werror -c -o "$tmp/console-drain.o" "$dir/console-drain.c"
+
+old_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+kvm-coalesced-mmio: lockdep on
+kvm-coalesced-mmio: kasan on
+kvm-coalesced-mmio: kvm_amd npt Y
+kvm-coalesced-mmio: small register ret=0
+kvm-coalesced-mmio: small unregister ret=0
+kvm-coalesced-mmio: huge register ret=0
+kvm-coalesced-mmio: huge unregister ret=0
+kvm-coalesced-mmio: result api=12 small_reg=0 small_unreg=0 huge_reg=0 huge_unreg=0 kasan=0 lockdep=0
+=== dmesg
+kvm-coalesced-mmio: debug_locks=1
+kvm-coalesced-mmio test: 0 checks failed
+EOF
+}
+
+new_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+kvm-coalesced-mmio: lockdep on
+kvm-coalesced-mmio: kasan on
+kvm-coalesced-mmio: kvm_amd npt Y
+kvm-coalesced-mmio: small register ret=0
+kvm-coalesced-mmio: small unregister ret=0
+kvm-coalesced-mmio: huge register ret=-22
+kvm-coalesced-mmio: huge unregister ret=-22
+kvm-coalesced-mmio: result api=12 small_reg=0 small_unreg=0 huge_reg=-22 huge_unreg=-22 kasan=0 lockdep=0
+=== dmesg
+kvm-coalesced-mmio: debug_locks=1
+kvm-coalesced-mmio test: 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+old_log "$tmp/old.log"
+new_log "$tmp/new.log"
+out=$(REPLAY_LOG="$tmp/old.log" REPLAY_STATUS=0 KERNEL=old \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'guest: passed' <<<"$out" || fail "an unpatched log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=0 KERNEL=new \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'guest: passed' <<<"$out" || fail "a patched log was rejected: $out"
+grep -q 'huge_reg=-22' <<<"$out" || fail "the patched pass line dropped the errno: $out"
+
+out=$(expect_fail 'unpatched as clean' env REPLAY_LOG="$tmp/old.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'want -22 and -22' <<<"$out" || fail "unpatched log passed the clean checks: $out"
+
+out=$(expect_fail 'patched as bug' env REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=0 \
+	KERNEL=old "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'want 0 and 0' <<<"$out" || fail "patched log passed the bug check: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=124 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+cp "$tmp/new.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in kvm_io_bus_register_dev\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/old.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=old "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/new.log" >"$tmp/locks.log"
+expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/small_reg=0/small_reg=-22/' "$tmp/new.log" >"$tmp/small.log"
+sed -i 's/small register ret=0/small register ret=-22/' "$tmp/small.log"
+expect_fail '4-byte zone' env REPLAY_LOG="$tmp/small.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+python3 - "$tmp/new.log" "$tmp/split.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().replace(
+    "huge_reg=-22", "huge_\nreg=-22", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+expect_fail 'split line' env REPLAY_LOG="$tmp/split.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "virt/kvm/coalesced_mmio.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC virt/kvm/coalesced_mmio.o\n"' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'kvm-coalesced-mmio harness selftest: passed'

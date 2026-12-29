@@ -1,0 +1,68 @@
+From 9afe49408a4eef1b8cabe1e964697e9def291fe4 Mon Sep 17 00:00:00 2001
+From: Hang Nan <2122295973@qq.com>
+Date: Wed, 28 Oct 2026 09:59:56 +0800
+Subject: [PATCH] KVM: coalesced_mmio: reject zone sizes that don't fit in an
+ int
+
+Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that
+don't fit in an int"). Linux 7.4 does not contain it. Only
+virt/kvm/coalesced_mmio.c changes, and the hunks apply with no edit.
+Nothing else in the series edits that file. 0107 edits
+virt/kvm/eventfd.c and virt/kvm/kvm_main.c. 0110 edits
+virt/kvm/dirty_ring.c. This patch does not.
+
+zone->size is a u32. kvm_io_bus_register_dev() stores that value as an
+int. A size of 0x80000000 or more becomes negative.
+coalesced_mmio_in_range() returns 0 for a negative length, so the zone
+never matches its own range. KVM_UNREGISTER_COALESCED_MMIO still returns
+0 and leaves the device on the bus. After enough of those zones the bus
+returns -ENOSPC for later registrations, including ioeventfds.
+kvm_is_valid_io_zone() rejects a size that does not fit in an int, and a
+pio value other than 0 or 1. Register and unregister both use it, and
+both return -EINVAL.
+
+QEMU does not register a zone that large. The ioctl is what changes.
+
+---
+ virt/kvm/coalesced_mmio.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/virt/kvm/coalesced_mmio.c b/virt/kvm/coalesced_mmio.c
+index 3b5430036cae56..4afa86b72cf62a 100644
+--- a/virt/kvm/coalesced_mmio.c
++++ b/virt/kvm/coalesced_mmio.c
+@@ -121,13 +121,24 @@ void kvm_coalesced_mmio_free(struct kvm *kvm)
+ 		free_page((unsigned long)kvm->coalesced_mmio_ring);
+ }
+ 
++static bool kvm_is_valid_io_zone(struct kvm_coalesced_mmio_zone *zone)
++{
++	if (zone->pio != 1 && zone->pio != 0)
++		return false;
++
++	if (zone->size > INT_MAX)
++		return false;
++
++	return true;
++}
++
+ int kvm_vm_ioctl_register_coalesced_mmio(struct kvm *kvm,
+ 					 struct kvm_coalesced_mmio_zone *zone)
+ {
+ 	int ret;
+ 	struct kvm_coalesced_mmio_dev *dev;
+ 
+-	if (zone->pio != 1 && zone->pio != 0)
++	if (!kvm_is_valid_io_zone(zone))
+ 		return -EINVAL;
+ 
+ 	dev = kzalloc_obj(struct kvm_coalesced_mmio_dev, GFP_KERNEL_ACCOUNT);
+@@ -162,7 +173,7 @@ int kvm_vm_ioctl_unregister_coalesced_mmio(struct kvm *kvm,
+ 	struct kvm_coalesced_mmio_dev *dev, *tmp;
+ 	int r;
+ 
+-	if (zone->pio != 1 && zone->pio != 0)
++	if (!kvm_is_valid_io_zone(zone))
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&kvm->slots_lock);
