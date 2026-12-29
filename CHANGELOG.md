@@ -259,8 +259,7 @@ reason for each patch.
   Mainline merged them for Linux 7.5 in that order. Linux 7.4 does not
   contain them. The hunks do not depend on one another. Only
   `fs/fuse/file.c` changes. `0115` edits readahead in the same file and
-  is not touched. develop had already published `0118`, so this backport
-  is `0119`.
+  is not touched. This backport is `0119`.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`, 2
     vCPUs, 2 GiB, generic KASAN and lockdep. The daemon answered one
     writeback `FUSE_WRITE` of `short` at offset 0, length 4096, with
@@ -316,7 +315,7 @@ reason for each patch.
   still returns `-ENOENT`. `FS_IOC_GETFSLABEL` copied `strnlen()` bytes
   and left out the NUL. The copy is now `len + 1` bytes. A label that
   fills the superblock is terminated at the last byte before that copy.
-  develop had already published `0118`, so this backport is `0121`.
+  This backport is `0121`.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
     KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep.
     The guest set the label `rg121` and filled an `FSLABEL_MAX` buffer
@@ -410,7 +409,8 @@ reason for each patch.
   dual-stack socket"), which Linux 7.4 does not contain. Only
   `net/ipv6/tcp_ipv6.c` changes. The hunk applies with no edit, and nothing
   else in the series edits that file. `0003` and `0041` edit `net/ipv4/tcp.c`,
-  `net/ipv4/tcp_input.c` and `net/ipv4/tcp_output.c`, and this patch does not.
+  `net/ipv4/tcp_input.c` and `net/ipv4/tcp_output.c`. `0045` also edits
+  `net/ipv4/tcp.c`. This patch does not.
   `tcp_v6_connect()` to an IPv4-mapped address switches the socket to
   `ipv6_mapped`, `tcp_v4_do_rcv` and `tcp_sock_ipv6_mapped_specific`. Those
   are restored on the `tcp_v4_connect()` error path only. `tcp_disconnect()`
@@ -456,7 +456,6 @@ reason for each patch.
   - `net/ipv6/tcp_ipv6.o` has no warning with `W=1` for GCC or Clang, with
     generic KASAN and lockdep. `ci/tcp-v6-reconnect` runs the guest. Drop
     the patch when the base kernel has a970e67a3d50.
-
 
 ## 7.4-16 - 2026-12-29
 

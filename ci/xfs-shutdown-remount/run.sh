@@ -126,9 +126,10 @@ check_log() {
 		[[ $rw_ret -eq -1 && $rw_errno -eq 5 && $rw_flag == ro ]] ||
 			die "mount -o remount,rw returned ret=$rw_ret errno=$rw_errno flag=$rw_flag, want ret -1 errno 5 flag ro"
 		# A kernel that skips the xfs_remount_rw() shutdown check still
-		# returns EIO here, from the per-AG reserve that follows.
+		# reaches that function. The per-AG reserve that follows returns
+		# EIO, so the remount result alone does not show the skip.
 		if grep -q 'reserving per-AG metadata' "$log_path"; then
-			die 'patched remount,rw did not reach xfs_remount_rw: reserving per-AG metadata'
+			die 'patched remount,rw reached xfs_remount_rw without the shutdown check: reserving per-AG metadata'
 		fi
 		;;
 	bug)
