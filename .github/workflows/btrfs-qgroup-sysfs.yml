@@ -1,0 +1,93 @@
+name: btrfs qgroup sysfs
+
+# Quota off/on overlapped with reads of qgroups/0_<id>/referenced.
+# QEMU TCG, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN, lockdep, and
+# delayed kobject release, with 0129 and without it.
+# W=1 of fs/btrfs/qgroup.c and fs/btrfs/sysfs.c fails on a compiler diagnostic.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0129-btrfs-qgroup-sysfs-race.patch
+      - 'ci/btrfs-qgroup-sysfs/**'
+      - .github/workflows/btrfs-qgroup-sysfs.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  tcg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0129-btrfs-qgroup-sysfs-race.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: btrfs-qgroup-sysfs-${{ hashFiles('0129-btrfs-qgroup-sysfs-race.patch', 'ci/btrfs-qgroup-sysfs/guest.config') }}
+          restore-keys: btrfs-qgroup-sysfs-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 btrfs-progs ccache gcc make patch python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run with 0129
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          PATH=/usr/lib/ccache:$PATH KERNEL=new EXPECT=fixed ACCEL=tcg \
+            ci/btrfs-qgroup-sysfs/run.sh "$tree" ~/work/new
+      - name: Build and run without 0129
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old EXPECT=bug ACCEL=tcg \
+            ci/btrfs-qgroup-sysfs/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: btrfs-qgroup-sysfs
+          path: |
+            ~/work/new/serial.log
+            ~/work/old/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch python3
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/btrfs-qgroup-sysfs/w1.sh ~/replay/linux-* ~/btrfs-qgroup-sysfs-w1

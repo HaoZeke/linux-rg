@@ -198,6 +198,7 @@ block does not match.
 | 0125 | net/sched: htb: keep dequeue start in the active row | Dickson Wu <dickson.wu@certik.com>: Backport of 23f91f156659 ("net/sched: htb: keep dequeue start in the active row"). commit 23f91f156659 |
 | 0126 | KVM: coalesced_mmio: reject zone sizes that don't fit in an int | Hang Nan <2122295973@qq.com>: Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int"). commit 9afe49408a4e |
 | 0127 | xfs: allow remounting read-only after a shutdown | Christian Brauner <brauner@kernel.org>: Backport of commit 6a985960bac7, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 6a985960bac7 |
+| 0129 | btrfs: fix race between removing a qgroup and sysfs access | Filipe Manana <fdmanana@suse.com>: Backport of b64271a138d6 ("btrfs: fix race between removing a qgroup and sysfs access"). commit b64271a138d6 |
 | 0130 | net/sched: sch_qfq: bound backward slot rotation | Lin Jiapeng <jiapenglin@tencent.com>: Backport of 00f3452069c904 ("net/sched: sch_qfq: bound backward slot rotation"). commit 00f3452069c9 |
 | 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
 <!-- linux-rg-patch-table:end -->
