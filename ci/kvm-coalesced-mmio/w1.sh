@@ -74,8 +74,10 @@ one() {
 	grep -qx 'CONFIG_KASAN_GENERIC=y' "$config" || die "$cc left generic KASAN unset"
 	grep -qx 'CONFIG_PROVE_LOCKING=y' "$config" || die "$cc left lockdep unset"
 	rm -f "$odir/virt/kvm/coalesced_mmio.o" "$odir/virt/kvm/.coalesced_mmio.o.cmd"
+	# arch/x86/kvm pulls this file in through virt/kvm/Makefile.kvm. Building
+	# that path is what marks the object as kernel code, so KASAN flags apply.
 	compile_log "$log" make -C "$tree" O="$odir" ARCH=x86 "${llvm[@]}" W=1 KCFLAGS=-Werror \
-		-j"$(nproc)" virt/kvm/coalesced_mmio.o
+		-j"$(nproc)" arch/x86/kvm/../../../virt/kvm/coalesced_mmio.o
 	grep -q 'coalesced_mmio.o' "$log" || die "$cc did not compile coalesced_mmio.o, see $log"
 	grep -q 'fsanitize=kernel-address' "$odir/virt/kvm/.coalesced_mmio.o.cmd" ||
 		die "$cc did not compile with KASAN"

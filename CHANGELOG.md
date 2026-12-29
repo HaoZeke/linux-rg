@@ -25,6 +25,21 @@ reason for each patch.
     the ioctls. One VM registers and unregisters a 4-byte zone at
     `0x1000`. A second VM does the same for size `0x80000000` at
     `0xf0000000`.
+  - `uname` prints 7.4.0. The log prints
+    `BORE CPU Scheduler modification 7.0.6`. Both guests printed
+    `kvm-coalesced-mmio: kvm_amd npt Y` and `debug_locks=1`. Generic
+    KASAN initialized on both. Neither guest reported a KASAN fault or
+    a lockdep warning.
+  - Without this patch the result was
+    `api=12 small_reg=0 small_unreg=0 huge_reg=0 huge_unreg=0 kasan=0 lockdep=0`.
+    The lines were `huge register ret=0` and `huge unregister ret=0`.
+  - With this patch the result was
+    `api=12 small_reg=0 small_unreg=0 huge_reg=-22 huge_unreg=-22 kasan=0 lockdep=0`.
+    The lines were `huge register ret=-22` and `huge unregister ret=-22`.
+    The 4-byte zone stayed `small register ret=0` and
+    `small unregister ret=0` on both kernels.
+  - `virt/kvm/coalesced_mmio.o` has no warning with `W=1` for GCC or
+    Clang, with generic KASAN and lockdep.
 
 ## 7.4-17 - 2026-12-29
 

@@ -401,7 +401,14 @@ that guest.
 `0x80000000` becomes negative. `coalesced_mmio_in_range()` returns 0 for a
 negative length, and unregister then returns 0 without removing the device.
 Both ioctls now return `-EINVAL` when `size` is greater than `INT_MAX` or
-when `pio` is not 0 or 1. A 4-byte zone is unchanged. `0125` is not in this
+when `pio` is not 0 or 1. One QEMU TCG boot of each kernel, 2 vCPUs and
+2 GiB, generic KASAN and lockdep. `uname` prints 7.4.0. The log prints
+`BORE CPU Scheduler modification 7.0.6`. Without the patch the result was
+`huge_reg=0 huge_unreg=0`. With it the result was `huge_reg=-22 huge_unreg=-22`.
+A 4-byte zone stayed `small_reg=0 small_unreg=0` on both, and both results
+had `kasan=0 lockdep=0`. `debug_locks` stayed 1.
+`virt/kvm/coalesced_mmio.o` has no warning with `W=1` for GCC or Clang.
+`0125` is not in this
 series. This patch is not in a release tag. Only `virt/kvm/coalesced_mmio.c`
 changes. `ci/kvm-coalesced-mmio` runs the guest.
 
@@ -739,6 +746,8 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0123`, copies of page index 7 after `page_index=7` twice | 2 copies, 16 sectors, `bd_writes` 2 | 1 copy, 8 sectors, `bd_writes` 1 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `bd_count` stayed 1 on both |
 | `0124`, state after reconnecting from `::ffff:127.0.0.1` to `::1` | native 2, final 2, seq 0 ack 0 | native 1, final 8, on each of four attempts | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the patched boot ran four attempts and injected 24 segments |
 | `0124`, `tcp_v4_do_rcv` hits, `tcp_v6_send_reset` hits, and the KASAN report | 24, 0, write of size 47 at `ffff8880030af958` | 0, 24, no report | the same boots; `sent` was 24 on both |
+| `0126`, `KVM_REGISTER_COALESCED_MMIO` and `KVM_UNREGISTER_COALESCED_MMIO` with size `0x80000000` | 0 and 0 | -22 and -22 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `uname` prints 7.4.0 |
+| `0126`, the same calls for a 4-byte zone, and the KASAN and lockdep counts | 0 and 0, `kasan=0 lockdep=0` | 0 and 0, `kasan=0 lockdep=0` | the same boots; `debug_locks` stayed 1 and neither guest reported a fault |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
