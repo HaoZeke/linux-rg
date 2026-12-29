@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-17 - 2026-12-29
+
 - `0119` reports a short writeback `FUSE_WRITE` and refuses a store into a
   bad inode. It is Miklos Szeredi's `7eb8743b0639` ("fuse: report
   short FUSE_WRITE replies from the writeback path"), `2bb86348b073`
@@ -103,7 +105,7 @@ reason for each patch.
   else clears the flag, even though the bytes came back. The undo path
   now calls `btrfs_clear_space_info_full()` and
   `btrfs_update_per_profile_avail()`, as `btrfs_grow_device()` already
-  does. This backport is `0122`. It is not in a release yet.
+  does. This backport is `0122`.
   - `ci/btrfs-shrink-enospc` fills a 2 GiB single-profile filesystem
     until the data chunks are full and the device can still hold
     another chunk, then resizes the device to 268435456. The following

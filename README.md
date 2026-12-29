@@ -81,8 +81,9 @@ the guest and the limits of the run: `docs/v74-11-evidence.org`.
 The before and after for `0101` through `0112`, which shipped in v7.4-13,
 v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
-`CHANGELOG.md`. `0119`, `0120`, `0121`, `0122`, `0123`, and `0124` are not in a
-tag yet. Their before and after are in `CHANGELOG.md` under Unreleased.
+`CHANGELOG.md`.
+The before and after for `0119` through `0124`, which shipped in v7.4-17:
+`CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -346,7 +347,6 @@ With the patch it was entered once, with `timeout=2000`, which is
 `2*HZ` at HZ 1000. Usage was 2049 pages and `memory.high` was 4096
 bytes on both. Neither guest reported a KASAN fault or a lockdep
 warning. `mm/memcontrol.o` has no warning with `W=1` for GCC or Clang.
-This patch is not in the 7.4-16 tag.
 `ci/memcg-high-overflow` runs that guest.
 
 `0121` returns 0 from a `WAIT_FOR_ONE` subvolume sync once the cleaner
@@ -391,8 +391,8 @@ in `__ip_options_echo` at `ffff8880030af958`. With the patch each of four
 attempts reached state 1, then state 8, with `tcp_v4_do_rcv` at 0 and
 `tcp_v6_send_reset` at 24. The guest leaves MPTCP off, and `w1.sh`
 builds with MPTCP off, so that build does not compile the MPTCP branch.
-MPTCP-on builds compiled with 0 warnings. This patch is not in the
-7.4-16 tag. `ci/tcp-v6-reconnect` runs that guest.
+MPTCP-on builds compiled with 0 warnings. `ci/tcp-v6-reconnect` runs
+that guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -675,12 +675,12 @@ foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
 effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
 does not apply to a child scope.
 
-## What v7.4-13 through v7.4-16 measured
+## What v7.4-13 through v7.4-17 measured
 
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
-`0107`, v7.4-15 shipped `0108` through `0112`, and v7.4-16 shipped
-`0113` through `0118`. `0119`, `0120`, `0121`, `0122`, `0123`, and `0124` are not in that tag.
+`0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
+`0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -746,7 +746,7 @@ processes finish in 4.684 s, beside 2.857 s for one process, because the
 100 ms delays overlap. The time above one process fits CPU work under TCG
 and KASAN, and this run did not time the CPU separately.
 
-`0120` is not in the 7.4-16 tag. One QEMU TCG boot of each kernel,
+One QEMU TCG boot of each kernel,
 `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN
 and lockdep, HZ 1000, put a user task in its own cgroup. `memory.high`
 was 4096 bytes and `memory.max` was 2049 pages. The task touched one
