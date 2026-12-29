@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-16 - 2026-12-29
+
 - `0113` counts a discard bio that does not continue the previous one as its
   own segment when the queue takes a single range. It is Alexander Ivanov's
   `2b61605ba140` ("block: fix segment count of a gapped discard on a
@@ -160,7 +162,7 @@ reason for each patch.
     longer set `.fadvise`, and the advice goes through `generic_fadvise()`.
   - An unaligned direct write that fails halfway can leave stale pages
     that this readahead brought in. Aligned direct writes already do that.
-  - The last patch in 7.4-15 is `0112`. Unreleased also has `0113`
+  - The last patch in 7.4-15 is `0112`. 7.4-16 also has `0113`
     through `0116` and `0118`. This backport is `0117`. Drop it when the base kernel is 7.5.
   - Five alternating QEMU TCG boots of each kernel, `qemu64` with
     `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, a 6 MiB file, generic
@@ -192,7 +194,7 @@ reason for each patch.
   uses `.needs_file` and `req->file`. `EPOLL_CTL` now does the same and
   passes `req->file` to `do_epoll_ctl_file()`. The descriptor added to the
   set is still `sqe->off`, and it is still a normal fd. develop had already
-  published `0114` in Unreleased, and this backport is `0118`.
+  published `0114`, and this backport is `0118`.
   - `ci/io-uring-epoll-fixed` creates an epoll fd and a pipe, closes fd 0,
     and registers the epoll fd at fixed slot 0. fd 0 is not open and is not
     the epoll fd. The guest submits `IORING_OP_EPOLL_CTL` with
@@ -204,6 +206,36 @@ reason for each patch.
     with it. Neither guest reported a KASAN fault or a lockdep warning.
     `io_uring/epoll.o` and `io_uring/opdef.o` have no warning with `W=1`
     for GCC or Clang.
+
+- `docs/v74-15-evidence.org` records the guest and the limits for
+  `0101` through `0112`. v7.4-13 shipped `0101` through `0104`,
+  v7.4-14 shipped `0105` through `0107`, and v7.4-15 shipped `0108`
+  through `0112`. The start page names `0104`, `0105`, `0109`, and
+  `0112` with the counts already in those sections, and it records
+  the zswap writeback result. The dirty-ring note says the guest did
+  not preempt the push, so the preemption race from `8edb2a45c382`
+  was not shown. The patch index points at that page. The nine
+  patches that first shipped in 7.4-11 are `0085`, `0088` to `0090`,
+  `0092`, and `0097` to `0100`.
+
+- The gup-fast harness drains the console before poweroff, so the
+  summary line stays whole. The amd-pstate harness copies its results
+  out of the ring buffer before it prints them, and it drops the
+  early console once the real one is up. The memcg-high guest stops
+  khugepaged after one huge page once `memory.high` is crossed.
+  `high_work` reclaims one batch and does not throttle that kernel
+  thread, so the check allows the same 4 MiB overshoot a remote
+  charge already allows. The unpatched guest drops `0075` in place,
+  because a later patch makes reversing `0075` reject. The unpatched
+  selftest reading is 42496 KiB, inside that allowance, so the event
+  and queue counts are what reject it.
+
+- The discard-gap harness quiets the serial console while the guest
+  prints the discard results, then dumps the kernel log before the
+  init sentinel. It raises the console again before that line, so a
+  later warning still reaches the serial log. The run fails on a
+  QEMU timeout, on a compiler diagnostic from `W=1`, and unless a
+  kept gap was rejected with errno 5 on a one-segment queue.
 
 ## 7.4-15 - 2026-12-28
 

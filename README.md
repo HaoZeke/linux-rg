@@ -80,6 +80,8 @@ Patch decisions: `docs/patches.org`. Measurements and papers:
 the guest and the limits of the run: `docs/v74-11-evidence.org`.
 The before and after for `0101` through `0112`, which shipped in v7.4-13,
 v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
+The before and after for `0113` through `0118`, which shipped in v7.4-16:
+`CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -591,14 +593,13 @@ foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
 effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
 does not apply to a child scope.
 
-## What v7.4-13 through v7.4-15 measured
+## What v7.4-13 through v7.4-16 measured
 
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
-`0107`, and v7.4-15 shipped `0108` through `0112`. `CHANGELOG.md` has the
-same before and after. The last rows of the table, `0113` through `0118`,
-are not in a tagged release. A TCG time is software emulation and is not a
-time on the machines above.
+`0107`, v7.4-15 shipped `0108` through `0112`, and v7.4-16 shipped
+`0113` through `0118`. `CHANGELOG.md` has the same before and after.
+A TCG time is software emulation and is not a time on the machines above.
 
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
@@ -626,12 +627,12 @@ time on the machines above.
 | `0112`, `written_back_pages`, and `stored_pages` after that scan | 0 to 2941, and 6240 to 1 | 0 to 396, and 6240 to 5844 | the same guests; `reject_reclaim_fail` went from 0 to 16 without the patch and from 0 to 1 with it. 5844 is 6240 minus the 396 pages written back. Neither guest reported a KASAN fault or a lockdep warning |
 | `0113`, bytes of `0x5A` left in the gap between two merged discards | 0 | 65536 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0113`, errno of each of the two discards after the clone | 0 and 0 | 5 and 5 | the same guest; the first and second ranges were 0 then 65536, and 65536 then 65536, bytes of `0x5A` |
-| `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]`. This row is not in a tagged release |
-| `0115`, pages a congested FUSE daemon reads across a split readahead window | 0-9, async tail absent | 0-9 and 11-20, including 16-20 | one QEMU TCG boot of each kernel, `qemu64`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `max_background` 1. This row is not in a tagged release |
+| `0114`, `blk_mq_quiesce_queue` calls under `elevator_set_default` while 8 disks register | 8, one per disk | 0 | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 4 vCPUs, 2 GiB; every disk shows `[mq-deadline]` |
+| `0115`, pages a congested FUSE daemon reads across a split readahead window | 0-9, async tail absent | 0-9 and 11-20, including 16-20 | one QEMU TCG boot of each kernel, `qemu64`, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `max_background` 1 |
 | `0116`, local-timer interrupts on CPU 1 during a 500 ms poll-idle sleep | 440 | 5 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep, `nohz_full=1 rcu_nocbs=1 idle=poll` |
 | `0116`, the same count during the following 1 s userspace spin | 12 | 12 | the same guest |
 | `0117`, sum of 40 `POSIX_FADV_WILLNEED` calls while a buffered write loops | 6.839 s (6.274-7.209) | 0.628 s (0.608-0.686) | five alternating QEMU TCG boots, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, 6 MiB XFS file, generic KASAN and lockdep |
-| `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB. This row is not in a tagged release |
+| `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
