@@ -1,0 +1,62 @@
+#!/bin/sh
+# First process of the guest. reconnect.kernel is old or new. old is the
+# series without 0124. new is the series with it. The console is quiet
+# during the run so the reset traffic is not mixed into the serial log.
+# dmesg after the run is what carries a KASAN report.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+if [ ! -w /proc/sys/kernel/hung_task_timeout_secs ]; then
+	echo 'FAIL  hung_task_timeout_secs is missing'
+	failed=$((failed + 1))
+elif ! echo 600 >/proc/sys/kernel/hung_task_timeout_secs; then
+	echo 'FAIL  could not set hung_task_timeout_secs'
+	failed=$((failed + 1))
+fi
+mount -t devtmpfs devtmpfs /dev
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t tracefs tracefs /sys/kernel/tracing
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'tcp-v6-reconnect: kasan on'
+else
+	echo 'FAIL  kasan is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'tcp-v6-reconnect: lockdep on'
+else
+	echo 'FAIL  lockdep is off'
+	failed=$((failed + 1))
+fi
+
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+ip link set lo up || {
+	echo 'FAIL  could not bring the loopback up'
+	failed=$((failed + 1))
+}
+ip addr show dev lo
+ip route show
+
+reconnect || failed=$((failed + 1))
+
+dmesg
+dmesg -n 7 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+
+echo "tcp-v6-reconnect test: $failed checks failed"
+# poweroff prints on this UART. Wait until the line above has left the
+# transmitter, or that printk lands in the middle of it.
+console-drain || sleep 1
+sleep 1
+poweroff -f

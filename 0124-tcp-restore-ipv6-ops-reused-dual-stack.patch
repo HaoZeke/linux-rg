@@ -1,0 +1,60 @@
+From a970e67a3d506df5cde346100bfa6a81ff32ca72 Mon Sep 17 00:00:00 2001
+From: Eric Dumazet <edumazet@kernel.org>
+Date: Wed, 16 Dec 2026 16:50:02 +0100
+Subject: [PATCH] tcp: restore IPv6 operations when reconnecting a reused
+ dual-stack socket
+
+Backport of a970e67a3d50 ("tcp: restore IPv6 operations when reconnecting
+a reused dual-stack socket"). Linux 7.4 does not contain it. Only
+net/ipv6/tcp_ipv6.c changes, and the hunk applies with no edit. Nothing
+else in the series edits that file.
+
+tcp_v6_connect() to an IPv4-mapped address switches the socket to the
+mapped operations: ipv6_mapped, tcp_v4_do_rcv, and
+tcp_sock_ipv6_mapped_specific. Those are restored on the tcp_v4_connect()
+error path only. tcp_disconnect() leaves them in place, and a later
+connect() to a native IPv6 address did not put them back. The socket then
+keeps the IPv4 receive path while it carries IPv6 packets. A segment that
+arrives while the socket lock is held is queued, and release_sock() runs
+tcp_v4_do_rcv(). A segment that makes that path send a reset calls
+tcp_v4_send_reset(), and __ip_options_echo() reads the IPv6 header as
+IPv4 options. A 384-byte destination options header makes that copy 47
+bytes into the 40-byte reply buffer on the stack.
+
+The non-mapped path now restores ipv6_specific, tcp_v6_do_rcv, and
+tcp_sock_ipv6_specific, the same assignments the mapped error path
+already makes. mptcpv6_handle_mapped() is called with false when the
+socket is an MPTCP socket.
+
+---
+ net/ipv6/tcp_ipv6.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/net/ipv6/tcp_ipv6.c b/net/ipv6/tcp_ipv6.c
+index 2f13d4f0f511ce..c3ed61f0babcce 100644
+--- a/net/ipv6/tcp_ipv6.c
++++ b/net/ipv6/tcp_ipv6.c
+@@ -258,6 +258,23 @@ static int tcp_v6_connect(struct sock *sk, struct sockaddr_unsized *uaddr,
+ 		return err;
+ 	}
+ 
++	/* A socket that was connected to an IPv4-mapped address and then
++	 * disconnected keeps the mapped (AF_INET) operations: tcp_disconnect()
++	 * does not restore them, and the mapped block above only reverts them
++	 * on the tcp_v4_connect() error path.  Reconnecting to a native IPv6
++	 * address must therefore restore the IPv6 operations, otherwise an
++	 * IPv6 skb is processed by tcp_v4_do_rcv() / tcp_v4_send_reset(),
++	 * confusing IPv6 header bytes for IPv4 options.
++	 * Paired with READ_ONCE() in tcp_(get|set)sockopt().
++	 */
++	WRITE_ONCE(icsk->icsk_af_ops, &ipv6_specific);
++	if (sk_is_mptcp(sk))
++		mptcpv6_handle_mapped(sk, false);
++	sk->sk_backlog_rcv = tcp_v6_do_rcv;
++#if defined(CONFIG_TCP_MD5SIG) || defined(CONFIG_TCP_AO)
++	tp->af_specific = &tcp_sock_ipv6_specific;
++#endif
++
+ 	if (!ipv6_addr_any(&sk->sk_v6_rcv_saddr))
+ 		saddr = &sk->sk_v6_rcv_saddr;
+ 

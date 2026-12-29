@@ -121,6 +121,57 @@ reason for each patch.
     fault or a lockdep warning, and `debug_locks` stayed 1.
     `drivers/block/zram/zram_drv.o` has no warning with `W=1` for GCC or
     Clang.
+- `0124` restores the native IPv6 operations when a dual-stack socket
+  reconnects after an IPv4-mapped connection. It is Eric Dumazet's
+  `a970e67a3d50` ("tcp: restore IPv6 operations when reconnecting a reused
+  dual-stack socket"), which Linux 7.4 does not contain. Only
+  `net/ipv6/tcp_ipv6.c` changes. The hunk applies with no edit, and nothing
+  else in the series edits that file. `0003` and `0041` edit `net/ipv4/tcp.c`,
+  `net/ipv4/tcp_input.c` and `net/ipv4/tcp_output.c`, and this patch does not.
+  `tcp_v6_connect()` to an IPv4-mapped address switches the socket to
+  `ipv6_mapped`, `tcp_v4_do_rcv` and `tcp_sock_ipv6_mapped_specific`. Those
+  are restored on the `tcp_v4_connect()` error path only. `tcp_disconnect()`
+  leaves them in place. A later `connect()` to a native IPv6 address now puts
+  them back. Without that, an IPv6 segment queued while the socket lock is
+  held is processed by `tcp_v4_do_rcv()`. A reset from that path calls
+  `tcp_v4_send_reset()`, and `__ip_options_echo()` reads the IPv6 destination
+  options as IPv4 options. A 384-byte destination options header makes that
+  copy 47 bytes into the 40-byte reply buffer.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+    lockdep. The guest connects an IPv6 socket to `::ffff:127.0.0.1`,
+    disconnects with `AF_UNSPEC`, connects to `::1`, and injects 24 TCP
+    segments that carry a 384-byte destination options header. The patched
+    guest repeats that four times and does not stop at the first one.
+    `mptcpv6_handle_mapped()` is compile-tested only: the guest leaves
+    MPTCP off, and `ci/tcp-v6-reconnect/w1.sh` builds with MPTCP off.
+  - Without this patch the native connect stayed in SYN_SENT (state 2)
+    on port 47854. The injected segment was sport 46063, dport 47854,
+    seq 0 and ack 0. The attempt reported
+    `kasan=1 v4_reset=28 v4_do_rcv=24 v6_do_rcv=0 v6_send_reset=0 ipe=26 sent=24 native=2 state=2`.
+    The result was
+    `kasan=1 v4_reset=28 v4_do_rcv=24 v6_do_rcv=0 v6_send_reset=0 ipe=26 sent=24 native=2 state=2 attempts=1`.
+    The log said
+    `BUG: KASAN: stack-out-of-bounds in __ip_options_echo+0x4b8/0x650` and
+    `Write of size 47 at addr ffff8880030af958 by task reconnect/62`. The
+    call chain was `__ip_options_echo`, `ip_send_unicast_reply`,
+    `tcp_v4_send_reset`, `tcp_v4_do_rcv`, `__release_sock`, `release_sock`,
+    `do_tcp_setsockopt`. The trace lines were
+    `v4rst: (tcp_v4_send_reset+0x4/0x1640)` and
+    `v4do: (tcp_v4_do_rcv+0x4/0x5d0)`.
+  - With this patch each of the four attempts reached ESTABLISHED
+    (native state 1) and the peer FIN moved the socket to CLOSE_WAIT
+    (state 8). The first injected segment was sport 44955, dport 52426,
+    seq 683708953 and ack 3167195635. Each attempt reported
+    `kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8`.
+    The result was
+    `kasan=0 v4_reset=0 v4_do_rcv=0 v6_do_rcv=29 v6_send_reset=24 ipe=0 sent=24 native=1 state=8 attempts=4`.
+    The trace lines were `v6do: (tcp_v6_do_rcv+0x4/0xaa0)` and
+    `v6rst: (tcp_v6_send_reset+0x4/0xa20)`. The log had no KASAN report
+    and no lockdep warning.
+  - `net/ipv6/tcp_ipv6.o` has no warning with `W=1` for GCC or Clang, with
+    generic KASAN and lockdep. `ci/tcp-v6-reconnect` runs the guest. Drop
+    the patch when the base kernel has a970e67a3d50.
 
 ## 7.4-16 - 2026-12-29
 

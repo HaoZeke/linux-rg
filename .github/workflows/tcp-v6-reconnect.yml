@@ -1,0 +1,100 @@
+name: tcp v6 reconnect
+
+# Reconnect an IPv6 socket from ::ffff:127.0.0.1 through AF_UNSPEC to ::1
+# and inject 24 segments, with 0124 and without it. QEMU TCG, 2 vCPUs,
+# 2 GiB, generic KASAN with stack instrumentation, and lockdep. The kernel
+# without 0124 reports a stack overflow in __ip_options_echo from
+# tcp_v4_send_reset. The kernel with 0124 finishes four attempts in
+# CLOSE_WAIT, with no tcp_v4_do_rcv hit and a tcp_v6_send_reset, and
+# reports no KASAN fault. W=1 of net/ipv6/tcp_ipv6.c.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0124-tcp-restore-ipv6-ops-reused-dual-stack.patch
+      - 'ci/tcp-v6-reconnect/**'
+      - .github/workflows/tcp-v6-reconnect.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0124-tcp-restore-ipv6-ops-reused-dual-stack.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: tcp-v6-reconnect-${{ hashFiles('0124-tcp-restore-ipv6-ops-reused-dual-stack.patch', 'ci/tcp-v6-reconnect/guest.config') }}
+          restore-keys: tcp-v6-reconnect-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0124 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/tcp-v6-reconnect/run.sh "$tree" ~/work/new
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/tcp-v6-reconnect/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels, TCG, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 ACCEL=tcg TIMEOUT=900 SMP=2 MEM=2G
+          KERNEL=new ci/tcp-v6-reconnect/run.sh "$tree" ~/work/new
+          KERNEL=old ci/tcp-v6-reconnect/run.sh "$tree" ~/work/old
+          grep -H -E '^(tcp-v6-reconnect: result|tcp-v6-reconnect test:)' \
+            ~/work/new/serial.log ~/work/old/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tcp-v6-reconnect
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/tcp-v6-reconnect/w1.sh ~/replay/linux-* ~/tcp-v6-reconnect-w1
