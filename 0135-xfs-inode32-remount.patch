@@ -1,0 +1,55 @@
+From 20aad2c2cca73c7fcc87d586f6d76dbdfa955856 Mon Sep 17 00:00:00 2001
+From: Yifan Feng <evanfengff@gmail.com>
+Date: Sun, 29 Nov 2026 16:19:17 -0800
+Subject: [PATCH] xfs: don't drop inode32 on a remount without inode32 or
+ inode64
+
+Backport of 20aad2c2cca73c7fcc87d586f6d76dbdfa955856 ("xfs: don't drop
+inode32 on a remount without inode32 or inode64"). Linux 7.4 does not
+contain it. Only fs/xfs/xfs_super.c changes. The hunk applies at an
+offset of 7 lines with fuzz 0, because 0127 adds lines earlier in this
+file and does not edit xfs_init_fs_context. 0117 edits fs/xfs/xfs_file.c
+and is not touched. develop had already published 0131, so this
+backport is 0135.
+
+xfs_fs_reconfigure() compares the mounted state with the options of
+the remount, and those start out as inode64.  So a remount that names
+neither inode32 nor inode64 switches an inode32 mount to inode64, and
+new inodes get numbers above 32 bits:
+
+  # mount -o inode32 /dev/vda /mnt
+  # mount -o remount,noatime /dev/vda /mnt
+  # grep /mnt /proc/mounts
+  /dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0
+
+mount(8) hides this when it is given the mount point only, because it
+then passes the current options again.  Before the conversion to the
+mount API the setting changed only when one of the two options was
+given.
+
+Start the options of a remount from the setting in use.
+
+Fixes: 73e5fff98b64 ("xfs: switch to use the new mount-api")
+Signed-off-by: Yifan Feng <evanfengff@gmail.com>
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Signed-off-by: Carlos Maiolino <cem@kernel.org>
+---
+ fs/xfs/xfs_super.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/fs/xfs/xfs_super.c b/fs/xfs/xfs_super.c
+index 2f6999b6947e6b..bdab50bce3c9dd 100644
+--- a/fs/xfs/xfs_super.c
++++ b/fs/xfs/xfs_super.c
+@@ -2319,6 +2319,11 @@ xfs_init_fs_context(
+ 	mp->m_allocsize_log = 16; /* 64k */
+ 	mp->m_read_bounce = XFS_READ_BOUNCE_LAZY;
+ 
++	/* A remount without inode32 or inode64 keeps what is in use. */
++	if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE &&
++	    xfs_has_small_inums(XFS_M(fc->root->d_sb)))
++		mp->m_features |= XFS_FEAT_SMALL_INUMS;
++
+ 	xfs_hooks_init(&mp->m_dir_update_hooks);
+ 
+ 	fc->s_fs_info = mp;

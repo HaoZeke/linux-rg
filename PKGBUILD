@@ -151,6 +151,7 @@ _patches=(
   0131-net-sched-choke-ring-wrap.patch
   0132-loop-short-write.patch
   0133-virtio-blk-cache-restore.patch
+  0135-xfs-inode32-remount.patch
   0136-mptcp-tfo-siocinq.patch
 )
 

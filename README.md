@@ -86,7 +86,7 @@ The before and after for `0119` through `0124`, which shipped in v7.4-17:
 `CHANGELOG.md`.
 The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
-`0132`, `0133`, and `0136` are not in a release tag. Their before and after are under
+`0132`, `0133`, `0135`, and `0136` are not in a release tag. Their before and after are under
 `## Unreleased` in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
@@ -207,6 +207,7 @@ block does not match.
 | 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
 | 0132 | loop: retry short writes | Ville Baillie <ville@vmb-tech.com>: Backport of 59c18a860a42 ("loop: retry short writes"). commit 59c18a860a42 |
 | 0133 | virtio_blk: restore the cache mode after a device reset | Haishuang Yan <yanhaishuang@cmss.chinamobile.com>: Backport of fe225321b902 ("virtio_blk: restore the cache mode after a device reset"). commit fe225321b902 |
+| 0135 | xfs: don't drop inode32 on a remount without inode32 or inode64 | Yifan Feng <evanfengff@gmail.com>: Backport of 20aad2c2cca73c7fcc87d586f6d76dbdfa955856 ("xfs: don't drop inode32 on a remount without inode32 or inode64"). commit 20aad2c2cca7 |
 | 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
 <!-- linux-rg-patch-table:end -->
 
@@ -550,6 +551,33 @@ a KASAN fault or a lockdep warning, and debug_locks stayed 1.
 `drivers/block/virtio_blk.o` has no warning with `W=1` for GCC or Clang.
 `ci/virtio-blk-cache-restore` runs that guest. s2idle is not measured here.
 
+`0135` keeps inode32 when a remount names neither inode32 nor inode64.
+A remount context starts as inode64, so `xfs_fs_reconfigure()` clears
+`XFS_FEAT_SMALL_INUMS` on an inode32 mount. Only `fs/xfs/xfs_super.c`
+changes. `0127` edits that file and does not touch `xfs_init_fs_context`.
+`0117` still owns `fs/xfs/xfs_file.c`. One QEMU TCG boot of each kernel,
+`qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, virtio-blk, a
+512 MiB disk, generic KASAN and lockdep. The guest calls `mount(2)`
+with source `/dev/vda` and data `inode32`, then again with source
+`/dev/vda`, `MS_REMOUNT|MS_NOATIME`, and no filesystem data. That is
+`mount -o remount,noatime /dev/vda /mnt`. Both guests reported
+`before=inode32` and `noatime=1`. Without the patch the result was
+`after=inode64`, and `/proc/mounts` read
+`/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0`.
+With the patch the result was `after=inode32`, and `/proc/mounts` read
+`/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+Before the remount both kernels read
+`/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+A later remount that passes data `inode32` reported `named=inode32` on
+both kernels, and `/proc/mounts` read
+`/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+That named remount is not the gate. `mount(8)` given
+only the mount point resends the current options and hides the bug.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. This disk does not show an inode number above
+32 bits. `fs/xfs/xfs_super.o` has no warning with `W=1` for GCC or
+Clang. `ci/xfs-inode32-remount` runs that guest.
+
 `0136` reads `mptcp_data_avail()` from a passive MPTCP Fast Open instead
 of subtracting a 32-bit negated map sequence from `ack_seq`. One QEMU
 TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2
@@ -855,7 +883,7 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
-v7.4-18 shipped `0125` through `0131`. `0132`, `0133`, and `0136` are measured
+v7.4-18 shipped `0125` through `0131`. `0132`, `0133`, `0135`, and `0136` are measured
 below and are not in a release tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
@@ -914,6 +942,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0132`, buffered loop write of 8192 bytes whose FUSE backing file returns 4096 | `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0`, one write `offset=0 length=8192 reply=4096` | `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0`, retry `offset=4096 length=4096 reply=4096` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `FOPEN_DIRECT_IO`, `dio=0` |
 | `0133` (unreleased), virtio-blk `cache_type` after a PCI function reset | `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0` | `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep; debug_locks stayed 1 |
+| `0135`, inode32 XFS remounted by `/dev/vda` with noatime and neither inode width named | `before=inode32`, `after=inode64`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0` | `before=inode32`, `after=inode32`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, 512 MiB, generic KASAN and lockdep; before the remount both read `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`; `named=inode32` on both, and that named remount is not the gate |
 | `0136`, `FIONREAD` on a passive MPTCP Fast Open with 500 SYN bytes | `fionread=2147483647`, `read=500`, `token=4028039729` | `fionread=500`, `read=500`, `token=137040766` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep, `tcp_fastopen=3`, `TCP_FASTOPEN_NO_COOKIE` |
 
 `0108` parses a qdisc size table before it commits a change. The guest
@@ -1063,6 +1092,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth peer, in a virtual machine
 - `.github/workflows/warp-userspace.yml` -- the sealed Warp session, plain and with KASAN
 - `.github/workflows/warp-vm.yml` -- the warp guest launcher in a virtual machine
+- `.github/workflows/xfs-inode32-remount.yml` -- remount an inode32 XFS filesystem by device path with noatime, with `0135` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/xfs-shutdown-remount.yml` -- shut down a mounted XFS filesystem, then `mount -o remount,ro` and `mount -o remount,rw`, with `0127` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/xfs-willneed.yml` -- 40 `POSIX_FADV_WILLNEED` calls on an XFS file while a buffered write loops, with `0117` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine

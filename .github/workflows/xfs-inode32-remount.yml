@@ -1,0 +1,95 @@
+name: xfs inode32 remount
+
+# Mount XFS with inode32, then remount by device path with noatime and
+# neither inode32 nor inode64 in the filesystem data. QEMU TCG, qemu64
+# with thread=multi, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and
+# lockdep, with 0135 and without it. Unpatched, /proc/mounts says
+# inode64. Patched, it stays inode32. W=1 of fs/xfs/xfs_super.c fails
+# on a compiler diagnostic.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0135-xfs-inode32-remount.patch
+      - 'ci/xfs-inode32-remount/**'
+      - .github/workflows/xfs-inode32-remount.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0135-xfs-inode32-remount.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: xfs-inode32-remount-${{ hashFiles('0135-xfs-inode32-remount.patch', 'ci/xfs-inode32-remount/guest.config') }}
+          restore-keys: xfs-inode32-remount-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 xfsprogs ccache gcc make patch
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run with 0135
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          PATH=/usr/lib/ccache:$PATH KERNEL=new EXPECT=fixed ACCEL=tcg \
+            ci/xfs-inode32-remount/run.sh "$tree" ~/work/new
+      - name: Build and run without 0135
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old EXPECT=bug ACCEL=tcg \
+            ci/xfs-inode32-remount/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: xfs-inode32-remount
+          path: |
+            ~/work/new/serial.log
+            ~/work/old/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/xfs-inode32-remount/w1.sh ~/replay/linux-* ~/xfs-inode32-remount-w1

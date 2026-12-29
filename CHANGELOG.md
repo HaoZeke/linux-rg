@@ -86,6 +86,51 @@ reason for each patch.
     device is modern-only on a root port. s2idle is not measured here.
     The numbers above are the PCI function reset. Drop it when
     the base kernel has fe225321b902.
+- `0135` keeps inode32 across a remount that names neither inode32 nor
+  inode64. It is Yifan Feng's `20aad2c2cca73c7fcc87d586f6d76dbdfa955856`
+  ("xfs: don't drop inode32 on a remount without inode32 or inode64"),
+  which Linux 7.4 does not contain. Only `fs/xfs/xfs_super.c` changes.
+  The hunk applies at an offset of 7 lines with fuzz 0. `0127` also
+  edits this file and does not touch `xfs_init_fs_context`. `0117`
+  edits `fs/xfs/xfs_file.c` and is not touched. A remount context starts
+  as inode64. `xfs_fs_reconfigure()` then sees inode32 mounted and
+  inode64 requested, and clears `XFS_FEAT_SMALL_INUMS`. `mount(8)` hides
+  this when it is given only the mount point, because it passes the
+  current options again. The code copies `XFS_FEAT_SMALL_INUMS` on
+  every remount, before option parsing, and an explicit `inode64`
+  overrides that copy afterward. develop had already published
+  `0131`, so this backport is `0135`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, virtio-blk, a 512 MiB disk, generic KASAN
+    and lockdep. The guest calls `mount(2)` with source `/dev/vda`,
+    filesystem `xfs`, and data `inode32`. It then calls `mount(2)`
+    again with source `/dev/vda`, flags `MS_REMOUNT|MS_NOATIME`, and no
+    filesystem data. That is the request
+    `mount -o remount,noatime /dev/vda /mnt` makes when the device path
+    is given. On `MS_REMOUNT` the kernel ignores the source. The device
+    path is what `mount(8)` uses when it chooses not to send the
+    current options again. A third call, after a fresh mount, passes
+    data `inode32` on that same remount. That third call names the
+    option and is not the gate.
+  - Both kernels reported
+    `mount_ret=0 mount_errno=0 before=inode32 remount_ret=0 remount_errno=0 noatime=1 named_ret=0 named_errno=0 named=inode32`.
+  - Without this patch the result was `after=inode64`. `/proc/mounts`
+    read
+    `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0`.
+  - With this patch the result was `after=inode32`. `/proc/mounts`
+    read
+    `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+  - Before the remount both kernels read
+    `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+  - The named remount on both kernels read
+    `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
+  - The 512 MiB disk does not show an inode number above 32 bits. The
+    gate is the `inode32` or `inode64` token in `/proc/mounts`.
+  - Neither guest reported a KASAN fault or a lockdep warning, and
+    `debug_locks` stayed 1. `fs/xfs/xfs_super.o` has no warning with
+    `W=1` for GCC or Clang, with generic KASAN and lockdep.
+    `ci/xfs-inode32-remount` runs the guest. Drop the patch when the
+    base kernel has `20aad2c2cca73c7fcc87d586f6d76dbdfa955856`.
 
 - `0136` reports the bytes queued by a passive MPTCP Fast Open instead of
   `INT_MAX`. It is Geliang Tang's `4d7816260f9e` ("mptcp: fix TFO
