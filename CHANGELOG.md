@@ -111,6 +111,38 @@ reason for each patch.
     `ci/xfs-shutdown-remount` runs the guest. Drop the patch when the
     base kernel has `6a985960bac7`.
 
+- `0130` bounds a backward QFQ slot rotation. It is Lin Jiapeng's
+  `00f3452069c904` ("net/sched: sch_qfq: bound backward slot rotation"),
+  which Linux 7.4 does not contain. Only `net/sched/sch_qfq.c` changes.
+  The hunks apply with no edit. Nothing else in the series edits that
+  file. This patch does not edit `sch_htb.c`, `sch_choke.c`, `sch_fq.c`,
+  `sch_fq_codel.c`, or `sch_api.c`. An unserviced group can keep an old
+  finish time while `q->V` advances. Reactivating an aggregate in a
+  nonempty group can then rotate the slot bitmap by more than the slots
+  that are in use. A later class change clears a bit past `full_slots`
+  and damages the following slot-list pointer. The next dequeue reads
+  that pointer in `qfq_choose_next_agg()`. The backward step is now
+  limited by the highest occupied slot. develop had already published
+  `0125`. This backport is `0130`. It is not in a release tag. Drop it
+  when the base kernel has `00f3452069c904`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`, 1
+    vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep. The guest puts
+    TBF over QFQ on a veth and sends 512-byte frames. The dequeue counts
+    are `pre=62`, `gap=6`, and `final=80`.
+  - Without this patch the guest reached `phase drop-b tx=70 sent=171`
+    and then reported
+    `BUG: KASAN: slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`
+    and `Read of size 8 at addr ffff888006724a10 by task qfq-rotate/50`.
+    The trace includes `qfq_dequeue`, `tbf_dequeue`, `__dev_queue_xmit`,
+    and `packet_sendmsg`. The kernel then printed
+    `Kernel panic - not syncing: Fatal exception in interrupt`.
+  - With this patch the guest printed
+    `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, and
+    `qfq-slot-rotation test: 0 checks failed`. That log has no KASAN
+    line, no oops, and no lockdep warning.
+  - `net/sched/sch_qfq.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep. `ci/qfq-slot-rotation` runs the guest.
+
 ## 7.4-17 - 2026-12-29
 
 - `0119` reports a short writeback `FUSE_WRITE` and refuses a store into a
@@ -318,6 +350,7 @@ reason for each patch.
   - `net/ipv6/tcp_ipv6.o` has no warning with `W=1` for GCC or Clang, with
     generic KASAN and lockdep. `ci/tcp-v6-reconnect` runs the guest. Drop
     the patch when the base kernel has a970e67a3d50.
+
 
 ## 7.4-16 - 2026-12-29
 
