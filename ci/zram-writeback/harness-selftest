@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# The guest captures the console, W=1 fails on a diagnostic under pipefail,
+# a QEMU timeout fails the run, and a KASAN line fails the run.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0123-zram-avoid-duplicate-writeback-slots.patch
+grep -q "$patch" PKGBUILD || fail 'PKGBUILD does not list 0123'
+grep -q 'test_slot_flag(zram, index, ZRAM_PP_SLOT)' "$patch" ||
+	fail 'the patch does not skip a queued slot'
+
+bash -n ci/zram-writeback/run.sh
+bash -n ci/zram-writeback/init
+bash -n ci/zram-writeback/w1.sh
+bash -n ci/zram-writeback/harness-selftest
+
+grep -q 'console-drain' ci/zram-writeback/init || fail 'guest does not drain the console'
+grep -q 'dmesg -n 1' ci/zram-writeback/init || fail 'console stays live during the result'
+grep -q 'dmesg -n 5' ci/zram-writeback/init || fail 'console is not restored'
+grep -q 'console-drain.c' ci/zram-writeback/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/zram-writeback/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/zram-writeback/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'timeout --kill-after=' ci/zram-writeback/run.sh || fail 'qemu has no timeout'
+grep -q 'qemu exited' ci/zram-writeback/run.sh || fail 'a qemu timeout is ignored'
+grep -q 'KASAN:' ci/zram-writeback/run.sh || fail 'a KASAN report is ignored'
+grep -q 'zram-writeback: kasan on' ci/zram-writeback/run.sh ||
+	fail 'the run does not require kasan'
+grep -q 'set -euo pipefail' ci/zram-writeback/w1.sh || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' ci/zram-writeback/w1.sh || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' ci/zram-writeback/w1.sh || fail 'W=1 does not keep the compiler log'
+
+bash ci/zram-writeback/run.sh --selftest
+bash ci/zram-writeback/w1.sh --selftest
+echo 'zram-writeback harness selftest: passed'

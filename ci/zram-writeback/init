@@ -1,0 +1,85 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# The line that begins with "zram-writeback: result" is the measurement.
+# A line that begins with FAIL is a broken setup. /bin/zram-wb writes one
+# page and requests writeback of that page_index twice.
+export PATH=/bin
+failed=0
+
+echo '=== the guest'
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs -o size=64M tmpfs /tmp
+
+if [ -r /proc/lockdep_stats ]; then
+	echo 'zram-writeback: lockdep on'
+else
+	echo 'zram-writeback: lockdep off'
+	failed=$((failed + 1))
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'zram-writeback: kasan on'
+else
+	echo 'zram-writeback: kasan off'
+	failed=$((failed + 1))
+fi
+
+i=0
+while [ ! -b /dev/loop0 ] || [ ! -b /dev/zram0 ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 30 ]; then
+		echo 'FAIL  loop0 or zram0 did not appear'
+		failed=$((failed + 1))
+		break
+	fi
+	sleep 1
+done
+
+truncate -s 1M /tmp/backing || {
+	echo 'FAIL  truncate'
+	failed=$((failed + 1))
+}
+losetup /dev/loop0 /tmp/backing || {
+	echo 'FAIL  losetup'
+	failed=$((failed + 1))
+}
+
+# Keep kernel messages in the ring buffer until the result line is out.
+# A later warning still has to reach the serial line, so the level comes
+# back up before the init sentinel.
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+if [ -x /bin/zram-wb ]; then
+	/bin/zram-wb /dev/zram0 /sys/block/zram0 /dev/loop0 /tmp/backing 7 || {
+		echo 'FAIL  zram-wb returned nonzero'
+		failed=$((failed + 1))
+	}
+else
+	echo 'FAIL  zram-wb is missing'
+	failed=$((failed + 1))
+fi
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 5 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "zram-writeback: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL  debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "zram-writeback: init $failed checks failed"
+# "reboot: Power down" is a printk on this UART. Wait until the sentinel
+# has left the transmitter, or that printk can land in the middle of it.
+console-drain || sleep 1
+poweroff -f
