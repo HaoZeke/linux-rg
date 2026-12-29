@@ -143,6 +143,7 @@ _patches=(
   0123-zram-avoid-duplicate-writeback-slots.patch
   0124-tcp-restore-ipv6-ops-reused-dual-stack.patch
   0126-kvm-coalesced-mmio-reject-zone-size.patch
+  0127-xfs-allow-remount-ro-after-shutdown.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

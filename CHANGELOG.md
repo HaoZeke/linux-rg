@@ -41,6 +41,43 @@ reason for each patch.
   - `virt/kvm/coalesced_mmio.o` has no warning with `W=1` for GCC or
     Clang, with generic KASAN and lockdep.
 
+- `0127` lets a shut down XFS filesystem remount read-only, and refuses
+  the return to read-write with `EIO`. It is Christian Brauner's
+  `6a985960bac7` ("xfs: allow remounting read-only after a shutdown"),
+  which mainline merged for Linux 7.5 and which Linux 7.4 does not
+  contain. The hunks apply with no edit. Only `fs/xfs/xfs_super.c`
+  changes. `0117` edits `fs/xfs/xfs_file.c` and is not touched.
+  `xfs_remount_ro()` starts with `sync_filesystem()`, which returns
+  `EIO` after a shutdown, so the remount failed and an emergency remount
+  warned in `reconfigure_super()`. Going read-only does not need to
+  write. The flush error and the error from freeing COW and post-EOF
+  blocks are ignored once the filesystem is shut down, including when
+  the flush itself shut it down. `xfs_remount_rw()` returns `EIO` when
+  the filesystem is shut down. v7.4-17 shipped through `0124`. `0126`
+  is the coalesced MMIO backport, and `0125` is not in this series, so
+  this backport is `0127`. It is not in a release tag yet.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. The guest
+    writes one dirty page, shuts the filesystem down with
+    `XFS_IOC_GOINGDOWN` and `XFS_FSOP_GOING_FLAGS_LOGFLUSH`, checks that a
+    later write returns `EIO`, then remounts read-only and read-write
+    through `mount(2)`, the same flags as `mount -o remount,ro` and
+    `mount -o remount,rw`.
+  - Both kernels reported
+    `shutdown_ret=0 shutdown_errno=0 write_ret=-1 write_errno=5`.
+    Without this patch the result was
+    `remount_ro_ret=-1 remount_ro_errno=5 remount_ro_flag=rw remount_rw_ret=0 remount_rw_errno=0 remount_rw_flag=rw`.
+    That `remount,rw` return of 0 is a no-op: `remount,ro` had failed, so
+    the mount was still read-write and `xfs_remount_rw()` did not run.
+    With this patch the result was
+    `remount_ro_ret=0 remount_ro_errno=0 remount_ro_flag=ro remount_rw_ret=-1 remount_rw_errno=5 remount_rw_flag=ro`.
+    The patched log does not contain `reserving per-AG metadata`.
+    Neither guest reported a KASAN fault or a lockdep warning, and
+    `debug_locks` stayed 1. `fs/xfs/xfs_super.o` has no warning with
+    `W=1` for GCC or Clang, with generic KASAN and lockdep.
+    `ci/xfs-shutdown-remount` runs the guest. Drop the patch when the
+    base kernel has `6a985960bac7`.
+
 ## 7.4-17 - 2026-12-29
 
 - `0119` reports a short writeback `FUSE_WRITE` and refuses a store into a

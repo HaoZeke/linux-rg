@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0127 and ci/xfs-shutdown-remount. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0127-xfs-allow-remount-ro-after-shutdown.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+if ! python3 - "$patch" ci/xfs-shutdown-remount/probe.c ci/xfs-shutdown-remount/init \
+	ci/xfs-shutdown-remount/run.sh ci/xfs-shutdown-remount/w1.sh \
+	ci/xfs-shutdown-remount/guest.config ci/xfs-shutdown-remount/harness-selftest \
+	.github/workflows/xfs-shutdown-remount.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII"
+fi
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/fs/xfs/xfs_super.c b/fs/xfs/xfs_super.c' ]] ||
+	fail "patch does not edit fs/xfs/xfs_super.c alone"
+! grep -q '^diff --git a/fs/xfs/xfs_file.c' "$patch" || fail "patch edits xfs_file.c"
+grep -q 'xfs_is_shutdown' "$patch" || fail "patch does not check shutdown"
+grep -q 'return -EIO;' "$patch" || fail "patch does not return EIO"
+
+dir=ci/xfs-shutdown-remount
+wf=.github/workflows/xfs-shutdown-remount.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/probe.c "$dir"/run.sh "$dir"/w1.sh "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'KERNEL=new EXPECT=fixed ACCEL=tcg' "$wf" || fail "$wf does not boot the patched TCG kernel"
+grep -q 'KERNEL=old EXPECT=bug ACCEL=tcg' "$wf" || fail "$wf does not boot the unpatched TCG kernel"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'xfsprogs' "$wf" || fail "$wf does not install xfsprogs"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_XFS_FS=y' "$dir/guest.config" || fail "guest.config has no xfs"
+grep -q 'CONFIG_VIRTIO_BLK=y' "$dir/guest.config" || fail "guest.config has no virtio-blk"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not fail a KASAN report"
+grep -q 'if=virtio' "$dir/run.sh" || fail "run.sh does not use virtio-blk"
+grep -q 'truncate -s 512M' "$dir/run.sh" || fail "run.sh disk is under the mkfs.xfs minimum"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'xfs_super.o' "$dir/w1.sh" || fail "w1.sh does not build xfs_super.o"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "xfs-shutdown-remount: lockdep on",
+    "/bin/probe",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'init $failed checks failed',
+    "sleep 1",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit(f"missing {key}")
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+guest = text.find("echo '=== the guest'")
+marker = text.find("xfs-shutdown-remount:")
+if text.find("dmesg -n 1") > guest or text.find("dmesg -n 1") > marker:
+    raise SystemExit("dmesg -n 1 is after a guest marker")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/probe" "$dir/probe.c"
+
+fixed_result='xfs-shutdown-remount: result shutdown_ret=0 shutdown_errno=0 write_ret=-1 write_errno=5 remount_ro_ret=0 remount_ro_errno=0 remount_ro_flag=ro remount_rw_ret=-1 remount_rw_errno=5 remount_rw_flag=ro'
+bug_result='xfs-shutdown-remount: result shutdown_ret=0 shutdown_errno=0 write_ret=-1 write_errno=5 remount_ro_ret=-1 remount_ro_errno=5 remount_ro_flag=rw remount_rw_ret=0 remount_rw_errno=0 remount_rw_flag=rw'
+
+write_log() {
+	local result=$1 dest=$2
+	cat >"$dest" << EOF
+=== the guest
+Linux 7.4.0
+xfs-shutdown-remount: lockdep on
+xfs-shutdown-remount: kasan on
+${result}
+xfs-shutdown-remount: probe 0 checks failed
+=== dmesg
+xfs-shutdown-remount: debug_locks=1
+xfs-shutdown-remount: init 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+write_log "$fixed_result" "$tmp/fixed.log"
+write_log "$bug_result" "$tmp/bug.log"
+out=$(REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 KERNEL=new EXPECT=fixed \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=fixed remount_ro_ret=0 remount_ro_errno=0 remount_ro_flag=ro' <<<"$out" ||
+	fail "a fixed log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug remount_ro_ret=-1 remount_ro_errno=5 remount_ro_flag=rw' <<<"$out" ||
+	fail "a bug log was rejected: $out"
+
+out=$(expect_fail 'swapped fixed log on old kernel' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'mount -o remount,ro returned' <<<"$out" || fail "swapped fixed log was not rejected: $out"
+
+out=$(expect_fail 'swapped bug log on new kernel' env REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'mount -o remount,ro returned' <<<"$out" || fail "swapped bug log was not rejected: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=124 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in xfs_remount_ro\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/fixed.log" >"$tmp/locks.log"
+expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/remount_ro_errno=5/remount_ro_errno=0/' "$tmp/bug.log" >"$tmp/edited-ro.log"
+out=$(expect_fail 'edited remount,ro errno' env REPLAY_LOG="$tmp/edited-ro.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'mount -o remount,ro returned' <<<"$out" || fail "edited ro errno was accepted: $out"
+
+sed 's/remount_rw_errno=5/remount_rw_errno=0/' "$tmp/fixed.log" >"$tmp/edited-rw.log"
+out=$(expect_fail 'edited remount,rw errno' env REPLAY_LOG="$tmp/edited-rw.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'mount -o remount,rw returned' <<<"$out" || fail "edited rw errno was accepted: $out"
+
+sed 's/remount_ro_flag=ro/remount_ro_flag=rw/' "$tmp/fixed.log" >"$tmp/edited-flag.log"
+expect_fail 'edited ro flag' env REPLAY_LOG="$tmp/edited-flag.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/write_errno=5/write_errno=0/' "$tmp/fixed.log" >"$tmp/edited-write.log"
+expect_fail 'edited write errno' env REPLAY_LOG="$tmp/edited-write.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+cp "$tmp/fixed.log" "$tmp/ag.log"
+printf '%s\n' 'XFS (vda): Error -5 reserving per-AG metadata reserve pool' >>"$tmp/ag.log"
+out=$(expect_fail 'per-AG reserve' env REPLAY_LOG="$tmp/ag.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reserving per-AG metadata' <<<"$out" || fail "a per-AG reserve line was accepted: $out"
+
+python3 - "$tmp/fixed.log" "$tmp/broken.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().replace(
+    "remount_ro_ret=0", "remount_ro_ret=\n0", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+expect_fail 'split line' env REPLAY_LOG="$tmp/broken.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/probe 0 checks failed/probe 1 checks failed/' "$tmp/fixed.log" >"$tmp/probe-fail.log"
+expect_fail 'probe failed' env REPLAY_LOG="$tmp/probe-fail.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "fs/xfs/xfs_super.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC fs/xfs/xfs_super.o\n"' "$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+bug='remount_ro_ret=-1 remount_ro_errno=5 remount_ro_flag=rw remount_rw_ret=0 remount_rw_errno=0 remount_rw_flag=rw'
+fixed='remount_ro_ret=0 remount_ro_errno=0 remount_ro_flag=ro remount_rw_ret=-1 remount_rw_errno=5 remount_rw_flag=ro'
+for doc in CHANGELOG.md docs/patches.org; do
+	grep -q 'write_errno=5' "$doc" || fail "$doc does not record the write errno"
+	grep -Fq "$bug" "$doc" || fail "$doc does not record the unpatched remount"
+	grep -Fq "$fixed" "$doc" || fail "$doc does not record the patched remount"
+	grep -q 'no-op' "$doc" || fail "$doc does not say the unpatched remount,rw is a no-op"
+done
+grep -q 'write_errno=5' README.md || fail 'README.md does not record the write errno'
+grep -q 'returned -1 with errno 5' README.md || fail 'README.md does not record errno 5'
+grep -q 'stayed `ro`' README.md || fail 'README.md does not record the patched read-only mount'
+grep -q 'did not run' README.md || fail 'README.md does not say the unpatched remount,rw skipped xfs_remount_rw'
+grep -q '=0127=' docs/literature.org || fail 'literature.org does not list 0127'
+
+echo 'ok: patch 0127 metadata, console capture, swapped kernels, edited logs, and W=1'
