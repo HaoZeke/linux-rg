@@ -5,6 +5,45 @@ reason for each patch.
 
 ## Unreleased
 
+- `0133` writes the virtio-blk cache mode back to the device after a
+  reset. It is Haishuang Yan's `fe225321b902` ("virtio_blk: restore the
+  cache mode after a device reset"), which Linux 7.4 does not contain.
+  Only `drivers/block/virtio_blk.c` changes. The hunk applies with no
+  edit. Nothing else in the series edits that file. A store to
+  `cache_type` updates the device `wce` field and the queue limits.
+  Suspend and a PCI function reset both run `virtblk_restore_priv()`,
+  which resets the device, so `wce` returns to the default while the
+  queue limits keep the mode that was stored. The restore path writes
+  that mode from `BLK_FEAT_WRITE_CACHE` before the queue restarts.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, virtio-blk-pci on a `q35` PCIe root port,
+    `disable-legacy=on`, `config-wce=on`, `write-cache=on`, generic
+    KASAN and lockdep. The guest appends `no_timer_check` because the
+    IO-APIC timer check panics under TCG on `q35`. Both guests switched
+    to the TSC clocksource. The workflow uses KVM and does not pass
+    `no_timer_check`.
+  - The disk starts as write back. The guest stores write through, then
+    writes `1` to the PCI function `reset` file. `reset_method` was
+    `flr pm bus`.
+  - Without this patch the result was
+    `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0`.
+  - With this patch the result was
+    `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0`.
+  - `queue/write_cache` stayed write through on both kernels. The
+    device attribute `cache_type` is what reverted without the patch.
+  - Neither guest reported a KASAN fault or a lockdep warning, and
+    debug_locks stayed 1. The probe and init check counts were 0.
+    `drivers/block/virtio_blk.o` has no warning with `W=1` for GCC or
+    Clang, with generic KASAN and lockdep.
+    `ci/virtio-blk-cache-restore` runs the guest. A conventional
+    virtio-blk device on the root bus does not expose `reset`, so the
+    device is modern-only on a root port. A second unpatched boot read
+    `/sys/power/state` as `freeze mem`, armed the CMOS RTC 60 seconds
+    ahead, and then printed no further line. The host stopped QEMU at
+    the 700 second limit. That boot does not show `cache_type` after
+    s2idle. The numbers above are the PCI function reset. Drop it when
+    the base kernel has fe225321b902.
+
 ## 7.4-18 - 2026-12-29
 
 - `0125` keeps the HTB dequeue scan start in the active row when a leaf

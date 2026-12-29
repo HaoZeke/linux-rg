@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0133 and ci/virtio-blk-cache-restore. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0133-virtio-blk-cache-restore.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+if ! python3 - "$patch" ci/virtio-blk-cache-restore/probe.c ci/virtio-blk-cache-restore/init \
+	ci/virtio-blk-cache-restore/run.sh ci/virtio-blk-cache-restore/w1.sh \
+	ci/virtio-blk-cache-restore/guest.config ci/virtio-blk-cache-restore/harness-selftest \
+	.github/workflows/virtio-blk-cache-restore.yml \
+	scripts/linux-rg-virtio-blk-cache-restore-selftest << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII"
+fi
+grep -q '^From fe225321b902907bc112577b33b0defd255844f2 ' "$patch" ||
+	fail "patch does not keep the upstream commit id"
+grep -q 'Signed-off-by: Haishuang Yan <yanhaishuang@cmss.chinamobile.com>' "$patch" ||
+	fail "patch dropped the author Signed-off-by"
+grep -q 'Signed-off-by: Jens Axboe <axboe@kernel.dk>' "$patch" ||
+	fail "patch dropped the maintainer Signed-off-by"
+grep -q 'Reviewed-by: Stefan Hajnoczi <stefanha@redhat.com>' "$patch" ||
+	fail "patch dropped Reviewed-by"
+grep -q 'Fixes: cd5d503862b0 ' "$patch" || fail "patch dropped Fixes"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/drivers/block/virtio_blk.c b/drivers/block/virtio_blk.c' ]] ||
+	fail "patch does not edit drivers/block/virtio_blk.c alone"
+grep -q 'BLK_FEAT_WRITE_CACHE' "$patch" || fail "patch does not restore from the queue limits"
+grep -q 'virtio_cwrite8' "$patch" || fail "patch does not write wce"
+! grep -q '^diff --git a/drivers/block/loop.c' "$patch" || fail "patch edits loop.c"
+
+dir=ci/virtio-blk-cache-restore
+wf=.github/workflows/virtio-blk-cache-restore.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/probe.c "$dir"/run.sh "$dir"/w1.sh "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail "init, run.sh, w1.sh, and harness-selftest must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+bash -n scripts/linux-rg-virtio-blk-cache-restore-selftest
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'KERNEL=new EXPECT=fixed ACCEL=kvm TRIGGER=flr' "$wf" ||
+	fail "$wf does not boot the patched KVM kernel"
+grep -q 'KERNEL=old EXPECT=bug ACCEL=kvm TRIGGER=flr' "$wf" ||
+	fail "$wf does not boot the unpatched KVM kernel"
+grep -q '/dev/kvm' "$wf" || fail "$wf does not require /dev/kvm"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_VIRTIO_BLK=y' "$dir/guest.config" || fail "guest.config has no virtio-blk"
+grep -q 'CONFIG_PM_SLEEP=y' "$dir/guest.config" || fail "guest.config has no suspend"
+grep -q 'CONFIG_SUSPEND=y' "$dir/guest.config" || fail "guest.config has no s2idle"
+grep -q 'CONFIG_RTC_DRV_CMOS=y' "$dir/guest.config" || fail "guest.config has no CMOS RTC"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'M q35' "$dir/run.sh" || fail "run.sh does not use q35"
+grep -q 'no_timer_check' "$dir/run.sh" || fail "run.sh does not skip the TCG IO-APIC timer check"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not fail a KASAN report"
+grep -q 'virtio-blk-pci' "$dir/run.sh" || fail "run.sh does not use virtio-blk-pci"
+grep -q 'pcie-root-port' "$dir/run.sh" || fail "run.sh does not put virtio-blk on a PCIe root port"
+grep -q 'disable-legacy=on' "$dir/run.sh" || fail "run.sh does not force a modern virtio device"
+grep -q 'config-wce=on' "$dir/run.sh" || fail "run.sh does not advertise a writable write cache"
+grep -q 'write-cache=on' "$dir/run.sh" || fail "run.sh does not start in write back"
+grep -q 'ACCEL:-kvm' "$dir/run.sh" || fail "run.sh does not default to kvm"
+grep -q 'TRIGGER:-flr' "$dir/run.sh" || fail "run.sh does not default to function reset"
+grep -q 's2idle' "$dir/run.sh" || fail "run.sh cannot wake from s2idle"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'virtio_blk.o' "$dir/w1.sh" || fail "w1.sh does not build virtio_blk.o"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "virtio-blk-cache: lockdep on",
+    "/bin/probe",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'init $failed checks failed',
+    "sleep 1",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit(f"missing {key}")
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+guest = text.find("echo '=== the guest'")
+marker = text.find("virtio-blk-cache:")
+if text.find("dmesg -n 1") > guest or text.find("dmesg -n 1") > marker:
+    raise SystemExit("dmesg -n 1 is after a guest marker")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/probe" "$dir/probe.c"
+
+bug='trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0'
+fixed='trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0'
+
+write_log() {
+	local result=$1 dest=$2
+	cat >"$dest" << EOF
+=== the guest
+Linux 7.4.0
+virtio-blk-cache: lockdep on
+virtio-blk-cache: kasan on
+virtio-blk-cache: disk=vda
+virtio-blk-cache: result ${result}
+virtio-blk-cache: probe 0 checks failed
+=== dmesg
+virtio-blk-cache: debug_locks=1
+virtio-blk-cache: init 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+write_log "$fixed" "$tmp/fixed.log"
+write_log "$bug" "$tmp/bug.log"
+out=$(REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 KERNEL=new EXPECT=fixed TRIGGER=flr \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=fixed trigger=flr lines=1 after="write through"' <<<"$out" ||
+	fail "a fixed log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug TRIGGER=flr \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug trigger=flr lines=1 after="write back"' <<<"$out" ||
+	fail "a bug log was rejected: $out"
+
+out=$(expect_fail 'swapped fixed log on old kernel' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'cache_type after flr was' <<<"$out" || fail "swapped fixed log was not rejected: $out"
+
+out=$(expect_fail 'swapped bug log on new kernel' env REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'cache_type after flr was' <<<"$out" || fail "swapped bug log was not rejected: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=124 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in virtblk_restore_priv\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/fixed.log" >"$tmp/locks.log"
+expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/after="write back"/after="write through"/' "$tmp/bug.log" >"$tmp/edited-after.log"
+out=$(expect_fail 'edited after value' env REPLAY_LOG="$tmp/edited-after.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'cache_type after flr was' <<<"$out" || fail "edited after value was accepted: $out"
+
+sed 's/queue_after="write through"/queue_after="write back"/' "$tmp/fixed.log" >"$tmp/edited-queue.log"
+out=$(expect_fail 'edited queue value' env REPLAY_LOG="$tmp/edited-queue.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'queue/write_cache was' <<<"$out" || fail "edited queue value was accepted: $out"
+
+sed 's/reset_ret=0/reset_ret=-1/' "$tmp/fixed.log" >"$tmp/edited-reset.log"
+expect_fail 'edited reset status' env REPLAY_LOG="$tmp/edited-reset.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/initial="write back"/initial="write through"/' "$tmp/fixed.log" >"$tmp/edited-initial.log"
+expect_fail 'edited initial value' env REPLAY_LOG="$tmp/edited-initial.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+python3 - "$tmp/fixed.log" "$tmp/broken.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text().replace(
+    'after="write through"', "after=\"write\n through\"", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+expect_fail 'split line' env REPLAY_LOG="$tmp/broken.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+sed 's/probe 0 checks failed/probe 1 checks failed/' "$tmp/fixed.log" >"$tmp/probe-fail.log"
+expect_fail 'probe failed' env REPLAY_LOG="$tmp/probe-fail.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed TRIGGER=flr "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "drivers/block/virtio_blk.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC drivers/block/virtio_blk.o\n"' "$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest" \
+		scripts/linux-rg-virtio-blk-cache-restore-selftest
+fi
+
+# The same lines are the record under Unreleased and after a later release
+# moves them into a tagged section. The check does not look at the heading.
+notes_ok() {
+	local file=$1
+	grep -Fq "$bug" "$file" || return 1
+	grep -Fq "$fixed" "$file" || return 1
+	grep -Fq 'debug_locks stayed 1' "$file" || return 1
+	grep -Fq '2 vCPUs, 2 GiB' "$file" || return 1
+	grep -Fq 'virtio-blk-pci' "$file" || return 1
+	grep -Fq 'generic KASAN and lockdep' "$file" || return 1
+}
+
+for heading in '## Unreleased' '## 7.4-19 - 2026-12-30'; do
+	cat >"$tmp/section.md" << EOF
+# Changelog
+
+$heading
+
+- 0133. One QEMU boot, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep.
+  Without this patch the result was \`$bug\`.
+  With this patch the result was \`$fixed\`.
+  debug_locks stayed 1.
+EOF
+	notes_ok "$tmp/section.md" || fail "notes were rejected under $heading"
+done
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	notes_ok "$doc" || fail "$doc does not record the measured lines"
+done
+
+echo 'ok: patch 0133 metadata, console capture, swapped kernels, edited logs, and W=1'

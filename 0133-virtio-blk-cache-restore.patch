@@ -1,0 +1,60 @@
+From fe225321b902907bc112577b33b0defd255844f2 Mon Sep 17 00:00:00 2001
+From: Haishuang Yan <yanhaishuang@cmss.chinamobile.com>
+Date: Thu, 10 Dec 2026 02:32:39 -0800
+Subject: [PATCH] virtio_blk: restore the cache mode after a device reset
+
+Backport of fe225321b902 ("virtio_blk: restore the cache mode after a
+device reset"). Linux 7.4 does not contain it. Only
+drivers/block/virtio_blk.c changes, and the hunk applies with no edit.
+Nothing else in the series edits that file.
+
+Writing to cache_type changes the wce config field of the device. The
+reset on suspend or PCI function reset reverts it, but the queue limits
+keep the mode the user set. After "write through" is set on a device that
+defaults to writeback, the device is back in writeback mode on resume
+while the block layer still sends no flushes, so fsync() returns success
+for data that may only be in the host cache.
+
+Write the mode from the queue limits back to the device before the queue
+is restarted.
+
+Found by code review. Tested in QEMU with s2idle and function reset:
+before, a write and fsync() after resume reached a writeback device with
+no flush; after, the device is in the mode set through cache_type.
+
+Fixes: cd5d503862b0 ("virtio-blk: allow toggling host cache between writeback and writethrough")
+Cc: stable@vger.kernel.org
+Signed-off-by: Haishuang Yan <yanhaishuang@cmss.chinamobile.com>
+Reviewed-by: Stefan Hajnoczi <stefanha@redhat.com>
+Link: https://patch.msgid.link/20261210103241.94739-1-yanhaishuang@cmss.chinamobile.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ drivers/block/virtio_blk.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/block/virtio_blk.c b/drivers/block/virtio_blk.c
+index 2b462005cdb680..8468c3f55f521d 100644
+--- a/drivers/block/virtio_blk.c
++++ b/drivers/block/virtio_blk.c
+@@ -1688,14 +1688,20 @@ static int virtblk_freeze_priv(struct virtio_device *vdev)
+ static int virtblk_restore_priv(struct virtio_device *vdev)
+ {
+ 	struct virtio_blk *vblk = vdev->priv;
++	struct request_queue *q = vblk->disk->queue;
+ 	int ret;
+ 
+ 	ret = init_vq(vdev->priv);
+ 	if (ret)
+ 		return ret;
+ 
++	/* The reset reverted the cache mode set through cache_type. */
++	if (virtio_has_feature(vdev, VIRTIO_BLK_F_CONFIG_WCE))
++		virtio_cwrite8(vdev, offsetof(struct virtio_blk_config, wce),
++			       !!(q->limits.features & BLK_FEAT_WRITE_CACHE));
++
+ 	virtio_device_ready(vdev);
+-	blk_mq_unquiesce_queue(vblk->disk->queue);
++	blk_mq_unquiesce_queue(q);
+ 
+ 	return 0;
+ }

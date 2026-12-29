@@ -86,6 +86,7 @@ The before and after for `0119` through `0124`, which shipped in v7.4-17:
 `CHANGELOG.md`.
 The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
+`0133` is unreleased. Its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -203,6 +204,7 @@ block does not match.
 | 0129 | btrfs: fix race between removing a qgroup and sysfs access | Filipe Manana <fdmanana@suse.com>: Backport of b64271a138d6 ("btrfs: fix race between removing a qgroup and sysfs access"). commit b64271a138d6 |
 | 0130 | net/sched: sch_qfq: bound backward slot rotation | Lin Jiapeng <jiapenglin@tencent.com>: Backport of 00f3452069c904 ("net/sched: sch_qfq: bound backward slot rotation"). commit 00f3452069c9 |
 | 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
+| 0133 | virtio_blk: restore the cache mode after a device reset | Haishuang Yan <yanhaishuang@cmss.chinamobile.com>: Backport of fe225321b902 ("virtio_blk: restore the cache mode after a device reset"). commit fe225321b902 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -507,6 +509,27 @@ reported a KASAN fault or a lockdep warning, and `debug_locks` stayed 1.
 `net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
 `ci/choke-ring-wrap` runs that guest.
 
+`0133` writes the virtio-blk cache mode back after a reset. The guest
+stores write through on virtio-blk-pci, then writes `1` to the PCI
+function `reset` file. One QEMU TCG boot of each kernel, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep.
+The machine is `q35`. The device is modern-only on a PCIe root port,
+with `config-wce=on` and `write-cache=on`. `reset_method` was
+`flr pm bus`. The guest appends `no_timer_check` because the IO-APIC
+timer check panics under TCG on `q35`. Both guests switched to the TSC.
+The workflow uses KVM and does not pass `no_timer_check`. Without this
+patch the result was
+`trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0`.
+With this patch the result was
+`trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0`.
+`queue/write_cache` stayed write through on both. Neither guest reported
+a KASAN fault or a lockdep warning, and debug_locks stayed 1.
+`drivers/block/virtio_blk.o` has no warning with `W=1` for GCC or Clang.
+`ci/virtio-blk-cache-restore` runs that guest. A second unpatched boot
+read `/sys/power/state` as `freeze mem`, armed the CMOS RTC 60 seconds
+ahead, and then printed no further line. The host stopped QEMU at the
+700 second limit. That boot does not show `cache_type` after s2idle.
+
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
@@ -795,6 +818,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
 v7.4-18 shipped `0125` through `0131`.
+`0133` is unreleased. Its row is below.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -850,6 +874,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
+| `0133` (unreleased), virtio-blk `cache_type` after a PCI function reset | `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0` | `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep; debug_locks stayed 1 |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -991,6 +1016,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/tcp-v6-reconnect.yml` -- an IPv6 socket reconnects from `::ffff:127.0.0.1` through `AF_UNSPEC` to `::1` and injects 24 segments, with `0124` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk regressions, multi-run benchmark against `none` and `mq-deadline`, and live attach/detach stress, in a virtual machine
 - `.github/workflows/usb-deny.yml` -- new USB devices, a gadget, and alternate modes with `kernel.deny_new_usb` at 0 and at 1
+- `.github/workflows/virtio-blk-cache-restore.yml` -- virtio-blk `cache_type` set to write through, then a PCI function reset, with `0133` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/vm-guest.yml` -- the `rgx1gen11` profile as a guest: virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`, and `binfmt_misc`
 - `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth peer, in a virtual machine
 - `.github/workflows/warp-userspace.yml` -- the sealed Warp session, plain and with KASAN
