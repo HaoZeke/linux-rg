@@ -5,6 +5,52 @@ reason for each patch.
 
 ## Unreleased
 
+- `0132` retries a short write to a loop backing file. It is Ville Baillie's
+  `59c18a860a42` ("loop: retry short writes"), which Linux 7.4 does not
+  contain. Only `drivers/block/loop.c` changes. The hunk is 67 lines
+  earlier than upstream and applies with no edit. Nothing else in the
+  series edits that file. `0128` edits `io_uring/loop.c` and does not edit
+  `drivers/block/loop.c`. A short write used to complete the whole block
+  request successfully, so the bytes the backing file did not store were
+  still reported as written. The driver now advances a sector-aligned
+  short read or write and retries the remainder. A zero-length, oversized,
+  or non-sector-aligned completion ends the request with `BLK_STS_IOERR`.
+  A short read that cannot be retried still zeros the remaining data.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+    lockdep. `uname` prints 7.4.0. The backing file is FUSE. `OPEN`
+    answers with `FOPEN_DIRECT_IO`, so the short count is what
+    `write_iter` returns and the later read comes from the daemon. `INIT`
+    leaves writeback off, with `max_write` 65536 and `max_pages` 32. The
+    loop direct-io flag stays off. The guest submits one 8192-byte
+    `O_DIRECT` write of the loop device and reads those bytes back the
+    same way. `O_DIRECT` on the loop device keeps the read out of the
+    loop page cache and submits one request. `queue max_sectors_kb` was
+    1280 and the logical block size was 512.
+  - Without this patch the daemon logged one write,
+    `offset=0 length=8192 reply=4096 cache=0`, and `writes=1`. The result
+    was `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0 lbs=512`.
+    The second 4096 bytes read back as zeros.
+  - With this patch the daemon logged that same first write and a retry,
+    `offset=4096 length=4096 reply=4096 cache=0`, and `writes=2`. The
+    result was `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0 lbs=512`.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0. Both logs
+    printed `fuse closed errno=19` when the mount went away. That is
+    `ENODEV` from unmount, and it is not a failed check.
+    `drivers/block/loop.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep. Clang with the default
+    `CONFIG_FRAME_WARN` of 2048 reports a 2456-byte stack frame in
+    `lo_ioctl`, which this patch does not edit, so the guest configuration
+    sets `CONFIG_FRAME_WARN=3072`. GCC did not report that frame. The
+    boots above were built with GCC at the default of 2048. The short
+    write does not depend on that limit. `ci/loop-short-write` runs the
+    guest.
+    This guest does not measure a zero-length or non-sector-aligned
+    completion. Those end the request with an I/O error. It is not a
+    timing test. The measured boots used TCG, not KVM. Drop this patch
+    when the base kernel has 59c18a860a42.
+
 ## 7.4-18 - 2026-12-29
 
 - `0125` keeps the HTB dequeue scan start in the active row when a leaf

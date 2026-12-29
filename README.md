@@ -86,6 +86,7 @@ The before and after for `0119` through `0124`, which shipped in v7.4-17:
 `CHANGELOG.md`.
 The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
+`0132` is unreleased. Its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -203,6 +204,7 @@ block does not match.
 | 0129 | btrfs: fix race between removing a qgroup and sysfs access | Filipe Manana <fdmanana@suse.com>: Backport of b64271a138d6 ("btrfs: fix race between removing a qgroup and sysfs access"). commit b64271a138d6 |
 | 0130 | net/sched: sch_qfq: bound backward slot rotation | Lin Jiapeng <jiapenglin@tencent.com>: Backport of 00f3452069c904 ("net/sched: sch_qfq: bound backward slot rotation"). commit 00f3452069c9 |
 | 0131 | net/sched: sch_choke: fix skb leak on packet ring wrap | Junyoung Jang <graypanda.inzag@gmail.com>: Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet ring wrap"). commit e6e7752ec141 |
+| 0132 | loop: retry short writes | Ville Baillie <ville@vmb-tech.com>: Backport of 59c18a860a42 ("loop: retry short writes"). commit 59c18a860a42 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -507,6 +509,26 @@ reported a KASAN fault or a lockdep warning, and `debug_locks` stayed 1.
 `net/sched/sch_choke.o` has no warning with `W=1` for GCC or Clang.
 `ci/choke-ring-wrap` runs that guest.
 
+`0132` retries a short write to a loop backing file. The backing file is
+FUSE. `OPEN` answers with `FOPEN_DIRECT_IO`, and `INIT` leaves writeback
+off. The loop direct-io flag stays off, so the driver uses the buffered
+completion path. The guest submits one 8192-byte `O_DIRECT` write of the
+loop device. One QEMU TCG boot of each kernel, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation and lockdep. `uname` prints 7.4.0. `queue max_sectors_kb`
+was 1280 and the logical block size was 512. Without this patch the
+daemon logged `offset=0 length=8192 reply=4096 cache=0` and `writes=1`.
+The result was `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0 lbs=512`.
+The second 4096 bytes read back as zeros. With this patch the
+daemon also logged `offset=4096 length=4096 reply=4096 cache=0` and
+`writes=2`. The result was `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0 lbs=512`.
+Neither guest reported a KASAN fault or a lockdep
+warning, and `debug_locks` stayed 1. `drivers/block/loop.o` has no
+warning with `W=1` for GCC or Clang when `CONFIG_FRAME_WARN` is 3072.
+Clang with the default of 2048 reports a 2456-byte frame in `lo_ioctl`,
+which this patch does not edit. GCC did not report that frame. The boots
+above used GCC at 2048. `ci/loop-short-write` runs that guest.
+
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
@@ -795,6 +817,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
 v7.4-18 shipped `0125` through `0131`.
+`0132` is unreleased. `CHANGELOG.md` has its before and after.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -850,6 +873,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
+| `0132`, buffered loop write of 8192 bytes whose FUSE backing file returns 4096 | `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0`, one write `offset=0 length=8192 reply=4096` | `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0`, retry `offset=4096 length=4096 reply=4096` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `FOPEN_DIRECT_IO`, `dio=0` |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -960,6 +984,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/large-files.yml` -- the history for a file over 1 MiB, on every push and every pull request
 - `.github/workflows/llvm-lto.yml` -- a small kernel built with Clang ThinLTO, in a virtual machine
 - `.github/workflows/location-surfaces.yml` -- sensors, IPv6 addresses, and Wi-Fi scans as a user without privilege, in a virtual machine
+- `.github/workflows/loop-short-write.yml` -- a buffered loop write whose FUSE backing file returns a short sector-aligned count, with `0132` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` and `kernel.yama.mdwe_privileged`, in a virtual machine
 - `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
 - `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
