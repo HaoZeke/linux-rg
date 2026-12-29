@@ -550,6 +550,7 @@ With this patch the result was
 a KASAN fault or a lockdep warning, and debug_locks stayed 1.
 `drivers/block/virtio_blk.o` has no warning with `W=1` for GCC or Clang.
 `ci/virtio-blk-cache-restore` runs that guest. s2idle is not measured here.
+
 `0135` keeps inode32 when a remount names neither inode32 nor inode64.
 A remount context starts as inode64, so `xfs_fs_reconfigure()` clears
 `XFS_FEAT_SMALL_INUMS` on an inode32 mount. Only `fs/xfs/xfs_super.c`
