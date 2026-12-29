@@ -83,7 +83,8 @@ v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
 `CHANGELOG.md`.
 The before and after for `0119` through `0124`, which shipped in v7.4-17:
-`CHANGELOG.md`.
+`CHANGELOG.md`. `0126` is not in a tag yet. Its before and after are in
+`CHANGELOG.md` under Unreleased.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -194,6 +195,7 @@ block does not match.
 | 0122 | btrfs: refresh space info after undoing a failed device shrink | Qu Wenruo <wqu@suse.com>: Backport of commit b6064073f5e3, which Linux 7.4 does not contain. commit b6064073f5e3 |
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
 | 0124 | tcp: restore IPv6 operations when reconnecting a reused dual-stack socket | Eric Dumazet <edumazet@kernel.org>: Backport of a970e67a3d50 ("tcp: restore IPv6 operations when reconnecting a reused dual-stack socket"). commit a970e67a3d50 |
+| 0126 | KVM: coalesced_mmio: reject zone sizes that don't fit in an int | Hang Nan <2122295973@qq.com>: Backport of 9afe49408a4e ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int"). commit 9afe49408a4e |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -393,6 +395,15 @@ attempts reached state 1, then state 8, with `tcp_v4_do_rcv` at 0 and
 builds with MPTCP off, so that build does not compile the MPTCP branch.
 MPTCP-on builds compiled with 0 warnings. `ci/tcp-v6-reconnect` runs
 that guest.
+
+`0126` rejects a coalesced MMIO zone whose size does not fit in an `int`.
+`zone->size` is a `u32` and `kvm_io_bus_register_dev()` takes an `int`, so
+`0x80000000` becomes negative. `coalesced_mmio_in_range()` returns 0 for a
+negative length, and unregister then returns 0 without removing the device.
+Both ioctls now return `-EINVAL` when `size` is greater than `INT_MAX` or
+when `pio` is not 0 or 1. A 4-byte zone is unchanged. `0125` is not in this
+series. This patch is not in a release tag. Only `virt/kvm/coalesced_mmio.c`
+changes. `ci/kvm-coalesced-mmio` runs the guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -681,6 +692,7 @@ does not apply to a child scope.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, and v7.4-17 shipped `0119` through `0124`.
+`0126` is not in that tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -825,6 +837,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
 - `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine
 - `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval jitter, in a virtual machine
+- `.github/workflows/kvm-coalesced-mmio.yml` -- a coalesced MMIO zone of size `0x80000000` and a 4-byte zone, with `0126` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/kvm-dirty-ring.yml` -- an unpushed dirty ring entry and one guest page, with `0110` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/kvm-ioeventfd-post-write.yml` -- doorbells of a small VM whose value a device thread gets, with `0107` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine

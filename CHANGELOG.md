@@ -5,6 +5,27 @@ reason for each patch.
 
 ## Unreleased
 
+- `0126-kvm-coalesced-mmio-reject-zone-size.patch` backports 9afe49408a4e
+  ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int").
+  Linux 7.4 does not contain it. Only `virt/kvm/coalesced_mmio.c` changes,
+  and the hunks apply with no edit. `0107` edits `virt/kvm/eventfd.c` and
+  `virt/kvm/kvm_main.c`. `0110` edits `virt/kvm/dirty_ring.c`. This patch
+  does not. `0125` is not in this series. This patch is not in a release
+  tag.
+  - `zone->size` is a `u32`. `kvm_io_bus_register_dev()` stores that value
+    as an `int`. A size of `0x80000000` or more becomes negative.
+    `coalesced_mmio_in_range()` returns 0 for a negative length, so the
+    zone never matches its own range. `KVM_UNREGISTER_COALESCED_MMIO`
+    still returned 0 and left the device on the bus.
+  - `kvm_is_valid_io_zone()` rejects a size that does not fit in an `int`,
+    and a `pio` value other than 0 or 1. Register and unregister both use
+    it, and both return `-EINVAL`.
+  - `ci/kvm-coalesced-mmio` boots one QEMU guest of each kernel, 2 vCPUs,
+    2 GiB, generic KASAN and lockdep. The guest kernel's own KVM serves
+    the ioctls. One VM registers and unregisters a 4-byte zone at
+    `0x1000`. A second VM does the same for size `0x80000000` at
+    `0xf0000000`.
+
 ## 7.4-17 - 2026-12-29
 
 - `0119` reports a short writeback `FUSE_WRITE` and refuses a store into a
