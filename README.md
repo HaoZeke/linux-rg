@@ -191,6 +191,7 @@ block does not match.
 | 0120 | mm: memcg: fix memory.high throttle lost to u64 overflow | Hui Zhu <zhuhui@kylinos.cn>: Backport of commit 8c39188733b1, which Linux 7.4 does not contain. commit 8c39188733b1 |
 | 0121 | btrfs: succeed a finished subvolume wait and NUL-terminate the label | Shao Mingyin <shao.mingyin@zte.com.cn>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit aa897643068d |
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
+| 0124 | tcp: restore IPv6 operations when reconnecting a reused dual-stack socket | Eric Dumazet <edumazet@kernel.org>: Backport of a970e67a3d50 ("tcp: restore IPv6 operations when reconnecting a reused dual-stack socket"). commit a970e67a3d50 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a

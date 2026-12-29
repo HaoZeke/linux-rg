@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Offline selftest for patch 0124 and ci/tcp-v6-reconnect. No root, no kernel.
+set -euo pipefail
+
+export PYTHONDONTWRITEBYTECODE=1
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0124-tcp-restore-ipv6-ops-reused-dual-stack.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+python3 - "$patch" << 'PY' || fail "patch is not ASCII"
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+bad = [i for i, b in enumerate(raw) if b > 127]
+raise SystemExit(1 if bad else 0)
+PY
+! grep -q 'Signed-off-by:' "$patch" || fail "patch has Signed-off-by"
+! grep -q 'Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/net/ipv6/tcp_ipv6.c b/net/ipv6/tcp_ipv6.c' ]] ||
+	fail "patch does not edit net/ipv6/tcp_ipv6.c alone"
+grep -q 'sk->sk_backlog_rcv = tcp_v6_do_rcv;' "$patch" ||
+	fail "patch does not restore tcp_v6_do_rcv"
+! grep -q '^diff --git a/net/ipv4/tcp.c' "$patch" || fail "patch edits tcp.c"
+! grep -q '^diff --git a/net/ipv4/tcp_input.c' "$patch" || fail "patch edits tcp_input.c"
+! grep -q '^diff --git a/net/ipv4/tcp_output.c' "$patch" || fail "patch edits tcp_output.c"
+
+dir=ci/tcp-v6-reconnect
+wf=.github/workflows/tcp-v6-reconnect.yml
+for f in $dir/{guest.config,init,run.sh,w1.sh,reconnect.c,console-drain.c} "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \['\*\*'\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "$wf does not pin checkout"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "$wf does not pin cache"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "$wf does not pin upload-artifact"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+grep -q 'SMP=2' "$wf" || fail "$wf does not request 2 vCPUs"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'CONFIG_KASAN=y' "$dir/guest.config" || fail "guest.config has no KASAN"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_KASAN_STACK=y' "$dir/guest.config" || fail "guest.config has no KASAN stack instrumentation"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_IPV6=y' "$dir/guest.config" || fail "guest.config has no IPv6"
+grep -q 'set -euo pipefail' "$dir/run.sh" || fail "run.sh has no pipefail"
+grep -q 'set -euo pipefail' "$dir/w1.sh" || fail "w1.sh has no pipefail"
+grep -q 'timeout --kill-after' "$dir/run.sh" || fail "run.sh has no QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "run.sh does not fail a nonzero QEMU status"
+grep -q 'file:' "$dir/run.sh" || fail "run.sh does not capture the serial console"
+grep -q "tr -d '\\\\r'" "$dir/run.sh" || fail "run.sh does not strip carriage returns"
+grep -q 'warning:' "$dir/w1.sh" || fail "w1.sh does not fail on a compiler warning"
+grep -q 'pipefail' "$dir/w1.sh" || fail "w1.sh does not use pipefail around W=1"
+grep -q 'dmesg -n 1' "$dir/init" || fail "init does not lower the console"
+grep -q 'dmesg' "$dir/init" || fail "init does not dump dmesg"
+grep -q 'console-drain' "$dir/init" || fail "init does not drain the console"
+grep -q 'sleep 1' "$dir/init" || fail "init does not wait before poweroff"
+grep -q '::ffff:127.0.0.1' "$dir/reconnect.c" || fail "reconnect.c does not use the mapped address"
+grep -q 'AF_UNSPEC' "$dir/reconnect.c" || fail "reconnect.c does not disconnect"
+grep -q '::1' "$dir/reconnect.c" || fail "reconnect.c does not reconnect to ::1"
+grep -q '0124' docs/patches.org || fail "0124 missing from docs/patches.org"
+grep -q '| 0124 |' README.md || fail "0124 missing from README.md patch table"
+grep -q '0124' CHANGELOG.md || fail "0124 missing from CHANGELOG.md"
+
+gcc -O2 -Wall -Wextra -Werror -o "${TMPDIR:-/tmp}/tcp-v6-reconnect-layout" \
+	"$dir/reconnect.c"
+RECONNECT_LAYOUT=1 "${TMPDIR:-/tmp}/tcp-v6-reconnect-layout"
+rm -f "${TMPDIR:-/tmp}/tcp-v6-reconnect-layout"
+
+bash -n "$dir/init" "$dir/run.sh" "$dir/w1.sh" scripts/linux-rg-tcp-v6-reconnect-selftest
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" \
+		scripts/linux-rg-tcp-v6-reconnect-selftest
+fi
+
+echo "ok: patch 0124 metadata, workflow, harness, and the packet layout"
