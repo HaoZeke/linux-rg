@@ -1,0 +1,55 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# The lines that begin with fuse-wb: are the result. A line that
+# begins with FAIL is a broken setup. /bin/fuse-wb is the daemon and
+# the tester. Kernel messages stay in the ring buffer until the result
+# lines are done, then dmesg is copied onto the serial line.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+
+echo '=== the guest'
+uname -r
+if [ -r /proc/lockdep_stats ]; then
+	echo 'fuse-wb: lockdep on'
+else
+	echo 'fuse-wb: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'fuse-wb: kasan on'
+else
+	echo 'fuse-wb: kasan off'
+	fail 'kasan is off'
+fi
+
+if [ -x /bin/fuse-wb ]; then
+	dmesg -n 1 || fail 'could not lower the console log level'
+	/bin/fuse-wb || fail 'fuse-wb returned nonzero'
+else
+	fail 'fuse-wb is missing'
+fi
+
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+# The snapshot above missed nothing that was already logged. Later
+# warnings still have to reach the serial line, after the result lines.
+dmesg -n 5 || fail 'could not restore the console log level'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "fuse-wb: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
+echo "fuse-wb: init $failed checks failed"
+sleep 1
+poweroff -f

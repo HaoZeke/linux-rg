@@ -1,0 +1,69 @@
+From 2bb86348b07328ea4c48585a745395e7acd9d8dd Mon Sep 17 00:00:00 2001
+From: Miklos Szeredi <mszeredi@redhat.com>
+Date: Thu, 17 Dec 2026 12:18:00 +0100
+Subject: [PATCH] fuse: report a short writeback and a bad-inode store
+
+Backport of 2bb86348b073, 2e8bc2927fa5, and 7eb8743b0639, which
+mainline merged for Linux 7.5 and which Linux 7.4 does not contain.
+They apply in that order, with no change to a line. Only
+fs/fuse/file.c changes. 0115 edits the readahead path in the same
+file and is not touched. fs/fuse/fuse_i.h and fs/fuse/sysctl.c are
+not touched.
+
+2bb86348b073 ("fuse: torn read of i_size in __fuse_copy_file_range()").
+The unstable-copy check reads i_size through i_size_read().
+
+2e8bc2927fa5 ("fuse: check for bad inode in fuse_page_mkwrite()").
+A store into a shared mapping of a bad inode returns VM_FAULT_SIGBUS
+instead of accepting the fault and dropping the page later.
+
+7eb8743b0639 ("fuse: report short FUSE_WRITE replies from the
+writeback path"). A writeback FUSE_WRITE that returns error 0 and a
+fuse_write_out.size other than the size that was sent marks the
+mapping with -EIO. fsync reports that error. The folios are still
+finished, and the tail is not sent again.
+
+develop had already published 0118, so this backport is 0119. Drop
+it when the base kernel is 7.5.
+
+---
+diff --git a/fs/fuse/file.c b/fs/fuse/file.c
+index 6f1a9edd94c13d..f20982e2aa379a 100644
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
+@@ -2080,6 +2080,16 @@ static void fuse_writepage_end(struct fuse_args *args, int error)
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
+ 
++	/*
++	 * A short write cannot be reported to the caller here: the write(2)
++	 * that dirtied these folios has already returned and nothing will
++	 * resend the tail.  Record the error on the mapping instead, so that
++	 * fsync(2) reports the loss.  Compare against the size actually sent,
++	 * which fuse_send_writepage() may have cropped to i_size.
++	 */
++	if (!error && wpa->ia.write.out.size != wpa->ia.write.in.size)
++		error = -EIO;
++
+ 	mapping_set_error(inode->i_mapping, error);
+ 	/*
+ 	 * A writeback finished and this might have updated mtime/ctime on
+@@ -2444,6 +2454,9 @@ static vm_fault_t fuse_page_mkwrite(struct vm_fault *vmf)
+ 	struct folio *folio = page_folio(vmf->page);
+ 	struct inode *inode = file_inode(vmf->vma->vm_file);
+ 
++	if (fuse_is_bad(inode))
++		return VM_FAULT_SIGBUS;
++
+ 	file_update_time(vmf->vma->vm_file);
+ 	folio_lock(folio);
+ 	if (folio->mapping != inode->i_mapping) {
+@@ -3057,7 +3070,7 @@ static ssize_t __fuse_copy_file_range(struct file *file_in, loff_t pos_in,
+ 	/* mark unstable when write-back is not used, and file_out gets
+ 	 * extended */
+ 	bool is_unstable = (!fc->writeback_cache) &&
+-			   ((pos_out + len) > inode_out->i_size);
++			   ((pos_out + len) > i_size_read(inode_out));
+ 
+ 	if (fc->no_copy_file_range)
+ 		return -EOPNOTSUPP;
