@@ -142,6 +142,7 @@ _patches=(
   0122-btrfs-refresh-space-info-failed-shrink.patch
   0123-zram-avoid-duplicate-writeback-slots.patch
   0124-tcp-restore-ipv6-ops-reused-dual-stack.patch
+  0125-net-sched-htb-dequeue-active-row.patch
   0126-kvm-coalesced-mmio-reject-zone-size.patch
   0127-xfs-allow-remount-ro-after-shutdown.patch
 )

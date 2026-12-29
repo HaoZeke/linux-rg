@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# The guest lowers the console before any marker, a swapped log fails,
+# W=1 fails on a diagnostic under pipefail, and a QEMU timeout fails the
+# patched kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0125-net-sched-htb-dequeue-active-row.patch
+grep -q "$patch" PKGBUILD || fail 'PKGBUILD does not list 0125'
+grep -q 'prio_activity' "$patch" || fail 'the patch does not watch prio_activity'
+awk '
+	/fork release/,/release_indefinite/ { if ($0 ~ /pin\(1\)/) found = 1 }
+	END { exit !found }
+' ci/htb-dequeue-spin/spin.c || fail 'the release helper is not pinned to the sender cpu'
+grep -q '"plug"' ci/htb-dequeue-spin/spin.c || fail 'the sibling qdisc is not plug'
+grep -q 'htb_lookup_leaf' "$patch" || fail 'the patch does not look up the next leaf'
+files=$(grep '^diff --git ' "$patch" || true)
+[[ $files == 'diff --git a/net/sched/sch_htb.c b/net/sched/sch_htb.c' ]] ||
+	fail "the patch edits more than sch_htb.c: $files"
+if grep -q -E 'Signed-off-by:|Co-authored-by:|Kitline-Change:' "$patch"; then
+	fail 'the patch carries a trailer'
+fi
+python3 - "$patch" ci/htb-dequeue-spin/spin.c ci/htb-dequeue-spin/init \
+	ci/htb-dequeue-spin/run.sh ci/htb-dequeue-spin/w1.sh \
+	ci/htb-dequeue-spin/harness-selftest ci/htb-dequeue-spin/guest.config \
+	.github/workflows/htb-dequeue-spin.yml <<'PY'
+import pathlib, sys
+for name in sys.argv[1:]:
+    pathlib.Path(name).read_bytes().decode("ascii")
+PY
+
+bash -n ci/htb-dequeue-spin/run.sh
+bash -n ci/htb-dequeue-spin/init
+bash -n ci/htb-dequeue-spin/w1.sh
+bash -n ci/htb-dequeue-spin/harness-selftest
+
+awk '
+	/^[[:space:]]*#/ { next }
+	/dmesg -n 1/ && !seen { seen = NR; next }
+	/htb-dequeue-spin:/ && !seen { bad = 1 }
+	/=== the guest/ && !seen { bad = 1 }
+	/htb-dequeue-spin:/ && seen { ok = 1 }
+	END { exit !(ok && !bad && seen) }
+' ci/htb-dequeue-spin/init || fail 'a guest marker is printed before dmesg -n 1'
+grep -q 'dmesg -n 5' ci/htb-dequeue-spin/init || fail 'console is not restored'
+grep -q 'console-drain' ci/htb-dequeue-spin/init || fail 'guest does not drain the console'
+grep -q 'console-drain.c' ci/htb-dequeue-spin/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/htb-dequeue-spin/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/htb-dequeue-spin/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'timeout --kill-after=' ci/htb-dequeue-spin/run.sh || fail 'qemu has no timeout'
+grep -q 'qemu exited' ci/htb-dequeue-spin/run.sh || fail 'a qemu timeout is ignored'
+grep -q 'KASAN:' ci/htb-dequeue-spin/run.sh || fail 'a KASAN report is ignored'
+grep -q 'htb-dequeue-spin: kasan on' ci/htb-dequeue-spin/run.sh ||
+	fail 'the run does not require kasan'
+grep -q 'set -euo pipefail' ci/htb-dequeue-spin/w1.sh || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' ci/htb-dequeue-spin/w1.sh || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' ci/htb-dequeue-spin/w1.sh || fail 'W=1 does not keep the compiler log'
+
+wf=.github/workflows/htb-dequeue-spin.yml
+grep -q 'ubuntu-24.04' "$wf" || fail 'the workflow runner is not ubuntu-24.04'
+grep -q -F "branches: ['**']" "$wf" || fail 'the workflow does not run on every branch'
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail 'checkout is not pinned'
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail 'cache is not pinned'
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail 'upload-artifact is not pinned'
+grep -q 'ACCEL=tcg' "$wf" || fail 'the guest is not forced onto tcg'
+grep -q 'SMP=2' "$wf" || fail 'the guest does not have 2 cpus'
+grep -q 'MEM=2G' "$wf" || fail 'the guest memory is not 2G'
+if grep -q '/dev/kvm' "$wf"; then
+	fail 'the workflow requires kvm'
+fi
+
+bash ci/htb-dequeue-spin/run.sh --selftest
+bash ci/htb-dequeue-spin/w1.sh --selftest
+echo 'htb-dequeue-spin harness selftest: passed'

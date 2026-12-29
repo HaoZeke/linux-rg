@@ -5,12 +5,45 @@ reason for each patch.
 
 ## Unreleased
 
+- `0125` keeps the HTB dequeue scan start in the active row when a leaf
+  drops its last packet from dequeue. It is Dickson Wu's `23f91f156659`
+  ("net/sched: htb: keep dequeue start in the active row"), which Linux
+  7.4 does not contain. Only `net/sched/sch_htb.c` changes. The hunk
+  applies with no edit. Nothing else in the series edits that file.
+  This patch does not edit `net/sched/sch_fq.c`, `net/sched/sch_fq_codel.c`,
+  or `net/sched/sch_api.c`. `htb_dequeue_tree()` repairs `start` when the
+  class is empty before dequeue. It did not repair `start` when dequeue
+  itself emptied the class. The backlog notification deactivates the
+  class while the scan still holds it as `start`. If another class in
+  the row is not ready, the walk never returns to the removed start and
+  spins with the root qdisc lock held. When the child returns NULL after
+  the class has lost `prio_activity`, the scan looks up the next active
+  leaf and moves `start` when the removed class was the start. v7.4-17
+  shipped through `0124`. This backport is `0125`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. Class 1:10 is
+    netem with a 500 ms delay and an inner blackhole qdisc. Class 1:20
+    is plug. The guest sends one packet to each class. A helper pinned
+    to the sender's CPU releases the plug 1500 ms later. The receiver
+    waits 6000 ms, then samples the sender for 300 ms.
+  - Without this patch the result was
+    `magic=0 peer=0 drop_seen=0 other=0 early=13897693 late=0 magic_ms=none stack=0`.
+  - With this patch the result was
+    `magic=1 peer=1 drop_seen=0 other=0 early=19879628 late=75028108 magic_ms=2154 stack=0`.
+  - Both guests printed `htb: too many events!` and the non-work-conserving
+    notes for qdisc 10 and qdisc 20. Neither guest reported a KASAN fault
+    or a lockdep warning. `debug_locks` stayed 1, and the init check
+    count was 0. `net/sched/sch_htb.o` has no warning with `W=1` for GCC
+    or Clang, with generic KASAN and lockdep. `ci/htb-dequeue-spin` runs
+    the guest. This patch is not in a release tag. Drop it when the
+    base kernel has 23f91f156659.
+
 - `0126-kvm-coalesced-mmio-reject-zone-size.patch` backports 9afe49408a4e
   ("KVM: coalesced_mmio: reject zone sizes that don't fit in an int").
   Linux 7.4 does not contain it. Only `virt/kvm/coalesced_mmio.c` changes,
   and the hunks apply with no edit. `0107` edits `virt/kvm/eventfd.c` and
   `virt/kvm/kvm_main.c`. `0110` edits `virt/kvm/dirty_ring.c`. This patch
-  does not. `0125` is not in this series. This patch is not in a release
+  does not. This patch is not in a release
   tag.
   - `zone->size` is a `u32`. `kvm_io_bus_register_dev()` stores that value
     as an `int`. A size of `0x80000000` or more becomes negative.
@@ -53,9 +86,9 @@ reason for each patch.
   write. The flush error and the error from freeing COW and post-EOF
   blocks are ignored once the filesystem is shut down, including when
   the flush itself shut it down. `xfs_remount_rw()` returns `EIO` when
-  the filesystem is shut down. v7.4-17 shipped through `0124`. `0126`
-  is the coalesced MMIO backport, and `0125` is not in this series, so
-  this backport is `0127`. It is not in a release tag yet.
+  the filesystem is shut down. v7.4-17 shipped through `0124`. `0125`
+  is the HTB dequeue backport and `0126` is the coalesced MMIO
+  backport, so this backport is `0127`. It is not in a release tag yet.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
     KVM, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. The guest
     writes one dirty page, shuts the filesystem down with
