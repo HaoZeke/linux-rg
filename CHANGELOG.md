@@ -206,6 +206,54 @@ reason for each patch.
     longer counts a `DATA_FIN` while data are still queued. Drop the
     patch when the base kernel has `4d7816260f9e`.
 
+- `0137-kvm-set-vcpu-events.patch` backports 6aadc7e0642e
+  ("KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating
+  state"). Linux 7.4 does not contain it. Only `arch/x86/kvm/x86.c`
+  changes. Each hunk applies at an offset of 9 lines, with fuzz 0, on
+  top of `0051` and `0062`. Those two edit other parts of
+  `arch/x86/kvm/x86.c`. Neither edits
+  `kvm_vcpu_ioctl_x86_set_vcpu_events()`. This patch does not edit
+  `virt/kvm/kvm_main.c`.
+  - `kvm_vcpu_ioctl_x86_set_vcpu_events()` checked
+    `KVM_VCPUEVENT_VALID_SMM` when `CONFIG_KVM_SMM` is off, and
+    `KVM_VCPUEVENT_VALID_TRIPLE_FAULT` when
+    `KVM_CAP_X86_TRIPLE_FAULT_EVENT` is not enabled, after
+    `process_nmi()` and after writing exception, interrupt, NMI, and
+    SIPI state. A rejected call returned `-EINVAL` with that state
+    already changed. Both checks now run before `process_nmi()`.
+  - This tree builds `CONFIG_KVM_SMM=y`, so the SMM check is compiled
+    out. The guest leaves the triple-fault cap disabled and sets
+    `KVM_VCPUEVENT_VALID_TRIPLE_FAULT`.
+  - `ci/kvm-set-vcpu-events` boots one QEMU guest of each kernel, 2
+    vCPUs, 2 GiB, generic KASAN and lockdep. The guest kernel's own
+    KVM serves the ioctl. This measurement has no `/dev/kvm` on the
+    host, so the boot uses TCG with `max,+svm,vendor=AuthenticAMD` and
+    `thread=multi`. The CI job requires `/dev/kvm`.
+  - The guest creates a VM and a vCPU and does not enable
+    `KVM_CAP_X86_TRIPLE_FAULT_EVENT`. `KVM_CHECK_EXTENSION` returns 1.
+    `KVM_SET_VCPU_EVENTS` uses flags 33
+    (`KVM_VCPUEVENT_VALID_NMI_PENDING` and
+    `KVM_VCPUEVENT_VALID_TRIPLE_FAULT`), `nmi.pending` 1,
+    `triple_fault.pending` 1, `exception.pending` 1, and exception
+    vector 13.
+  - `uname` prints 7.4.0. The log prints
+    `BORE CPU Scheduler modification 7.0.6`. Both guests printed
+    `kvm-set-vcpu-events: kvm_amd npt Y`,
+    `kvm-set-vcpu-events: kvm_intel ept Y`, and `debug_locks=1`.
+    `kvm_amd` reported nested paging. `kvm_intel` reported
+    `VMX not supported by CPU`. Generic KASAN initialized on both.
+    Neither guest reported a KASAN fault or a lockdep warning. The
+    init check count was 0.
+  - Without this patch the result was
+    `api=12 cap=1 enabled=0 set=-22 nmi_before=0 nmi_after=1 exc_nr_before=0 exc_nr_after=13 exc_pending_before=0 exc_pending_after=0 triple_before=0 triple_after=0 flags_before=13 flags_after=13 same=0 kasan=0 lockdep=0`.
+    The line was `nmi.pending before=0 after=1`. `set ret=-22`.
+  - With this patch the result was
+    `api=12 cap=1 enabled=0 set=-22 nmi_before=0 nmi_after=0 exc_nr_before=0 exc_nr_after=0 exc_pending_before=0 exc_pending_after=0 triple_before=0 triple_after=0 flags_before=13 flags_after=13 same=1 kasan=0 lockdep=0`.
+    The line was `nmi.pending before=0 after=0`. `set ret=-22`.
+    `triple fault event enabled=0` on both kernels.
+  - `arch/x86/kvm/x86.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep.
+
 ## 7.4-18 - 2026-12-29
 
 - `0125` keeps the HTB dequeue scan start in the active row when a leaf
