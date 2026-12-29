@@ -21,6 +21,8 @@
 #
 # The probe turns quota off and on four times while another task reads
 # qgroups/0_<id>/referenced. The guest delays kobject release.
+# qgroup_release() is a tail call into memset, so the report would name
+# the caller. KCFLAGS keeps that frame.
 set -euo pipefail
 
 usage='usage: ci/btrfs-qgroup-sysfs/run.sh TREE WORKDIR'
@@ -32,7 +34,7 @@ log=${LOG:-$work/serial.log}
 kernel_kind=${KERNEL:-new}
 njobs=${JOBS:-$(nproc)}
 hard='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:'
-frames='qgroup_release|delayed_work_timer_fn|kobject_delayed_cleanup|kobject_cleanup|kobject_release|kobject_put|__queue_work|process_one_work'
+frames='qgroup_release|delayed_work_timer_fn|kobject_delayed_cleanup|kobject_cleanup|kobject_release|kobject_put|__queue_work|process_one_work|__run_timers|call_timer_fn|get_work_pool|__list_del_entry_valid_or_report|move_linked_works|assign_work'
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -188,6 +190,7 @@ fi
 kmake() {
 	make -C "$tree" O="$work/build" ARCH=x86 \
 		KBUILD_BUILD_USER=linux-rg KBUILD_BUILD_HOST=archlinux \
+		KCFLAGS=-fno-optimize-sibling-calls \
 		-s -j"$njobs" "$@"
 }
 
@@ -215,6 +218,7 @@ build() {
 	require_line "$config" 'CONFIG_DEBUG_OBJECTS_TIMERS=y'
 	require_line "$config" 'CONFIG_DEBUG_KOBJECT_RELEASE=y'
 	require_line "$config" '# CONFIG_DEBUG_OBJECTS_FREE is not set'
+	require_line "$config" 'CONFIG_LOG_BUF_SHIFT=23'
 	kmake bzImage
 }
 
