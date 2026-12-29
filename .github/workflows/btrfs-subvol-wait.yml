@@ -1,0 +1,98 @@
+name: btrfs subvol wait
+
+# BTRFS_IOC_SUBVOL_SYNC_WAIT with WAIT_FOR_ONE after a subvolume deletion,
+# and FS_IOC_GETFSLABEL into a buffer pre-filled with X. KVM, 2 vCPUs,
+# 2 GiB, virtio-blk, generic KASAN and lockdep, with 0121 and without it.
+# W=1 of fs/btrfs/ioctl.c fails on a compiler diagnostic.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0121-btrfs-subvol-sync-wait-and-fslabel.patch
+      - 'ci/btrfs-subvol-wait/**'
+      - .github/workflows/btrfs-subvol-wait.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0121-btrfs-subvol-sync-wait-and-fslabel.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: btrfs-subvol-wait-${{ hashFiles('0121-btrfs-subvol-sync-wait-and-fslabel.patch', 'ci/btrfs-subvol-wait/guest.config') }}
+          restore-keys: btrfs-subvol-wait-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 btrfs-progs ccache gcc make patch
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run with 0121
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          PATH=/usr/lib/ccache:$PATH KERNEL=new EXPECT=fixed \
+            ci/btrfs-subvol-wait/run.sh "$tree" ~/work/new
+      - name: Build and run without 0121
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old EXPECT=bug \
+            ci/btrfs-subvol-wait/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Keep the log of the guest
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: btrfs-subvol-wait
+          path: |
+            ~/work/new/serial.log
+            ~/work/old/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/btrfs-subvol-wait/w1.sh ~/replay/linux-* ~/btrfs-subvol-wait-w1

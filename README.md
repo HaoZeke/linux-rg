@@ -187,6 +187,7 @@ block does not match.
 | 0116 | tick/nohz: stop the tick on user return and on polling idle | Marco Crivellari <marco.crivellari@suse.com>: Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 726f0bebc686 |
 | 0117 | xfs: don't take the IOLOCK for POSIX_FADV_WILLNEED | Josef Bacik <josef@bacik.io>: Backport of commit 4544bb18ff1c, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 4544bb18ff1c |
 | 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
+| 0121 | btrfs: succeed a finished subvolume wait and NUL-terminate the label | Shao Mingyin <shao.mingyin@zte.com.cn>: Backport of two commits that mainline merged for Linux 7.5 and that Linux 7.4 does not contain. commit aa897643068d |
 | 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
 <!-- linux-rg-patch-table:end -->
 
@@ -313,6 +314,19 @@ closed fd 0, registered the epoll fd at fixed slot 0, and submitted the
 control with the fixed-file flag. The completion was -9 without the patch
 and 0 with it. `epoll_wait` saw the pipe only with the patch.
 `ci/io-uring-epoll-fixed` runs that guest.
+
+`0121` returns 0 from a `WAIT_FOR_ONE` subvolume sync once the cleaner
+drops the deleted subvolume, and writes the NUL at the end of the label.
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep.
+Subvolume 256 was queued (the dead-root count went from 0 to 1) and the
+wait was the only attempt. It returned -1 with errno 2 after 61424145 us
+without the patch, and 0 after 60400155 us with it. The label `rg121`
+came back as `7267313231585858` without the patch and
+`7267313231005858` with it: byte 5 is 88, then 0, and byte 6 stays 88.
+Id 999999 returned errno 2 in 111 us and 122 us. Neither guest reported
+a KASAN fault or a lockdep warning. `fs/btrfs/ioctl.o` has no warning
+with `W=1` under GCC. `ci/btrfs-subvol-wait` runs that guest.
 
 `0123` skips a slot that writeback has already queued. The guest wrote
 one page at index 7 and stored `page_index=7` twice. The backing device
@@ -608,7 +622,7 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, and v7.4-16 shipped
-`0113` through `0118`. `0123` is not in a tag yet. `CHANGELOG.md` has
+`0113` through `0118`. `0121` and `0123` are not in that tag. The `0121` rows are one boot of v7.4-16 without that patch and one boot with it. `CHANGELOG.md` has
 the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
 
@@ -644,6 +658,9 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0116`, the same count during the following 1 s userspace spin | 12 | 12 | the same guest |
 | `0117`, sum of 40 `POSIX_FADV_WILLNEED` calls while a buffered write loops | 6.839 s (6.274-7.209) | 0.628 s (0.608-0.686) | five alternating QEMU TCG boots, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, 6 MiB XFS file, generic KASAN and lockdep |
 | `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB |
+| `0121`, `WAIT_FOR_ONE` after deleting subvolume 256 | -1, errno 2, 61424145 us | 0, errno 0, 60400155 us, copied id 256 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep; the dead-root count went from 0 to 1 on the only attempt |
+| `0121`, `FS_IOC_GETFSLABEL` of `rg121` into a buffer filled with `X` | `7267313231585858`, byte 5 and byte 6 are 88 | `7267313231005858`, byte 5 is 0 and byte 6 is 88 | the same guest |
+| `0121`, `WAIT_FOR_ONE` of id 999999, which never existed | errno 2 in 111 us | errno 2 in 122 us | the same guest |
 | `0123`, copies of page index 7 after `page_index=7` twice | 2 copies, 16 sectors, `bd_writes` 2 | 1 copy, 8 sectors, `bd_writes` 1 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `bd_count` stayed 1 on both |
 
 `0108` parses a qdisc size table before it commits a change. The guest
@@ -702,6 +719,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an OOM policy and with one, in a virtual machine
 - `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
 - `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the ends of the subvolume sync queue, with `0109` and without it, in a virtual machine
+- `.github/workflows/btrfs-subvol-wait.yml` -- `BTRFS_IOC_SUBVOL_SYNC_WAIT` after a subvolume deletion, and `FS_IOC_GETFSLABEL` into a buffer filled with `X`, with `0121` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one

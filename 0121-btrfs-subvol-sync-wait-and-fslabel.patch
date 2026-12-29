@@ -1,0 +1,78 @@
+From aa897643068d76025fc75f8ea3500b948d1c7f86 Mon Sep 17 00:00:00 2001
+From: Shao Mingyin <shao.mingyin@zte.com.cn>
+Date: Tue, 8 Dec 2026 19:57:46 +0800
+Subject: [PATCH] btrfs: succeed a finished subvolume wait and NUL-terminate the label
+
+Backport of two commits that mainline merged for Linux 7.5 and that
+Linux 7.4 does not contain. They apply with no change to a line, on
+top of 0109, which already edits fs/btrfs/ioctl.c. Nothing else in
+this series edits that file. fs/btrfs/inode.c and fs/btrfs/bio.c are
+not touched. CONFIG_BTRFS_EXPERIMENTAL stays off.
+
+aa897643068d ("btrfs: return success when the waited subvolume is
+gone"): BTRFS_IOC_SUBVOL_SYNC_WAIT with BTRFS_SUBVOL_SYNC_WAIT_FOR_ONE
+blocks until the cleaner drops the deleted subvolume and is supposed
+to return 0, with the waited id copied back. The success check is
+refs == -1, which never happens. refs starts at -1 and is set only
+when the root is found, and a missing root returns -ENOENT before
+that check. A subvolume queued for cleaning has refs == 0. Once the
+cleaner drops it, the ioctl returns -ENOENT, the same error as an id
+that never existed. A missing root after the wait has started is
+success. An id that was never there still returns -ENOENT.
+
+871e7cab39fc ("btrfs: return a NUL-terminated label from
+FS_IOC_GETFSLABEL"): the ioctl copied strnlen() bytes and left out
+the NUL. ext4 and xfs include it. A caller that did not pre-zero the
+buffer reads past the label. The copy is now len + 1 bytes. A label
+that fills the superblock is terminated at the last byte before that
+copy.
+
+---
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -4119,9 +4119,10 @@
+ 		btrfs_warn(fs_info,
+ 			   "label is too long, return the first %zu bytes",
+ 			   --len);
++		label[len] = 0;
+ 	}
+ 
+-	ret = copy_to_user(arg, label, len);
++	ret = copy_to_user(arg, label, len + 1);
+ 
+ 	return ret ? -EFAULT : 0;
+ }
+@@ -5148,20 +5149,23 @@
+ 		up_read(&fs_info->subvol_sem);
+ 
+ 		/* Subvolume does not exist. */
+-		if (!root)
+-			return -ENOENT;
+-
+-		/* Subvolume not deleted at all. */
+-		if (refs > 0)
+-			return -EEXIST;
+-		/* We've waited and now the subvolume is gone. */
+-		if (wait_for_deletion && refs == -1) {
+-			/* Return the one we waited for as the last one. */
++		if (!root) {
++			if (!wait_for_deletion)
++				return -ENOENT;
++			/*
++			 * We've waited for the cleaner and the subvolume is
++			 * gone now.  Return the one we waited for as the last
++			 * one.
++			 */
+ 			if (copy_to_user(argp, &args, sizeof(args)))
+ 				return -EFAULT;
+ 			return 0;
+ 		}
+ 
++		/* Subvolume not deleted at all. */
++		if (refs > 0)
++			return -EEXIST;
++
+ 		/* Subvolume not found on the first try (deleted or never existed). */
+ 		if (refs == -1)
+ 			return -ENOENT;
