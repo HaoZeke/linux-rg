@@ -6,11 +6,12 @@ reason for each patch.
 ## Unreleased
 
 - `0119` reports a short writeback `FUSE_WRITE` and refuses a store into a
-  bad inode. It is Miklos Szeredi's `2bb86348b073` ("fuse: torn read of
-  i_size in __fuse_copy_file_range()"), `2e8bc2927fa5` ("fuse: check for
-  bad inode in fuse_page_mkwrite()"), and `7eb8743b0639` ("fuse: report
-  short FUSE_WRITE replies from the writeback path"), which mainline
-  merged for Linux 7.5 and which Linux 7.4 does not contain. Only
+  bad inode. It is Miklos Szeredi's `7eb8743b0639` ("fuse: report
+  short FUSE_WRITE replies from the writeback path"), `2bb86348b073`
+  ("fuse: torn read of i_size in __fuse_copy_file_range()"), and
+  `2e8bc2927fa5` ("fuse: check for bad inode in fuse_page_mkwrite()").
+  Mainline merged them for Linux 7.5 in that order. Linux 7.4 does not
+  contain them. The hunks do not depend on one another. Only
   `fs/fuse/file.c` changes. `0115` edits readahead in the same file and
   is not touched. develop had already published `0118`, so this backport
   is `0119`.
@@ -104,7 +105,7 @@ reason for each patch.
   completion then drops its block from the bitmap, so `bd_count` can read 1
   while the page was written twice. The scan now skips a slot that already
   has `ZRAM_PP_SLOT`, while the slot lock is held. develop had already
-  published `0118`. `0119` and `0122` are not in the series. This
+  published `0118`. `0122` is not in the series. This
   backport is `0123`. Drop it when the base kernel is 7.5.
   - `ci/zram-writeback` writes one page at index 7, marks every slot idle,
     and stores `page_index=7` twice. The backing device is a 1 MiB file on

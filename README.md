@@ -81,7 +81,7 @@ the guest and the limits of the run: `docs/v74-11-evidence.org`.
 The before and after for `0101` through `0112`, which shipped in v7.4-13,
 v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
-`CHANGELOG.md`. `0120`, `0121`, and `0123` are not in a tag yet. Their
+`CHANGELOG.md`. `0119`, `0120`, `0121`, and `0123` are not in a tag yet. Their
 before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
@@ -318,8 +318,10 @@ and 0 with it. `epoll_wait` saw the pipe only with the patch.
 `ci/io-uring-epoll-fixed` runs that guest.
 
 `0119` reports a short writeback reply and refuses a store into a bad
-inode. The daemon answered one writeback `FUSE_WRITE` of `short` at
-offset 0, length 4096, with size 2048, and did not see the tail.
+inode. Mainline merged `7eb8743b0639`, then `2bb86348b073`, then
+`2e8bc2927fa5`. The hunks do not depend on one another. The daemon
+answered one writeback `FUSE_WRITE` of `short` at offset 0, length
+4096, with size 2048, and did not see the tail.
 `pwrite` returned 4096 on both kernels. `fsync` returned 0 without the
 patch and 5 with it. A forced `statx` of `bad` returned 5 on both, and
 the following store completed without the patch and raised `SIGBUS`
@@ -652,7 +654,7 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, and v7.4-16 shipped
-`0113` through `0118`. `0120`, `0121`, and `0123` are not in that tag.
+`0113` through `0118`. `0119`, `0120`, `0121`, and `0123` are not in that tag.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
