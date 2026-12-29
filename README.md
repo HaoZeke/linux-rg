@@ -81,6 +81,7 @@ the guest and the limits of the run: `docs/v74-11-evidence.org`.
 The before and after for `0101` through `0112`, which shipped in v7.4-13,
 v7.4-14 and v7.4-15: `docs/v74-15-evidence.org` and `CHANGELOG.md`.
 The before and after for `0113` through `0118`, which shipped in v7.4-16:
+`CHANGELOG.md`. `0123` is not in a tag yet. Its before and after are in
 `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
@@ -186,6 +187,7 @@ block does not match.
 | 0116 | tick/nohz: stop the tick on user return and on polling idle | Marco Crivellari <marco.crivellari@suse.com>: Backport of 726f0bebc686 and 9a4096ac1229, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 726f0bebc686 |
 | 0117 | xfs: don't take the IOLOCK for POSIX_FADV_WILLNEED | Josef Bacik <josef@bacik.io>: Backport of commit 4544bb18ff1c, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit 4544bb18ff1c |
 | 0118 | io_uring/epoll: support fixed files for IORING_OP_EPOLL_CTL | Dominik Maier <dmnk@google.com>: Backport of commit 2fead013c623, which Linux 7.4 does not contain. commit 2fead013c623 |
+| 0123 | zram: avoid duplicate slots in batched writeback | Xu Rao <raoxu@uniontech.com>: Backport of commit a8869aa1c361, which mainline merged for Linux 7.5 and which Linux 7.4 does not contain. commit a8869aa1c361 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -311,6 +313,14 @@ closed fd 0, registered the epoll fd at fixed slot 0, and submitted the
 control with the fixed-file flag. The completion was -9 without the patch
 and 0 with it. `epoll_wait` saw the pipe only with the patch.
 `ci/io-uring-epoll-fixed` runs that guest.
+
+`0123` skips a slot that writeback has already queued. The guest wrote
+one page at index 7 and stored `page_index=7` twice. The backing device
+held 2 copies of that page without the patch and 1 copy with it. `stat`
+reported 16 sectors without the patch and 8 with it. `bd_writes` was 2
+and then 1. `bd_count` stayed 1 on both kernels, because the second
+completion drops the block it reserved. `ci/zram-writeback` runs that
+guest.
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -598,7 +608,8 @@ does not apply to a child scope.
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, and v7.4-16 shipped
-`0113` through `0118`. `CHANGELOG.md` has the same before and after.
+`0113` through `0118`. `0123` is not in a tag yet. `CHANGELOG.md` has
+the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
 
 | Change | Before | After | Guest |
@@ -633,6 +644,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0116`, the same count during the following 1 s userspace spin | 12 | 12 | the same guest |
 | `0117`, sum of 40 `POSIX_FADV_WILLNEED` calls while a buffered write loops | 6.839 s (6.274-7.209) | 0.628 s (0.608-0.686) | five alternating QEMU TCG boots, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, 6 MiB XFS file, generic KASAN and lockdep |
 | `0118`, `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on registered epoll slot 0 | completion -9, `epoll_wait` sees nothing | completion 0, `epoll_wait` sees the pipe | one QEMU TCG boot of each kernel, generic KASAN and lockdep, 2 vCPUs, 2 GiB |
+| `0123`, copies of page index 7 after `page_index=7` twice | 2 copies, 16 sectors, `bd_writes` 2 | 1 copy, 8 sectors, `bd_writes` 1 | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `bd_count` stayed 1 on both |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -760,6 +772,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/xfs-willneed.yml` -- 40 `POSIX_FADV_WILLNEED` calls on an XFS file while a buffered write loops, with `0117` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
 - `.github/workflows/zram-streams.yml` -- zram in every configuration with GCC and Clang, then checked and measured with `0086` and without it, in a virtual machine
+- `.github/workflows/zram-writeback.yml` -- the same zram `page_index` written back twice, with `0123` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/zswap-writeback.yml` -- zswap writeback of a cgroup at `memory.max`, with `0112` and without it, with KASAN and lockdep, in a virtual machine
 
 Started by hand:

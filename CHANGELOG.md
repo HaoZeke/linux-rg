@@ -5,6 +5,38 @@ reason for each patch.
 
 ## Unreleased
 
+- `0123` does not queue a zram slot that writeback has already queued. It is
+  Xu Rao's `a8869aa1c361` ("zram: avoid duplicate slots in batched
+  writeback"), which mainline merged for Linux 7.5 and which Linux 7.4 does
+  not contain. The hunk applies on top of `0086` with no edit. Only
+  `drivers/block/zram/zram_drv.c` changes. Nothing else in the series edits
+  that file. This patch does not edit `drivers/block/zram/zcomp.c`.
+  `writeback_store()` calls `scan_slots_for_writeback()` once for each
+  `page_index` or `page_indexes` argument and keeps going. The first range
+  sets `ZRAM_PP_SLOT` and queues the slot. A later range that covers that
+  slot did not look at the flag, so the slot was queued again. Each queued
+  entry reserves its own block of the backing device, and both writes are
+  submitted before the first completion clears the flag. The second
+  completion then drops its block from the bitmap, so `bd_count` can read 1
+  while the page was written twice. The scan now skips a slot that already
+  has `ZRAM_PP_SLOT`, while the slot lock is held. develop had already
+  published `0118`. `0119` through `0122` are not in the series. This
+  backport is `0123`. Drop it when the base kernel is 7.5.
+  - `ci/zram-writeback` writes one page at index 7, marks every slot idle,
+    and stores `page_index=7` twice. The backing device is a 1 MiB file on
+    tmpfs, attached with `losetup` before `disksize` is set to 4 MiB. The
+    guest counts copies of that page on the loop device and the 512-byte
+    blocks `stat` reports for the file.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`, 2 vCPUs,
+    2 GiB, generic KASAN and lockdep. Without this patch the result was
+    `copies=2 nonzero=2 bd_count=1 bd_reads=1 bd_writes=2 store=0 readback=0
+    sectors=16`. With it the result was `copies=1 nonzero=1 bd_count=1
+    bd_reads=1 bd_writes=1 store=0 readback=0 sectors=8`. The store and the
+    readback returned 0 on both kernels. Neither guest reported a KASAN
+    fault or a lockdep warning, and `debug_locks` stayed 1.
+    `drivers/block/zram/zram_drv.o` has no warning with `W=1` for GCC or
+    Clang.
+
 ## 7.4-16 - 2026-12-29
 
 - `0113` counts a discard bio that does not continue the previous one as its
