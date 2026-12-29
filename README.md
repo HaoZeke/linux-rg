@@ -449,7 +449,7 @@ Neither guest reported a KASAN fault or a lockdep warning, and
 and sends 512-byte frames. Without the patch the log reports
 `KASAN: slab-out-of-bounds in qfq_choose_next_agg` and the trace includes
 `tbf_dequeue` and `packet_sendmsg`. With the patch the same guest prints
-`done pre=62 gap=6 final=80 tx=151`, `debug_locks=1`, and no KASAN or
+`done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, and no KASAN or
 lockdep report. `net/sched/sch_qfq.o` has no warning with `W=1` for GCC
 or Clang. This patch is not in a release tag.
 `ci/qfq-slot-rotation` runs that guest.
@@ -792,8 +792,8 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0126`, `KVM_REGISTER_COALESCED_MMIO` and `KVM_UNREGISTER_COALESCED_MMIO` with size `0x80000000` | 0 and 0 | -22 and -22 | one QEMU TCG boot of each kernel, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `uname` prints 7.4.0 |
 | `0126`, the same calls for a 4-byte zone, and the KASAN and lockdep counts | 0 and 0, `kasan=0 lockdep=0` | 0 and 0, `kasan=0 lockdep=0` | the same boots; `debug_locks` stayed 1 and neither guest reported a fault |
 | `0127`, `remount,ro` after an XFS shutdown, then `remount,rw` | `remount,ro` -1 errno 5 and the mount stays `rw`, so `remount,rw` returns 0 without running `xfs_remount_rw()` | `remount,ro` 0 and the mount is `ro`; `remount,rw` -1 errno 5 and the mount stays `ro` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep; the patched log has no `reserving per-AG metadata` line |
-| `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006780a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
-| `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=151`, `debug_locks=1`, 0 checks failed | the same boots |
+| `0130`, KASAN report from TBF over QFQ | `slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`, read of size 8 at `ffff888006724a10` | no KASAN line | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 1 vCPU, 2 GiB, `nokaslr`, generic KASAN and lockdep |
+| `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that

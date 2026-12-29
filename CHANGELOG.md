@@ -132,12 +132,12 @@ reason for each patch.
   - Without this patch the guest reached `phase drop-b tx=70 sent=171`
     and then reported
     `BUG: KASAN: slab-out-of-bounds in qfq_choose_next_agg+0x303/0x5b0`
-    and `Read of size 8 at addr ffff888006780a10 by task qfq-rotate/50`.
+    and `Read of size 8 at addr ffff888006724a10 by task qfq-rotate/50`.
     The trace includes `qfq_dequeue`, `tbf_dequeue`, `__dev_queue_xmit`,
     and `packet_sendmsg`. The kernel then printed
     `Kernel panic - not syncing: Fatal exception in interrupt`.
   - With this patch the guest printed
-    `done pre=62 gap=6 final=80 tx=151`, `debug_locks=1`, and
+    `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, and
     `qfq-slot-rotation test: 0 checks failed`. That log has no KASAN
     line, no oops, and no lockdep warning.
   - `net/sched/sch_qfq.o` has no warning with `W=1` for GCC or Clang,
