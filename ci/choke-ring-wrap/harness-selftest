@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# The guest lowers the console before any marker, a swapped kernel log is
+# rejected, an edited result is rejected, and W=1 fails on a diagnostic.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0131-net-sched-choke-ring-wrap.patch
+grep -q "$patch" PKGBUILD || fail 'PKGBUILD does not list 0131'
+grep -q 'choke_compress' "$patch" || fail 'the patch does not pack the ring'
+if grep -q -E 'Signed-off-by:|Co-developed-by:|Co-authored-by:|Kitline-Change:' "$patch"; then
+	fail 'the patch carries a trailer'
+fi
+grep -q 'ci/choke-ring-wrap' .github/workflows/choke-ring-wrap.yml ||
+	fail 'the workflow does not call the harness'
+grep -q 'CONFIG_NET_SCH_CHOKE=y' ci/choke-ring-wrap/guest.config ||
+	fail 'CHOKe is not built in'
+grep -q 'CONFIG_KASAN_GENERIC=y' ci/choke-ring-wrap/guest.config ||
+	fail 'generic KASAN is not requested'
+grep -q 'CONFIG_PROVE_LOCKING=y' ci/choke-ring-wrap/guest.config ||
+	fail 'lockdep is not requested'
+
+bash -n ci/choke-ring-wrap/run.sh
+bash -n ci/choke-ring-wrap/init
+bash -n ci/choke-ring-wrap/w1.sh
+bash -n ci/choke-ring-wrap/harness-selftest
+
+dmesg_at=$(grep -n 'dmesg -n 1' ci/choke-ring-wrap/init | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' ci/choke-ring-wrap/init | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+if grep -n 'choke-ring-wrap:' ci/choke-ring-wrap/init | head -n 1 | cut -d: -f1 |
+	awk -v dmesg="$dmesg_at" 'NR == 1 && $1 < dmesg { exit 1 }'; then
+	:
+else
+	fail 'a guest marker precedes dmesg -n 1'
+fi
+grep -q 'console-drain' ci/choke-ring-wrap/init || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' ci/choke-ring-wrap/init || fail 'console is not restored'
+grep -q 'console-drain.c' ci/choke-ring-wrap/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/choke-ring-wrap/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/choke-ring-wrap/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'timeout --kill-after=' ci/choke-ring-wrap/run.sh || fail 'qemu has no timeout'
+grep -q 'qemu exited' ci/choke-ring-wrap/run.sh || fail 'a qemu timeout is ignored'
+grep -q 'KASAN:' ci/choke-ring-wrap/run.sh || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' ci/choke-ring-wrap/run.sh ||
+	fail 'a lockdep report is ignored'
+grep -q 'choke-ring-wrap: kasan on' ci/choke-ring-wrap/run.sh ||
+	fail 'the run does not require kasan'
+grep -q 'set -euo pipefail' ci/choke-ring-wrap/w1.sh || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' ci/choke-ring-wrap/w1.sh || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' ci/choke-ring-wrap/w1.sh || fail 'W=1 does not keep the compiler log'
+grep -q 'net/sched/sch_choke.o' ci/choke-ring-wrap/w1.sh ||
+	fail 'W=1 does not build sch_choke.o'
+
+bash ci/choke-ring-wrap/run.sh --selftest
+bash ci/choke-ring-wrap/w1.sh --selftest
+echo 'choke-ring-wrap harness selftest: passed'

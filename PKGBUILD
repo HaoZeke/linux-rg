@@ -146,6 +146,7 @@ _patches=(
   0126-kvm-coalesced-mmio-reject-zone-size.patch
   0127-xfs-allow-remount-ro-after-shutdown.patch
   0130-net-sched-qfq-bound-backward-slot-rotation.patch
+  0131-net-sched-choke-ring-wrap.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

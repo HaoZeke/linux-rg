@@ -1,0 +1,110 @@
+From e6e7752ec14164c672f82d774092aaaeeafb9c70 Mon Sep 17 00:00:00 2001
+From: Junyoung Jang <graypanda.inzag@gmail.com>
+Date: Sat, 5 Dec 2026 12:52:31 +0900
+Subject: [PATCH] net/sched: sch_choke: fix skb leak on packet ring wrap
+
+Backport of e6e7752ec141 ("net/sched: sch_choke: fix skb leak on packet
+ring wrap"). Linux 7.4 does not contain it. Only net/sched/sch_choke.c
+changes, and the hunks apply with no edit. Nothing else in the series
+edits that file.
+
+CHOKe represents an empty ring with head == tail. An interior match
+clears that slot and decrements qlen without shrinking the span between
+head and tail. Enough interior holes let the span reach the mask while
+qlen is still below the limit. The next admitted packet steps tail onto
+head. Dequeue and reset then treat the ring as empty, so a queued packet
+is not delivered and is leaked on reset. A later enqueue can also
+overwrite a live slot.
+
+The ring is sized to at least 2 * limit + 1 slots. When the span reaches
+the mask, the live packets are packed in order before the packet is
+admitted. Resizing still keeps at most the previous limit + 1 slots.
+
+---
+ net/sched/sch_choke.c | 34 ++++++++++++++++++++++++++++++----
+ 1 file changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/net/sched/sch_choke.c b/net/sched/sch_choke.c
+index 73d3e673dc7b1..cd0907abc0fe8 100644
+--- a/net/sched/sch_choke.c
++++ b/net/sched/sch_choke.c
+@@ -42,7 +42,7 @@
+ 
+  */
+ 
+-/* Upper bound on size of sk_buff table (packets) */
++/* Upper bound on configured queue length (packets) */
+ #define CHOKE_MAX_QUEUE	(128*1024 - 1)
+ 
+ struct choke_sched_data {
+@@ -77,6 +77,27 @@ static unsigned int choke_len(const struct choke_sched_data *q)
+ 	return (q->tail - q->head) & q->tab_mask;
+ }
+ 
++/* Remove holes from the ring without changing packet order. */
++static void choke_compress(struct choke_sched_data *q)
++{
++	unsigned int write = q->head;
++	unsigned int read = q->head;
++
++	while (read != q->tail) {
++		struct sk_buff *skb = q->tab[read];
++
++		if (skb) {
++			if (read != write) {
++				q->tab[write] = skb;
++				q->tab[read] = NULL;
++			}
++			write = (write + 1) & q->tab_mask;
++		}
++		read = (read + 1) & q->tab_mask;
++	}
++	q->tail = write;
++}
++
+ /* Is ECN parameter configured */
+ static int use_ecn(const struct choke_sched_data *q)
+ {
+@@ -269,6 +290,8 @@ static int choke_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+ 
+ 	/* Admit new packet */
+ 	if (sch->q.qlen < q->limit) {
++		if (choke_len(q) == q->tab_mask)
++			choke_compress(q);
+ 		q->tab[q->tail] = skb;
+ 		q->tail = (q->tail + 1) & q->tab_mask;
+ 		qdisc_qlen_inc(sch);
+@@ -342,11 +365,12 @@ static int choke_change(struct Qdisc *sch, struct nlattr *opt,
+ 	struct choke_sched_data *q = qdisc_priv(sch);
+ 	struct nlattr *tb[TCA_CHOKE_MAX + 1];
+ 	const struct tc_red_qopt *ctl;
+-	int err;
+ 	struct sk_buff **old = NULL;
++	unsigned int resize_limit;
+ 	unsigned int mask;
+ 	u32 max_P;
+ 	u8 *stab;
++	int err;
+ 
+ 	if (opt == NULL)
+ 		return -EINVAL;
+@@ -370,7 +394,9 @@ static int choke_change(struct Qdisc *sch, struct nlattr *opt,
+ 	if (ctl->limit > CHOKE_MAX_QUEUE)
+ 		return -EINVAL;
+ 
+-	mask = roundup_pow_of_two(ctl->limit + 1) - 1;
++	resize_limit = roundup_pow_of_two(ctl->limit + 1) - 1;
++	/* Leave room for holes before compressing the ring. */
++	mask = roundup_pow_of_two(2 * ctl->limit + 1) - 1;
+ 	if (mask != q->tab_mask) {
+ 		struct sk_buff **ntab;
+ 
+@@ -390,7 +416,7 @@ static int choke_change(struct Qdisc *sch, struct nlattr *opt,
+ 				q->head = (q->head + 1) & q->tab_mask;
+ 				if (!skb)
+ 					continue;
+-				if (tail < mask) {
++				if (tail < resize_limit) {
+ 					ntab[tail++] = skb;
+ 					continue;
+ 				}
