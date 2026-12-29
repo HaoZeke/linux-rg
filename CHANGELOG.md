@@ -110,8 +110,11 @@ reason for each patch.
     write asks for 33554432 bytes. That is more than the 25165824 bytes
     free in the data chunks.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`,
-    2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. `uname`
-    prints 7.4.0. Both boots returned errno 28 from the resize and
+    2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. Those boots
+    ran the v7.4-16 series through `0118`, one kernel with this patch
+    and one without it. `uname` prints 7.4.0. The log prints
+    `BORE CPU Scheduler modification 7.0.6`. Both boots returned errno 28
+    from the resize and
     restored the device size to 2147483648. Unallocated
     space was 1472200704. Data chunks were 444596224 bytes, with
     419430400 used and 25165824 free. The chunk size was 218103808.

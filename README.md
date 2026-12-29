@@ -330,15 +330,6 @@ the following store completed without the patch and raised `SIGBUS`
 with it. `fs/fuse/file.o` has no warning with `W=1` for GCC or Clang.
 `ci/fuse-writeback` runs that guest.
 
-`0122` clears the full flag and refreshes per-profile space after a
-shrink that fails with `-ENOSPC`. The guest resized a 2 GiB device to
-268435456. Both kernels returned errno 28 and restored the size to
-2147483648. The following 33554432-byte write stored 25100288 bytes
-and returned errno 28 without the patch, and the data chunks stayed
-444596224. With the patch the write stored 33554432 bytes and returned
-0, and the data chunks grew to 662700032. Unallocated space stayed
-1472200704. `ci/btrfs-shrink-enospc` runs that guest.
-
 `0120` returns the `2*HZ` cap from `calculate_high_delay()` when the
 64-bit product of `max_overage` and `HZ` wraps. Only `mm/memcontrol.c`
 changes. It applies on top of `0075`, `0085`, `0087` and `0097`.
@@ -370,6 +361,18 @@ came back as `7267313231585858` without the patch and
 Id 999999 returned errno 2 in 111 us and 122 us. Neither guest reported
 a KASAN fault or a lockdep warning. `fs/btrfs/ioctl.o` has no warning
 with `W=1` under GCC. `ci/btrfs-subvol-wait` runs that guest.
+
+`0122` clears the full flag and refreshes per-profile space after a
+shrink that fails with `-ENOSPC`. The guest resized a 2 GiB device to
+268435456. Both kernels returned errno 28 and restored the size to
+2147483648. Unallocated space was 1472200704 before the write. The
+following 33554432-byte write stored 25100288 bytes and returned errno
+28 without the patch, and the data chunks stayed 444596224. With the
+patch the write stored 33554432 bytes and returned 0, and the data
+chunks grew to 662700032. Those boots ran the v7.4-16 series through
+`0118`, one kernel with this patch and one without it. `uname` prints
+7.4.0. The log prints `BORE CPU Scheduler modification 7.0.6`.
+`ci/btrfs-shrink-enospc` runs that guest.
 
 `0123` skips a slot that writeback has already queued. The guest wrote
 one page at index 7 and stored `page_index=7` twice. The backing device

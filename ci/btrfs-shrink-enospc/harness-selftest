@@ -10,7 +10,9 @@ fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 bash -n ci/btrfs-shrink-enospc/run.sh
 bash -n ci/btrfs-shrink-enospc/init
 bash -n ci/btrfs-shrink-enospc/w1.sh
-gcc -O2 -Wall -Wextra -Werror -o "${TMPDIR:-/tmp}/btrfs-shrink-console-drain" \
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gcc -O2 -Wall -Wextra -Werror -o "$tmp/btrfs-shrink-console-drain" \
 	ci/btrfs-shrink-enospc/console-drain.c
 
 grep -q 'console-drain' ci/btrfs-shrink-enospc/init || fail 'guest does not drain the console'
@@ -24,6 +26,14 @@ if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/btrfs-shrink-enospc/run.sh;
 fi
 grep -q 'dmesg -n 1' ci/btrfs-shrink-enospc/init || fail 'the guest does not quiet the console'
 grep -q 'dmesg -n 5' ci/btrfs-shrink-enospc/init || fail 'the guest does not restore the console'
+python3 - ci/btrfs-shrink-enospc/init << 'PY' || fail 'dmesg -n 1 does not precede the guest marker'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+quiet = text.find("dmesg -n 1")
+guest = text.find("echo '=== the guest'")
+if quiet < 0 or guest < 0 or quiet > guest:
+    raise SystemExit("order")
+PY
 grep -q 'kasan_report' ci/btrfs-shrink-enospc/init || fail 'the guest does not check KASAN'
 grep -q 'debug_locks' ci/btrfs-shrink-enospc/init || fail 'the guest does not check lockdep'
 grep -q "grep -qx 'btrfs-shrink test: 0 checks failed'" ci/btrfs-shrink-enospc/run.sh ||
