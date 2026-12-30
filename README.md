@@ -90,24 +90,25 @@ The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
 The before and after for `0139` through `0146`, which shipped in v7.4-20:
 `CHANGELOG.md`.
-`0147` is unreleased. Its before and after are in `CHANGELOG.md`.
-`0148` is unreleased, and its before and after are in `CHANGELOG.md`.
-`0149` is not in a tagged release. `drivers/platform/x86/intel/pmc/core.o`
-was compiled with `make W=1` for GCC and Clang, and the 122-patch series
+The before and after for `0147` through `0153`, which shipped in v7.4-21:
+`CHANGELOG.md`.
+`0149` shipped in 7.4-21. `drivers/platform/x86/intel/pmc/core.o`
+was compiled with `make W=1` for GCC and Clang, and the series of 128 patches
 replayed with `patch -Np1 -F0`. A suspend longer than 71.6 minutes is still
-unread on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
-`0150` is unreleased. Its record is in `CHANGELOG.md`. The upstream
+unread on `rgx1gen11`, `rglat5340`, and `rgSURFLat`. The latch write with
+every substate disabled was not run on hardware.
+`0150` shipped in 7.4-21. Its record is in `CHANGELOG.md`. The upstream
 author compile-tested only. This tree checks `r8169_main.o` with
 `make W=1` under GCC and Clang and replays the series. A live link-up
 and cable-out check of `power/runtime_status` needs a physical RTL8125
 on `rgam5terra`, with `power/control` set to `auto`. PCI leaves
 `power/control` at `on`.
-`0151` is not in a tagged release, and its record is in `CHANGELOG.md`.
-`0152` is not in a tagged release. It is compile-verified with `make W=1`
+`0151` shipped in 7.4-21, and its record is in `CHANGELOG.md`.
+`0152` shipped in 7.4-21. It is compile-verified with `make W=1`
 for GCC and Clang and strict-replay verified. Live PL1/PL2 persistence
 across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
-`rglat5340`, `rgSURFLat`). The notes are under Unreleased in `CHANGELOG.md`.
-`0153` is not in a tagged release yet. Its before and after are in `CHANGELOG.md`.
+`rglat5340`, `rgSURFLat`). The notes are in `CHANGELOG.md`.
+`0153` shipped in 7.4-21. Its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -563,7 +564,8 @@ daemon logged `offset=0 length=8192 reply=4096 cache=0` and `writes=1`.
 The result was `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0 lbs=512`.
 The second 4096 bytes read back as zeros. With this patch the
 daemon also logged `offset=4096 length=4096 reply=4096 cache=0` and
-`writes=2`. The result was `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0 lbs=512`.
+`writes=2`. The result was
+`pwrite=8192 pread=8192 match=8192 tail0=0 dio=0 lbs=512`.
 Neither guest reported a KASAN fault or a lockdep
 warning, and `debug_locks` stayed 1. `drivers/block/loop.o` has no
 warning with `W=1` for GCC or Clang when `CONFIG_FRAME_WARN` is 3072.
@@ -685,17 +687,20 @@ offset of 9 lines, with fuzz 0. `ci/kvm-set-vcpu-events` runs the guest.
 still carries the thread-group leader. `SCM_CREDENTIALS_THREAD` carries
 the sending thread's tid. x86 uses option number 88 from
 `asm-generic/socket.h`. `0045` edits `net/core/scm.c` and `net/core/sock.c`.
-`0057` edits `net/core/sock.c`. This patch does not edit `net/socket.c`. One QEMU
+`0057` edits `net/core/sock.c`. This patch does not edit `net/socket.c`. One
+QEMU
 TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2
 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep. An
 `AF_UNIX` `SOCK_DGRAM` pair. The receiver calls
 `setsockopt(SO_PASSCRED_THREAD)`. A thread that is not the group leader
 is created on both kernels. The unpatched `uname -rv` was `7.4.0 #1 SMP
 PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the
-result was `so-passcred-thread: result kernel=old opt=88 setsockopt=-1 errno=92 getsockopt=-1 tid=57 pid=56 leader_type=0 leader_ucred=0 thread_type=0 thread_ucred=0 trunc=0`.
+result was
+`so-passcred-thread: result kernel=old opt=88 setsockopt=-1 errno=92 getsockopt=-1 tid=57 pid=56 leader_type=0 leader_ucred=0 thread_type=0 thread_ucred=0 trunc=0`.
 `setsockopt` failed with `ENOPROTOOPT`. The patched `uname -rv` was
 `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. With
-this patch the result was `so-passcred-thread: result kernel=new opt=88 setsockopt=0 errno=0 getsockopt=1 tid=58 pid=57 leader_type=2 leader_ucred=57 thread_type=6 thread_ucred=58 trunc=0`.
+this patch the result was
+`so-passcred-thread: result kernel=new opt=88 setsockopt=0 errno=0 getsockopt=1 tid=58 pid=57 leader_type=2 leader_ucred=57 thread_type=6 thread_ucred=58 trunc=0`.
 `SCM_CREDENTIALS_THREAD` carried tid 58, and `SCM_CREDENTIALS` carried
 leader pid 57. Neither guest reported a KASAN fault or a lockdep
 warning, and `debug_locks` stayed 1. `net/core/scm.o`, `net/core/sock.o`,
@@ -714,13 +719,20 @@ boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs,
 2 GiB, generic KASAN with stack instrumentation and lockdep. The guest
 sets `ip_local_port_range` to 40000 40002, holds 40000 and 40001, and
 binds port 0 for IPv4 and for `IPV6_V6ONLY` IPv6. `ip_autobind_reuse`
-stayed 0. The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-Without this patch the IPv4 result was `tcp-bind-odd-port: result kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
-The IPv6 result was `tcp-bind-odd-port: result kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
-The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-With this patch the IPv4 result was `tcp-bind-odd-port: result kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
-The IPv6 result was `tcp-bind-odd-port: result kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
-Both guests printed `ip_local_port_range: prefer different parity for start/end values.`
+stayed 0. The unpatched `uname -rv` was
+`7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+Without this patch the IPv4 result was
+`tcp-bind-odd-port: result kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+The IPv6 result was
+`tcp-bind-odd-port: result kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+The patched `uname -rv` was
+`7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+With this patch the IPv4 result was
+`tcp-bind-odd-port: result kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+The IPv6 result was
+`tcp-bind-odd-port: result kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+Both guests printed
+`ip_local_port_range: prefer different parity for start/end values.`
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `net/ipv4/inet_connection_sock.o` has no warning
 with `W=1` for GCC or Clang, with generic KASAN and lockdep.
@@ -753,15 +765,18 @@ GiB, generic KASAN with stack instrumentation and lockdep.
 `/dev/kvm`. `uname` prints 7.4.0. The log prints `BORE CPU Scheduler
 modification 7.0.6`. The unpatched `uname -rv` was `7.4.0 #1 SMP
 PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the
-result was `psi-trigger: result kernel=old bare_len=21 bare=-1 bare_errno=22 nl_len=22 nl=22 nl_errno=0`.
+result was
+`psi-trigger: result kernel=old bare_len=21 bare=-1 bare_errno=22 nl_len=22 nl=22 nl_errno=0`.
 The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec
-2025 00:00:00 +0000`. With this patch the result was `psi-trigger: result kernel=new bare_len=21 bare=21 bare_errno=0 nl_len=22 nl=22 nl_errno=0`.
+2025 00:00:00 +0000`. With this patch the result was `psi-trigger: result
+kernel=new bare_len=21 bare=21 bare_errno=0 nl_len=22 nl=22 nl_errno=0`.
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `kernel/sched/psi.o` has no warning with `W=1`
 for GCC or Clang, with generic KASAN and lockdep. `psi.c` is included
 by `build_utility.c`, so that command sets `KASAN_SANITIZE_psi.o=y`.
 The booted image instruments the same file through `build_utility.o`.
-The guest does not measure a window above 10000000, a zero threshold, or a second trigger
+The guest does not measure a window above 10000000, a zero threshold, or a
+second trigger
 on the same file descriptor. It is not a timing test. The shipping
 config leaves KASAN and lockdep off. `ci/psi-trigger-last-byte` runs
 that guest.
@@ -785,8 +800,10 @@ One QEMU TCG boot of each kernel, `qemu64,+svm,vendor=AuthenticAMD` with
 no `/dev/kvm`. The CI job requires `/dev/kvm`. `CPU=qemu64,+vmx` is
 accepted, and the QEMU used here drops VMX under TCG, so the measured
 boots use SVM. `qemu64` SVM leaves nested paging off. `uname` prints
-7.4.0. The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+7.4.0. The unpatched `uname -rv` was
+`7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+The patched `uname -rv` was
+`7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
 The log prints `BORE CPU Scheduler modification 7.0.6`. Both guests
 printed `kvm_amd npt N` and `debug_locks=1`. `kvm_amd` reported
 `Nested Paging disabled`. `kvm_intel` reported `VMX not supported by CPU`,
@@ -839,7 +856,8 @@ and lockdep off. The guest does not measure a sub-page tail.
 | `0143`, two `TCP_ZEROCOPY_RECEIVE` calls of 4096 bytes on one 8192-byte loopback skb | `c1=34 clen1=64 len2=0` | `c1=0 clen1=0 len2=4096 b2=34 n22=4096` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the unpatched call copies `0x22` and the next map is empty |
 
 `0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request would change
-the policy or the scheduling class. Only `kernel/sched/syscalls.c` changes. Each hunk is 30 lines
+the policy or the scheduling class. Only `kernel/sched/syscalls.c` changes. Each
+hunk is 30 lines
 earlier than upstream and applies with no edit. `0089` deletes
 `idle_task()` earlier in that file and does not edit
 `__sched_setscheduler()`. `0111` edits `kernel/sched/deadline.c` and is
@@ -851,13 +869,17 @@ lockdep. The caller is pinned to every online CPU and starts as
 `SCHED_OTHER`. The first `sched_setattr` asks for `SCHED_BATCH` with
 `SCHED_FLAG_KEEP_PARAMS`. The second asks for `SCHED_DEADLINE` with the
 same flag, runtime `10000000` ns and period `100000000` ns. Without this
-patch the result was `sched-keep-params: result kernel=old cpus=2 policy=0 batch=0 batch_errno=0 batch_policy=0 dl=0 dl_errno=0 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
-With this patch the result was `sched-keep-params: result kernel=new cpus=2 policy=0 batch=-1 batch_errno=22 batch_policy=0 dl=-1 dl_errno=22 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+patch the result was
+`sched-keep-params: result kernel=old cpus=2 policy=0 batch=0 batch_errno=0 batch_policy=0 dl=0 dl_errno=0 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+With this patch the result was
+`sched-keep-params: result kernel=new cpus=2 policy=0 batch=-1 batch_errno=22 batch_policy=0 dl=-1 dl_errno=22 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
 `policy` stayed 0, which is `SCHED_OTHER`. Errno 22 is `EINVAL`. Neither
 guest reported a KASAN fault or a lockdep warning, and `debug_locks`
 stayed 1. `kernel/sched/syscalls.o` has no warning with `W=1` for GCC or
 Clang. The guest does not change uclamp while keeping `SCHED_OTHER`, and
-it does not read `total_bw`. The measured boots used TCG, not KVM.
+it does not read `total_bw`. The guest does not test a
+scheduling-class change with the policy unchanged. Both of its
+requests also change the policy. The measured boots used TCG, not KVM.
 `ci/sched-keep-params` runs that guest.
 
 | Change | Before | After | Guest |
@@ -875,10 +897,13 @@ instrumentation and lockdep. This machine has no `/dev/kvm`.
 and places 72 bytes at the end of a page whose next page is `PROT_NONE`.
 A second buffer is page-aligned in a writable page. The unpatched
 `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-Without this patch the result was `btrfs-features-ioctl: result kernel=old feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+Without this patch the result was
+`btrfs-features-ioctl: result kernel=old feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
 `edge_ret=-1` and `edge_errno=14` are `EFAULT`, and the edge words stayed 0.
-The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-With this patch the result was `btrfs-features-ioctl: result kernel=new feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+The patched `uname -rv` was
+`7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+With this patch the result was
+`btrfs-features-ioctl: result kernel=new feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
 `edge_ret=0` and the edge words matched, including `safe_supp_incompat=73727`.
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `fs/btrfs/super.o` has no warning with `W=1`
@@ -908,7 +933,8 @@ the reply header for `FUSE_IOCTL`. The client issues `cmd=62721` and then
 `cmd=62722`. The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC
 Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the daemon logged
 `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721` and
-`fuse-ioctl-enotsys: IOCTL n=2 cmd=62722`, and `ioctls=2`. The result was `fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
+`fuse-ioctl-enotsys: IOCTL n=2 cmd=62722`, and `ioctls=2`. The result was
+`fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
 The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025
 00:00:00 +0000`. With this patch the daemon logged only
 `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721`, and `ioctls=1`. The result was
@@ -931,7 +957,8 @@ guest.
 `0147` clears `got_idle_tick` when a CPU enters dynticks idle, so a tick
 from the previous period is not reported again. Only
 `kernel/time/tick-sched.c` changes. The hunk applies at line 1243 with
-no offset, on top of `0116`. `0116` is unchanged. Nothing else in `0000`
+no offset, on top of `0116`. Upstream's hunk header is line 1237, and
+this tree refreshes it to 1243. `0116` is unchanged. Nothing else in `0000`
 through `0146` edits that file. `tick_nohz_idle_exit()` does not clear
 the flag. The clear is a plain store after the `TS_FLAG_INIDLE` early
 return. This tree does not use `WRITE_ONCE` for the flag.
@@ -943,13 +970,18 @@ it remains the timekeeper. CPU 1 reads `/proc/nohz-reset-got-idle-tick`.
 That proc file is not part of the series. The probe calls
 `tick_nohz_idle_enter()`, then `tick_sched_do_timer()`, then
 `tick_nohz_idle_exit()`, then `tick_nohz_idle_enter()` again. It does
-not wait for the timer IRQ and does not take `jiffies_lock`. The
+not wait for the timer IRQ. This call does not take `jiffies_lock`
+unless jiffies have stalled, in which case `tick_sched_do_timer()`
+can still take it through `tick_limited_update_jiffies64()`. The
 unpatched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025
-00:00:00 +0000`. Without this patch the result was `nohz-reset-got-idle-tick: result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+00:00:00 +0000`. Without this patch the result was `nohz-reset-got-idle-tick:
+result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0
+skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
 The guest printed `FAIL stale got_idle_tick remains set` and
 `nohz-reset-got-idle-tick test: 1 checks failed`. The patched `uname -rv`
 was `7.4.0 #3 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. With
-this patch the result was `nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+this patch the result was
+`nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
 The guest printed `ok stale got_idle_tick cleared` and
 `nohz-reset-got-idle-tick test: 0 checks failed`. The gate printed
 `ok: KERNEL=new cleared=1 reported=0`.
@@ -969,8 +1001,14 @@ kernel has beac82621024.
 | `0147`, stale `got_idle_tick` on the next dynticks idle entry | `after=1` `reported=1` `cleared=0` | `after=0` `reported=0` `cleared=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; CPU 0 stays the timekeeper |
 
 `0148` keeps the idle handler uninstalled while cpuidle is paused. It is
-Wondertan's `e70bfb144a97`. Only `drivers/cpuidle/cpuidle.c` changes. The
-hunks apply with no offset and fuzz 0. `0016` and `0017` edit
+Wondertan's `e70bfb144a97`. The carried commit message abridges
+upstream's AI-assistant attribution paragraph, so this tree does not
+store that tool name. The patch file is otherwise the audited text.
+Only `drivers/cpuidle/cpuidle.c` changes. The carried hunks apply with
+no offset and fuzz 0. Upstream hunks 2 to 4 apply at offset -16 before
+that refresh. `0016` edits `drivers/cpuidle/Kconfig`,
+`drivers/cpuidle/governors/menu.c`, and
+`drivers/cpuidle/governors/teo.c`. `0017` edits
 `drivers/cpuidle/governors/teo.c`. This patch leaves `teo.c` unchanged.
 `cpuidle_pause()` sets `paused`, and `cpuidle_resume_and_unlock()` leaves
 the handler uninstalled until `cpuidle_resume()`.
@@ -983,10 +1021,14 @@ this QEMU boot registered neither `intel_idle` nor `acpi_idle`. The
 SystemIO C2/C3 IPI hang is hardware-specific. This guest proves the
 handler-reinstall invariant. Both kernels printed `uname -rv` as
 `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without
-this patch the result was `cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
-With this patch the result was `cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+this patch the result was
+`cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+With this patch the result was
+`cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
 `after_nested=1` before, `after_nested=0` after, and `after_resume=1`
-on both. CPU online left `after_hotplug=0` on both.
+on both. CPU online left `after_hotplug=0` on both. That step yields
+equal values on both kernels, so it does not separate them.
+`after_nested` is the differentiating evidence.
 
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. The init check count was 0.
@@ -1018,11 +1060,13 @@ This is a compile check and a strict replay, not a residency check.
 `make W=1 drivers/platform/x86/intel/pmc/core.o` with
 `CONFIG_INTEL_PMC_CORE=m`. GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1)
 13.3.0`. Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`.
-The warning count is 0 for each compiler. The 122-patch series, `0000` through `0149`,
+The warning count is 0 for each compiler. The series of 128 patches, `0000`
+through `0153`,
 replayed with `patch -Np1 -F0`. No hunk was rejected and no hunk applied
 with fuzz. QEMU has no Intel PCH PMC. A suspend longer than 71.6 minutes,
 compared with the LPIT delta on `rgx1gen11`, `rglat5340`, or `rgSURFLat`,
-is not in this record. `ci/intel-pmc-s0ix-u64/harness-selftest` checks the
+is not in this record. The latch write with every substate disabled was
+not run on hardware. `ci/intel-pmc-s0ix-u64/harness-selftest` checks the
 record and does not boot a guest. Drop it when the base kernel has
 a3418c3fe52e and 6af355b5a012.
 
@@ -1041,7 +1085,7 @@ for GCC and Clang. GCC 13.3.0 (`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`)
 reported 0 warnings. Clang 18.1.3 (`Ubuntu clang version 18.1.3 (1ubuntu1)`)
 reported 0 warnings. `CONFIG_INTEL_RAPL=m` selects `CONFIG_INTEL_RAPL_CORE=m`,
 which builds that object. Linux 7.4 has no `CONFIG_INTEL_RAPL_COMMON` symbol.
-The series is strict-replay verified: 123 patches, `0000` through `0152`
+The series is strict-replay verified: 128 patches, `0000` through `0153`
 including `0149`, applied with `patch -Np1 -F0`, and the unique-context
 check printed nothing. Live PL1/PL2 persistence across hibernation needs
 physical Intel laptop hardware (`rgx1gen11`, `rglat5340`, `rgSURFLat`).
@@ -1060,14 +1104,20 @@ uses QEMU 8.2.2 with that EDX set to `0x10` when it was 0, and with
 MWAIT ECX bit 0 accepted. The driver is `intel_idle`. The states are
 `POLL`, `C1`, and `C1E`. The unpatched `uname -rv` was `7.4.0 #1 SMP
 PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the
-result was `intel-idle-cst: result kernel=old driver=intel_idle model=94 prefer_present=0 prefer_cst=missing`.
+result was
+`intel-idle-cst: result kernel=old driver=intel_idle model=94 prefer_present=0 prefer_cst=missing`.
 The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec
 2025 00:00:00 +0000`. With this patch the result was
 `intel-idle-cst: result kernel=new driver=intel_idle model=94 prefer_present=1 prefer_cst=N`.
 Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `drivers/idle/intel_idle.o` has no warning with
 `W=1` for GCC 13.3.0 or Clang 18.1.3. An empty ACPI `_CST` table is not
-what this guest produces. Skylake uses the native table.
+what this guest produces. Skylake uses the native table, so this guest
+checks that the parameter is present and reads `prefer_cst=N`. An empty
+`_CST` and switching with `prefer_cst=1` were verified in audit boots
+that supplied a custom ACPI table. The carried commit message combines
+and rewrites the two upstream commit messages, `61f0ab20b98e` and
+`1d7b1029b36f`. The shipping config leaves KASAN and lockdep off.
 `ci/intel-idle-cst-guard` runs that guest.
 
 | Change | Before | After | Guest |
@@ -1087,8 +1137,10 @@ virtio-blk, crc32c, generic KASAN and lockdep. `uname -r` printed 7.4.0.
 The file is 8192 bytes. `pread` at offset 4096 asks for 8192. The second
 page of that buffer is `PROT_NONE`. A second `pread` uses two writable
 pages, and the first byte of its second page starts as `0xee`. Without
-this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192`.
-With this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192`.
+this patch the result was
+`iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192`.
+With this patch the result was
+`iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192`.
 The `PROT_NONE` read returned 4096 on both kernels and those bytes
 matched the file. The byte past that count was 0 without the patch and
 238 with it. Neither guest reported a KASAN fault or a lockdep warning,
@@ -1102,7 +1154,8 @@ is a multiple of the block. The host has no KVM device.
 | `0141`, `O_DIRECT` `pread` at offset 4096 for 8192 on an 8192-byte btrfs file, first byte of the writable page past the returned count | `good_tail=0` | `good_tail=238` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `PROT_NONE` returns 4096 on both because btrfs passes `IOMAP_DIO_PARTIAL` |
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
-waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
+waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason
+and
 the commands.
 
 ## Build one profile
@@ -1205,7 +1258,8 @@ the version has one, and then the whole series with
 `scripts/linux-rg-rebase-apply`.
 
 A `pkgver` without `.archN`, such as `7.4`, is a kernel.org release that Arch
-has not tagged yet. `docs/patches.org` says what to change when the tag is there.
+has not tagged yet. `docs/patches.org` says what to change when the tag is
+there.
 
 ## Measure a setting
 
@@ -1294,7 +1348,8 @@ not installed.
 `kvm status` prints those four parameters. `kvm wallclock-shield on`
 and `off` write `hide_host_wallclock`. `kvm stealtime-shield on` and `off`
 write `hide_host_steal_time`, which no profile changes. `kvm low-power on`
-and `off` write `low_power_mode`. `kvm halt-poll-cap` writes `halt_poll_ns_low_power` in
+and `off` write `low_power_mode`. `kvm halt-poll-cap` writes
+`halt_poll_ns_low_power` in
 nanoseconds, from 0 through 4294967295. The kernel default for that cap
 is 10000. `LINUX_RG_SYSROOT` prefixes `/proc` and `/sys` when a test has
 to point the command at a fixture. The default root is `/`.
@@ -1382,7 +1437,7 @@ foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
 effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
 does not apply to a child scope.
 
-## What v7.4-13 through v7.4-20 measured
+## What v7.4-13 through v7.4-21 measured
 
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
@@ -1390,7 +1445,8 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`,
 v7.4-18 shipped `0125` through `0131`,
 v7.4-19 shipped `0132` through `0138`, and
-v7.4-20 shipped `0139` through `0146`. `0147` is unreleased.
+v7.4-20 shipped `0139` through `0146`, and v7.4-21 shipped `0147`
+through `0153`.
 `0149` has no row in the tables below. It is compile-verified and
 strict-replay verified. A suspend longer than 71.6 minutes needs the
 Intel PCH on `rgx1gen11`, `rglat5340`, or `rgSURFLat`.
@@ -1488,16 +1544,23 @@ warning. `ci/memcg-high-overflow` runs that guest.
 
 - `CHANGELOG.md` -- what each tagged version brings
 - `docs/patches.org` -- carried, gated, and left out, with the source of each
-- `docs/v74-11-evidence.org` -- before and after for `0085`, `0088` to `0090`, `0092`, and `0097` to `0100`, which first shipped in v7.4-11, with the guest and the limits
-- `docs/v74-15-evidence.org` -- before and after for `0101` through `0112`, which shipped in v7.4-13, v7.4-14 and v7.4-15, with the guest and the limits
+- `docs/v74-11-evidence.org` -- before and after for `0085`, `0088` to `0090`,
+  `0092`, and `0097` to `0100`, which first shipped in v7.4-11, with the guest
+  and the limits
+- `docs/v74-15-evidence.org` -- before and after for `0101` through `0112`,
+  which shipped in v7.4-13, v7.4-14 and v7.4-15, with the guest and the limits
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
-- `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr cgroup slices
+- `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr cgroup
+  slices
 - `docs/slice-fq.org` -- `rg_slice_fq` and the io_uring BPF loop
-- `docs/privacy-preset.org` -- the opt-in privacy preset, the host-clock shield, and the supplicant hook
-- `docs/net-fence.org` -- BPF fences for the radios and for egress, and what stays open
+- `docs/privacy-preset.org` -- the opt-in privacy preset, the host-clock shield,
+  and the supplicant hook
+- `docs/net-fence.org` -- BPF fences for the radios and for egress, and what
+  stays open
 - `docs/agent-taint.org` -- cgroup latch after a marked file is opened
-- `docs/sandbox.org` -- sensor fence, io_uring sandbox, Landlock through ABI 12, and `mseal`
+- `docs/sandbox.org` -- sensor fence, io_uring sandbox, Landlock through ABI 12,
+  and `mseal`
 - `docs/oomd.org` -- BPF policy that selects what dies when memory runs out
 - `docs/tailscale.org` -- policy rules beside the egress fence
 - `docs/warp.org` -- `warpctl`, the session plane, and secret taint
@@ -1513,128 +1576,307 @@ started by hand.
 runs on Mondays. The second list runs only when started by hand.
 `package.yml` runs on a `v*` tag and when started by hand.
 
-- `.github/workflows/agent-taint.yml` -- the cgroup taint latch and non-loopback egress, in a virtual machine
-- `.github/workflows/amd-pstate.yml` -- resume clamp, policy limits, and `amd_prefcore` with no value, in a virtual machine
-- `.github/workflows/aslr-ro-after-init.yml` -- sub-page brk and stack entropy, and read-only init data, in a virtual machine
-- `.github/workflows/boot.yml` -- the series in a virtual machine, plain and with KASAN
-- `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with different `cpu.bore_burst_scale`, in a virtual machine
-- `.github/workflows/bpf-fault.yml` -- BPF programs and userfaultfd that handle page faults, in a virtual machine
-- `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an OOM policy and with one, in a virtual machine
-- `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
-- `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the ends of the subvolume sync queue, with `0109` and without it, in a virtual machine
-- `.github/workflows/btrfs-features-ioctl.yml` -- `BTRFS_IOC_GET_SUPPORTED_FEATURES` on `/dev/btrfs-control` with a 72-byte buffer at the end of a page whose next page is `PROT_NONE`, with `0145` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/btrfs-nowait-folio.yml` -- a delayed btrfs read holding a folio while another task calls `pwritev2` with `RWF_NOWAIT`, with `0134` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/btrfs-qgroup-sysfs.yml` -- quota off and on while another task reads `qgroups/0_<id>/referenced`, with `0129` and without it, with KASAN, lockdep, and delayed kobject release, in a virtual machine
-- `.github/workflows/btrfs-shrink-enospc.yml` -- a device shrink that fails relocation with `-ENOSPC`, then a write that needs a new chunk, with `0122` and without it, in a virtual machine
-- `.github/workflows/btrfs-subvol-wait.yml` -- `BTRFS_IOC_SUBVOL_SYNC_WAIT` after a subvolume deletion, and `FS_IOC_GETFSLABEL` into a buffer filled with `X`, with `0121` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/choke-ring-wrap.yml` -- interior CHOKe drops that wrap the packet ring, with `0131` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
-- `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
-- `.github/workflows/cpuidle-keep-paused.yml` -- `cpuidle_resume_and_unlock` while `cpuidle_pause()` is in effect, with `0148` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
-- `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, a dry-run when a newer 7.4.y tarball is published, and a run when its scripts change
-- `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
-- `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and `/proc/net`, with `0084` and without it, in a virtual machine
-- `.github/workflows/discard-gap.yml` -- a merged gapped discard cloned onto single-range virtio-blk, with `0113` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/dmcrypt-bench.yml` -- the default dm-crypt write workqueue against `no_write_workqueue` on a virtio disk; a push runs the short smoke on the runner's installed kernel
-- `.github/workflows/drm-dmem-cgroup.yml` -- `drm.weight` and the size of device-memory regions, in a virtual machine
-- `.github/workflows/dst-cacheline.yml` -- `dst_entry` cache lines and a multi-thread IPv4 loopback, with `0104` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with Rust and without it, in a virtual machine
-- `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel in a virtual machine, on a matching push and on Mondays
-- `.github/workflows/elevator-default.yml` -- eight `scsi_debug` LUNs and the quiesce under `elevator_set_default`, with `0114` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and uncompressed EROFS images with a memory limit, with `0100` and without it, in a virtual machine
-- `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
-- `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
-- `.github/workflows/fuse-async-ra.yml` -- a congested FUSE read across a split readahead window, with `0115` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/fuse-ioctl-enotsys.yml` -- a FUSE daemon that returns `ENOSYS` for `FUSE_IOCTL`, with `0146` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/fuse-writeback.yml` -- a short writeback `FUSE_WRITE` and a store into a bad inode, with `0119` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
-- `.github/workflows/gup-fast-batch.yml` -- `O_DIRECT` writes and `vmsplice` from 64 KiB folios, with `0102` and without it, in a virtual machine
-- `.github/workflows/htb-dequeue-spin.yml` -- an HTB leaf drops its last packet while a plug sibling is queued, with `0125` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
-- `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
-- `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
-- `.github/workflows/intel-idle-cst-guard.yml` -- `intel_idle` `prefer_cst` on `Skylake-Client`, with `0153` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/io-uring-bpf-loop-timeout.yml` -- a BPF loop with no completion pending; without `0128` the program sets no deadline and waits for the 3 s alarm, and with `0128` `loop_step` sets `timeout_ns`, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/io-uring-copy-file-range.yml` -- `IORING_OP_COPY_FILE_RANGE` (patch `0099`) on btrfs reflink vs two-stage splice, ext4, cross-fs, fixed files, and error paths in plain and KASAN+lockdep virtual machines
-- `.github/workflows/io-uring-epoll-fixed.yml` -- `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on a registered epoll fd, with `0118` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/io-uring-queue-fixes.yml` -- reproducers for 16 of the 24 io_uring fixes of `0106`, with it and without it, in virtual machines with KASAN and lockdep
-- `.github/workflows/iomap-dio-past-eof.yml` -- an `O_DIRECT` pread on btrfs that crosses EOF, with `0141` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
-- `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine
-- `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval jitter, in a virtual machine
-- `.github/workflows/kvm-coalesced-mmio.yml` -- a coalesced MMIO zone of size `0x80000000` and a 4-byte zone, with `0126` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/kvm-dirty-ring.yml` -- an unpushed dirty ring entry and one guest page, with `0110` and without it, plain and with KASAN+lockdep, in a virtual machine
-- `.github/workflows/kvm-ioeventfd-post-write.yml` -- doorbells of a small VM whose value a device thread gets, with `0107` and without it, plain and with KASAN+lockdep, in a virtual machine
-- `.github/workflows/kvm-max-vcpu-id.yml` -- `KVM_SET_BOOT_CPU_ID` for ids 4095, 4096, and 4097 on a VM with no vCPU, with `0142` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/kvm-set-vcpu-events.yml` -- `KVM_SET_VCPU_EVENTS` with `KVM_VCPUEVENT_VALID_TRIPLE_FAULT` on a VM that did not enable `KVM_CAP_X86_TRIPLE_FAULT_EVENT`, with `0137` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
-- `.github/workflows/landlock-tsync.yml` -- `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine
-- `.github/workflows/large-files.yml` -- the history for a file over 1 MiB, on every push and every pull request
-- `.github/workflows/llvm-lto.yml` -- a small kernel built with Clang ThinLTO, in a virtual machine
-- `.github/workflows/location-surfaces.yml` -- sensors, IPv6 addresses, and Wi-Fi scans as a user without privilege, in a virtual machine
-- `.github/workflows/loop-short-write.yml` -- a buffered loop write whose FUSE backing file returns a short sector-aligned count, with `0132` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` and `kernel.yama.mdwe_privileged`, in a virtual machine
-- `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of `struct memcg_bpf_ops`, in a virtual machine
-- `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel threads and from other cgroups, in a virtual machine
-- `.github/workflows/memcg-high-overflow.yml` -- a user task 2048 pages over `memory.high` of one page, with `0120` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/mptcp-tfo-siocinq.yml` -- `FIONREAD` on a passive MPTCP Fast Open socket, with `0136` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup rotation, with `0097` and without it, in a virtual machine
-- `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then file-cache reads in a 512 MiB guest
-- `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent hugepages after `systemd-tmpfiles --create`
-- `.github/workflows/net-fence.yml` -- the radio, Bluetooth, and egress fences in a virtual machine
-- `.github/workflows/net-fq-vsock.yml` -- `fq` on an Ethernet device and `/dev/vhost-vsock`, in a virtual machine
-- `.github/workflows/net-secret.yml` -- ICMP Timestamp replies and the TCP secret of a network namespace, with `0061` and without it
-- `.github/workflows/nohz-poll-tick.yml` -- the local timer after polling idle on a `nohz_full` CPU, with `0116` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/nohz-reset-got-idle-tick.yml` -- `got_idle_tick` across two dynticks idle periods, with `0147` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine
-- `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
-- `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
-- `.github/workflows/psi-trigger-last-byte.yml` -- a 21-byte PSI trigger write with no newline, with `0140` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/qdisc-stab.yml` -- a rejected netem change that carries an empty size table, with `0108` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/qfq-slot-rotation.yml` -- TBF over QFQ, with `0130` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with the open file that minted them, in a virtual machine
-- `.github/workflows/rg-shmring.yml` -- `/dev/rg_shmring`, including a 1000000-message run and the unload, in a virtual machine
-- `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through `/dev/uhid`, with Rust and without it, in a virtual machine
-- `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in a virtual machine
-- `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox, Landlock ABI 12, and `mseal`, in a virtual machine
-- `.github/workflows/sched-deadline.yml` -- a throttled `SCHED_DEADLINE` task switched out and back, and a second 3.1 s/4 s reservation, with `0111` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/sched-keep-params.yml` -- `sched_setattr` with `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE`, with `0144` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/scx-fair-wake-node.yml` -- fair load at the switch to `sched_ext`, the CPU-selected flag of queued wakeups, and idle searches past a node without CPUs, with `0103` and without it, with KASAN+lockdep, in a virtual machine
-- `.github/workflows/scx-idle-accounting.yml` -- `sched_ext` idle-throttled cgroup `cpu.stat` and `cpu.max` accounting with `0089` and without it, plain and with KASAN+lockdep, in a virtual machine
-- `.github/workflows/scx-rg-seat.yml` -- `cpu.weight`, `cpu.max`, and the longest stall of a task under `scx_rg_seat`, plain and with KASAN+lockdep, in a virtual machine
-- `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
-- `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
-- `.github/workflows/so-passcred-thread.yml` -- `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` datagram socket, with `0138` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
-- `.github/workflows/tcp-bind-odd-port.yml` -- `bind()` to port 0 in a three-port `ip_local_port_range`, with `0139` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/tcp-v6-reconnect.yml` -- an IPv6 socket reconnects from `::ffff:127.0.0.1` through `AF_UNSPEC` to `::1` and injects 24 segments, with `0124` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/tcp-zerocopy-leftover.yml` -- two `TCP_ZEROCOPY_RECEIVE` calls on one 8192-byte loopback skb, with `0143` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk regressions, multi-run benchmark against `none` and `mq-deadline`, and live attach/detach stress, in a virtual machine
-- `.github/workflows/usb-deny.yml` -- new USB devices, a gadget, and alternate modes with `kernel.deny_new_usb` at 0 and at 1
-- `.github/workflows/virtio-blk-cache-restore.yml` -- virtio-blk `cache_type` set to write through, then a PCI function reset, with `0133` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/vm-guest.yml` -- the `rgx1gen11` profile as a guest: virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`, and `binfmt_misc`
-- `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth peer, in a virtual machine
-- `.github/workflows/warp-userspace.yml` -- the sealed Warp session, plain and with KASAN
-- `.github/workflows/warp-vm.yml` -- the warp guest launcher in a virtual machine
-- `.github/workflows/xfs-inode32-remount.yml` -- remount an inode32 XFS filesystem by device path with noatime, with `0135` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/xfs-shutdown-remount.yml` -- shut down a mounted XFS filesystem, then `mount -o remount,ro` and `mount -o remount,rw`, with `0127` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/xfs-willneed.yml` -- 40 `POSIX_FADV_WILLNEED` calls on an XFS file while a buffered write loops, with `0117` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual machine
-- `.github/workflows/zram-streams.yml` -- zram in every configuration with GCC and Clang, then checked and measured with `0086` and without it, in a virtual machine
-- `.github/workflows/zram-writeback.yml` -- the same zram `page_index` written back twice, with `0123` and without it, with KASAN and lockdep, in a virtual machine
-- `.github/workflows/zswap-writeback.yml` -- zswap writeback of a cgroup at `memory.max`, with `0112` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/agent-taint.yml` -- the cgroup taint latch and non-loopback
+  egress, in a virtual machine
+- `.github/workflows/amd-pstate.yml` -- resume clamp, policy limits, and
+  `amd_prefcore` with no value, in a virtual machine
+- `.github/workflows/aslr-ro-after-init.yml` -- sub-page brk and stack entropy,
+  and read-only init data, in a virtual machine
+- `.github/workflows/boot.yml` -- the series in a virtual machine, plain and
+  with KASAN
+- `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with
+  different `cpu.bore_burst_scale`, in a virtual machine
+- `.github/workflows/bpf-fault.yml` -- BPF programs and userfaultfd that handle
+  page faults, in a virtual machine
+- `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an
+  OOM policy and with one, in a virtual machine
+- `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the
+  io_uring BPF loop, in a virtual machine
+- `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the
+  ends of the subvolume sync queue, with `0109` and without it, in a virtual
+  machine
+- `.github/workflows/btrfs-features-ioctl.yml` --
+  `BTRFS_IOC_GET_SUPPORTED_FEATURES` on `/dev/btrfs-control` with a 72-byte
+  buffer at the end of a page whose next page is `PROT_NONE`, with `0145` and
+  without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/btrfs-nowait-folio.yml` -- a delayed btrfs read holding a
+  folio while another task calls `pwritev2` with `RWF_NOWAIT`, with `0134` and
+  without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/btrfs-qgroup-sysfs.yml` -- quota off and on while another
+  task reads `qgroups/0_<id>/referenced`, with `0129` and without it, with
+  KASAN, lockdep, and delayed kobject release, in a virtual machine
+- `.github/workflows/btrfs-shrink-enospc.yml` -- a device shrink that fails
+  relocation with `-ENOSPC`, then a write that needs a new chunk, with `0122`
+  and without it, in a virtual machine
+- `.github/workflows/btrfs-subvol-wait.yml` -- `BTRFS_IOC_SUBVOL_SYNC_WAIT`
+  after a subvolume deletion, and `FS_IOC_GETFSLABEL` into a buffer filled with
+  `X`, with `0121` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/choke-ring-wrap.yml` -- interior CHOKe drops that wrap the
+  packet ring, with `0131` and without it, with KASAN and lockdep, in a virtual
+  machine
+- `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every
+  push and every pull request
+- `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of
+  `0017`, in a virtual machine
+- `.github/workflows/cpuidle-keep-paused.yml` -- `cpuidle_resume_and_unlock`
+  while `cpuidle_pause()` is in effect, with `0148` and without it, with KASAN
+  and lockdep, in a virtual machine
+- `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against
+  the v7.4-1 tree and this one
+- `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series,
+  a dry-run when a newer 7.4.y tarball is published, and a run when its scripts
+  change
+- `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual
+  machine
+- `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and
+  `/proc/net`, with `0084` and without it, in a virtual machine
+- `.github/workflows/discard-gap.yml` -- a merged gapped discard cloned onto
+  single-range virtio-blk, with `0113` and without it, with KASAN and lockdep,
+  in a virtual machine
+- `.github/workflows/dmcrypt-bench.yml` -- the default dm-crypt write workqueue
+  against `no_write_workqueue` on a virtio disk; a push runs the short smoke on
+  the runner's installed kernel
+- `.github/workflows/drm-dmem-cgroup.yml` -- `drm.weight` and the size of
+  device-memory regions, in a virtual machine
+- `.github/workflows/dst-cacheline.yml` -- `dst_entry` cache lines and a
+  multi-thread IPv4 loopback, with `0104` and without it, with KASAN and
+  lockdep, in a virtual machine
+- `.github/workflows/edid-scrub.yml` -- monitor EDID as a user and as root, with
+  Rust and without it, in a virtual machine
+- `.github/workflows/eessi-client.yml` -- the `eessi/` packages on Arch's kernel
+  in a virtual machine, on a matching push and on Mondays
+- `.github/workflows/elevator-default.yml` -- eight `scsi_debug` LUNs and the
+  quiesce under `elevator_set_default`, with `0114` and without it, with KASAN
+  and lockdep, in a virtual machine
+- `.github/workflows/erofs-dontcache.yml` -- `RWF_DONTCACHE` reads of LZ4 and
+  uncompressed EROFS images with a memory limit, with `0100` and without it, in
+  a virtual machine
+- `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans
+  with `block.no_part_scan`, in a virtual machine
+- `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`,
+  `fq_pie`, `drr` and `sfq`, in a virtual machine
+- `.github/workflows/fuse-async-ra.yml` -- a congested FUSE read across a split
+  readahead window, with `0115` and without it, with KASAN and lockdep, in a
+  virtual machine
+- `.github/workflows/fuse-ioctl-enotsys.yml` -- a FUSE daemon that returns
+  `ENOSYS` for `FUSE_IOCTL`, with `0146` and without it, with KASAN and lockdep,
+  in a virtual machine
+- `.github/workflows/fuse-writeback.yml` -- a short writeback `FUSE_WRITE` and a
+  store into a bad inode, with `0119` and without it, with KASAN and lockdep, in
+  a virtual machine
+- `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a
+  `guest_memfd`, and convert one page on a software-protected VM
+- `.github/workflows/gup-fast-batch.yml` -- `O_DIRECT` writes and `vmsplice`
+  from 64 KiB folios, with `0102` and without it, in a virtual machine
+- `.github/workflows/htb-dequeue-spin.yml` -- an HTB leaf drops its last packet
+  while a plug sibling is queued, with `0125` and without it, with KASAN and
+  lockdep, in a virtual machine
+- `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power
+  readings as root and as a user without privilege, in a virtual machine
+- `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and
+  set to 1 on a mocked hybrid processor, in a virtual machine
+- `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a
+  virtual machine
+- `.github/workflows/intel-idle-cst-guard.yml` -- `intel_idle` `prefer_cst` on
+  `Skylake-Client`, with `0153` and without it, with KASAN and lockdep, in a
+  virtual machine
+- `.github/workflows/io-uring-bpf-loop-timeout.yml` -- a BPF loop with no
+  completion pending; without `0128` the program sets no deadline and waits for
+  the 3 s alarm, and with `0128` `loop_step` sets `timeout_ns`, with KASAN and
+  lockdep, in a virtual machine
+- `.github/workflows/io-uring-copy-file-range.yml` --
+  `IORING_OP_COPY_FILE_RANGE` (patch `0099`) on btrfs reflink vs two-stage
+  splice, ext4, cross-fs, fixed files, and error paths in plain and
+  KASAN+lockdep virtual machines
+- `.github/workflows/io-uring-epoll-fixed.yml` -- `IORING_OP_EPOLL_CTL` with
+  `IOSQE_FIXED_FILE` on a registered epoll fd, with `0118` and without it, with
+  KASAN and lockdep, in a virtual machine
+- `.github/workflows/io-uring-queue-fixes.yml` -- reproducers for 16 of the 24
+  io_uring fixes of `0106`, with it and without it, in virtual machines with
+  KASAN and lockdep
+- `.github/workflows/iomap-dio-past-eof.yml` -- an `O_DIRECT` pread on btrfs
+  that crosses EOF, with `0141` and without it, with KASAN and lockdep, in a
+  virtual machine
+- `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a
+  user without privilege, in a virtual machine
+- `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed
+  SipHash, in a virtual machine
+- `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval
+  jitter, in a virtual machine
+- `.github/workflows/kvm-coalesced-mmio.yml` -- a coalesced MMIO zone of size
+  `0x80000000` and a 4-byte zone, with `0126` and without it, with KASAN and
+  lockdep, in a virtual machine
+- `.github/workflows/kvm-dirty-ring.yml` -- an unpushed dirty ring entry and one
+  guest page, with `0110` and without it, plain and with KASAN+lockdep, in a
+  virtual machine
+- `.github/workflows/kvm-ioeventfd-post-write.yml` -- doorbells of a small VM
+  whose value a device thread gets, with `0107` and without it, plain and with
+  KASAN+lockdep, in a virtual machine
+- `.github/workflows/kvm-max-vcpu-id.yml` -- `KVM_SET_BOOT_CPU_ID` for ids 4095,
+  4096, and 4097 on a VM with no vCPU, with `0142` and without it, with KASAN
+  and lockdep, in a virtual machine
+- `.github/workflows/kvm-set-vcpu-events.yml` -- `KVM_SET_VCPU_EVENTS` with
+  `KVM_VCPUEVENT_VALID_TRIPLE_FAULT` on a VM that did not
+   enable `KVM_CAP_X86_TRIPLE_FAULT_EVENT`, with `0137` and without it, with
+  KASAN and lockdep, in a virtual machine
+- `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt
+  polling of KVM, in a virtual machine
+- `.github/workflows/landlock-tsync.yml` -- `/proc` while threads call
+  `landlock_restrict_self` with TSYNC, in a virtual machine
+- `.github/workflows/large-files.yml` -- the history for a file over 1 MiB, on
+  every push and every pull request
+- `.github/workflows/llvm-lto.yml` -- a small kernel built with Clang ThinLTO,
+  in a virtual machine
+- `.github/workflows/location-surfaces.yml` -- sensors, IPv6 addresses, and
+  Wi-Fi scans as a user without privilege, in a virtual machine
+- `.github/workflows/loop-short-write.yml` -- a buffered loop write whose FUSE
+  backing file returns a short sector-aligned count, with `0132` and without it,
+  with KASAN and lockdep, in a virtual machine
+- `.github/workflows/mdwe-priv-wx.yml` -- `PR_SET_MDWE` memfd `F_SEAL_WRITE` and
+  `kernel.yama.mdwe_privileged`, in a virtual machine
+- `.github/workflows/memcg-bpf-ops.yml` -- `linux-rg-memcg` and each callback of
+  `struct memcg_bpf_ops`, in a virtual machine
+- `.github/workflows/memcg-high.yml` -- `memory.high` for charges from kernel
+  threads and from other cgroups, in a virtual machine
+- `.github/workflows/memcg-high-overflow.yml` -- a user task 2048 pages over
+  `memory.high` of one page, with `0120` and without it, with KASAN and lockdep,
+  in a virtual machine
+- `.github/workflows/mptcp-tfo-siocinq.yml` -- `FIONREAD` on a passive MPTCP
+  Fast Open socket, with `0136` and without it, with KASAN and lockdep, in a
+  virtual machine
+- `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup
+  rotation, with `0097` and without it, in a virtual machine
+- `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then file-cache
+  reads in a 512 MiB guest
+- `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent
+  hugepages after `systemd-tmpfiles --create`
+- `.github/workflows/net-fence.yml` -- the radio, Bluetooth, and egress fences
+  in a virtual machine
+- `.github/workflows/net-fq-vsock.yml` -- `fq` on an Ethernet device and
+  `/dev/vhost-vsock`, in a virtual machine
+- `.github/workflows/net-secret.yml` -- ICMP Timestamp replies and the TCP
+  secret of a network namespace, with `0061` and without it
+- `.github/workflows/nohz-poll-tick.yml` -- the local timer after polling idle
+  on a `nohz_full` CPU, with `0116` and without it, with KASAN and lockdep, in a
+  virtual machine
+- `.github/workflows/nohz-reset-got-idle-tick.yml` -- `got_idle_tick` across two
+  dynticks idle periods, with `0147` and without it, with KASAN and lockdep, in
+  a virtual machine
+- `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page
+  cache of a file of root, in a virtual machine
+- `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a
+  session plane, plain and with KASAN
+- `.github/workflows/process-madvise.yml` -- `process_madvise` on a child
+  without `CAP_SYS_NICE`, in a virtual machine
+- `.github/workflows/psi-trigger-last-byte.yml` -- a 21-byte PSI trigger write
+  with no newline, with `0140` and without it, with KASAN and lockdep, in a
+  virtual machine
+- `.github/workflows/qdisc-stab.yml` -- a rejected netem change that carries an
+  empty size table, with `0108` and without it, with KASAN and lockdep, in a
+  virtual machine
+- `.github/workflows/qfq-slot-rotation.yml` -- TBF over QFQ, with `0130` and
+  without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline
+  or with the open file that minted them, in a virtual machine
+- `.github/workflows/rg-shmring.yml` -- `/dev/rg_shmring`, including a
+  1000000-message run and the unload, in a virtual machine
+- `.github/workflows/rust-hid-guard.yml` -- HID report descriptors through
+  `/dev/uhid`, with Rust and without it, in a virtual machine
+- `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in
+  a virtual machine
+- `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox,
+  Landlock ABI 12, and `mseal`, in a virtual machine
+- `.github/workflows/sched-deadline.yml` -- a throttled `SCHED_DEADLINE` task
+  switched out and back, and a second 3.1 s/4 s reservation, with `0111` and
+  without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/sched-keep-params.yml` -- `sched_setattr` with
+  `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE`, with `0144`
+  and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/scx-fair-wake-node.yml` -- fair load at the switch to
+  `sched_ext`, the CPU-selected flag of queued wakeups, and idle searches past a
+  node without CPUs, with `0103` and without it, with KASAN+lockdep, in a
+  virtual machine
+- `.github/workflows/scx-idle-accounting.yml` -- `sched_ext` idle-throttled
+  cgroup `cpu.stat` and `cpu.max` accounting with `0089` and without it, plain
+  and with KASAN+lockdep, in a virtual machine
+- `.github/workflows/scx-rg-seat.yml` -- `cpu.weight`, `cpu.max`, and the
+  longest stall of a task under `scx_rg_seat`, plain and with KASAN+lockdep, in
+  a virtual machine
+- `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees
+  of slab objects, with `CONFIG_SLAB_CANARY` and without it
+- `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded
+  working set, in a virtual machine
+- `.github/workflows/so-passcred-thread.yml` -- `setsockopt(SO_PASSCRED_THREAD)`
+  on an `AF_UNIX` datagram socket, with `0138` and without it, with KASAN and
+  lockdep, in a virtual machine
+- `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress
+  fence, in a virtual machine
+- `.github/workflows/tcp-bind-odd-port.yml` -- `bind()` to port 0 in a
+  three-port `ip_local_port_range`, with `0139` and without it, with KASAN and
+  lockdep, in a virtual machine
+- `.github/workflows/tcp-v6-reconnect.yml` -- an IPv6 socket reconnects from
+  `::ffff:127.0.0.1` through `AF_UNSPEC` to `::1` and injects 24 segments, with
+  `0124` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/tcp-zerocopy-leftover.yml` -- two `TCP_ZEROCOPY_RECEIVE`
+  calls on one 8192-byte loopback skb, with `0143` and without it, with KASAN
+  and lockdep, in a virtual machine
+- `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk
+  regressions, multi-run benchmark against `none` and `mq-deadline`, and live
+  attach/detach stress, in a virtual machine
+- `.github/workflows/usb-deny.yml` -- new USB devices, a gadget, and alternate
+  modes with `kernel.deny_new_usb` at 0 and at 1
+- `.github/workflows/virtio-blk-cache-restore.yml` -- virtio-blk `cache_type`
+  set to write through, then a PCI function reset, with `0133` and without it,
+  with KASAN and lockdep, in a virtual machine
+- `.github/workflows/vm-guest.yml` -- the `rgx1gen11` profile as a guest:
+  virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`, and
+  `binfmt_misc`
+- `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth
+  peer, in a virtual machine
+- `.github/workflows/warp-userspace.yml` -- the sealed Warp session, plain and
+  with KASAN
+- `.github/workflows/warp-vm.yml` -- the warp guest launcher in a virtual
+  machine
+- `.github/workflows/xfs-inode32-remount.yml` -- remount an inode32 XFS
+  filesystem by device path with noatime, with `0135` and without it, with KASAN
+  and lockdep, in a virtual machine
+- `.github/workflows/xfs-shutdown-remount.yml` -- shut down a mounted XFS
+  filesystem, then `mount -o remount,ro` and `mount -o remount,rw`, with `0127`
+  and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/xfs-willneed.yml` -- 40 `POSIX_FADV_WILLNEED` calls on an
+  XFS file while a buffered write loops, with `0117` and without it, with KASAN
+  and lockdep, in a virtual machine
+- `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process
+  of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual
+  machine
+- `.github/workflows/zram-streams.yml` -- zram in every configuration with GCC
+  and Clang, then checked and measured with `0086` and without it, in a virtual
+  machine
+- `.github/workflows/zram-writeback.yml` -- the same zram `page_index` written
+  back twice, with `0123` and without it, with KASAN and lockdep, in a virtual
+  machine
+- `.github/workflows/zswap-writeback.yml` -- zswap writeback of a cgroup at
+  `memory.max`, with `0112` and without it, with KASAN and lockdep, in a virtual
+  machine
 
 Started by hand:
 
-- `.github/workflows/compare.yml` -- Arch's kernel against the generic profile, with programs from EESSI
-- `.github/workflows/disk.yml` -- `none`, `mq-deadline`, `kyber`, and `bfq`, and the dm-crypt write queues, on the disks named in `ci/disk/report.py`
-- `.github/workflows/fuse-uring.yml` -- `/dev/fuse` against FUSE over io_uring, with libfuse `passthrough_hp`
-- `.github/workflows/schedulers.yml` -- `scx_lavd`, `scx_bpfland`, `scx_p2dq`, and `scx_rusty` in a guest, and only from the default branch
-- `.github/workflows/tcp.yml` -- `cubic`, `bbr`, `bbr3`, and `bbrrg` on the lines in `ci/tcp/lines.json`
-- `.github/workflows/text-folios.yml` -- this kernel with `0037` and without it; `PKGBUILD` does not apply `0037`
+- `.github/workflows/compare.yml` -- Arch's kernel against the generic profile,
+  with programs from EESSI
+- `.github/workflows/disk.yml` -- `none`, `mq-deadline`, `kyber`, and `bfq`, and
+  the dm-crypt write queues, on the disks named in `ci/disk/report.py`
+- `.github/workflows/fuse-uring.yml` -- `/dev/fuse` against FUSE over io_uring,
+  with libfuse `passthrough_hp`
+- `.github/workflows/schedulers.yml` -- `scx_lavd`, `scx_bpfland`, `scx_p2dq`,
+  and `scx_rusty` in a guest, and only from the default branch
+- `.github/workflows/tcp.yml` -- `cubic`, `bbr`, `bbr3`, and `bbrrg` on the
+  lines in `ci/tcp/lines.json`
+- `.github/workflows/text-folios.yml` -- this kernel with `0037` and without it;
+  `PKGBUILD` does not apply `0037`
 - `.github/workflows/thp.yml` -- transparent hugepage modes on EESSI programs
-- `.github/workflows/tmpfs-compaction.yml` -- tmpfs `huge=advise` against `huge=within_size`, and `vm.compaction_proactiveness` 20 (the kernel default) against 0
+- `.github/workflows/tmpfs-compaction.yml` -- tmpfs `huge=advise` against
+  `huge=within_size`, and `vm.compaction_proactiveness` 20 (the kernel default)
+  against 0
 
 On a `v*` tag, and when started by hand:
 

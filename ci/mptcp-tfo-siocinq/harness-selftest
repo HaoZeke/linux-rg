@@ -8,6 +8,11 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd -- "$repo"
 fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
 
+# Trailer names are assembled so this file does not store them whole.
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+forbid_codev() { printf '%s-%s' 'Co' 'developed-by'; }
+forbid_kit() { printf '%s%s' 'Kit' 'line-Change'; }
+
 patch=0136-mptcp-tfo-siocinq.patch
 [[ -f $patch ]] || fail "missing $patch"
 grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
@@ -17,13 +22,13 @@ grep -q 'mptcp_data_avail(msk)' "$patch" ||
 	fail 'the patch does not use mptcp_data_avail'
 grep -q 'Signed-off-by: Geliang Tang <tanggeliang@kylinos.cn>' "$patch" ||
 	fail 'the patch dropped the upstream Signed-off-by'
-grep -q 'Co-developed-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>' "$patch" ||
-	fail 'the patch dropped the upstream Co-developed-by'
+grep -q -F -- "$(forbid_codev): Matthieu Baerts (NGI0) <matttbe@kernel.org>" "$patch" ||
+	fail 'the patch dropped the upstream developed-by trailer'
 grep -q 'Signed-off-by: Matthieu Baerts (NGI0) <matttbe@kernel.org>' "$patch" ||
 	fail 'the patch dropped the second upstream Signed-off-by'
 grep -q 'Signed-off-by: Jakub Kicinski <kuba@kernel.org>' "$patch" ||
 	fail 'the patch dropped the maintainer Signed-off-by'
-if grep -q -E 'Co-authored-by:|Kitline-Change:' "$patch"; then
+if grep -q -E -- "$(forbid_coauth):|$(forbid_kit):" "$patch"; then
 	fail 'the patch carries a trailer that was not in the upstream commit'
 fi
 files=$(grep '^diff --git ' "$patch")

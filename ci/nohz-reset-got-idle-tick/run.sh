@@ -64,7 +64,7 @@ check_log() {
 	local log=$1 kind=$2 status=$3
 	local result reason='' tag
 	local tick_fired stale before after reported cleared skipped stopped
-	local cpu timer_cpu result_at dump_at
+	local cpu timer_cpu why result_at dump_at
 
 	if [[ $status -eq 124 || $status -eq 137 ]]; then
 		printf 'FAIL: QEMU timed out, see %s\n' "$log" >&2

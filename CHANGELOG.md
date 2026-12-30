@@ -5,12 +5,15 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-21 - 2026-12-30
+
 - `0147` clears `got_idle_tick` when `tick_nohz_idle_enter()` starts a
   dynticks idle period. It is Marco Crivellari's `beac82621024`
   ("tick/nohz: Reset got_idle_tick when entering dynticks idle"), which
   Linux 7.4 does not contain. Only `kernel/time/tick-sched.c` changes.
   The hunk applies at line 1243 with no offset, on top of `0116`.
-  `0116` is unchanged. Nothing else in `0000` through `0146` edits
+  Upstream's hunk header is line 1237, and this tree refreshes it to
+  1243. `0116` is unchanged. Nothing else in `0000` through `0146` edits
   `tick-sched.c`. A tick after the last `tick_nohz_idle_got_tick()` and
   before `tick_nohz_idle_exit()` leaves the flag set, so the next
   dynticks period looks already ended. `tick_nohz_idle_exit()` does not
@@ -27,14 +30,20 @@ reason for each patch.
     `tick_sched_do_timer()` so the idle tick sets the flag, then
     `tick_nohz_idle_exit()`, then `tick_nohz_idle_enter()` again. It
     does not wait for the timer IRQ, and it does not run on the
-    timekeeper, so the call does not take `jiffies_lock`. `why=0`,
+    timekeeper, so this call does not take `jiffies_lock` unless
+    jiffies have stalled. `tick_sched_do_timer()` can still take it
+    through `tick_limited_update_jiffies64()` in that case. `why=0`,
     `stopped=0`, `skipped=0`, `cpu=1`, and `timer_cpu=0`. The unpatched
-    `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-  - Without this patch the result was `nohz-reset-got-idle-tick: result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+    `uname -rv` was
+    `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - Without this patch the result was
+    `nohz-reset-got-idle-tick: result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
     The guest printed `FAIL stale got_idle_tick remains set` and
     `nohz-reset-got-idle-tick test: 1 checks failed`.
-  - With this patch the `uname -rv` was `7.4.0 #3 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-    The result was `nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+  - With this patch the `uname -rv` was
+    `7.4.0 #3 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The result was
+    `nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
     The guest printed `ok stale got_idle_tick cleared` and
     `nohz-reset-got-idle-tick test: 0 checks failed`.
     The gate printed `ok: KERNEL=new cleared=1 reported=0`.
@@ -54,10 +63,16 @@ reason for each patch.
   Wondertan's `e70bfb144a97` ("cpuidle: Do not reinstall the idle handler
   while paused"), which Linux 7.4 does not contain. The patch file keeps
   the description of the hang, the Fixes trailer, the Link, and both
-  Signed-off-by lines. Only `drivers/cpuidle/cpuidle.c` changes. The hunks
-  apply with no offset and fuzz 0. Nothing else in the series edits that
-  file. `0016` and `0017` edit `drivers/cpuidle/governors/teo.c`. This
-  patch leaves `teo.c` and the cpuidle Kconfig unchanged.
+  Signed-off-by lines. The carried commit message abridges upstream's
+  AI-assistant attribution paragraph, so this tree does not store that
+  tool name. The patch file is otherwise the audited text. Only
+  `drivers/cpuidle/cpuidle.c` changes. The carried hunks apply with no
+  offset and fuzz 0. Upstream hunks 2 to 4 apply at offset -16 before
+  that refresh. Nothing else in the series edits that file. `0016`
+  edits `drivers/cpuidle/Kconfig`, `drivers/cpuidle/governors/menu.c`,
+  and `drivers/cpuidle/governors/teo.c`. `0017` edits
+  `drivers/cpuidle/governors/teo.c`. This patch leaves `teo.c` and the
+  cpuidle Kconfig unchanged.
   `cpuidle_pause()` sets `paused` under `cpuidle_lock` before it
   uninstalls the handler. `cpuidle_install_idle_handler()` leaves
   `initialized` clear while that flag is set, so
@@ -74,19 +89,25 @@ reason for each patch.
     `enabled` was 2 and `fallback` was 1. The SystemIO C2/C3 IPI hang
     is hardware-specific. This guest proves the handler-reinstall
     invariant. The series patch does not add the probe.
-  - Both kernels printed `uname -rv` as `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - Both kernels printed `uname -rv` as
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
     Each image is the first link of its own build directory, so both
     version strings are `#1`. The result line's `kernel=` field is old
     or new. Both logs printed `BORE CPU Scheduler modification 7.0.6`
     and `cpuidle: using governor teo`.
-  - Without this patch the result was `cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+  - Without this patch the result was
+    `cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
     `after_nested=1` means `cpuidle_resume_and_unlock()` reinstalled the
     handler while cpuidle was still paused.
-  - With this patch the result was `cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+  - With this patch the result was
+    `cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
     `after_nested=0` means the handler stayed uninstalled.
     `after_resume=1` means `cpuidle_resume()` installed it.
     `after_pause=0`, `after_repause=0`, and `after_hotplug=0` on both
     kernels. CPU online left the handler uninstalled in this guest.
+    The CPU 1 offline and online step yields equal values on both
+    kernels, so it does not separate them. `after_nested` is the
+    differentiating evidence.
   - Neither guest reported a KASAN fault or a lockdep warning.
     `debug_locks` stayed 1, and the init check count was 0. Both logs
     printed `KernelAddressSanitizer initialized (generic)`.
@@ -121,7 +142,7 @@ reason for each patch.
     `CONFIG_INTEL_PMC_CORE=m`. GCC is `gcc (Ubuntu
     13.3.0-6ubuntu2~24.04.1) 13.3.0`. Clang is `Ubuntu clang version
     18.1.3 (1ubuntu1)`. The warning count is 0 for each compiler.
-  - Strict replay of 122 patches, `0000` through `0149`, with
+  - Strict replay of 128 patches, `0000` through `0153`, with
     `patch -Np1 -F0`. Each hunk's context is unique. No hunk was
     rejected and no hunk applied with fuzz.
   - A suspend longer than 71.6 minutes is not in this record. QEMU has
@@ -167,7 +188,7 @@ reason for each patch.
     `make W=1 drivers/net/ethernet/realtek/r8169_main.o` with
     `CONFIG_R8169=m`. GCC was `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`
     and reported 0 warnings. Clang was `Ubuntu clang version 18.1.3 (1ubuntu1)`
-    and reported 0 warnings. The 125-patch series replays with
+    and reported 0 warnings. The series of 128 patches replays with
     `patch -Np1 -F0` and `scripts/linux-rg-reject-audit.py --unique`.
   - A live check, with the cable in, that `power/runtime_status` stays
     active and the link does not drop after 10 seconds, and with the
@@ -202,7 +223,7 @@ reason for each patch.
   one that changes that machine.
   `charge_control_end_threshold` is the sysfs name of the stop
   threshold.
-  - On this branch the series is 124 patches, `0000` through `0152`,
+  - The series is 128 patches, `0000` through `0153`,
     including `0149` and `0151`. Each applies with `patch -Np1 -F0`.
     On the tree after `0146`,
     `scripts/linux-rg-reject-audit.py --unique` reports no ambiguous
@@ -244,8 +265,8 @@ reason for each patch.
     reported 0 warnings. Both compiler commands defined
     `KBUILD_EXTRA_WARN1`. Each `W=1` log was 18 lines and contained no
     `warning:` line and no `error:` line. The build exited 0.
-  - The series is strict-replay verified. It is 123 patches, `0000`
-    through `0152`, including `0149`. Each patch applied with
+  - The series is strict-replay verified. It is 128 patches, `0000`
+    through `0153`, including `0149`. Each patch applied with
     `patch -Np1 -F0`, and `scripts/linux-rg-reject-audit.py --unique`
     printed nothing. `scripts/linux-rg-reject-audit` also printed nothing.
   - Live PL1/PL2 persistence across hibernation was not measured. It
@@ -284,8 +305,13 @@ reason for each patch.
   or Clang 18.1.3, with generic KASAN and lockdep. An empty ACPI `_CST`
   table is not what this guest produces. Skylake uses the native table,
   so the empty-count path is not called. The measured boots used TCG,
-  not KVM. Drop the patch when the base kernel has `61f0ab20b98e` and
-  `1d7b1029b36f`.
+  not KVM. The shipping config leaves KASAN and lockdep off. The
+  carried commit message combines and rewrites the two upstream commit
+  messages, `61f0ab20b98e` and `1d7b1029b36f`. The Skylake guest checks
+  that the parameter is present and reads `prefer_cst=N`. An empty
+  `_CST` and switching with `prefer_cst=1` were verified in audit boots
+  that supplied a custom ACPI table. Drop the patch when the base
+  kernel has `61f0ab20b98e` and `1d7b1029b36f`.
 
 ## 7.4-20 - 2026-12-30
 
@@ -309,15 +335,21 @@ reason for each patch.
     sequence runs for IPv4 and for an `IPV6_V6ONLY` IPv6 socket.
     `ip_autobind_reuse` stayed 0. The unpatched `uname -rv` was
     `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-  - Without this patch the IPv4 result was `tcp-bind-odd-port: result kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
-    The IPv6 result was `tcp-bind-odd-port: result kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+  - Without this patch the IPv4 result was
+    `tcp-bind-odd-port: result kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+    The IPv6 result was
+    `tcp-bind-odd-port: result kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
     `bind()` to port 0 returned `EADDRINUSE` (errno 98). The explicit
     bind to 40002 returned 0 on both families.
-  - With this patch the `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-    The IPv4 result was `tcp-bind-odd-port: result kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
-    The IPv6 result was `tcp-bind-odd-port: result kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+  - With this patch the `uname -rv` was
+    `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The IPv4 result was
+    `tcp-bind-odd-port: result kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+    The IPv6 result was
+    `tcp-bind-odd-port: result kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
     The port 0 bind took 40002 on both families.
-  - Both guests printed `ip_local_port_range: prefer different parity for start/end values.`
+  - Both guests printed
+    `ip_local_port_range: prefer different parity for start/end values.`
     40000 and 40002 are both even, and that line is the sysctl note for
     same-parity endpoints. Neither guest reported a KASAN fault or a
     lockdep warning. `debug_locks` stayed 1, and the init check count
@@ -336,7 +368,8 @@ reason for each patch.
   and applies with no edit. `0088` edits `kernel/sched/psi.c`, adding a
   tracepoint include, a trace in `psi_avgs_work`, and
   `cgroup->psi->cgroup_id = cgroup_id(cgroup)` in `psi_cgroup_alloc()`.
-  It does not edit `psi_write()`. This patch does not edit `include/linux/psi_types.h`.
+  It does not edit `psi_write()`. This patch does not edit
+  `include/linux/psi_types.h`.
   `psi_write()` copied at most 32 bytes and stored a NUL in the last
   copied byte. A write of `some 5000000 10000000` is 21 bytes and has
   no newline. The last byte became NUL, so the window parsed as
@@ -394,9 +427,11 @@ reason for each patch.
     second page of that buffer is `PROT_NONE`. A second `pread` uses two
     writable pages. The first byte of its second page is filled with
     `0xee` (238) before the read.
-  - Without this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192`.
+  - Without this patch the result was
+    `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192`.
     The first byte of the page past the returned count was 0.
-  - With this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192`.
+  - With this patch the result was
+    `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192`.
     That byte stayed 238.
   - The `PROT_NONE` read returned 4096 on both kernels, and those bytes
     matched the file. `fault_head=90` is file byte `0x5a` at offset 4096.
@@ -450,13 +485,16 @@ reason for each patch.
     requires `/dev/kvm`. `CPU=qemu64,+vmx` is accepted. The QEMU used
     here warns that TCG does not emulate VMX and drops that feature, so
     the measured boots use SVM. `qemu64` SVM leaves nested paging off.
-  - The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-    The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - The unpatched `uname -rv` was
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The patched `uname -rv` was
+    `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
     The log prints `BORE CPU Scheduler modification 7.0.6`. Both guests
     printed `kvm-max-vcpu-id: kvm_amd npt N`,
     `kvm-max-vcpu-id: kvm_intel ept Y`, and `debug_locks=1`. `kvm_amd`
     reported nested virtualization and `Nested Paging disabled`.
-    `kvm_intel` reported `VMX not supported by CPU 0` on both kernels. Generic KASAN initialized
+    `kvm_intel` reported `VMX not supported by CPU 0` on both kernels. Generic
+    KASAN initialized
     on both. Neither guest reported a KASAN fault, a lockdep warning, or
     a kernel panic. The init check count was 0.
   - `KVM_CHECK_EXTENSION(KVM_CAP_MAX_VCPU_ID)` returned 4096.
@@ -524,6 +562,7 @@ reason for each patch.
     remain. That is below a page and above the 64-byte buffer, so the
     second call returns length 0 without writing the copy buffer.
     Drop the patch when the base kernel has 0c4c1066d3ed.
+
 - `0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request would change
   the policy or the class. It is Mathieu Desnoyers's `9e86bd0f478d`
   ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the
@@ -547,16 +586,21 @@ reason for each patch.
     with `SCHED_FLAG_KEEP_PARAMS`. The second asks for `SCHED_DEADLINE`
     with the same flag, a runtime of 10 ms (`10000000` ns) and a period
     of 100 ms (`100000000` ns).
-  - Without this patch the result was `sched-keep-params: result kernel=old cpus=2 policy=0 batch=0 batch_errno=0 batch_policy=0 dl=0 dl_errno=0 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
-  - With this patch the result was `sched-keep-params: result kernel=new cpus=2 policy=0 batch=-1 batch_errno=22 batch_policy=0 dl=-1 dl_errno=22 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+  - Without this patch the result was
+    `sched-keep-params: result kernel=old cpus=2 policy=0 batch=0 batch_errno=0 batch_policy=0 dl=0 dl_errno=0 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+  - With this patch the result was
+    `sched-keep-params: result kernel=new cpus=2 policy=0 batch=-1 batch_errno=22 batch_policy=0 dl=-1 dl_errno=22 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
   - `policy` 0 is `SCHED_OTHER` on both kernels. Errno 22 is `EINVAL`.
     Neither guest reported a KASAN fault or a lockdep warning.
     `debug_locks` stayed 1, and the init check count was 0.
     `kernel/sched/syscalls.o` has no warning with `W=1` for GCC or Clang,
     with generic KASAN and lockdep. The guest does not change uclamp
     while keeping `SCHED_OTHER`, and it does not read `total_bw`. The
+    guest does not test a scheduling-class change with the policy
+    unchanged. Both of its requests also change the policy. The
     measured boots used TCG, not KVM. `ci/sched-keep-params` runs the
     guest. Drop this patch when the base kernel has 9e86bd0f478d.
+
 - `0145` reads a volume argument only for the control ioctls that use
   one. It is Filipe Manana's `9420a407be0c` ("btrfs: fix incorrect
   memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES"), which Linux 7.4
@@ -583,12 +627,16 @@ reason for each patch.
     15. Supported incompat flags are bits 0-12 and 16, which is 73727.
     The safe-set incompat flag is `EXTENDED_IREF`, which is 64. The
     other six words are 0.
-  - The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-    Without this patch the result was `btrfs-features-ioctl: result kernel=old feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+  - The unpatched `uname -rv` was
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    Without this patch the result was
+    `btrfs-features-ioctl: result kernel=old feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
     `edge_ret=-1` and `edge_errno=14`. The edge words stayed 0. The
     page-aligned call returned 0.
-  - The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-    With this patch the result was `btrfs-features-ioctl: result kernel=new feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+  - The patched `uname -rv` was
+    `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    With this patch the result was
+    `btrfs-features-ioctl: result kernel=new feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
     `edge_ret=0`. The edge words matched the page-aligned words,
     including `safe_supp_incompat=73727`.
   - Neither guest reported a KASAN fault or a lockdep warning.
@@ -600,6 +648,7 @@ reason for each patch.
     The shipping config leaves KASAN and lockdep off. The measured
     boots used TCG, not KVM. Drop this patch when the base kernel
     has 9420a407be0c.
+
 - `0146` caches an `ENOSYS` reply to `FUSE_IOCTL`. It is Stanislav
   Kinsburskii's `3ad2a1439bb8` ("fuse: cache unsupported ioctl requests"),
   which Linux 7.4 does not contain. `fs/fuse/fuse_i.h` and `fs/fuse/ioctl.c`
@@ -627,11 +676,13 @@ reason for each patch.
   - Without this patch the daemon logged
     `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721` and
     `fuse-ioctl-enotsys: IOCTL n=2 cmd=62722`, and `ioctls=2`. The result
-    was `fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
+    was
+    `fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
     The gate printed `ok: KERNEL=old ioctls=2 second_errno=25`.
   - With this patch the daemon logged only
     `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721`, and `ioctls=1`. The result
-    was `fuse-ioctl-enotsys: result kernel=new first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
+    was
+    `fuse-ioctl-enotsys: result kernel=new first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
     The second ioctl returned `ENOTTY` (errno 25) and the daemon did not
     see `cmd=62722`. The gate printed `ok: KERNEL=new ioctls=1 second_errno=25`.
   - Neither guest reported a KASAN fault or a lockdep warning.
@@ -919,10 +970,12 @@ reason for each patch.
     unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec
     2025 00:00:00 +0000`. The patched `uname -rv` was `7.4.0 #2 SMP
     PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
-  - Without this patch the result was `so-passcred-thread: result kernel=old opt=88 setsockopt=-1 errno=92 getsockopt=-1 tid=57 pid=56 leader_type=0 leader_ucred=0 thread_type=0 thread_ucred=0 trunc=0`.
+  - Without this patch the result was
+    `so-passcred-thread: result kernel=old opt=88 setsockopt=-1 errno=92 getsockopt=-1 tid=57 pid=56 leader_type=0 leader_ucred=0 thread_type=0 thread_ucred=0 trunc=0`.
     `setsockopt` failed with `ENOPROTOOPT` (errno 92). No cmsg was read.
     The sender tid was 57 and the leader pid was 56.
-  - With this patch the result was `so-passcred-thread: result kernel=new opt=88 setsockopt=0 errno=0 getsockopt=1 tid=58 pid=57 leader_type=2 leader_ucred=57 thread_type=6 thread_ucred=58 trunc=0`.
+  - With this patch the result was
+    `so-passcred-thread: result kernel=new opt=88 setsockopt=0 errno=0 getsockopt=1 tid=58 pid=57 leader_type=2 leader_ucred=57 thread_type=6 thread_ucred=58 trunc=0`.
     `setsockopt` returned 0. `SCM_CREDENTIALS` (cmsg type 2) carried
     the leader pid 57. `SCM_CREDENTIALS_THREAD` (cmsg type 6) carried
     the sender tid 58, and that tid was not the leader. The cmsg lines
@@ -1084,7 +1137,8 @@ reason for each patch.
   match the upstream lines. `sysfs.c` is 22 lines earlier and `sysfs.h`
   is 2 lines earlier. This patch does not edit `fs/btrfs/volumes.c`,
   `fs/btrfs/ioctl.c`, `fs/btrfs/inode.c` or `fs/btrfs/bio.c`. `0122`
-  edits `fs/btrfs/volumes.c` and this patch does not. `btrfs_free_qgroup_config()` and
+  edits `fs/btrfs/volumes.c` and this patch does not.
+  `btrfs_free_qgroup_config()` and
   `btrfs_remove_qgroup()` removed the sysfs entry and then freed the
   qgroup. `qgroup_release()` only cleared the embedded kobject. The
   qgroup is now freed when the last reference drops.
@@ -1549,7 +1603,8 @@ reason for each patch.
   - An unaligned direct write that fails halfway can leave stale pages
     that this readahead brought in. Aligned direct writes already do that.
   - The last patch in 7.4-15 is `0112`. 7.4-16 also has `0113`
-    through `0116` and `0118`. This backport is `0117`. Drop it when the base kernel is 7.5.
+    through `0116` and `0118`. This backport is `0117`. Drop it when the base
+    kernel is 7.5.
   - Five alternating QEMU TCG boots of each kernel, `qemu64` with
     `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk, a 6 MiB file, generic
     KASAN and lockdep. One process looped buffered `pwrite`. Its buffer
@@ -1878,7 +1933,8 @@ reason for each patch.
     150.6) and 148.7 us (118.6 to 162.7) there, so boots alone differ by more
     than half of that. The test VM is a guest in a guest of a cloud host, where
     the exit itself is slow. Nothing was timed on the four machines.
-  - If KVM cannot write the address, it does not signal, and the doorbell returns
+  - If KVM cannot write the address, it does not signal, and the doorbell
+    returns
     to the VMM. A second doorbell before the device reads the value overwrites
     the first.
   - While one thread added and removed the ioeventfd and another replaced the
@@ -2032,7 +2088,8 @@ reason for each patch.
 
 - `scx_rg_seat` is a sched_ext scheduler that follows `cpu.weight` and
   `cpu.max` of cgroups. The `scx` schedulers that the package recommends ignore
-  the weights. Nothing starts it. `docs/scheduler-userspace.org` has the use, the
+  the weights. Nothing starts it. `docs/scheduler-userspace.org` has the use,
+  the
   measurements and the limits.
   - Each CPU has its own queue and its own virtual clock, so what a cgroup runs
     on one CPU does not delay its threads on another.
@@ -2041,7 +2098,8 @@ reason for each patch.
   - The watchdog of sched_ext unloads a scheduler that leaves a thread waiting
     for 30 s. A thread here waits for at most 4.3 s and one short turn of each
     thread before it, also with a weight ratio of 100 million to 1.
-  - `ci/scx-rg-seat` checks weights, quotas and the longest wait of any thread in
+  - `ci/scx-rg-seat` checks weights, quotas and the longest wait of any thread
+    in
     a KVM guest.
 
 ## 7.4-11 - 2026-12-26
@@ -2095,7 +2153,8 @@ time is software emulation. It is not a time on the four machines.
   - `--psi PERCENT` also acts on memory pressure before an allocation fails.
   - `linux-rg-oomd.service` is installed and not enabled. `docs/oomd.org` has
     the rules.
-  - In a 1 GiB QEMU TCG guest with no swap, a 300 MiB seat with `user.oomd_omit=1`
+  - In a 1 GiB QEMU TCG guest with no swap, a 300 MiB seat with
+    `user.oomd_omit=1`
     survived 0 of 10 rounds before the policy and 10 of 10 after. The agent
     (`user.oomd_priority=100`) was terminated 0 of 10 before and 10 of 10
     after. On the pressure path the agent died with 658 MiB still available.
@@ -2197,7 +2256,8 @@ time is software emulation. It is not a time on the four machines.
   per quantum when a size table inflates a packet. The quanta still owed
   are added in one pass. `fq_pie`, `drr` and `sfq` get the same bound. A
   normal drain keeps its service order. In 109 random cases, 17 changed
-  order, all with packets arriving during the drain. `ci/fq-deficit` checks this in a
+  order, all with packets arriving during the drain. `ci/fq-deficit` checks this
+  in a
   KVM guest. Five alternating QEMU TCG boots, with a size table that inflates
   a packet toward 1 MiB and a 256-byte quantum: the longest `fq` dequeue went
   from 1205258 us to 1137 us, and `fq_codel` from 551548 us to 2504 us. Drops
@@ -2333,7 +2393,8 @@ time is software emulation. It is not a time on the four machines.
     `BPF_FAULT_OPS` attaches them to private anonymous memory, or for missing
     pages to a private mapping of a regular file. `BPF_LINK_FAULT_OPS_CMD`
     protects a range.
-  - A program can put each page into a BPF ring buffer before it is written. When
+  - A program can put each page into a BPF ring buffer before it is written.
+    When
     the buffer is full, it returns `-EAGAIN` and the write waits.
   - `userfaultfd` works as before, and other memory has no program to run.
   - `Documentation/admin-guide/mm/bpf_fault.rst` in the kernel tree has the
@@ -2379,12 +2440,14 @@ time is software emulation. It is not a time on the four machines.
   `vm.process_madvise_same_uid=0` restores Linux 7.4.
 - `0095` adds `intel_pstate.hybrid_eas_smt`, off by default. With
   `intel_pstate.hybrid_eas_smt=1` on the kernel command line, a hybrid Intel
-  processor gets energy-aware scheduling with SMT as well, and in the active mode
+  processor gets energy-aware scheduling with SMT as well, and in the active
+  mode
   of `intel_pstate` without schedutil.
   - A task that wakes up then takes an idle CPU in place of a busy one when that
     costs up to a half more energy by the Energy Model, first in the same
     cluster.
-  - A task with a `uclamp_max` below 1024 goes to E-cores instead while they have
+  - A task with a `uclamp_max` below 1024 goes to E-cores instead while they
+    have
     the room.
   - This is tested in a guest with a mocked hybrid processor. The power it saves
     on a real one is not measured.
@@ -2410,8 +2473,10 @@ time is software emulation. It is not a time on the four machines.
   many files closes the descriptors it is done with. `ci/snapbpf` checks this
   in a guest.
 - `net-fence/agent-taint.bpf.c` and `linux-rg-agent-taint` attach non-sleepable
-  `lsm_cgroup/{file_open,file_receive}` and global `lsm/{socket_connect,socket_sendmsg}`
-  hooks keyed on the calling task's cgroup to enforce in-kernel anti-exfiltration
+  `lsm_cgroup/{file_open,file_receive}` and global
+  `lsm/{socket_connect,socket_sendmsg}`
+  hooks keyed on the calling task's cgroup to enforce in-kernel
+  anti-exfiltration
   taint tracking. Opening a marked sensitive file or a file under a marked
   sensitive directory latches `AGENT_TAINT_SECRET_READ` in
   `BPF_MAP_TYPE_CGRP_STORAGE` and denies non-loopback `AF_INET`/`AF_INET6`
@@ -2690,7 +2755,8 @@ time is software emulation. It is not a time on the four machines.
     Zen 6 does, keep the name that was written. That alias change is in
     the same three files.
 
-- `0093` backports Andreas Hindborg's `RingBuffer` v5 (`rust/kernel/alloc/ringbuffer.rs`,
+- `0093` backports Andreas Hindborg's `RingBuffer` v5 (
+  `rust/kernel/alloc/ringbuffer.rs`,
   re-exported as `kernel::ringbuffer`, with KUnit suite
   `CONFIG_RUST_RINGBUFFER_KUNIT_TEST`) and adds `/dev/rg_shmring`
   (`CONFIG_RG_SHMRING=m`, strictly `depends on RUST`, zero `unsafe` in driver
@@ -2959,7 +3025,8 @@ time is software emulation. It is not a time on the four machines.
   `linux-rg-ctl fence bluetooth`). It refuses `AF_BLUETOOTH` socket creation
   (`BTPROTO_HCI`, `BTPROTO_L2CAP`, `BTPROTO_SCO`, `BTPROTO_RFCOMM`, and
   other protocols) with `EPERM` unless the caller runs in the initial user
-  namespace from an allowlisted executable inode (`/usr/lib/bluetooth/bluetoothd`,
+  namespace from an allowlisted executable inode (
+  `/usr/lib/bluetooth/bluetoothd`,
   `/usr/libexec/bluetooth/bluetoothd`, or `--allow-bt-bin`). The allowlist
   map is frozen after population. `linux-rg-fence-bluetooth.service` is
   installed and left disabled; `80-linux-rg-privacy.preset` enables it, and
@@ -3020,7 +3087,8 @@ time is software emulation. It is not a time on the four machines.
 
 ### Machines
 
-- The `rglat5340`, `rgSURFLat`, and `rgx1gen11` overlays pin `CONFIG_SND_SOC_SOF_ALDERLAKE=m`. Without it,
+- The `rglat5340`, `rgSURFLat`, and `rgx1gen11` overlays pin
+  `CONFIG_SND_SOC_SOF_ALDERLAKE=m`. Without it,
   `localmodconfig` keeps the Tiger Lake SOF symbol and the DSP selector
   leaves Alder Lake and Raptor Lake on the legacy HDA driver.
   `rgx1gen11-sof-check`, `rglat5340-machine-check`, and
@@ -3072,7 +3140,8 @@ time is software emulation. It is not a time on the four machines.
 - `ci/location-surfaces` reads the sensors, the scan results and the address of
   a new interface in a KVM guest, as root and as a user without privilege.
 - The guests of the sensor fence and the radio fence expect the modes and the
-  refusals of `0056`, and test the fences on what is still readable without them.
+  refusals of `0056`, and test the fences on what is still readable without
+  them.
 - `linux-rg-bpf-memcontrol-check` reads each merged profile for
   `CONFIG_MEMCG=y`, `CONFIG_BPF_SYSCALL=y`, and `CONFIG_DEBUG_INFO_BTF=y`.
   Linux 7.4 compiles `mm/bpf_memcontrol.o` when the first two are on.
@@ -3418,7 +3487,8 @@ time is software emulation. It is not a time on the four machines.
   passes such a rule.
 - `0039` holds an IPv4 socket to the device or VRF that it is bound to.
   `IP_PKTINFO` could name any other device, also for a program without
-  privilege, and gets `EINVAL` now as in IPv6. The patch is written for mainline.
+  privilege, and gets `EINVAL` now as in IPv6. The patch is written for
+  mainline.
   `docs/patches.org` says which programs it can break.
 - `0040` isolates `cfg80211` regulatory domain queries, per-namespace synthetic
   overrides (`net.cfg80211.regdom` and `NL80211_CMD_REQ_SET_REG`), and
@@ -3444,7 +3514,8 @@ time is software emulation. It is not a time on the four machines.
 - `0043` adds a compiled-in immutable warp plane LSM (`CONFIG_SECURITY_WARP`,
   named in `CONFIG_LSM`) and an opt-in physical-device underlay TX allowlist
   enforced at `__netdev_start_xmit()`. Both stay inert behind static keys until
-  a task seals a warp plane or underlay role via `/sys/kernel/security/warp/seal`
+  a task seals a warp plane or underlay role via
+  `/sys/kernel/security/warp/seal`
   or marks an underlay device via `/sys/kernel/security/warp/underlay`, leaving
   ordinary boots unaffected.
 - `0044` adds opt-in boot-time DMI/SMBIOS profile overwrite via `dmi_profile=`
@@ -3452,7 +3523,8 @@ time is software emulation. It is not a time on the four machines.
   stock hardware DMI and vendor quirk matching are unchanged. When enabled at
   early boot, `dmi_setup()` builds a valid, checksummed synthetic SMBIOS 3.0
   table (Types 0, 1, 2, 3, and 127) and populates `dmi_ident[]`,
-  `/sys/class/dmi/id/*`, `/sys/firmware/dmi/tables/*`, `/sys/firmware/dmi/entries/*`,
+  `/sys/class/dmi/id/*`, `/sys/firmware/dmi/tables/*`,
+  `/sys/firmware/dmi/entries/*`,
   `dmi_get_system_info()`, and `dmi_walk()` from the selected profile instead
   of host DMI strings. Built-in profiles use BIOS date `01/01/2025` and desktop
   chassis type `3` (affecting kernel DMI match tables, `dmi_get_bios_year()`
@@ -3571,7 +3643,8 @@ time is software emulation. It is not a time on the four machines.
   could stay in that state for a long time. Its effect on the power of the
   laptops is not measured yet.
 - SysRq-S is bit `0x100`. No other SysRq bit is enabled.
-- `0036` lets a FUSE server without privilege, such as CernVM-FS, hand the kernel
+- `0036` lets a FUSE server without privilege, such as CernVM-FS, hand
+  the kernel
   files to read from directly. `fs.fuse.passthrough_unpriv_ro=1` turns it on.
   It is off by default. `user.max_fuse_backing_files` limits the files of one
   user.
@@ -3587,7 +3660,8 @@ time is software emulation. It is not a time on the four machines.
 ### Tools
 
 - `scripts/linux-rg-cpuidle-ab` compares menu, TEO and TEO with that fix in one
-  boot. `LINUX_RG_TEST_PATCHES` names patches that only such a measurement needs.
+  boot. `LINUX_RG_TEST_PATCHES` names patches that only such a measurement
+  needs.
 - The boot test runs both idle governors on the idle states of a laptop.
 
 ## 7.3.11.arch1-2

@@ -19,10 +19,11 @@ names_0153() {
 	python3 - "$1" << 'PY'
 import re, sys
 text = open(sys.argv[1], encoding="ascii").read()
-if "## Unreleased\n" not in text:
-    raise SystemExit(1)
 release = re.compile(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}\Z")
-below = "## Unreleased\n" + text.split("## Unreleased\n", 1)[1]
+if "## Unreleased\n" in text:
+    below = "## Unreleased\n" + text.split("## Unreleased\n", 1)[1]
+else:
+    below = text
 heading = ""
 found = ""
 for line in below.splitlines():
@@ -94,6 +95,8 @@ grep -q 'static bool prefer_cst __read_mostly;' "$patch" ||
 	fail "prefer_cst is not a default-off bool"
 grep -q 'module_param(prefer_cst, bool, 0444);' "$patch" ||
 	fail "prefer_cst is not a module parameter"
+grep -q 'if (prefer_cst)' "$patch" ||
+	fail "prefer_cst does not guard the preference"
 grep -q '!acpi_state_table.count' "$patch" ||
 	fail "an empty _CST count is not ignored"
 grep -q 'Link: https://patch.msgid.link/6218340.MhkbZ0Pkbq@rafael.j.wysocki' "$patch" ||
@@ -296,6 +299,12 @@ fi
 if names_0153 "$tmp/absent.md"; then
 	fail "a changelog without the 0153 bullet was accepted"
 fi
+cat >"$tmp/renamed.md" << 'EOF'
+## 7.4-21 - 2026-12-31
+
+- `0153` ignores an empty ACPI _CST and adds prefer_cst.
+EOF
+names_0153 "$tmp/renamed.md" || fail "a changelog without an Unreleased heading lost 0153"
 
 python3 - CHANGELOG.md "$tmp/live-720.md" "$tmp/live-721.md" << 'PY'
 import pathlib, sys
@@ -303,7 +312,9 @@ text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
 marker = "## Unreleased\n"
 at = text.find(marker)
 if at < 0:
-    raise SystemExit("live changelog has no Unreleased heading")
+    pathlib.Path(sys.argv[2]).write_text(text, encoding="ascii")
+    pathlib.Path(sys.argv[3]).write_text(text, encoding="ascii")
+    raise SystemExit(0)
 rest = text[at + len(marker):]
 promoted = (
     text[:at]

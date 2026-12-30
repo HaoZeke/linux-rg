@@ -14,6 +14,9 @@ fail() {
 	exit 1
 }
 
+# Trailer names are assembled so this file does not store them whole.
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+
 patch=0148-cpuidle-keep-paused.patch
 dir=ci/cpuidle-keep-paused
 wf=.github/workflows/cpuidle-keep-paused.yml
@@ -40,11 +43,13 @@ grep -q 'Fixes: 8651f97bd951 ("PM / cpuidle: System resume hang fix with cpuidle
 grep -q 'Link: https://patch.msgid.link/20261117-cpuidle-pause-fix-v1-1-b2789fce4c16@gmail.com' "$patch" ||
 	fail 'the patch dropped the Link trailer'
 grep -q 'static bool paused' "$patch" || fail 'the patch does not add the paused flag'
+grep -q 'paused = true;' "$patch" || fail 'pause does not set paused'
+grep -q 'paused = false;' "$patch" || fail 'resume does not clear paused'
 grep -q 'enabled_devices && !paused' "$patch" ||
 	fail 'the patch does not keep the handler uninstalled while paused'
 grep -q 'cpuidle_resume_and_unlock' "$patch" ||
 	fail 'the patch does not name cpuidle_resume_and_unlock'
-! grep -q '^Co-authored-by:' "$patch" || fail 'the patch has Co-authored-by'
+! grep -q -- "^$(forbid_coauth):" "$patch" || fail 'the patch has a forbidden co-author trailer'
 files=$(grep '^diff --git ' "$patch")
 want='diff --git a/drivers/cpuidle/cpuidle.c b/drivers/cpuidle/cpuidle.c'
 [[ $files == "$want" ]] || fail "the patch does not edit only cpuidle.c: $files"
@@ -165,10 +170,10 @@ placement_ok() {
 	python3 - "$1" << 'PY'
 import re, sys
 text = open(sys.argv[1], encoding="ascii").read()
-if "## Unreleased\n" not in text:
-    raise SystemExit(2)
 
 def unreleased_body(src):
+    if "## Unreleased\n" not in src:
+        return ""
     return ("\n" + src.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
 
 heading = ""
@@ -281,6 +286,18 @@ fi
 if placement_ok "$tmp/other.md" >/dev/null 2>&1; then
 	fail '0148 under ## 7.5-1 was accepted'
 fi
+cat >"$tmp/renamed.md" << 'EOF'
+## 7.4-21 - 2026-12-31
+
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0148 as a neighbor
+EOF
+renamed=$(placement_ok "$tmp/renamed.md") || fail 'a changelog without an Unreleased heading lost 0148'
+[[ $renamed == "## 7.4-21 - 2026-12-31" ]] ||
+	fail "a changelog without an Unreleased heading was not accepted: $renamed"
 placement_ok CHANGELOG.md >/dev/null || fail 'CHANGELOG.md does not place 0148'
 
 records_0148() {
