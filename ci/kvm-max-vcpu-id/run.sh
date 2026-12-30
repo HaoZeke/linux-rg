@@ -145,10 +145,6 @@ mkdir -p -- "${2:?$usage}/build"
 work=$(cd -- "$2" && pwd)
 log=${LOG:-$work/serial.log}
 
-for tool in busybox qemu-system-x86_64 cpio gcc timeout; do
-	command -v "$tool" >/dev/null || die "$tool is missing"
-done
-
 if [[ -z ${ACCEL:-} ]]; then
 	if [[ -r /dev/kvm && -w /dev/kvm ]]; then
 		ACCEL=kvm
@@ -160,6 +156,45 @@ case $ACCEL in
 kvm | tcg) ;;
 *) die "ACCEL is kvm or tcg" ;;
 esac
+
+# A bad TCG CPU is rejected before QEMU is required. The selftest runs
+# on a machine that does not install QEMU.
+guest_cpu() {
+	case $1 in
+	kvm)
+		[[ -r /dev/kvm && -w /dev/kvm ]] || die 'this run needs /dev/kvm'
+		printf '%s\n' "${CPU:-host}"
+		;;
+	tcg)
+		# qemu64,+vmx and qemu64,+svm are both accepted. kvm_amd requires
+		# an AMD vendor id, so +svm is passed with vendor=AuthenticAMD.
+		# Some QEMU TCG builds warn that they do not emulate VMX and drop
+		# that feature. The default is SVM, which TCG does emulate.
+		case ${CPU:-qemu64,+svm} in
+		qemu64,+vmx)
+			printf '%s\n' qemu64,+vmx
+			;;
+		qemu64,+svm | qemu64,+svm,vendor=AuthenticAMD)
+			printf '%s\n' qemu64,+svm,vendor=AuthenticAMD
+			;;
+		*)
+			die "CPU must be qemu64,+vmx or qemu64,+svm"
+			;;
+		esac
+		;;
+	*)
+		die "ACCEL is kvm or tcg"
+		;;
+	esac
+}
+
+if [[ -z ${BUILD_ONLY:-} ]]; then
+	guest_cpu "$ACCEL" >/dev/null
+fi
+
+for tool in busybox qemu-system-x86_64 cpio gcc timeout; do
+	command -v "$tool" >/dev/null || die "$tool is missing"
+done
 
 kmake() {
 	make -C "$tree" O="$work/build" ARCH=x86 -s -j"${JOBS:-$(nproc)}" "$@"
@@ -209,28 +244,12 @@ boot() {
 	append="earlyprintk=serial,ttyS0,115200 console=ttyS0,115200"
 	append+=" panic=1 oops=panic loglevel=7 tsc=reliable mitigations=off"
 	append+=" sysctl.kernel.hung_task_timeout_secs=600"
-	accel=$ACCEL
-	if [[ $accel == kvm ]]; then
-		[[ -r /dev/kvm && -w /dev/kvm ]] || die 'this run needs /dev/kvm'
-		cpu=${CPU:-host}
+	if [[ $ACCEL == kvm ]]; then
+		accel=kvm
 	else
 		accel='tcg,thread=multi'
-		# qemu64,+vmx and qemu64,+svm are both accepted. kvm_amd requires
-		# an AMD vendor id, so +svm is passed with vendor=AuthenticAMD.
-		# Some QEMU TCG builds warn that they do not emulate VMX and drop
-		# that feature. The default is SVM, which TCG does emulate.
-		case ${CPU:-qemu64,+svm} in
-		qemu64,+vmx)
-			cpu=qemu64,+vmx
-			;;
-		qemu64,+svm | qemu64,+svm,vendor=AuthenticAMD)
-			cpu=qemu64,+svm,vendor=AuthenticAMD
-			;;
-		*)
-			die "CPU must be qemu64,+vmx or qemu64,+svm"
-			;;
-		esac
 	fi
+	cpu=$(guest_cpu "$ACCEL")
 	if [[ -n ${IMAGE:-} ]]; then
 		image=$IMAGE
 	else
