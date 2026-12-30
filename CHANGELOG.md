@@ -45,6 +45,64 @@ reason for each patch.
     off. The measured boots used TCG, not KVM. Drop the patch when the
     base kernel has c7d11f97e8a2.
 
+- `0142` rejects `KVM_SET_BOOT_CPU_ID` when the id is `max_vcpu_ids`.
+  It is Dmytro Maluka's `c36d436e7335` ("KVM: x86: Fix off-by-one in
+  max_vcpu_ids bounds checks"), which Linux 7.4 does not contain. Only
+  `arch/x86/kvm/x86.c` changes. Both hunks apply at an offset of 24
+  lines, with fuzz 0, on top of `0051`, `0062`, and `0137`. Those three
+  edit other functions in `arch/x86/kvm/x86.c`. `0051` hides the host
+  wall clock. `0062` hides steal time. `0137` validates
+  `KVM_SET_VCPU_EVENTS`. This patch does not edit `virt/kvm/kvm_main.c`
+  or `arch/x86/kvm/regs.c`.
+  - `max_vcpu_ids` and `KVM_CAP_MAX_VCPU_ID` are exclusive. The highest
+    legal vCPU id is `max_vcpu_ids` minus one. `KVM_SET_BOOT_CPU_ID`
+    compared the id with `>` against `KVM_MAX_VCPU_IDS` and against
+    `kvm->arch.max_vcpu_ids`. `KVM_CAP_MAX_VCPU_ID` compared
+    `bsp_vcpu_id` with `>`. Both comparisons are now `>=`.
+  - `KVM_MAX_VCPUS` is `CONFIG_KVM_MAX_NR_VCPUS`. `KVM_VCPU_ID_RATIO` is
+    4, so `KVM_MAX_VCPU_IDS` is 4096 when that config is 1024. The
+    Kconfig range is 1024 to 4096, and the default is 4096 only when
+    `MAXSMP` is set. This guest forces `CONFIG_KVM_MAX_NR_VCPUS=1024`,
+    which is the shipping value. A `MAXSMP` build would move the
+    boundary.
+  - `kvm_arch_init_vm()` does not set `max_vcpu_ids`. It stays 0 until
+    `kvm_arch_vcpu_precreate()` or `KVM_CAP_MAX_VCPU_ID`. The guest
+    creates a VM and does not create a vCPU, because
+    `KVM_SET_BOOT_CPU_ID` returns `-EBUSY` once a vCPU exists. With
+    `max_vcpu_ids` still 0, only the `KVM_MAX_VCPU_IDS` half of the
+    check runs. The `KVM_CAP_MAX_VCPU_ID` hunk is in the patch and is
+    not what this guest measures.
+  - `ci/kvm-max-vcpu-id` boots one QEMU guest of each kernel, 2 vCPUs,
+    2 GiB, generic KASAN and lockdep, `debug_locks=1`. The guest
+    kernel's own KVM serves the ioctl. This measurement has no
+    `/dev/kvm` on the host, so the boot uses TCG with
+    `qemu64,+svm,vendor=AuthenticAMD` and `thread=multi`. The CI job
+    requires `/dev/kvm`. `CPU=qemu64,+vmx` is accepted. The QEMU used
+    here warns that TCG does not emulate VMX and drops that feature, so
+    the measured boots use SVM. `qemu64` SVM leaves nested paging off.
+  - The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The log prints `BORE CPU Scheduler modification 7.0.6`. Both guests
+    printed `kvm-max-vcpu-id: kvm_amd npt N`,
+    `kvm-max-vcpu-id: kvm_intel ept Y`, and `debug_locks=1`. `kvm_amd`
+    reported nested virtualization and `Nested Paging disabled`.
+    `kvm_intel` reported `VMX not supported by CPU 0` without this patch
+    and `VMX not supported by CPU 1` with it. Generic KASAN initialized
+    on both. Neither guest reported a KASAN fault, a lockdep warning, or
+    a kernel panic. The init check count was 0.
+  - `KVM_CHECK_EXTENSION(KVM_CAP_MAX_VCPU_ID)` returned 4096.
+    `KVM_GET_API_VERSION` returned 12. Id 4095 returned 0 on both
+    kernels. Id 4097 returned -22 on both.
+  - Without this patch the result was
+    `kvm-max-vcpu-id: result api=12 cap=4096 id4095=0 id4096=0 id4097=-22 kasan=0 lockdep=0`.
+    The line was `id 4096 ret=0`.
+  - With this patch the result was
+    `kvm-max-vcpu-id: result api=12 cap=4096 id4095=0 id4096=-22 id4097=-22 kasan=0 lockdep=0`.
+    The line was `id 4096 ret=-22`. That is `-EINVAL`.
+  - `arch/x86/kvm/x86.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep. Drop the patch when the base kernel
+    has `c36d436e7335`.
+
 - `0143` stops `tcp_zerocopy_receive()` from copying a leftover out of the
   next page after a full mapping. It is Octavian Purdila's `0c4c1066d3ed`
   ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"), which
