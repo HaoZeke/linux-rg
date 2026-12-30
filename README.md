@@ -90,6 +90,9 @@ The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
 `0139` is unreleased. Its before and after are in `CHANGELOG.md`.
 `0140` is unreleased. Its before and after are in `CHANGELOG.md`.
+
+The before and after for `0141`, which is unreleased:
+`CHANGELOG.md`.
 `0142` is unreleased. Its before and after are in `CHANGELOG.md` under
 Unreleased.
 The before and after for `0143`, which is not in a release tag yet:
@@ -226,6 +229,7 @@ block does not match.
 | 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
 | 0139 | tcp: avoid false bind exhaustion with odd-sized port ranges | Florin Badita-Nistor <baditaflorin@gmail.com>: inet_csk_find_open_port() rounds the range length down to an even number but keeps the original exclusive upper bound for wrapping. commit c7d11f97e8a2 |
 | 0140 | sched/psi: don't drop the last byte of a trigger write | Christian Brauner <brauner@kernel.org>: Backport of 62be324b54e4 ("sched/psi: don't drop the last byte of a trigger write"). commit 62be324b54e4 |
+| 0141 | iomap: cap DIO reads at the last block of the file | Zizhi Wo <wozizhi@huawei.com>: __iomap_dio_rw() only rejects reads that start at or past EOF. commit 7e51399bf330 |
 | 0142 | KVM: x86: Fix off-by-one in max_vcpu_ids bounds checks | Dmytro Maluka <dmaluka@chromium.org>: max_vcpu_ids and KVM_CAP_MAX_VCPU_ID are exclusive, i.e. the maximum allowed vcpu_id value is max_vcpu_ids minus one, not max_vcpu_ids. commit c36d436e7335 |
 | 0143 | tcp: avoid spurious leftover copy in tcp_zerocopy_receive() | Octavian Purdila <tavip@google.com>: Backport of 0c4c1066d3ed ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"). commit 0c4c1066d3ed |
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
@@ -910,6 +914,33 @@ guest.
 | --- | --- | --- | --- |
 | `0146`, two ioctls after `FUSE_IOCTL` returns `ENOSYS` | `ioctls=2` `cmd=62722` `second_errno=25` | `ioctls=1` `second_errno=25` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the second request is forwarded without the patch |
 
+`0141` caps an `O_DIRECT` read at the last block of the file. It is
+Zizhi Wo's `7e51399bf330`. Only `fs/iomap/direct-io.c` changes. The hunk
+applies at line 749, offset 9, fuzz 0. Nothing else in the series edits
+that file. btrfs calls `iomap_dio_rw()` from `btrfs_dio_read()` with
+`IOMAP_DIO_PARTIAL`. XFS calls `iomap_dio_rw()` with no partial flag when
+a direct read crosses `i_size`. A caller without `IOMAP_DIO_PARTIAL`
+returns `EFAULT` when the zero-fill hits a page that is not writable.
+This guest mounts btrfs and does not mount XFS. One QEMU TCG boot of
+each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB,
+virtio-blk, crc32c, generic KASAN and lockdep. `uname -r` printed 7.4.0.
+The file is 8192 bytes. `pread` at offset 4096 asks for 8192. The second
+page of that buffer is `PROT_NONE`. A second `pread` uses two writable
+pages, and the first byte of its second page starts as `0xee`. Without
+this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192`.
+With this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192`.
+The `PROT_NONE` read returned 4096 on both kernels and those bytes
+matched the file. The byte past that count was 0 without the patch and
+238 with it. Neither guest reported a KASAN fault or a lockdep warning,
+and `debug_locks` stayed 1. `fs/iomap/direct-io.o` has no warning with
+`W=1` for GCC or Clang, with generic KASAN and lockdep. The file size
+is a multiple of the block. The host has no KVM device.
+`ci/iomap-dio-past-eof` runs that guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0141`, `O_DIRECT` `pread` at offset 4096 for 8192 on an 8192-byte btrfs file, first byte of the writable page past the returned count | `good_tail=0` | `good_tail=238` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `PROT_NONE` returns 4096 on both because btrfs passes `IOMAP_DIO_PARTIAL` |
+
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
@@ -1366,6 +1397,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/io-uring-copy-file-range.yml` -- `IORING_OP_COPY_FILE_RANGE` (patch `0099`) on btrfs reflink vs two-stage splice, ext4, cross-fs, fixed files, and error paths in plain and KASAN+lockdep virtual machines
 - `.github/workflows/io-uring-epoll-fixed.yml` -- `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on a registered epoll fd, with `0118` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/io-uring-queue-fixes.yml` -- reproducers for 16 of the 24 io_uring fixes of `0106`, with it and without it, in virtual machines with KASAN and lockdep
+- `.github/workflows/iomap-dio-past-eof.yml` -- an `O_DIRECT` pread on btrfs that crosses EOF, with `0141` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/irq-timing.yml` -- interrupt counts and perf counters as a user without privilege, in a virtual machine
 - `.github/workflows/keyed-hash.yml` -- futex and POSIX timer buckets with keyed SipHash, in a virtual machine
 - `.github/workflows/kfence-parity.yml` -- `kfence.skip_no_merge` and interval jitter, in a virtual machine

@@ -10,7 +10,7 @@ Before and after for the shipped series are in
 which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
 and =0131=, which shipped in 7.4-18, for =0132= through =0138=,
-which shipped in 7.4-19. =0139=, =0140=, =0142=, =0143=, =0144=, =0145=,
+which shipped in 7.4-19. =0139=, =0140=, =0141=, =0142=, =0143=, =0144=, =0145=,
 and =0146= are not in a release tag yet. Those before and after are under
 Unreleased in =CHANGELOG.md=.
 
@@ -973,6 +973,46 @@ and lockdep off. The measured boots used TCG, not KVM.
 
 For this package: =ci/psi-trigger-last-byte= runs that guest. Drop
 =0140= when the base kernel has 62be324b54e4.
+
+* Wo, 2026, direct reads past the last block
+
+Reference: Zizhi Wo, commit 7e51399bf330c5e9d2764ea88e611eb0b75bd418
+("iomap: cap DIO reads at the last block of the file"), 5 Dec 2026.
+Linux 7.4 does not contain it. This package carries it as =0141=, which
+is unreleased.
+
+Recorded: =__iomap_dio_rw()= rejects a read that starts at or past EOF
+and then keeps the full length. A hole past the last block is
+zero-filled into the caller buffer, and the iterator is reverted so
+those bytes are not part of the returned count. If that page is not
+writable, a caller that does not pass =IOMAP_DIO_PARTIAL= returns
+=EFAULT= and loses the short read.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic
+KASAN and lockdep. =uname -r= printed 7.4.0. The unpatched version line
+was =#1 SMP PREEMPT_DYNAMIC Wed Dec 30 04:53:40 UTC 2026=. The patched
+version line was =#2 SMP PREEMPT_DYNAMIC Wed Dec 30 04:55:53 UTC 2026=.
+The file is 8192 bytes on btrfs. =pread= at offset 4096 asks for 8192.
+The second page of that buffer is =PROT_NONE=. A second =pread= uses two
+writable pages. The first byte of its second page is filled with =0xee=
+before the read. btrfs calls =iomap_dio_rw()= with =IOMAP_DIO_PARTIAL=.
+XFS calls =iomap_dio_rw()= with no partial flag when a direct read
+crosses =i_size=. This guest mounts btrfs and does not mount XFS.
+Without the patch the result was =iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192=.
+With the patch the result was =iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192=.
+The =PROT_NONE= read returned 4096 on both kernels, and those bytes
+matched the file. The first byte of the page past that count was 0
+without the patch and 238 with it. Neither guest reported a KASAN fault
+or a lockdep warning, and =debug_locks= stayed 1. The file size is a
+multiple of the 4096-byte block. One boot of each kernel. The host has
+no KVM device. A TCG time is not a time on a machine. The probe records
+the first byte of that page. =fs/iomap/direct-io.o= has no warning with
+=W=1= for GCC or Clang, with generic KASAN and lockdep. The shipping
+config leaves KASAN and lockdep off.
+
+For this package: =ci/iomap-dio-past-eof= runs that guest. Drop =0141=
+when the base kernel has 7e51399bf330.
 
 * Maluka, 2026, max_vcpu_ids bounds
 
