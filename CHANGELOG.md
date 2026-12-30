@@ -40,6 +40,53 @@ reason for each patch.
     every substate disabled was not run on hardware. Drop the patch
     when the base kernel has a3418c3fe52e and 6af355b5a012.
 
+- `0150` holds a runtime PM reference while the link is up. It is Brian
+  Norris's `4b1a661697a3` ("r8169: hold runtime PM reference while link
+  is up") and `b297340771f7` ("r8169: convert to runtime PM autosuspend
+  and drop runtime_idle"), which Linux 7.4 does not contain. The commits
+  are `4b1a661697a3255123ab3ab4eea882131c8b1515` and
+  `b297340771f71d758b5106dddfdcf7e19a21e6a0`. Only
+  `drivers/net/ethernet/realtek/r8169_main.c` changes. That file matches
+  the parent of `4b1a661697a3`, so each hunk applies with no offset and
+  fuzz 0. Nothing else in the series edits that file. `9d71a9bfd9cb` is
+  already in v7.4 and is not in this patch.
+  Phylink calls `.mac_link_up()` before `netif_carrier_on()`.
+  `rtl8169_runtime_idle()` then saw the carrier down and scheduled a
+  suspend for 10 seconds later, which could suspend a live link.
+  Upstream found that race by inspection.
+  `rtl_mac_link_up()` now calls `pm_runtime_get()`, and
+  `rtl_mac_link_down()` calls `pm_runtime_put_autosuspend()`. Phylink
+  pairs those calls, including from `phylink_stop()` on close. The get
+  and the put are asynchronous, so `rtl8169_runtime_suspend()` does not
+  take `rtnl_lock()` on the link path.
+  `local_pci_probe()` takes a usage reference before `rtl_init_one()`.
+  While DASH is enabled that reference stays, so the device does not
+  runtime-suspend. When DASH is off and `pci_dev_run_wake()` is true,
+  probe sets a 10 second autosuspend delay and drops the reference with
+  `pm_runtime_put_autosuspend()`. `rtl_remove_one()` takes it back with
+  `pm_runtime_get_noresume()` and disables autosuspend.
+  `pci_device_remove()` drops the probe reference after `remove`.
+  Open and close each call `pm_runtime_get_sync()` and
+  `pm_runtime_put_autosuspend()`, including the open error paths that
+  jump to `out`. The four LED helpers still use
+  `pm_runtime_resume_and_get()`, which leaves the counter unchanged on
+  failure, and now drop the reference with `pm_runtime_put_autosuspend()`.
+  `rtl8169_get_stats64()` still pairs `pm_runtime_get_noresume()` with
+  `pm_runtime_put_noidle()`. `rtl8169_runtime_idle()` is removed.
+  - The upstream author compile-tested only. Verified here by
+    `make W=1 drivers/net/ethernet/realtek/r8169_main.o` with
+    `CONFIG_R8169=m`. GCC was `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`
+    and reported 0 warnings. Clang was `Ubuntu clang version 18.1.3 (1ubuntu1)`
+    and reported 0 warnings. The 125-patch series replays with
+    `patch -Np1 -F0` and `scripts/linux-rg-reject-audit.py --unique`.
+  - A live check, with the cable in, that `power/runtime_status` stays
+    active and the link does not drop after 10 seconds, and with the
+    cable out, that the device autosuspends, needs a physical RTL8125
+    and its PHY on `rgam5terra`, with `power/control` set to `auto`.
+    PCI leaves `power/control` at `on`. QEMU does not emulate that PHY.
+  - Drop the patch when the base kernel has 4b1a661697a3 and
+    b297340771f7.
+
 - `0151` updates the ThinkPad `charge_stop` cache only after the EC
   accepts the write, and defaults that cache to 100 when `GET_STOP` is
   missing. It is Tom Hu's `9922b7609948781556189d6494508823de6b0fb2`

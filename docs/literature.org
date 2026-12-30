@@ -14,7 +14,7 @@ which shipped in 7.4-19, and for =0139= through =0146=, which shipped
 in 7.4-20. =0149= is not tagged: its object was compiled with =make W=1=
 for GCC and Clang, the series replayed with =patch -Np1 -F0=, and a
 suspend longer than 71.6 minutes is still unread on =rgx1gen11=,
-=rglat5340=, and =rgSURFLat=. =0151= is not in a tagged
+=rglat5340=, and =rgSURFLat=. =0150= is unreleased, and its record is in =CHANGELOG.md=. =0151= is not in a tagged
 release, and its record is below and in =CHANGELOG.md=. =0152=
 (=0152-intel-rapl-hibernate-restore.patch=, upstream a41dba949a2e)
 restores Intel RAPL package power limits in
@@ -1300,6 +1300,40 @@ substate disabled was not run on hardware.
 For this package: =ci/intel-pmc-s0ix-u64/harness-selftest= checks this
 record and does not boot a guest. Drop =0149= when the base kernel has
 a3418c3fe52e and 6af355b5a012.
+
+* Norris, 2026, r8169 runtime PM
+
+Reference: Brian Norris, commits
+4b1a661697a3255123ab3ab4eea882131c8b1515
+("r8169: hold runtime PM reference while link is up") and
+b297340771f71d758b5106dddfdcf7e19a21e6a0
+("r8169: convert to runtime PM autosuspend and drop runtime_idle"),
+1 Dec 2026. Linux 7.4 does not contain them. This package carries them
+as =0150=. The record is in =CHANGELOG.md= under Unreleased.
+
+Recorded: phylink calls =mac_link_up()= before =netif_carrier_on()=.
+=rtl8169_runtime_idle()= then saw the carrier down and scheduled a
+suspend for 10 seconds later, which could suspend a live link.
+Upstream found that race by inspection. =rtl_mac_link_up()= now calls
+=pm_runtime_get()=, and =rtl_mac_link_down()= calls
+=pm_runtime_put_autosuspend()=. Phylink pairs those calls, including
+from =phylink_stop()= on close. =local_pci_probe()= holds a usage
+reference across probe. While DASH is enabled that reference stays.
+Otherwise, when =pci_dev_run_wake()= is true, probe arms a 10 second
+autosuspend and drops the reference, and remove takes it back.
+=9d71a9bfd9cb= is already in v7.4 and is not part of =0150=.
+
+Measured here: the upstream author compile-tested only. This tree
+builds =drivers/net/ethernet/realtek/r8169_main.o= with =make W=1= and
+=CONFIG_R8169=m=. GCC =gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0=
+reported 0 warnings. Clang =Ubuntu clang version 18.1.3 (1ubuntu1)=
+reported 0 warnings. The 125-patch series replays with fuzz 0. A live
+link-up and cable-out read of =power/runtime_status= needs a physical
+RTL8125 and its PHY on =rgam5terra=, with =power/control= set to =auto=.
+PCI leaves =power/control= at =on=. QEMU does not emulate that PHY.
+
+For this package: =ci/r8169-runtime-pm-link-up= checks the packaging.
+Drop =0150= when the base kernel has 4b1a661697a3 and b297340771f7.
 
 * Hu, 2026, ThinkPad charge stop
 
