@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0148 and ci/cpuidle-keep-paused. No root, no kernel.
+# The changelog bullet is accepted under ## Unreleased and, after a later
+# release moves that same text, under any ## 7.4-* - YYYY-MM-DD heading.
+# An empty Unreleased section and a later bullet that only mentions 0148
+# do not hide the entry or invent one.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0148-cpuidle-keep-paused.patch
+dir=ci/cpuidle-keep-paused
+wf=.github/workflows/cpuidle-keep-paused.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+# 0148 comes after 0146. A later slot may sit between them.
+awk '
+	$0 ~ /0146-fuse-ioctl-enotsys.patch/ { seen = 1; next }
+	seen && $0 ~ /0148-cpuidle-keep-paused.patch/ { ok = 1 }
+	seen && $0 ~ /^\)/ && !ok { exit 1 }
+	END { if (!ok) exit 1 }
+' PKGBUILD || fail '0148 is not after 0146'
+grep -q '^From e70bfb144a97be841d78d145b2a41b505a309c83 ' "$patch" ||
+	fail 'the patch dropped the upstream commit id'
+grep -q '^From: Wondertan <hlibwondertan@gmail.com>$' "$patch" ||
+	fail 'the patch dropped the author'
+grep -q '^Signed-off-by: Wondertan <hlibwondertan@gmail.com>$' "$patch" ||
+	fail 'the patch dropped the author trailer'
+grep -q '^Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>$' "$patch" ||
+	fail 'the patch dropped the maintainer trailer'
+grep -q 'Fixes: 8651f97bd951 ("PM / cpuidle: System resume hang fix with cpuidle")' "$patch" ||
+	fail 'the patch dropped the Fixes trailer'
+grep -q 'Link: https://patch.msgid.link/20261117-cpuidle-pause-fix-v1-1-b2789fce4c16@gmail.com' "$patch" ||
+	fail 'the patch dropped the Link trailer'
+grep -q 'static bool paused' "$patch" || fail 'the patch does not add the paused flag'
+grep -q 'enabled_devices && !paused' "$patch" ||
+	fail 'the patch does not keep the handler uninstalled while paused'
+grep -q 'cpuidle_resume_and_unlock' "$patch" ||
+	fail 'the patch does not name cpuidle_resume_and_unlock'
+! grep -q '^Co-authored-by:' "$patch" || fail 'the patch has Co-authored-by'
+files=$(grep '^diff --git ' "$patch")
+want='diff --git a/drivers/cpuidle/cpuidle.c b/drivers/cpuidle/cpuidle.c'
+[[ $files == "$want" ]] || fail "the patch does not edit only cpuidle.c: $files"
+if grep -q -E '^diff --git a/drivers/cpuidle/governors/teo\.c' "$patch"; then
+	fail 'the patch edits teo.c'
+fi
+
+for f in "$dir"/guest.config "$dir"/init "$dir"/pause-probe.c "$dir"/run.sh \
+	"$dir"/w1.sh "$dir"/harness-selftest "$dir"/console-drain.c "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail 'init, run.sh, w1.sh, and harness-selftest must be executable'
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+bash -n "$dir/harness-selftest"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'permissions:' "$wf" || fail "$wf has no permissions"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail 'checkout is not pinned'
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail 'cache is not pinned'
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail 'upload-artifact is not pinned'
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail 'the guest is not forced onto tcg'
+grep -q 'SMP=2' "$wf" || fail 'the guest does not have 2 cpus'
+grep -q 'MEM=2G' "$wf" || fail 'the guest memory is not 2G'
+grep -q 'w1.sh' "$wf" || fail 'the workflow does not run the W=1 check'
+if grep -q '/dev/kvm' "$wf"; then
+	fail 'the workflow requires kvm'
+fi
+if grep -q 'contents: write' "$wf"; then
+	fail "$wf requests write permission"
+fi
+if grep -q 'uses: actions/[^@]*@v' "$wf"; then
+	fail 'an action is pinned by tag rather than by sha'
+fi
+
+grep -qx 'CONFIG_CPU_IDLE=y' "$dir/guest.config" || fail 'CPU idle is not requested'
+grep -qx 'CONFIG_ACPI_PROCESSOR=y' "$dir/guest.config" || fail 'ACPI processor is not requested'
+grep -qx 'CONFIG_HOTPLUG_CPU=y' "$dir/guest.config" || fail 'CPU hotplug is not requested'
+grep -qx 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail 'generic KASAN is not requested'
+grep -qx 'CONFIG_KASAN_STACK=y' "$dir/guest.config" ||
+	fail 'KASAN stack instrumentation is not requested'
+grep -qx 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail 'lockdep is not requested'
+grep -qx 'CONFIG_DETECT_HUNG_TASK=y' "$dir/guest.config" ||
+	fail 'hung task detection is not requested'
+
+dmesg_at=$(grep -n 'dmesg -n 1' "$dir/init" | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' "$dir/init" | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+if grep -n 'cpuidle-keep-paused:' "$dir/init" | head -n 1 | cut -d: -f1 |
+	awk -v dmesg="$dmesg_at" 'NR == 1 && $1 < dmesg { exit 1 }'; then
+	:
+else
+	fail 'a guest marker precedes dmesg -n 1'
+fi
+grep -q 'console-drain' "$dir/init" || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' "$dir/init" || fail 'console is not restored'
+grep -q 'echo exercise' "$dir/init" || fail 'guest does not exercise the pause path'
+grep -q 'cpu1/online' "$dir/init" || fail 'guest does not hotplug cpu1'
+grep -q 'echo resume' "$dir/init" || fail 'guest does not call cpuidle_resume'
+grep -q 'console-drain.c' "$dir/run.sh" || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' "$dir/run.sh"; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' "$dir/run.sh" ||
+	fail 'early boot text is not captured'
+grep -q 'if \[\[ -r /dev/kvm && -w /dev/kvm \]\]' "$dir/run.sh" ||
+	fail 'kvm is selected without a read and write check'
+grep -q 'ACCEL == kvm && ( ! -r /dev/kvm || ! -w /dev/kvm )' "$dir/run.sh" ||
+	fail 'an explicit ACCEL=kvm does not check read and write access'
+grep -q 'this run needs /dev/kvm' "$dir/run.sh" ||
+	fail 'ACCEL=kvm does not fail when /dev/kvm is unusable'
+grep -q 'tcg,thread=multi' "$dir/run.sh" || fail 'TCG does not use thread=multi'
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' "$dir/run.sh" ||
+	fail 'the guest does not extend the hung-task timeout'
+grep -q 'Kernel panic' "$dir/run.sh" || fail 'a kernel panic is ignored'
+grep -q 'KASAN:' "$dir/run.sh" || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' "$dir/run.sh" || fail 'a lockdep report is ignored'
+grep -q 'cpuidle-keep-paused: kasan on' "$dir/run.sh" || fail 'the run does not require kasan'
+grep -q 'after_nested' "$dir/run.sh" || fail 'the run does not read after_nested'
+grep -q 'cpuidle_resume_and_unlock' "$dir/run.sh" ||
+	fail 'the run does not name cpuidle_resume_and_unlock'
+grep -q 'timeout --kill-after=' "$dir/run.sh" || fail 'qemu has no timeout'
+grep -q 'qemu exited' "$dir/run.sh" || fail 'a qemu failure is ignored'
+grep -q 'qemu timed out' "$dir/run.sh" || fail 'a qemu timeout is ignored'
+grep -q 'pause-probe.c' "$dir/run.sh" || fail 'the build does not install the probe'
+grep -q 'cpuidle_pause()' "$dir/pause-probe.c" || fail 'the probe does not call cpuidle_pause'
+grep -q 'cpuidle_pause_and_lock()' "$dir/pause-probe.c" ||
+	fail 'the probe does not call cpuidle_pause_and_lock'
+grep -q 'cpuidle_resume_and_unlock()' "$dir/pause-probe.c" ||
+	fail 'the probe does not call cpuidle_resume_and_unlock'
+grep -q 'cpuidle_resume()' "$dir/pause-probe.c" || fail 'the probe does not call cpuidle_resume'
+grep -q 'cpuidle_not_available' "$dir/pause-probe.c" ||
+	fail 'the probe does not read the handler through cpuidle_not_available'
+grep -q 'set -euo pipefail' "$dir/w1.sh" || fail 'W=1 has no pipefail'
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail 'W=1 make is not under pipefail'
+grep -q 'warning:|error:' "$dir/w1.sh" || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' "$dir/w1.sh" || fail 'W=1 does not keep the compiler log'
+grep -q 'drivers/cpuidle/cpuidle.o' "$dir/w1.sh" ||
+	fail 'W=1 does not build cpuidle.o'
+
+# A line that starts with "- `0148`" is the changelog bullet. It is in
+# the right section under ## Unreleased or under any ## 7.4-* release
+# heading. The Unreleased body is the split below. A later bullet that
+# merely mentions 0148 does not start that way.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(2)
+
+def unreleased_body(src):
+    return ("\n" + src.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0148`"):
+        found = heading
+        break
+bullets = [line for line in text.splitlines() if line.startswith("- `0148`")]
+if len(bullets) != 1 or not found:
+    raise SystemExit(2)
+body = unreleased_body(text)
+in_unreleased = any(line.startswith("- `0148`") for line in body.splitlines())
+promoted = re.fullmatch(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}", found) is not None
+if found == "## Unreleased":
+    ok = in_unreleased
+elif promoted:
+    ok = not in_unreleased
+else:
+    ok = False
+if not ok:
+    raise SystemExit(2)
+print(found)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0148 as a neighbor
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0148 only as a number here.
+
+## 7.4-21 - 2026-12-31
+
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0148 as a neighbor
+EOF
+cat >"$tmp/twenty.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-31
+
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+EOF
+cat >"$tmp/nineteen.md" << 'EOF'
+## Unreleased
+
+## 7.4-19 - 2026-12-30
+
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+EOF
+cat >"$tmp/tight.md" << 'EOF'
+## Unreleased
+## 7.4-21 - 2026-12-31
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+EOF
+cat >"$tmp/notes.md" << 'EOF'
+## Unreleased
+
+## Notes
+
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0148 as a neighbor
+EOF
+cat >"$tmp/other.md" << 'EOF'
+## Unreleased
+
+## 7.5-1 - 2026-12-31
+
+- `0148` keeps the idle handler uninstalled while cpuidle is paused.
+EOF
+promoted=$(placement_ok "$tmp/promoted.md") || fail 'a 7.4-21 section lost 0148'
+[[ $promoted == "## 7.4-21 - 2026-12-31" ]] ||
+	fail "a 7.4-21 section was not accepted: $promoted"
+twenty=$(placement_ok "$tmp/twenty.md") || fail 'a 7.4-20 section lost 0148'
+[[ $twenty == "## 7.4-20 - 2026-12-31" ]] ||
+	fail "a 7.4-20 section was not accepted: $twenty"
+nineteen=$(placement_ok "$tmp/nineteen.md") || fail 'a 7.4-19 section lost 0148'
+[[ $nineteen == "## 7.4-19 - 2026-12-30" ]] ||
+	fail "a 7.4-19 section was not accepted: $nineteen"
+placement_ok "$tmp/unreleased.md" >/dev/null || fail 'an Unreleased bullet was rejected'
+placement_ok "$tmp/tight.md" >/dev/null || fail 'a tight 7.4-21 heading was rejected'
+if placement_ok "$tmp/notes.md" >/dev/null 2>&1; then
+	fail '0148 under ## Notes was accepted'
+fi
+if placement_ok "$tmp/missing.md" >/dev/null 2>&1; then
+	fail 'a changelog without the 0148 bullet was accepted'
+fi
+if placement_ok "$tmp/other.md" >/dev/null 2>&1; then
+	fail '0148 under ## 7.5-1 was accepted'
+fi
+placement_ok CHANGELOG.md >/dev/null || fail 'CHANGELOG.md does not place 0148'
+
+records_0148() {
+	local file=$1
+	grep -q '0148' "$file" || return 1
+	grep -q 'e70bfb144a97' "$file" || return 1
+	grep -q 'cpuidle_resume_and_unlock' "$file" || return 1
+	grep -q 'cpuidle_pause' "$file" || return 1
+	grep -q 'after_nested=0' "$file" || return 1
+	grep -q 'after_nested=1' "$file" || return 1
+	grep -q 'after_pause=0' "$file" || return 1
+	grep -q 'after_resume=1' "$file" || return 1
+	grep -q 'generic KASAN' "$file" || return 1
+	grep -q 'lockdep' "$file" || return 1
+	grep -q 'debug_locks' "$file" || return 1
+	grep -q 'SystemIO' "$file" || return 1
+	grep -q 'teo.c' "$file" || return 1
+	grep -q 'drivers/cpuidle/cpuidle.c' "$file" || return 1
+	grep -q 'cpuidle.o' "$file" || return 1
+	if grep '0148' "$file" | grep -q 'PENDING'; then
+		return 1
+	fi
+	return 0
+}
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	records_0148 "$doc" || fail "$doc does not record 0148"
+done
+grep -q '0148-cpuidle-keep-paused.patch' docs/patches.org ||
+	fail 'docs/patches.org has no 0148 row'
+grep -q 'cpuidle-keep-paused.yml' README.md || fail 'README.md does not list the workflow'
+
+ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
+	"$patch" "$dir/pause-probe.c" "$dir/init" "$dir/run.sh" "$dir/w1.sh" \
+	"$dir/guest.config" "$dir/harness-selftest" "$dir/console-drain.c" "$wf" \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org || true)
+[[ -z $ascii ]] || fail "non-ascii byte: $ascii"
+
+bash "$dir/run.sh" --selftest
+bash "$dir/w1.sh" --selftest
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'cpuidle-keep-paused harness selftest: passed'

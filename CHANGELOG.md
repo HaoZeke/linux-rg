@@ -50,6 +50,51 @@ reason for each patch.
     image as `#2` and the patched image as `#3`. The command line was
     `nohzreset.kernel=old` and `nohzreset.kernel=new`.
 
+- `0148` keeps the idle handler uninstalled while cpuidle is paused. It is
+  Wondertan's `e70bfb144a97` ("cpuidle: Do not reinstall the idle handler
+  while paused"), which Linux 7.4 does not contain. The patch file keeps
+  the description of the hang, the Fixes trailer, the Link, and both
+  Signed-off-by lines. Only `drivers/cpuidle/cpuidle.c` changes. The hunks
+  apply with no offset and fuzz 0. Nothing else in the series edits that
+  file. `0016` and `0017` edit `drivers/cpuidle/governors/teo.c`. This
+  patch leaves `teo.c` and the cpuidle Kconfig unchanged.
+  `cpuidle_pause()` sets `paused` under `cpuidle_lock` before it
+  uninstalls the handler. `cpuidle_install_idle_handler()` leaves
+  `initialized` clear while that flag is set, so
+  `cpuidle_resume_and_unlock()` leaves the handler uninstalled.
+  `cpuidle_resume()` clears the flag and installs the handler.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. This machine has no `/dev/kvm`. Hibernation stays off.
+    The probe calls `cpuidle_pause()`, then `cpuidle_pause_and_lock()`
+    and `cpuidle_resume_and_unlock()`, then `cpuidle_pause()` again. The
+    guest offlines and onlines CPU 1, then calls `cpuidle_resume()`.
+    This QEMU boot registered neither `intel_idle` nor `acpi_idle`, so
+    the probe registered a one-state halt driver named `pause-probe`.
+    `enabled` was 2 and `fallback` was 1. The SystemIO C2/C3 IPI hang
+    is hardware-specific. This guest proves the handler-reinstall
+    invariant. The series patch does not add the probe.
+  - Both kernels printed `uname -rv` as `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    Each image is the first link of its own build directory, so both
+    version strings are `#1`. The result line's `kernel=` field is old
+    or new. Both logs printed `BORE CPU Scheduler modification 7.0.6`
+    and `cpuidle: using governor teo`.
+  - Without this patch the result was `cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+    `after_nested=1` means `cpuidle_resume_and_unlock()` reinstalled the
+    handler while cpuidle was still paused.
+  - With this patch the result was `cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+    `after_nested=0` means the handler stayed uninstalled.
+    `after_resume=1` means `cpuidle_resume()` installed it.
+    `after_pause=0`, `after_repause=0`, and `after_hotplug=0` on both
+    kernels. CPU online left the handler uninstalled in this guest.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0. Both logs
+    printed `KernelAddressSanitizer initialized (generic)`.
+  - `drivers/cpuidle/cpuidle.o` has no warning with `W=1` for GCC 13.3.0
+    or Clang 18.1.3, with generic KASAN and lockdep. The shipping config
+    leaves KASAN and lockdep off. The measured boots used TCG, not KVM.
+    Drop the patch when the base kernel has e70bfb144a97.
+
 - `0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
   and stops `pmc_core_lpm_latch_mode_write()` from reading an
   uninitialized mode. It is HyeongJun An's
