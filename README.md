@@ -721,7 +721,9 @@ guest.
 `max_vcpu_ids` and `KVM_CAP_MAX_VCPU_ID` are exclusive, so the highest
 legal vCPU id is one less than that limit. `KVM_MAX_VCPU_IDS` is 4096
 because `CONFIG_KVM_MAX_NR_VCPUS` is 1024 and `KVM_VCPU_ID_RATIO` is 4.
-A `MAXSMP` defconfig would raise the vCPU cap and move that boundary.
+The shipping `config.x86_64` sets `CONFIG_MAXSMP=y` and keeps
+`CONFIG_KVM_MAX_NR_VCPUS` at 1024, so that boundary stays 4096. A build
+with a larger `CONFIG_KVM_MAX_NR_VCPUS` moves it.
 The guest creates a VM and does not create a vCPU, so `max_vcpu_ids`
 stays 0 and only the `KVM_MAX_VCPU_IDS` comparison runs. The
 `KVM_CAP_MAX_VCPU_ID` hunk is fixed and is not what this guest measures.

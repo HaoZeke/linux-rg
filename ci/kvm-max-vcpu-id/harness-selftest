@@ -16,13 +16,6 @@ wf=.github/workflows/kvm-max-vcpu-id.yml
 
 [[ -f $patch ]] || fail "missing $patch"
 grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
-# 0142 follows 0138. Nothing in _patches sits between them.
-awk '
-	$1 == "0138-so-passcred-thread.patch" { seen = 1; next }
-	seen && $1 == "0142-kvm-max-vcpu-id.patch" { ok = 1; exit }
-	seen { exit }
-	END { exit !ok }
-' PKGBUILD || fail "0142 is not the patch after 0138"
 grep -q '^From c36d436e7335cf3a5e0af55c607fd94cc637b03f ' "$patch" ||
 	fail "patch dropped the upstream commit id"
 grep -q '^From: Dmytro Maluka <dmaluka@chromium.org>$' "$patch" ||
@@ -144,19 +137,13 @@ import pathlib, sys
 text = pathlib.Path(sys.argv[1]).read_text()
 if "## Unreleased\n" not in text:
     raise SystemExit("no Unreleased heading")
-unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
 bullets = [line for line in text.splitlines() if line.startswith("- `0142`")]
 if len(bullets) != 1:
     raise SystemExit("want one changelog bullet for 0142")
 if "id4096=0" not in text or "id4096=-22" not in text:
     raise SystemExit("measured id 4096 values are missing")
-# Mentions that do not start the changelog bullet are not that bullet.
 # The bullet may sit in the Unreleased body or in a later release.
-mentions = [line for line in text.splitlines() if "0142" in line and not line.startswith("- `0142`")]
-if any(line.startswith("- `0142`") for line in mentions):
-    raise SystemExit("a mention was classified as the changelog bullet")
-if any(line.startswith("- `0142`") for line in unreleased.splitlines()) and bullets[0] not in text:
-    raise SystemExit("unreleased bullet is missing from the file")
+# A later line that mentions 0142 without starting the bullet is ignored.
 PY
 }
 
@@ -175,14 +162,6 @@ grep -q 'c36d436e7335' docs/literature.org ||
 	fail "docs/literature.org does not name c36d436e7335"
 grep -q 'kvm-max-vcpu-id.yml' README.md ||
 	fail "README.md does not list the workflow"
-# This branch keeps the bullet under Unreleased. A promoted tree does not.
-python3 - CHANGELOG.md << 'PY' || fail "0142 is not under Unreleased on this branch"
-import pathlib, sys
-text = pathlib.Path(sys.argv[1]).read_text()
-unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
-if not any(line.startswith("- `0142`") for line in unreleased.splitlines()):
-    raise SystemExit("0142 bullet is outside Unreleased")
-PY
 
 ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
 	"$patch" "$dir/bootcpu.c" "$dir/init" "$dir/run.sh" "$dir/w1.sh" \

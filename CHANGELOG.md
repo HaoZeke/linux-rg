@@ -61,10 +61,11 @@ reason for each patch.
     `bsp_vcpu_id` with `>`. Both comparisons are now `>=`.
   - `KVM_MAX_VCPUS` is `CONFIG_KVM_MAX_NR_VCPUS`. `KVM_VCPU_ID_RATIO` is
     4, so `KVM_MAX_VCPU_IDS` is 4096 when that config is 1024. The
-    Kconfig range is 1024 to 4096, and the default is 4096 only when
-    `MAXSMP` is set. This guest forces `CONFIG_KVM_MAX_NR_VCPUS=1024`,
-    which is the shipping value. A `MAXSMP` build would move the
-    boundary.
+    Kconfig range is 1024 to 4096. The default is 4096 when `MAXSMP`
+    is set and 1024 otherwise. The shipping `config.x86_64` sets
+    `CONFIG_MAXSMP=y` and `CONFIG_KVM_MAX_NR_VCPUS=1024`, so the
+    boundary stays 4096. This guest forces 1024. A build with a larger
+    `CONFIG_KVM_MAX_NR_VCPUS` moves the boundary.
   - `kvm_arch_init_vm()` does not set `max_vcpu_ids`. It stays 0 until
     `kvm_arch_vcpu_precreate()` or `KVM_CAP_MAX_VCPU_ID`. The guest
     creates a VM and does not create a vCPU, because
@@ -86,8 +87,7 @@ reason for each patch.
     printed `kvm-max-vcpu-id: kvm_amd npt N`,
     `kvm-max-vcpu-id: kvm_intel ept Y`, and `debug_locks=1`. `kvm_amd`
     reported nested virtualization and `Nested Paging disabled`.
-    `kvm_intel` reported `VMX not supported by CPU 0` without this patch
-    and `VMX not supported by CPU 1` with it. Generic KASAN initialized
+    `kvm_intel` reported `VMX not supported by CPU 0` on both kernels. Generic KASAN initialized
     on both. Neither guest reported a KASAN fault, a lockdep warning, or
     a kernel panic. The init check count was 0.
   - `KVM_CHECK_EXTENSION(KVM_CAP_MAX_VCPU_ID)` returned 4096.
