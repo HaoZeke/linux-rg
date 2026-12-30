@@ -2468,9 +2468,9 @@ time is software emulation. It is not a time on the four machines.
   `lsm_cgroup/{file_open,file_receive}` and global
   `lsm/{socket_connect,socket_sendmsg}`
   hooks keyed on the calling task's cgroup to enforce in-kernel
-  anti-exfiltration taint tracking. Opening a marked sensitive file or a
-  file under a marked
-  sensitive directory latches `AGENT_TAINT_SECRET_READ` in
+  anti-exfiltration taint tracking. Opening a marked sensitive file
+  or a file under a marked sensitive directory latches
+  `AGENT_TAINT_SECRET_READ` in
   `BPF_MAP_TYPE_CGRP_STORAGE` and denies non-loopback `AF_INET`/`AF_INET6`
   `connect()`, `sendmsg()` (including established TCP with spoofed `msg_name`
   and pre-taint inherited or `SCM_RIGHTS`-imported socket FDs), and post-taint

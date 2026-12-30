@@ -1039,7 +1039,7 @@ has e70bfb144a97.
 
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
-| `0148`, `cpuidle_resume_and_unlock` while cpuidle is paused | `after_nested=1` | `after_nested=0` `after_resume=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the handler is reinstalled without the patch |
+| `0148`, `cpuidle_resume_and_unlock` while cpuidle is paused | `after_nested=1` `after_resume=1` | `after_nested=0` `after_resume=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the handler is reinstalled without the patch |
 
 `0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
 and stops `pmc_core_lpm_latch_mode_write()` from reading an uninitialized
@@ -1448,9 +1448,9 @@ v7.4-20 shipped `0139` through `0146`, and v7.4-21 shipped `0147`
 through `0153`.
 `0149` is compile-verified and strict-replay verified, and it has a
 row below. `0150`, `0151`, and `0152` have rows below too. Those four
-rows do not add a guest before and after. Both of those columns repeat
-the recorded hardware check, and the guest column repeats the compile
-record. A suspend longer than 71.6 minutes needs the Intel PCH on
+rows do not add a guest before and after. Both of those columns state
+the hardware check that was not run, and the guest column repeats the
+compile record. A suspend longer than 71.6 minutes needs the Intel PCH on
 `rgx1gen11`, `rglat5340`, or `rgSURFLat`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
@@ -1523,7 +1523,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0145`, `BTRFS_IOC_GET_SUPPORTED_FEATURES` with 72 bytes ending at a `PROT_NONE` page | `edge_ret=-1 edge_errno=14 edge_nz=0` | `edge_ret=0 edge_nz=1 safe_supp_incompat=73727` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EFAULT` without the patch, the same filled flags with it |
 | `0146`, two ioctls after `FUSE_IOCTL` returns `ENOSYS` | `ioctls=2` `cmd=62722` `second_errno=25` | `ioctls=1` `second_errno=25` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the second request is forwarded without the patch |
 | `0147`, stale `got_idle_tick` on the next dynticks idle entry | `after=1` `reported=1` `cleared=0` | `after=0` `reported=0` `cleared=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; CPU 0 stays the timekeeper |
-| `0148`, `cpuidle_resume_and_unlock` while cpuidle is paused | `after_nested=1` | `after_nested=0` `after_resume=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the handler is reinstalled without the patch. The SystemIO C2/C3 IPI hang is hardware-specific. The driver was `pause-probe` because this QEMU boot registered neither `intel_idle` nor `acpi_idle` |
+| `0148`, `cpuidle_resume_and_unlock` while cpuidle is paused | `after_nested=1` `after_resume=1` | `after_nested=0` `after_resume=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the handler is reinstalled without the patch. The SystemIO C2/C3 IPI hang is hardware-specific. The driver was `pause-probe` because this QEMU boot registered neither `intel_idle` nor `acpi_idle` |
 | `0149`, a suspend longer than 71.6 minutes, and the latch write with every substate disabled | A suspend longer than 71.6 minutes is not in this record. The latch write with every substate disabled was not run on hardware | A suspend longer than 71.6 minutes is not in this record. The latch write with every substate disabled was not run on hardware | `make W=1 drivers/platform/x86/intel/pmc/core.o` with `CONFIG_INTEL_PMC_CORE=m`; warning count is 0 for GCC 13.3.0 and for Clang 18.1.3; strict replay of 128 patches with `patch -Np1 -F0`. QEMU has no Intel PCH PMC. Compare `last_hw_sleep` with the LPIT delta on `rgx1gen11`, `rglat5340`, or `rgSURFLat` |
 | `0150`, cable-in `power/runtime_status` and cable-out autosuspend | A live check, with the cable in, that `power/runtime_status` stays active and the link does not drop after 10 seconds, and with the cable out, that the device autosuspends, needs a physical RTL8125 and its PHY on `rgam5terra`, with `power/control` set to `auto` | A live check, with the cable in, that `power/runtime_status` stays active and the link does not drop after 10 seconds, and with the cable out, that the device autosuspends, needs a physical RTL8125 and its PHY on `rgam5terra`, with `power/control` set to `auto` | the upstream author compile-tested only. `make W=1` on `r8169_main.o` with `CONFIG_R8169=m`: GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0` reported 0 warnings, and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` reported 0 warnings. The series of 128 patches replays with fuzz 0. PCI leaves `power/control` at `on`. QEMU does not emulate that PHY |
 | `0151`, read and write of `charge_control_end_threshold` | This record does not include that read or write | This record does not include that read or write | `GET_STOP` on the ThinkPad X1 Carbon Gen 11 (`rgx1gen11`) was not read from that EC. `thinkpad_acpi.o` with `make W=1` and `CONFIG_THINKPAD_ACPI=m`: the GCC log has 0 warnings and the Clang log has 0 warnings. GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`. Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`. The series is 128 patches, `0000` through `0153`, applied with `patch -Np1 -F0` |
