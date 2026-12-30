@@ -5,6 +5,40 @@ reason for each patch.
 
 ## Unreleased
 
+- `0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request would change
+  the policy or the class. It is Mathieu Desnoyers's `9e86bd0f478d`
+  ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the
+  policy or the class"), which Linux 7.4 does not contain. Only
+  `kernel/sched/syscalls.c` changes. Each hunk is 30 lines earlier than
+  upstream and applies with no edit. `0089` deletes `idle_task()` earlier
+  in this file and does not edit `__sched_setscheduler()`. `0111` edits
+  `kernel/sched/deadline.c`. That is the bandwidth repair this check
+  complements. This patch does not edit `kernel/sched/deadline.c`,
+  `kernel/sched/fair.c`, or `kernel/sched/core.c`. A request with the
+  flag can name another policy. The old path reserves deadline bandwidth
+  in `sched_dl_overflow()` and then skips the policy update, so
+  `SCHED_OTHER` to `SCHED_BATCH` returns 0 and the policy stays, and
+  `SCHED_DEADLINE` on a normal task returns 0 with nothing left to
+  release that bandwidth. The request is now rejected with `EINVAL`
+  before that reservation.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+    lockdep. The caller is pinned to every online CPU. The thread starts
+    as `SCHED_OTHER`. The first `sched_setattr` asks for `SCHED_BATCH`
+    with `SCHED_FLAG_KEEP_PARAMS`. The second asks for `SCHED_DEADLINE`
+    with the same flag, a runtime of 10 ms (`10000000` ns) and a period
+    of 100 ms (`100000000` ns).
+  - Without this patch the result was `sched-keep-params: result kernel=old cpus=2 policy=0 batch=0 batch_errno=0 batch_policy=0 dl=0 dl_errno=0 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+  - With this patch the result was `sched-keep-params: result kernel=new cpus=2 policy=0 batch=-1 batch_errno=22 batch_policy=0 dl=-1 dl_errno=22 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+  - `policy` 0 is `SCHED_OTHER` on both kernels. Errno 22 is `EINVAL`.
+    Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0.
+    `kernel/sched/syscalls.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep. The guest does not change uclamp
+    while keeping `SCHED_OTHER`, and it does not read `total_bw`. The
+    measured boots used TCG, not KVM. `ci/sched-keep-params` runs the
+    guest. Drop this patch when the base kernel has 9e86bd0f478d.
+
 ## 7.4-19 - 2026-12-30
 
 - `0132` retries a short write to a loop backing file. It is Ville Baillie's

@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0144 and ci/sched-keep-params. No root, no kernel.
+# The changelog entry is accepted under ## Unreleased and, after a later
+# release moves that same text, under ## 7.4-20 - YYYY-MM-DD. An empty
+# Unreleased section and a later bullet that only mentions 0144 do not
+# hide the entry or invent one.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0144-sched-keep-params.patch
+grep -qx "  $patch" PKGBUILD || fail 'PKGBUILD does not list 0144'
+# 0144 comes after 0138. A later slot may sit between them.
+awk '
+	$0 ~ /0138-so-passcred-thread.patch/ { seen = 1; next }
+	seen && $0 ~ /0144-sched-keep-params.patch/ { ok = 1 }
+	seen && $0 ~ /^\)/ && !ok { exit 1 }
+	END { if (!ok) exit 1 }
+' PKGBUILD || fail '0144 is not after 0138'
+grep -q 'SCHED_FLAG_KEEP_PARAMS' "$patch" || fail 'the patch does not mention the flag'
+grep -q 'Signed-off-by: Mathieu Desnoyers <mathieu.desnoyers@efficios.com>' "$patch" ||
+	fail 'the patch dropped the author trailer'
+grep -q 'Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>' "$patch" ||
+	fail 'the patch dropped the maintainer trailer'
+grep -q 'Signed-off-by: Ingo Molnar <mingo@kernel.org>' "$patch" ||
+	fail 'the patch dropped the second maintainer trailer'
+grep -q 'Reviewed-by: Juri Lelli <juri.lelli@redhat.com>' "$patch" ||
+	fail 'the patch dropped the reviewer trailer'
+grep -q 'Fixes: a509a7cd7974 ("sched/uclamp: Extend sched_setattr() to support utilization clamping")' "$patch" ||
+	fail 'the patch dropped the Fixes trailer'
+grep -q '0089' "$patch" || fail 'the patch does not name 0089'
+grep -q '0111' "$patch" || fail 'the patch does not name 0111'
+if grep -q -E '^diff --git a/kernel/sched/(deadline|fair|core)\.c' "$patch"; then
+	fail 'the patch edits deadline.c, fair.c, or core.c'
+fi
+files=$(grep '^diff --git ' "$patch")
+want='diff --git a/kernel/sched/syscalls.c b/kernel/sched/syscalls.c'
+[[ $files == "$want" ]] || fail "the patch does not edit only syscalls.c: $files"
+
+python3 - "$patch" ci/sched-keep-params/keep-params.c ci/sched-keep-params/init \
+	ci/sched-keep-params/run.sh ci/sched-keep-params/w1.sh \
+	ci/sched-keep-params/harness-selftest ci/sched-keep-params/guest.config \
+	ci/sched-keep-params/console-drain.c .github/workflows/sched-keep-params.yml \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org <<'PY'
+import pathlib, sys
+for name in sys.argv[1:]:
+    pathlib.Path(name).read_bytes().decode("ascii")
+PY
+
+bash -n ci/sched-keep-params/run.sh
+bash -n ci/sched-keep-params/init
+bash -n ci/sched-keep-params/w1.sh
+bash -n ci/sched-keep-params/harness-selftest
+
+dmesg_at=$(grep -n 'dmesg -n 1' ci/sched-keep-params/init | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' ci/sched-keep-params/init | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+if grep -n 'sched-keep-params:' ci/sched-keep-params/init | head -n 1 | cut -d: -f1 |
+	awk -v dmesg="$dmesg_at" 'NR == 1 && $1 < dmesg { exit 1 }'; then
+	:
+else
+	fail 'a guest marker precedes dmesg -n 1'
+fi
+grep -q 'console-drain' ci/sched-keep-params/init || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' ci/sched-keep-params/init || fail 'console is not restored'
+grep -q 'console-drain.c' ci/sched-keep-params/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/sched-keep-params/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/sched-keep-params/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'timeout --kill-after=' ci/sched-keep-params/run.sh || fail 'qemu has no timeout'
+grep -q 'qemu exited' ci/sched-keep-params/run.sh || fail 'a qemu failure is ignored'
+grep -q 'qemu timed out' ci/sched-keep-params/run.sh || fail 'a qemu timeout is ignored'
+grep -q -- '-r /dev/kvm && -w /dev/kvm' ci/sched-keep-params/run.sh ||
+	fail 'kvm is selected without a read and write check'
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' ci/sched-keep-params/run.sh ||
+	fail 'the guest does not extend the hung-task timeout'
+grep -q 'Kernel panic' ci/sched-keep-params/run.sh || fail 'a kernel panic is ignored'
+grep -q 'KASAN:' ci/sched-keep-params/run.sh || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' ci/sched-keep-params/run.sh ||
+	fail 'a lockdep report is ignored'
+grep -q 'sched-keep-params: kasan on' ci/sched-keep-params/run.sh ||
+	fail 'the run does not require kasan'
+grep -q 'EINVAL' ci/sched-keep-params/run.sh ||
+	fail 'the run does not require EINVAL'
+grep -q 'batch_errno -eq 22' ci/sched-keep-params/run.sh ||
+	fail 'the run does not require errno 22'
+grep -q '10000000' ci/sched-keep-params/keep-params.c ||
+	fail 'the guest does not ask for a 10 ms runtime'
+grep -q '100000000' ci/sched-keep-params/keep-params.c ||
+	fail 'the guest does not ask for a 100 ms period'
+grep -q 'SCHED_FLAG_KEEP_PARAMS' ci/sched-keep-params/keep-params.c ||
+	fail 'the guest does not set SCHED_FLAG_KEEP_PARAMS'
+grep -q 'sched_setaffinity' ci/sched-keep-params/keep-params.c ||
+	fail 'the guest does not pin itself'
+grep -q 'set -euo pipefail' ci/sched-keep-params/w1.sh || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' ci/sched-keep-params/w1.sh || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' ci/sched-keep-params/w1.sh || fail 'W=1 does not keep the compiler log'
+grep -q 'kernel/sched/syscalls.o' ci/sched-keep-params/w1.sh ||
+	fail 'W=1 does not build syscalls.o'
+grep -q 'CONFIG_KASAN_GENERIC=y' ci/sched-keep-params/guest.config ||
+	fail 'generic KASAN is not requested'
+grep -q 'CONFIG_KASAN_STACK=y' ci/sched-keep-params/guest.config ||
+	fail 'KASAN stack instrumentation is not requested'
+grep -q 'CONFIG_PROVE_LOCKING=y' ci/sched-keep-params/guest.config ||
+	fail 'lockdep is not requested'
+grep -q 'CONFIG_DETECT_HUNG_TASK=y' ci/sched-keep-params/guest.config ||
+	fail 'hung task detection is not requested'
+
+wf=.github/workflows/sched-keep-params.yml
+grep -q 'ubuntu-24.04' "$wf" || fail 'the workflow runner is not ubuntu-24.04'
+grep -q 'permissions:' "$wf" || fail 'the workflow has no permissions'
+grep -q 'contents: read' "$wf" || fail 'the workflow is not read-only'
+grep -q -F "branches: ['**']" "$wf" || fail 'the workflow does not run on every branch'
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail 'the workflow does not cancel superseded runs'
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail 'checkout is not pinned'
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail 'cache is not pinned'
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail 'upload-artifact is not pinned'
+grep -q 'KERNEL=new' "$wf" || fail 'the workflow does not boot the patched kernel'
+grep -q 'KERNEL=old' "$wf" || fail 'the workflow does not boot the kernel without the patch'
+grep -q 'ACCEL=tcg' "$wf" || fail 'the guest is not forced onto tcg'
+grep -q 'SMP=2' "$wf" || fail 'the guest does not have 2 cpus'
+grep -q 'MEM=2G' "$wf" || fail 'the guest memory is not 2G'
+grep -q 'w1.sh' "$wf" || fail 'the workflow does not run the W=1 check'
+if grep -q '/dev/kvm' "$wf"; then
+	fail 'the workflow requires kvm'
+fi
+if grep -q 'uses: actions/[^@]*@v' "$wf"; then
+	fail 'an action is pinned by tag rather than by sha'
+fi
+
+# 0144 is in the right section when its own bullet, the line that starts
+# with "- `0144`", sits under ## Unreleased or under a promoted
+# ## 7.4-20 - YYYY-MM-DD heading. The Unreleased body is the split below.
+# A later bullet that merely mentions 0144 does not start that way.
+changelog_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(2)
+body = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line.strip()
+    if line.startswith("- `0144`"):
+        found = heading
+        break
+if not found:
+    raise SystemExit(2)
+in_unreleased = any(line.startswith("- `0144`") for line in body.splitlines())
+promoted = re.fullmatch(r"## 7\.\d+(?:\.\d+)?-\d+ - \d{4}-\d{2}-\d{2}", found)
+if found == "## Unreleased":
+    ok = in_unreleased
+elif promoted:
+    ok = True
+else:
+    ok = False
+if not ok:
+    raise SystemExit(2)
+print(found)
+PY
+}
+
+changelog_ok CHANGELOG.md >/dev/null || fail 'CHANGELOG.md does not place 0144'
+
+tmp=$(mktemp -d)
+python3 - CHANGELOG.md "$tmp/promoted.md" "$tmp/mention.md" "$tmp/notes.md" "$tmp/stripped.md" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+start = text.find("\n- `0144`")
+end = text.find("\n## ", start + 1)
+if start < 0 or end < 0:
+    raise SystemExit("could not lift the 0144 entry")
+bullet = text[start + 1:end]
+if "PENDING_OLD" in bullet or "PENDING_NEW" in bullet:
+    raise SystemExit("measured results are still pending")
+rest = text[:start] + "\n" + text[end:]
+marker = "\n## 7.4-19 - 2026-12-30\n"
+at = rest.find(marker)
+if at < 0:
+    raise SystemExit("could not find the 7.4-19 heading")
+# Empty Unreleased, the entry under 7.4-20, and a later bullet that
+# mentions 0144 without being the 0144 entry.
+later = rest[:at] + (
+    "\n## 7.4-20 - 2026-12-31\n\n" + bullet + rest[at:]
+)
+# The 7.4-19 section already has its own bullets. Append a mention that
+# does not start a line with the 0144 marker.
+mention_at = later.find(marker)
+insert_at = later.find("\n", mention_at + len(marker))
+mentioned = (
+    later[:insert_at] +
+    "\n- `0138` still ships, and the note here mentions 0144 in passing.\n" +
+    later[insert_at:]
+)
+pathlib.Path(sys.argv[2]).write_text(later, encoding="ascii")
+pathlib.Path(sys.argv[3]).write_text(mentioned, encoding="ascii")
+notes = rest[:at] + "\n## Notes\n\n" + bullet + rest[at:]
+pathlib.Path(sys.argv[4]).write_text(notes, encoding="ascii")
+pathlib.Path(sys.argv[5]).write_text(rest, encoding="ascii")
+PY
+promoted=$(changelog_ok "$tmp/promoted.md") || fail 'promoted changelog lost 0144'
+[[ $promoted == "## 7.4-20 - 2026-12-31" ]] ||
+	fail "a tagged section was not accepted: $promoted"
+mentioned=$(changelog_ok "$tmp/mention.md") || fail 'a later mention hid 0144'
+[[ $mentioned == "## 7.4-20 - 2026-12-31" ]] ||
+	fail "a later bullet mentioning 0144 moved the heading: $mentioned"
+if changelog_ok "$tmp/notes.md" >/dev/null 2>&1; then
+	fail '0144 under ## Notes was accepted'
+fi
+if changelog_ok "$tmp/stripped.md" >/dev/null 2>&1; then
+	fail 'a changelog without 0144 was accepted'
+fi
+rm -rf -- "$tmp"
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q 'EINVAL' "$doc" || fail "EINVAL missing from $doc"
+	grep -q 'SCHED_FLAG_KEEP_PARAMS' "$doc" || fail "the flag is missing from $doc"
+	grep -q '0089' "$doc" || fail "0089 missing from $doc"
+	grep -q '0111' "$doc" || fail "0111 missing from $doc"
+	grep -q 'PENDING_OLD\|PENDING_NEW' "$doc" && fail "measured line still pending in $doc"
+	grep -q 'batch=0' "$doc" || fail "unpatched result missing from $doc"
+	grep -q 'batch=-1' "$doc" || fail "patched result missing from $doc"
+	grep -q 'generic KASAN' "$doc" || fail "KASAN scope missing from $doc"
+done
+grep -q '0144-sched-keep-params.patch' docs/patches.org ||
+	fail 'docs/patches.org has no 0144 row'
+grep -q 'sched-keep-params.yml' README.md || fail 'README.md does not list the workflow'
+
+bash ci/sched-keep-params/run.sh --selftest
+bash ci/sched-keep-params/w1.sh --selftest
+echo 'sched-keep-params harness selftest: passed'
