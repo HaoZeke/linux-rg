@@ -90,6 +90,10 @@ The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
 The before and after for `0139` through `0146`, which shipped in v7.4-20:
 `CHANGELOG.md`.
+`0149` is not in a tagged release. `drivers/platform/x86/intel/pmc/core.o`
+was compiled with `make W=1` for GCC and Clang, and the 122-patch series
+replayed with `patch -Np1 -F0`. A suspend longer than 71.6 minutes is still
+unread on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -222,6 +226,7 @@ block does not match.
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
 | 0145 | btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES | Filipe Manana <fdmanana@suse.com>: In btrfs_control_ioctl() we always assume the argument from user space matches a 4096 bytes buffer, for a struct btrfs_ioctl_vol_args. commit 9420a407be0c |
 | 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
+| 0149 | platform/x86/intel/pmc: Don't truncate HW sleep time and match an enabled LPM latch | HyeongJun An <sammiee5311@gmail.com>: Backport of a3418c3fe52e16f25953e63524bf63df3f98809e ("platform/x86/intel/pmc: Don't truncate HW sleep time to 32 bits") by HyeongJun An and 6af355b5a0125871f0ede905c303b80bfae34d7e ("platform/x86/intel/pmc: Fix mode check in pmc_core_lpm_latch_mode_write()") by Ian Rogers. commit a3418c3fe52e |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -903,6 +908,32 @@ guest.
 | --- | --- | --- | --- |
 | `0146`, two ioctls after `FUSE_IOCTL` returns `ENOSYS` | `ioctls=2` `cmd=62722` `second_errno=25` | `ioctls=1` `second_errno=25` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the second request is forwarded without the patch |
 
+`0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
+and stops `pmc_core_lpm_latch_mode_write()` from reading an uninitialized
+mode. It is HyeongJun An's `a3418c3fe52e16f25953e63524bf63df3f98809e` and
+Ian Rogers's `6af355b5a0125871f0ede905c303b80bfae34d7e`. Linux 7.4 does not
+contain them. Only `drivers/platform/x86/intel/pmc/core.c` changes. The
+hunks apply with fuzz 0. `pm_report_hw_sleep_time()` already takes a
+`u64`. The caller cast the microsecond delta to `u32`, so a suspend longer
+than 71.6 minutes was reported modulo 2^32 us. Upstream recorded a Tiger
+Lake suspend of 22559 s whose `last_hw_sleep` read 1085 s. The latch write
+now sets `matched` only for an enabled substate. `CONFIG_INTEL_PMC_CORE`
+is `m` on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
+`linux-rg-s0ix-preflight` reads `slp_s0_residency_usec`, which is not
+`last_hw_sleep`.
+
+This is a compile check and a strict replay, not a residency check.
+`make W=1 drivers/platform/x86/intel/pmc/core.o` with
+`CONFIG_INTEL_PMC_CORE=m`. GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1)
+13.3.0`. Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`.
+The warning count is 0 for each compiler. The 122-patch series, `0000` through `0149`,
+replayed with `patch -Np1 -F0`. No hunk was rejected and no hunk applied
+with fuzz. QEMU has no Intel PCH PMC. A suspend longer than 71.6 minutes,
+compared with the LPIT delta on `rgx1gen11`, `rglat5340`, or `rgSURFLat`,
+is not in this record. `ci/intel-pmc-s0ix-u64/harness-selftest` checks the
+record and does not boot a guest. Drop it when the base kernel has
+a3418c3fe52e and 6af355b5a012.
+
 `0141` caps an `O_DIRECT` read at the last block of the file. It is
 Zizhi Wo's `7e51399bf330`. Only `fs/iomap/direct-io.c` changes. The hunk
 applies at line 749, offset 9, fuzz 0. Nothing else in the series edits
@@ -1220,6 +1251,9 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 v7.4-18 shipped `0125` through `0131`,
 v7.4-19 shipped `0132` through `0138`, and
 v7.4-20 shipped `0139` through `0146`.
+`0149` has no row in the tables below. It is compile-verified and
+strict-replay verified. A suspend longer than 71.6 minutes needs the
+Intel PCH on `rgx1gen11`, `rglat5340`, or `rgSURFLat`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
