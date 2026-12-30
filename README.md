@@ -94,6 +94,7 @@ The before and after for `0139` through `0146`, which shipped in v7.4-20:
 was compiled with `make W=1` for GCC and Clang, and the 122-patch series
 replayed with `patch -Np1 -F0`. A suspend longer than 71.6 minutes is still
 unread on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
+`0151` is not in a tagged release, and its record is in `CHANGELOG.md`.
 `0152` is not in a tagged release. It is compile-verified with `make W=1`
 for GCC and Clang and strict-replay verified. Live PL1/PL2 persistence
 across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
@@ -231,6 +232,7 @@ block does not match.
 | 0145 | btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES | Filipe Manana <fdmanana@suse.com>: In btrfs_control_ioctl() we always assume the argument from user space matches a 4096 bytes buffer, for a struct btrfs_ioctl_vol_args. commit 9420a407be0c |
 | 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
 | 0149 | platform/x86/intel/pmc: Don't truncate HW sleep time and match an enabled LPM latch | HyeongJun An <sammiee5311@gmail.com>: Backport of a3418c3fe52e16f25953e63524bf63df3f98809e ("platform/x86/intel/pmc: Don't truncate HW sleep time to 32 bits") by HyeongJun An and 6af355b5a0125871f0ede905c303b80bfae34d7e ("platform/x86/intel/pmc: Fix mode check in pmc_core_lpm_latch_mode_write()") by Ian Rogers. commit a3418c3fe52e |
+| 0151 | platform/x86: thinkpad_acpi: Update charge_stop after it was applied and default it to 100 | Tom Hu <huxiaoying@kylinos.cn>: Backport of 9922b7609948781556189d6494508823de6b0fb2 ("platform/x86: thinkpad_acpi: Update charge_stop only after it was applied") and 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when unsupported"). commit 8ccaa116651b |
 | 0152 | powercap: intel_rapl: Restore power limits after hibernation | Sebastien WALD <contact@sebastien-wald.fr>: rapl_pm_callback() saves the package power limits on PM_SUSPEND_PREPARE and restores them on PM_POST_SUSPEND, but does nothing for hibernation. commit a41dba949a2e |
 <!-- linux-rg-patch-table:end -->
 
