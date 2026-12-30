@@ -40,6 +40,40 @@ reason for each patch.
     every substate disabled was not run on hardware. Drop the patch
     when the base kernel has a3418c3fe52e and 6af355b5a012.
 
+- `0152` restores Intel RAPL package power limits after hibernation. It is
+  Sebastien WALD's `a41dba949a2e` ("powercap: intel_rapl: Restore power
+  limits after hibernation"), which Linux 7.4 does not contain. The patch
+  file keeps that commit's message and its Fixes, Acked-by, Link, and
+  Signed-off-by trailers. Only `drivers/powercap/intel_rapl_common.c`
+  changes. The hunk applies at line 1878 with fuzz 0 and no offset.
+  Nothing else in the series edits that file. `rapl_pm_callback()` saves
+  the limits on `PM_SUSPEND_PREPARE` and restores them on
+  `PM_POST_SUSPEND`. Hibernation boots through firmware again, which puts
+  the default PL2 back. thermald does not rewrite a target it still
+  considers current. `PM_HIBERNATION_PREPARE` and `PM_POST_HIBERNATION`
+  now save and restore the same way. The saved values are in the
+  hibernation image. This patch does not include `3ffbc4daece4`.
+  - `drivers/powercap/intel_rapl_common.o` is compile-verified with
+    `make W=1` on the patched Linux 7.4 tree. `CONFIG_INTEL_RAPL=m`
+    selects `CONFIG_INTEL_RAPL_CORE=m`, and that symbol builds the
+    object. Linux 7.4 has no `CONFIG_INTEL_RAPL_COMMON` symbol, so that
+    name does not remain in `.config`. The measured lines were
+    `CONFIG_POWERCAP=y`, `CONFIG_INTEL_RAPL_CORE=m`, and
+    `CONFIG_INTEL_RAPL=m`. `CONFIG_WERROR=y` came from defconfig.
+  - GCC 13.3.0 (`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`) reported
+    0 warnings. Clang 18.1.3 (`Ubuntu clang version 18.1.3 (1ubuntu1)`)
+    reported 0 warnings. Both compiler commands defined
+    `KBUILD_EXTRA_WARN1`. Each `W=1` log was 18 lines and contained no
+    `warning:` line and no `error:` line. The build exited 0.
+  - The series is strict-replay verified. It is 123 patches, `0000`
+    through `0152`, including `0149`. Each patch applied with
+    `patch -Np1 -F0`, and `scripts/linux-rg-reject-audit.py --unique`
+    printed nothing. `scripts/linux-rg-reject-audit` also printed nothing.
+  - Live PL1/PL2 persistence across hibernation was not measured. It
+    needs physical Intel laptop hardware (`rgx1gen11`, `rglat5340`,
+    `rgSURFLat`). QEMU has no RAPL MSRs that firmware reprograms. Drop
+    the patch when the base kernel has a41dba949a2e.
+
 ## 7.4-20 - 2026-12-30
 
 - `0139` stops `inet_csk_find_open_port()` from rounding an odd-sized
