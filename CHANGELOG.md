@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-20 - 2026-12-30
+
 - `0139` stops `inet_csk_find_open_port()` from rounding an odd-sized
   port range down to an even length. It is Florin Badita-Nistor's
   `c7d11f97e8a2` ("tcp: avoid false bind exhaustion with odd-sized port

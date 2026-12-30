@@ -88,21 +88,8 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
 The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
-`0139` is unreleased. Its before and after are in `CHANGELOG.md`.
-`0140` is unreleased. Its before and after are in `CHANGELOG.md`.
-
-The before and after for `0141`, which is unreleased:
+The before and after for `0139` through `0146`, which shipped in v7.4-20:
 `CHANGELOG.md`.
-`0142` is unreleased. Its before and after are in `CHANGELOG.md` under
-Unreleased.
-The before and after for `0143`, which is not in a release tag yet:
-`CHANGELOG.md` under Unreleased.
-The before and after for `0144`, which is not in a tagged release yet:
-`CHANGELOG.md`.
-The before and after for `0145` are in `CHANGELOG.md`. It is not in a
-tagged release yet.
-
-`0146` is unreleased. Its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -1224,18 +1211,15 @@ foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
 effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
 does not apply to a child scope.
 
-## What v7.4-13 through v7.4-19 measured
+## What v7.4-13 through v7.4-20 measured
 
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`,
-v7.4-18 shipped `0125` through `0131`, and
-v7.4-19 shipped `0132` through `0138`.
-`0139` is unreleased. Its before and after are in `CHANGELOG.md`.
-`0140` is unreleased. Its before and after are in `CHANGELOG.md`.
-`0142`, `0143`, `0144`, `0145`, and `0146` are not in a release tag yet.
-Their before and after are under Unreleased in `CHANGELOG.md`.
+v7.4-18 shipped `0125` through `0131`,
+v7.4-19 shipped `0132` through `0138`, and
+v7.4-20 shipped `0139` through `0146`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
