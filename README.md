@@ -648,11 +648,12 @@ a lockdep warning. `arch/x86/kvm/x86.o` has no warning with `W=1` for
 GCC or Clang, with generic KASAN and lockdep. Only `arch/x86/kvm/x86.c` changes.
 `0051` and `0062` edit other parts of that file. The hunks apply at an
 offset of 9 lines, with fuzz 0. `ci/kvm-set-vcpu-events` runs the guest.
+
 `0138` adds `SO_PASSCRED_THREAD` beside `SO_PASSCRED`. `SCM_CREDENTIALS`
 still carries the thread-group leader. `SCM_CREDENTIALS_THREAD` carries
 the sending thread's tid. x86 uses option number 88 from
-`asm-generic/socket.h`. `0045` and `0057` already edit `net/core/scm.c`
-and `net/core/sock.c`. This patch does not edit `net/socket.c`. One QEMU
+`asm-generic/socket.h`. `0045` edits `net/core/scm.c` and `net/core/sock.c`.
+`0057` edits `net/core/sock.c`. This patch does not edit `net/socket.c`. One QEMU
 TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2
 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep. An
 `AF_UNIX` `SOCK_DGRAM` pair. The receiver calls

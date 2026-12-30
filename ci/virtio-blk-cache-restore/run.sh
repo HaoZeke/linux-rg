@@ -36,7 +36,7 @@ log=${LOG:-$work/serial.log}
 kernel_kind=${KERNEL:-new}
 trigger=${TRIGGER:-flr}
 alarm=${ALARM:-30}
-hard='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:|possible circular locking|possible recursive locking|possible irq lock inversion'
+hard='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:|possible circular locking|possible recursive locking|possible irq lock inversion|Kernel panic'
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -217,7 +217,7 @@ boot() {
 	timer_arg=
 	case ${ACCEL:-kvm} in
 	kvm)
-		[[ -e /dev/kvm ]] || die 'this run needs /dev/kvm'
+		[[ -r /dev/kvm && -w /dev/kvm ]] || die 'this run needs /dev/kvm'
 		accel=kvm
 		cpu=host
 		;;
@@ -244,7 +244,7 @@ boot() {
 		-device "pcie-root-port,port=0x10,chassis=1,id=rp0,bus=pcie.0" \
 		-device "virtio-blk-pci,bus=rp0,disable-legacy=on,drive=disk0,config-wce=on,write-cache=on,id=vblk" \
 		-kernel "$image" -initrd "$work/initramfs.gz" \
-		-append "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 panic=1 oops=panic loglevel=7 tsc=reliable mitigations=off hung_task_timeout_secs=600 ${timer_arg} virtio_blk_cache.trigger=${trigger} virtio_blk_cache.alarm=${alarm}" || status=$?
+		-append "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 panic=1 oops=panic loglevel=7 tsc=reliable mitigations=off sysctl.kernel.hung_task_timeout_secs=600 ${timer_arg} virtio_blk_cache.trigger=${trigger} virtio_blk_cache.alarm=${alarm}" || status=$?
 	tr -d '\r' <"$work/serial.raw" >"$log"
 	rm -f -- "$work/serial.raw" "$work/disk.img"
 	sed -n '/^=== the guest/,$p' "$log"

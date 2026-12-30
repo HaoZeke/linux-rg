@@ -10,7 +10,7 @@
 # kvm_guest.config and guest.config. WORKDIR keeps the build and
 # serial.log. From the environment:
 #
-#   ACCEL   kvm when /dev/kvm exists, otherwise tcg. tcg uses thread=multi
+#   ACCEL   kvm when /dev/kvm is readable and writable, otherwise tcg. tcg uses thread=multi
 #   CPU     host with kvm, qemu64 with tcg
 #   SMP     2
 #   MEM     2G
@@ -229,7 +229,7 @@ if [[ ${CHECK_ONLY:-} == 1 ]]; then
 fi
 
 if [[ -z ${ACCEL:-} ]]; then
-	if [[ -e /dev/kvm ]]; then
+	if [[ -r /dev/kvm && -w /dev/kvm ]]; then
 		ACCEL=kvm
 	else
 		ACCEL=tcg

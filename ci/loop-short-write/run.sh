@@ -9,7 +9,7 @@
 # kvm_guest.config and guest.config. WORKDIR keeps the build and
 # serial.log. From the environment:
 #
-#   ACCEL   kvm when /dev/kvm exists, otherwise tcg. tcg uses thread=multi
+#   ACCEL   kvm when /dev/kvm is readable and writable, otherwise tcg. tcg uses thread=multi
 #   CPU     host with kvm, qemu64 with tcg
 #   SMP     2
 #   MEM     2G
@@ -38,7 +38,7 @@ export KBUILD_BUILD_TIMESTAMP
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 kernel_kind=${KERNEL:-new}
-fault='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:|possible circular locking|suspicious RCU'
+fault='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:|possible circular locking|suspicious RCU|Kernel panic'
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -190,7 +190,7 @@ EOF
 }
 
 selftest() {
-	local tmp old new bad out
+	local tmp out
 	tmp=$(mktemp -d)
 	guest_log old 4096 4096 '' >"$tmp/old.log"
 	# The helper writes writes=1 for both. The new log needs two WRITE
@@ -258,7 +258,7 @@ if [[ ${CHECK_ONLY:-} == 1 ]]; then
 fi
 
 if [[ -z ${ACCEL:-} ]]; then
-	if [[ -e /dev/kvm ]]; then
+	if [[ -r /dev/kvm && -w /dev/kvm ]]; then
 		ACCEL=kvm
 	else
 		ACCEL=tcg
@@ -268,7 +268,7 @@ case $ACCEL in
 tcg | kvm) ;;
 *) die "ACCEL is tcg or kvm" ;;
 esac
-if [[ $ACCEL == kvm && ! -e /dev/kvm ]]; then
+if [[ $ACCEL == kvm && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
 	die "this run needs /dev/kvm"
 fi
 
@@ -364,5 +364,4 @@ boot || status=$?
 tr -d '\r' <"$work/serial.raw" >"$log"
 rm -f -- "$work/serial.raw"
 sed -n '/^=== the guest/,$p' "$log"
-[[ $status -eq 0 ]] || die "qemu exited $status, see $log"
-check_log "$log" "$kernel_kind" 0
+check_log "$log" "$kernel_kind" "$status"
