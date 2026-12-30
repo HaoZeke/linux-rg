@@ -5,6 +5,41 @@ reason for each patch.
 
 ## Unreleased
 
+- `0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
+  and stops `pmc_core_lpm_latch_mode_write()` from reading an
+  uninitialized mode. It is HyeongJun An's
+  `a3418c3fe52e16f25953e63524bf63df3f98809e` ("platform/x86/intel/pmc:
+  Don't truncate HW sleep time to 32 bits") and Ian Rogers's
+  `6af355b5a0125871f0ede905c303b80bfae34d7e` ("platform/x86/intel/pmc:
+  Fix mode check in pmc_core_lpm_latch_mode_write()"). Linux 7.4 does
+  not contain them. Only `drivers/platform/x86/intel/pmc/core.c`
+  changes. The hunks apply with fuzz 0. Nothing else in the series
+  edits that file. `pm_report_hw_sleep_time()` already takes a `u64`.
+  The caller cast the microsecond delta to `u32`, so a suspend longer
+  than 71.6 minutes was reported modulo 2^32 us. Upstream recorded a
+  Tiger Lake suspend of 22559 s whose `last_hw_sleep` read 1085 s.
+  The LPIT value modulo 2^32 us is 1084 s. The cast is gone. A wrapped
+  32-bit counter adds one scaled period. The latch write compared
+  `mode` with `m` after `pmc_for_each_mode()`, which leaves `m`
+  unassigned when every LPM substate is disabled. It now sets
+  `matched` only for an enabled substate. `CONFIG_INTEL_PMC_CORE` is
+  `m` on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
+  `linux-rg-s0ix-preflight` reads `slp_s0_residency_usec`. That file
+  is not `last_hw_sleep`.
+  - Compile check, not a residency check. `make W=1
+    drivers/platform/x86/intel/pmc/core.o` with
+    `CONFIG_INTEL_PMC_CORE=m`. GCC is `gcc (Ubuntu
+    13.3.0-6ubuntu2~24.04.1) 13.3.0`. Clang is `Ubuntu clang version
+    18.1.3 (1ubuntu1)`. The warning count is 0 for each compiler.
+  - Strict replay of 122 patches, `0000` through `0149`, with
+    `patch -Np1 -F0`. Each hunk's context is unique. No hunk was
+    rejected and no hunk applied with fuzz.
+  - A suspend longer than 71.6 minutes is not in this record. QEMU has
+    no Intel PCH PMC. Compare `last_hw_sleep` with the LPIT delta on
+    `rgx1gen11`, `rglat5340`, or `rgSURFLat`. The latch write with
+    every substate disabled was not run on hardware. Drop the patch
+    when the base kernel has a3418c3fe52e and 6af355b5a012.
+
 ## 7.4-20 - 2026-12-30
 
 - `0139` stops `inet_csk_find_open_port()` from rounding an odd-sized
