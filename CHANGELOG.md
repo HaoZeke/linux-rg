@@ -44,6 +44,7 @@ reason for each patch.
     MPTCP is not measured. The shipping config leaves KASAN and lockdep
     off. The measured boots used TCG, not KVM. Drop the patch when the
     base kernel has c7d11f97e8a2.
+
 - `0140` keeps the last byte of a PSI trigger write. It is Christian
   Brauner's `62be324b54e4` ("sched/psi: don't drop the last byte of a
   trigger write"), which Linux 7.4 does not contain. Only
@@ -82,6 +83,52 @@ reason for each patch.
     threshold, or a second trigger on the same file descriptor. It is
     not a timing test. The shipping config leaves KASAN and lockdep
     off. Drop the patch when the base kernel has 62be324b54e4.
+
+- `0141` caps a direct read at the last block of the file. It is Zizhi Wo's
+  `7e51399bf330` ("iomap: cap DIO reads at the last block of the file"),
+  which Linux 7.4 does not contain. Only `fs/iomap/direct-io.c` changes.
+  The hunk applies at line 749, 9 lines later than upstream, with fuzz 0.
+  Nothing else in the series edits that file. `__iomap_dio_rw()` rejects a
+  read that starts at or past EOF and then keeps the caller's full length,
+  so a hole past the last block is zero-filled into the caller buffer with
+  `iov_iter_zero()` and the iterator is reverted afterwards. Those bytes
+  are not part of the returned count. If that page is not writable, a
+  caller that does not pass `IOMAP_DIO_PARTIAL` gets `-EFAULT` and loses
+  the short read. The length is now
+  `round_up(i_size, i_blocksize) - pos`. btrfs calls `iomap_dio_rw()` from
+  `btrfs_dio_read()` with `IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED`.
+  XFS calls `iomap_dio_rw()` with no partial flag when a direct read
+  crosses `i_size`, after `iomap_dio_read_simple()` returns `-ENOTBLK`.
+  This guest mounts btrfs and does not mount XFS.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep.
+    `uname -r` printed 7.4.0. The unpatched version line was
+    `#1 SMP PREEMPT_DYNAMIC Wed Dec 30 04:53:40 UTC 2026`. The patched
+    version line was `#2 SMP PREEMPT_DYNAMIC Wed Dec 30 04:55:53 UTC 2026`.
+    The file is 8192 bytes. `pread` at offset 4096 asks for 8192. The
+    second page of that buffer is `PROT_NONE`. A second `pread` uses two
+    writable pages. The first byte of its second page is filled with
+    `0xee` (238) before the read.
+  - Without this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192`.
+    The first byte of the page past the returned count was 0.
+  - With this patch the result was `iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192`.
+    That byte stayed 238.
+  - The `PROT_NONE` read returned 4096 on both kernels, and those bytes
+    matched the file. `fault_head=90` is file byte `0x5a` at offset 4096.
+    btrfs passes `IOMAP_DIO_PARTIAL`, so that read does not return
+    `EFAULT` on either kernel. On a filesystem that calls `iomap_dio_rw()`
+    without `IOMAP_DIO_PARTIAL`, the same zero-fill returns `EFAULT` and
+    the short read is lost. XFS takes that path when a direct read
+    crosses `i_size`. This guest does not mount XFS.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0. The file size
+    is a multiple of the 4096-byte block. One boot of each kernel. The
+    host has no KVM device, so both boots used TCG. A TCG time is not a
+    time on a machine. The probe records the first byte of the page past
+    the returned count. `fs/iomap/direct-io.o` has no warning with `W=1`
+    for GCC or Clang, with generic KASAN and lockdep. Drop `0141` when
+    the base kernel has 7e51399bf330.
+
 - `0142` rejects `KVM_SET_BOOT_CPU_ID` when the id is `max_vcpu_ids`.
   It is Dmytro Maluka's `c36d436e7335` ("KVM: x86: Fix off-by-one in
   max_vcpu_ids bounds checks"), which Linux 7.4 does not contain. Only
@@ -139,6 +186,7 @@ reason for each patch.
   - `arch/x86/kvm/x86.o` has no warning with `W=1` for GCC or Clang,
     with generic KASAN and lockdep. Drop the patch when the base kernel
     has `c36d436e7335`.
+
 - `0143` stops `tcp_zerocopy_receive()` from copying a leftover out of the
   next page after a full mapping. It is Octavian Purdila's `0c4c1066d3ed`
   ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"), which

@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0141 and ci/iomap-dio-past-eof. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# The 0141 bullet is valid under ## Unreleased, and valid under the next
+# heading once a release promotes it (## 7.4-20 - YYYY-MM-DD) while
+# ## Unreleased is empty. A later bullet that only mentions 0141 does
+# not count, and does not hide the real bullet.
+names_0141() {
+	python3 - "$1" << 'PY'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(1)
+
+def has_bullet(blob):
+    for line in blob.splitlines():
+        if line.startswith("- `0141`"):
+            return True
+    return False
+
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+if has_bullet(unreleased):
+    raise SystemExit(0)
+rest = text.split("## Unreleased\n", 1)[1]
+parts = ("\n" + rest).split("\n## ", 1)
+if len(parts) < 2:
+    raise SystemExit(1)
+nxt = parts[1].split("\n## ", 1)[0]
+raise SystemExit(0 if has_bullet(nxt) else 1)
+PY
+}
+
+patch=0141-iomap-dio-past-eof.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+if ! python3 - "$patch" ci/iomap-dio-past-eof/probe.c ci/iomap-dio-past-eof/init \
+	ci/iomap-dio-past-eof/run.sh ci/iomap-dio-past-eof/w1.sh \
+	ci/iomap-dio-past-eof/guest.config ci/iomap-dio-past-eof/harness-selftest \
+	.github/workflows/iomap-dio-past-eof.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII"
+fi
+grep -q 'From: Zizhi Wo <wozizhi@huawei.com>' "$patch" ||
+	fail "patch dropped the upstream author"
+grep -q 'Signed-off-by: Zizhi Wo <wozizhi@huawei.com>' "$patch" ||
+	fail "patch dropped the author Signed-off-by"
+grep -q 'Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>' "$patch" ||
+	fail "patch dropped the maintainer Signed-off-by"
+grep -q 'Fixes: a6d3d49587d1 ("iomap: switch __iomap_dio_rw to use iomap_iter")' "$patch" ||
+	fail "patch dropped the Fixes trailer"
+grep -q 'Reviewed-by: Christoph Hellwig <hch@lst.de>' "$patch" ||
+	fail "patch dropped a Reviewed-by trailer"
+grep -q 'round_up(dio->i_size, i_blocksize(inode))' "$patch" ||
+	fail "patch does not cap at the last block"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/fs/iomap/direct-io.c b/fs/iomap/direct-io.c' ]] ||
+	fail "patch does not edit only direct-io.c"
+
+dir=ci/iomap-dio-past-eof
+wf=.github/workflows/iomap-dio-past-eof.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/probe.c "$dir"/run.sh "$dir"/w1.sh "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'permissions:' "$wf" || fail "$wf has no permissions"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "checkout is not pinned"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "cache is not pinned"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "upload-artifact is not pinned"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'EXPECT=fixed' "$wf" || fail "$wf does not expect the fixed result"
+grep -q 'EXPECT=bug' "$wf" || fail "$wf does not expect the unpatched result"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_BTRFS_FS=y' "$dir/guest.config" || fail "guest.config has no btrfs"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'panic=0' "$dir/run.sh" || fail "run.sh does not keep panic off"
+grep -q 'kasan_multi_shot' "$dir/run.sh" || fail "run.sh does not enable every KASAN report"
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' "$dir/run.sh" ||
+	fail "run.sh does not pass hung_task_timeout_secs"
+grep -q -- '-r /dev/kvm && -w /dev/kvm' "$dir/run.sh" ||
+	fail "run.sh does not check that /dev/kvm is readable and writable"
+grep -q 'Kernel panic' "$dir/run.sh" || fail "run.sh does not treat Kernel panic as a fault"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "run.sh does not fail a qemu exit"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not look for a KASAN report"
+grep -q 'PROT_NONE' "$dir/probe.c" || fail "probe does not use PROT_NONE"
+grep -q 'O_DIRECT' "$dir/probe.c" || fail "probe does not open O_DIRECT"
+grep -q 'pread' "$dir/probe.c" || fail "probe does not call pread"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'fs/iomap/direct-io.o' "$dir/w1.sh" || fail "w1.sh does not build direct-io.o"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "/bin/probe",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'init $failed checks failed',
+    "sleep 1",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit("missing " + key)
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+for marker in ("echo '=== the guest'", "echo '=== dmesg'", "iomap-dio-past-eof:"):
+    at = text.find(marker)
+    if at >= 0 and at < text.find("dmesg -n 1"):
+        raise SystemExit(marker + " is before dmesg -n 1")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fixed_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+7.4.0
+iomap-dio-past-eof: lockdep on
+iomap-dio-past-eof: kasan on
+iomap-dio-past-eof: btrfs on
+iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=238 file_size=8192 read_off=4096 read_len=8192
+iomap-dio-past-eof: probe 0 checks failed
+=== dmesg
+iomap-dio-past-eof: debug_locks=1
+iomap-dio-past-eof: init 0 checks failed
+EOF
+}
+
+bug_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+7.4.0
+iomap-dio-past-eof: lockdep on
+iomap-dio-past-eof: kasan on
+iomap-dio-past-eof: btrfs on
+iomap-dio-past-eof: result fault_ret=4096 fault_errno=0 fault_match=1 fault_head=90 good_ret=4096 good_errno=0 good_match=1 good_tail=0 file_size=8192 read_off=4096 read_len=8192
+iomap-dio-past-eof: probe 0 checks failed
+=== dmesg
+iomap-dio-past-eof: debug_locks=1
+iomap-dio-past-eof: init 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+fixed_log "$tmp/fixed.log"
+bug_log "$tmp/bug.log"
+out=$(REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 KERNEL=new EXPECT=fixed \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=fixed' <<<"$out" || fail "a fixed log was rejected: $out"
+out=$(REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 KERNEL=old EXPECT=bug \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'ok: EXPECT=bug' <<<"$out" || fail "a bug log was rejected: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=124 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+out=$(expect_fail 'qemu exit' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=1 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'qemu exited' <<<"$out" || fail "qemu exit was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in iomap_dio_zero_iter\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan on fixed' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/bug.log" "$tmp/kasan-bug.log"
+printf 'KASAN: slab-out-of-bounds in iov_iter_zero\n' >>"$tmp/kasan-bug.log"
+out=$(expect_fail 'kasan on bug' env REPLAY_LOG="$tmp/kasan-bug.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN on the old kernel was accepted: $out"
+
+cp "$tmp/fixed.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+out=$(expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "lockdep was not reported: $out"
+
+cp "$tmp/bug.log" "$tmp/panic.log"
+printf 'Kernel panic - not syncing: Fatal exception\n' >>"$tmp/panic.log"
+out=$(expect_fail 'kernel panic' env REPLAY_LOG="$tmp/panic.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "Kernel panic was not reported: $out"
+
+cp "$tmp/fixed.log" "$tmp/panic-fixed.log"
+printf 'Kernel panic - not syncing: Fatal exception\n' >>"$tmp/panic-fixed.log"
+out=$(expect_fail 'kernel panic on fixed' env REPLAY_LOG="$tmp/panic-fixed.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "Kernel panic on the new kernel was accepted: $out"
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/fixed.log" >"$tmp/locks.log"
+out=$(expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'debug_locks is not 1' <<<"$out" || fail "debug_locks=0 was accepted: $out"
+
+out=$(expect_fail 'swapped fixed' env REPLAY_LOG="$tmp/fixed.log" REPLAY_STATUS=0 \
+	KERNEL=old EXPECT=bug "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'unpatched tail was' <<<"$out" || fail "a fixed log was accepted as the bug: $out"
+out=$(expect_fail 'swapped bug' env REPLAY_LOG="$tmp/bug.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'past-EOF page was' <<<"$out" || fail "a zeroed tail was accepted as fixed: $out"
+
+sed 's/good_ret=4096/good_ret=-1/' "$tmp/fixed.log" >"$tmp/good.log"
+out=$(expect_fail 'writable failed' env REPLAY_LOG="$tmp/good.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'writable read returned' <<<"$out" || fail "a failed writable read was accepted: $out"
+
+python3 - "$tmp/fixed.log" "$tmp/early-kasan.log" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+text = text.replace("=== dmesg\n", "KASAN: slab-out-of-bounds in iov_iter_zero\n=== dmesg\n", 1)
+pathlib.Path(sys.argv[2]).write_text(text)
+PY
+out=$(expect_fail 'early kasan' env REPLAY_LOG="$tmp/early-kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new EXPECT=fixed "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'before the dmesg dump' <<<"$out" || fail "an early KASAN line was accepted: $out"
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "fs/iomap/direct-io.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC fs/iomap/direct-io.o\n"' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+names_0141 CHANGELOG.md || fail "CHANGELOG.md does not place 0141 under Unreleased or the next release"
+
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0141` caps a direct read at the last block.
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0141 in the note
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-31
+
+- `0141` caps a direct read at the last block.
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0141 after the promotion
+EOF
+cat >"$tmp/mention.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-31
+
+- other work
+
+## 7.4-19 - 2026-12-30
+
+- `0141` caps a direct read at the last block.
+EOF
+cat >"$tmp/absent.md" << 'EOF'
+## Unreleased
+
+- nothing here
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0141 but is not the entry
+EOF
+names_0141 "$tmp/unreleased.md" || fail "an Unreleased entry was rejected"
+names_0141 "$tmp/promoted.md" || fail "a promoted 7.4-20 entry was rejected"
+if names_0141 "$tmp/mention.md"; then
+	fail "a bullet two sections down was accepted"
+fi
+if names_0141 "$tmp/absent.md"; then
+	fail "a changelog without the 0141 bullet was accepted"
+fi
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q '7e51399bf330' "$doc" || fail "$doc does not name 7e51399bf330"
+	grep -q 'good_tail=0' "$doc" || fail "$doc is missing the unpatched tail"
+	grep -q 'good_tail=238' "$doc" || fail "$doc is missing the patched tail"
+	grep -q 'IOMAP_DIO_PARTIAL' "$doc" || fail "$doc does not name IOMAP_DIO_PARTIAL"
+	grep -q 'EFAULT' "$doc" || fail "$doc does not name EFAULT"
+	grep -q 'fault_ret=4096 fault_errno=0 fault_match=1' "$doc" ||
+		fail "$doc is missing the crossing read"
+	grep -q 'generic KASAN' "$doc" || fail "$doc does not name generic KASAN"
+	grep -q 'btrfs' "$doc" || fail "$doc does not name btrfs"
+	grep -q 'XFS' "$doc" || fail "$doc does not name XFS"
+done
+grep -q 'iomap-dio-past-eof.yml' README.md || fail 'README.md does not list the workflow'
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'ok: patch 0141 metadata, console capture, swapped kernels, KASAN, lockdep, Kernel panic, and W=1'

@@ -1,0 +1,67 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# The result lines use the iomap-dio-past-eof prefix. The serial console
+# is quiet while the probe prints them, so a kernel message cannot split
+# a result line. The console is raised again before the kernel log is
+# dumped, and that dump is before the init sentinel.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mkdir -p /mnt
+
+# Boot messages are already in the ring. Keep later ones there until the
+# result lines have been printed as whole lines.
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -r
+if [ -r /proc/lockdep_stats ]; then
+	echo 'iomap-dio-past-eof: lockdep on'
+else
+	echo 'iomap-dio-past-eof: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'iomap-dio-past-eof: kasan on'
+else
+	echo 'iomap-dio-past-eof: kasan off'
+	fail 'kasan is off'
+fi
+if gzip -dc /proc/config.gz >/tmp/kconfig 2>/dev/null; then
+	if grep -qx 'CONFIG_BTRFS_FS=y' /tmp/kconfig; then
+		echo 'iomap-dio-past-eof: btrfs on'
+	else
+		echo 'iomap-dio-past-eof: btrfs off'
+		fail 'btrfs is off'
+	fi
+	if ! grep -qx 'CONFIG_KASAN_GENERIC=y' /tmp/kconfig; then
+		fail 'generic KASAN is off'
+	fi
+else
+	fail 'config.gz'
+fi
+
+if [ -x /bin/probe ]; then
+	/bin/probe || fail 'probe returned nonzero'
+else
+	fail 'probe is missing'
+fi
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "iomap-dio-past-eof: debug_locks=${locks:-missing}"
+echo "iomap-dio-past-eof: init $failed checks failed"
+sleep 1
+poweroff -f
