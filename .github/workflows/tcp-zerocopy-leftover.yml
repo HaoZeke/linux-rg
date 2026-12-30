@@ -1,0 +1,99 @@
+name: tcp zerocopy leftover
+
+# Two TCP_ZEROCOPY_RECEIVE calls on one 8192-byte loopback skb, with 0143
+# and without it. QEMU TCG, 2 vCPUs, 2 GiB, generic KASAN with stack
+# instrumentation, and lockdep. The kernel without 0143 copies 0x22 into
+# the 64-byte copy buffer and the second call maps nothing. The kernel
+# with 0143 leaves that buffer at 0 and maps 4096 bytes of 0x22.
+# W=1 of net/ipv4/tcp.c.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0143-tcp-zerocopy-leftover.patch
+      - 'ci/tcp-zerocopy-leftover/**'
+      - .github/workflows/tcp-zerocopy-leftover.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0143-tcp-zerocopy-leftover.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: tcp-zerocopy-leftover-${{ hashFiles('0143-tcp-zerocopy-leftover.patch', 'ci/tcp-zerocopy-leftover/guest.config') }}
+          restore-keys: tcp-zerocopy-leftover-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0143 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/tcp-zerocopy-leftover/run.sh "$tree" ~/work/new
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/tcp-zerocopy-leftover/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels, TCG, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 ACCEL=tcg TIMEOUT=900 SMP=2 MEM=2G
+          KERNEL=new ci/tcp-zerocopy-leftover/run.sh "$tree" ~/work/new
+          KERNEL=old ci/tcp-zerocopy-leftover/run.sh "$tree" ~/work/old
+          grep -H -E '^(tcp-zerocopy-leftover: result|tcp-zerocopy-leftover guest:)' \
+            ~/work/new/serial.log ~/work/old/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: tcp-zerocopy-leftover
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/tcp-zerocopy-leftover/w1.sh ~/replay/linux-* ~/tcp-zerocopy-leftover-w1

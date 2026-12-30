@@ -5,6 +5,59 @@ reason for each patch.
 
 ## Unreleased
 
+- `0143` stops `tcp_zerocopy_receive()` from copying a leftover out of the
+  next page after a full mapping. It is Octavian Purdila's `0c4c1066d3ed`
+  ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"), which
+  Linux 7.4 does not contain. Only `net/ipv4/tcp.c` changes. The hunk
+  applies 8 lines later than upstream, with fuzz 0. `0003` edits
+  `tcp_disconnect()` and `tcp_get_info()`. `0041` edits `tcp_init_sock()`
+  and `tcp_disconnect()`. `0045` edits `tcp_recv_timestamp()`. None of
+  them edit `tcp_zerocopy_receive()`.
+  - When the map fills the requested length and at least a page remains
+    in the skb, the old condition was only `if (!ret)`, so
+    `tcp_zc_handle_leftover()` still ran. It copies
+    `min(copybuf_len, recv_skip_hint)` bytes from the next page and
+    advances `copied_seq` off a page boundary. The next
+    `TCP_ZEROCOPY_RECEIVE` then maps nothing. The leftover copy is now
+    skipped when the request was filled and `recv_skip_hint` is still at
+    least a page. A short tail still copies.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. This machine has no `/dev/kvm`. The sender calls
+    `send(MSG_ZEROCOPY)` once with 8192 bytes, `0x11` for 4096 then
+    `0x22` for 4096, after `SO_ZEROCOPY` and `TCP_NODELAY`. A plain
+    `write()` lands in a compound page fragment, and `can_map_frag()`
+    rejects that. Loopback runs `skb_copy_ubufs()`, which replaces the
+    pinned pages with order-0 pages. `TCP_MAXSEG` is left alone.
+    `tcpi_snd_mss` was 32741 and `FIONREAD` was 8192, so the bytes are
+    one skb. Both calls ask for 4096 bytes and pass a 64-byte copy
+    buffer that starts at 0. The socket VMA is `mmap(PROT_READ,
+    MAP_SHARED)` of the accepted socket. The second call uses the next
+    page of that VMA. `uname` prints 7.4.0. The log prints `BORE CPU
+    Scheduler modification 7.0.6`. The unpatched `uname -rv` was
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28
+    Dec 2025 00:00:00 +0000`.
+  - Without this patch the result was
+    `tcp-zerocopy-leftover: result kernel=old sent=8192 inq=8192 mss=32741 rc1=0 len1=4096 b1=17 n11=4096 c1=34 clen1=64 h1=0 rc2=0 len2=0 b2=0 n22=0 c2=0 clen2=0 h2=4032`.
+    The first call mapped 4096 bytes of `0x11` and copied 64 bytes of
+    `0x22` (`c1=34`, `clen1=64`). The second call mapped 0 bytes
+    (`len2=0`). `h2` was 4032, which is 8192 minus 4096 minus 64.
+  - With this patch the result was
+    `tcp-zerocopy-leftover: result kernel=new sent=8192 inq=8192 mss=32741 rc1=0 len1=4096 b1=17 n11=4096 c1=0 clen1=0 h1=0 rc2=0 len2=4096 b2=34 n22=4096 c2=0 clen2=0 h2=0`.
+    The copy buffer stayed 0 (`c1=0`) and the second call mapped 4096
+    bytes of `0x22` (`len2=4096`, `b2=34`, `n22=4096`).
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0.
+    `net/ipv4/tcp.o` has no warning with `W=1` for GCC or Clang, with
+    generic KASAN and lockdep. The shipping config leaves KASAN and
+    lockdep off. The guest does not set
+    `TCP_RECEIVE_ZEROCOPY_FLAG_TLB_CLEAN_HINT` and does not measure a
+    sub-page tail. After the unpatched leftover copy, 4032 bytes
+    remain. That is below a page and above the 64-byte buffer, so the
+    second call returns length 0 without writing the copy buffer.
+    Drop the patch when the base kernel has 0c4c1066d3ed.
+
 - `0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request would change
   the policy or the class. It is Mathieu Desnoyers's `9e86bd0f478d`
   ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the

@@ -1,0 +1,53 @@
+From 0c4c1066d3eddc0f0ebeaf975cb99c1501e4f956 Mon Sep 17 00:00:00 2001
+From: Octavian Purdila <tavip@google.com>
+Date: Mon, 7 Dec 2026 21:57:37 +0000
+Subject: [PATCH] tcp: avoid spurious leftover copy in tcp_zerocopy_receive()
+
+Backport of 0c4c1066d3ed ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"). Linux 7.4 does not contain it. Only net/ipv4/tcp.c changes. The hunk applies 8 lines later than upstream, with fuzz 0. 0003 and 0041 edit other functions in that file. 0045 edits tcp_recv_timestamp(). None of them edit tcp_zerocopy_receive().
+
+In tcp_zerocopy_receive(), zc->recv_skip_hint tracks the remaining unread
+bytes in the current skb while mapping pages into the user VMA. When the
+mapping loop finishes because length reached zc->length while at least
+PAGE_SIZE bytes remain in the current skb, zc->recv_skip_hint still holds
+those remaining bytes rather than an unmappable skip length.
+
+Because tcp_zc_handle_leftover() runs before zc->recv_skip_hint is
+cleared for length == zc->length, a caller that supplies a copybuf gets
+copybuf_len bytes copied out of the next mappable page. That advances
+copied_seq into the middle of a page frag, forcing subsequent
+TCP_ZEROCOPY_RECEIVE calls on the same skb to fall back to copying. This
+commonly triggers when GRO, coalescing, or BIG TCP produces skbs larger
+than the user's receive mapping buffer.
+
+Skip tcp_zc_handle_leftover() when the requested mapping length was
+filled and at least PAGE_SIZE bytes remain in the skb, while preserving
+sub-page tail straggler copying when fewer than PAGE_SIZE bytes remain.
+
+Observed while investigating low TCP receive zerocopy rates in
+throughput benchmarks with BIG TCP and copybuf enabled, and confirmed
+via code inspection. Reproduced on an unmodified kernel with a BIG TCP
+loopback reproducer and the new tcp_zerocopy_receive selftest added in
+this series, and tested against both as well as tcp_mmap.
+
+Fixes: 18fb76ed5386 ("net-zerocopy: Copy straggler unaligned data for TCP Rx. zerocopy.")
+Reviewed-by: Kuniyuki Iwashima <kuniyu@google.com>
+Signed-off-by: Octavian Purdila <tavip@google.com>
+Link: https://patch.msgid.link/20261207215739.3458898-2-tavip@google.com
+Signed-off-by: Willem de Bruijn <willemb@google.com>
+---
+ net/ipv4/tcp.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+index 5f1bee0d5f87a7..607a9431b34e3d 100644
+--- a/net/ipv4/tcp.c
++++ b/net/ipv4/tcp.c
+@@ -2340,7 +2340,7 @@ static int tcp_zerocopy_receive(struct sock *sk,
+ out:
+ 	vma_end_read(vma);
+ 	/* Try to copy straggler data. */
+-	if (!ret)
++	if (!ret && (length != zc->length || zc->recv_skip_hint < PAGE_SIZE))
+ 		copylen = tcp_zc_handle_leftover(zc, sk, skb, &seq, copybuf_len, tss);
+ 
+ 	if (length + copylen) {

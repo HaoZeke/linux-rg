@@ -9,9 +9,10 @@ Before and after for the shipped series are in
 7.4-13 through 7.4-15, and =CHANGELOG.md= for =0113= through =0118=,
 which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
-and =0131=, which shipped in 7.4-18, and for =0132= through =0138=,
-which shipped in 7.4-19. =0144= is carried on top of that tag, and its
-before and after are in =CHANGELOG.md=.
+and =0131=, which shipped in 7.4-18, for =0132= through =0138=,
+which shipped in 7.4-19, and for =0143= and =0144=, which are not in
+a release tag yet. Those before and after are under Unreleased in
+=CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
 
@@ -875,6 +876,52 @@ leaves KASAN and lockdep off.
 For this package: =ci/so-passcred-thread= runs that guest. Drop =0138=
 when the base kernel has d006eac7b099.
 
+* Purdila, 2026, TCP receive zerocopy leftover
+
+Reference: Octavian Purdila, commit 0c4c1066d3eddc0f0ebeaf975cb99c1501e4f956
+("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"),
+7 Dec 2026. Linux 7.4 does not contain it. This package carries it as
+=0143=, which is not in a release tag yet.
+
+Recorded: =tcp_zerocopy_receive()= keeps =recv_skip_hint= as the unread
+bytes of the current skb. When the map fills the caller's length and at
+least a page remains, the old code still called =tcp_zc_handle_leftover()=
+because the condition was only =if (!ret)=. That copies from the next
+page and moves =copied_seq= off a page boundary. =0003= edits
+=tcp_disconnect()= and =tcp_get_info()=. =0041= edits =tcp_init_sock()=
+and =tcp_disconnect()=. =0045= edits =tcp_recv_timestamp()=. None of
+them edit =tcp_zerocopy_receive()=.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. This machine has no =/dev/kvm=. The
+sender calls =send(MSG_ZEROCOPY)= once with 8192 bytes, =0x11= for
+4096 then =0x22= for 4096. A plain =write()= lands in a compound page
+fragment, and =can_map_frag()= rejects that, so nothing is mapped.
+Loopback runs =skb_copy_ubufs()= and the replacement frags are order-0
+pages of =PAGE_SIZE= at offset 0. =TCP_MAXSEG= is left alone.
+=tcpi_snd_mss= was 32741 and =FIONREAD= was 8192. Both calls ask for
+4096 bytes. The copy buffer is 64 bytes and starts at 0. The second
+call maps the next page of the same socket VMA. The unpatched
+=uname -rv= was =7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025
+00:00:00 +0000=. Without the patch the result was
+=tcp-zerocopy-leftover: result kernel=old sent=8192 inq=8192 mss=32741 rc1=0 len1=4096 b1=17 n11=4096 c1=34 clen1=64 h1=0 rc2=0 len2=0 b2=0 n22=0 c2=0 clen2=0 h2=4032=.
+The first call copied 64 bytes of =0x22= (=c1=34=, =clen1=64=) and the
+second call mapped 0 bytes (=len2=0=). The patched =uname -rv= was
+=7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=. With
+the patch the result was
+=tcp-zerocopy-leftover: result kernel=new sent=8192 inq=8192 mss=32741 rc1=0 len1=4096 b1=17 n11=4096 c1=0 clen1=0 h1=0 rc2=0 len2=4096 b2=34 n22=4096 c2=0 clen2=0 h2=0=.
+The copy buffer stayed 0 (=c1=0=) and the second call mapped 4096
+bytes of =0x22= (=len2=4096=).
+Neither guest reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1. =net/ipv4/tcp.o= has no warning with =W=1=
+for GCC or Clang, with generic KASAN and lockdep. The shipping config
+leaves KASAN and lockdep off. The guest does not set
+=TCP_RECEIVE_ZEROCOPY_FLAG_TLB_CLEAN_HINT= and does not measure a
+sub-page tail.
+
+For this package: =ci/tcp-zerocopy-leftover= runs that guest. Drop
+=0143= when the base kernel has 0c4c1066d3ed.
 * Desnoyers, 2026, keep params
 
 Reference: Mathieu Desnoyers, commit 9e86bd0f478d60044390850e632ca45545e57a81

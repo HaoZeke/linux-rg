@@ -88,6 +88,8 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
 The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
+The before and after for `0143`, which is not in a release tag yet:
+`CHANGELOG.md` under Unreleased.
 The before and after for `0144`, which is not in a tagged release yet:
 `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
@@ -214,6 +216,7 @@ block does not match.
 | 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
 | 0137 | KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating state | Daolong Zhang <dlzhangak@isoftstone.com>: In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is not enabled) are performed after mutating vCPU state. commit 6aadc7e0642e |
 | 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
+| 0143 | tcp: avoid spurious leftover copy in tcp_zerocopy_receive() | Octavian Purdila <tavip@google.com>: Backport of 0c4c1066d3ed ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"). commit 0c4c1066d3ed |
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
 <!-- linux-rg-patch-table:end -->
 
@@ -671,9 +674,38 @@ and `net/unix/af_unix.o` have no warning with `W=1` for GCC or Clang.
 The guest is `SOCK_DGRAM` only and does not call the option on a socket
 that is not `AF_UNIX`. `ci/so-passcred-thread` runs that guest.
 
+`0143` stops `tcp_zerocopy_receive()` from copying out of the next page
+after the requested map is full. Only `net/ipv4/tcp.c` changes. The hunk
+applies 8 lines later than upstream, with fuzz 0. `0003` edits
+`tcp_disconnect()` and `tcp_get_info()`. `0041` edits `tcp_init_sock()`
+and `tcp_disconnect()`. `0045` edits `tcp_recv_timestamp()`. None of them
+edit `tcp_zerocopy_receive()`. One QEMU TCG boot of each kernel, `qemu64`
+with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation and lockdep. This machine has no `/dev/kvm`. The sender
+calls `send(MSG_ZEROCOPY)` once with 8192 bytes, `0x11` then `0x22`. A
+plain `write()` uses a compound page fragment, which `can_map_frag()`
+rejects. Loopback copies the pinned pages into order-0 pages.
+`TCP_MAXSEG` is left alone. `tcpi_snd_mss` was 32741 and `FIONREAD` was
+8192. Both calls ask for 4096 bytes and pass a 64-byte copy buffer that
+starts at 0. The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC
+Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the result was
+`tcp-zerocopy-leftover: result kernel=old sent=8192 inq=8192 mss=32741 rc1=0 len1=4096 b1=17 n11=4096 c1=34 clen1=64 h1=0 rc2=0 len2=0 b2=0 n22=0 c2=0 clen2=0 h2=4032`.
+The first call copied 64 bytes of `0x22` (`c1=34`) and the second call
+mapped nothing (`len2=0`). The patched `uname -rv` was `7.4.0 #2 SMP
+PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. With this patch the
+result was
+`tcp-zerocopy-leftover: result kernel=new sent=8192 inq=8192 mss=32741 rc1=0 len1=4096 b1=17 n11=4096 c1=0 clen1=0 h1=0 rc2=0 len2=4096 b2=34 n22=4096 c2=0 clen2=0 h2=0`.
+The copy buffer stayed 0 (`c1=0`) and the second call mapped 4096 bytes
+of `0x22` (`len2=4096`). Neither guest reported a KASAN fault or a
+lockdep warning, and `debug_locks` stayed 1. `net/ipv4/tcp.o` has no
+warning with `W=1` for GCC or Clang. The shipping config leaves KASAN
+and lockdep off. The guest does not measure a sub-page tail.
+`ci/tcp-zerocopy-leftover` runs that guest.
+
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
 | `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `setsockopt=-1 errno=92 tid=57 pid=56` | `setsockopt=0 thread_type=6 thread_ucred=58 tid=58 pid=57` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
+| `0143`, two `TCP_ZEROCOPY_RECEIVE` calls of 4096 bytes on one 8192-byte loopback skb | `c1=34 clen1=64 len2=0` | `c1=0 clen1=0 len2=4096 b2=34 n22=4096` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the unpatched call copies `0x22` and the next map is empty |
 
 `0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request names another
 policy. Only `kernel/sched/syscalls.c` changes. Each hunk is 30 lines
@@ -990,6 +1022,8 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`,
 v7.4-18 shipped `0125` through `0131`, and
 v7.4-19 shipped `0132` through `0138`.
+`0143` is not in a release tag yet. Its before and after are under
+Unreleased in `CHANGELOG.md`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -1196,6 +1230,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/so-passcred-thread.yml` -- `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` datagram socket, with `0138` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
 - `.github/workflows/tcp-v6-reconnect.yml` -- an IPv6 socket reconnects from `::ffff:127.0.0.1` through `AF_UNSPEC` to `::1` and injects 24 segments, with `0124` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/tcp-zerocopy-leftover.yml` -- two `TCP_ZEROCOPY_RECEIVE` calls on one 8192-byte loopback skb, with `0143` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk regressions, multi-run benchmark against `none` and `mq-deadline`, and live attach/detach stress, in a virtual machine
 - `.github/workflows/usb-deny.yml` -- new USB devices, a gadget, and alternate modes with `kernel.deny_new_usb` at 0 and at 1
 - `.github/workflows/virtio-blk-cache-restore.yml` -- virtio-blk `cache_type` set to write through, then a PCI function reset, with `0133` and without it, with KASAN and lockdep, in a virtual machine
