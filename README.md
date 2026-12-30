@@ -107,6 +107,7 @@ on `rgam5terra`, with `power/control` set to `auto`. PCI leaves
 for GCC and Clang and strict-replay verified. Live PL1/PL2 persistence
 across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
 `rglat5340`, `rgSURFLat`). The notes are under Unreleased in `CHANGELOG.md`.
+`0153` is not in a tagged release yet. Its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -245,6 +246,7 @@ block does not match.
 | 0150 | r8169: hold runtime PM reference while link is up | Brian Norris <briannorris@chromium.org>: Backport of 4b1a661697a3 and b297340771f7, which mainline merged after Linux 7.4 and which Linux 7.4 does not contain. commit 4b1a661697a3 |
 | 0151 | platform/x86: thinkpad_acpi: Update charge_stop after it was applied and default it to 100 | Tom Hu <huxiaoying@kylinos.cn>: Backport of 9922b7609948781556189d6494508823de6b0fb2 ("platform/x86: thinkpad_acpi: Update charge_stop only after it was applied") and 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when unsupported"). commit 8ccaa116651b |
 | 0152 | powercap: intel_rapl: Restore power limits after hibernation | Sebastien WALD <contact@sebastien-wald.fr>: rapl_pm_callback() saves the package power limits on PM_SUSPEND_PREPARE and restores them on PM_POST_SUSPEND, but does nothing for hibernation. commit a41dba949a2e |
+| 0153 | intel_idle: disregard an empty ACPI _CST and allow _CST to be preferred | Rafael J. Wysocki <rafael.j.wysocki@intel.com>: Linux 7.4 does not contain 61f0ab20b98e ("intel_idle: Disregard ACPI _CST evaluation returning no states") or 1d7b1029b36f ("intel_idle: Allow ACPI _CST to be preferred to ACPI _LPI"). commit 61f0ab20b98e |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -1045,6 +1047,33 @@ check printed nothing. Live PL1/PL2 persistence across hibernation needs
 physical Intel laptop hardware (`rgx1gen11`, `rglat5340`, `rgSURFLat`).
 `ci/intel-rapl-hibernate-restore` checks these notes. Drop the patch when
 the base kernel has a41dba949a2e.
+
+`0153` ignores an empty ACPI `_CST` table and adds `prefer_cst`. It is
+Rafael J. Wysocki's `61f0ab20b98e` and `1d7b1029b36f`. Only
+`drivers/idle/intel_idle.c` and
+`Documentation/admin-guide/pm/intel_idle.rst` change. The hunks apply
+with no edit. `prefer_cst` defaults off. One QEMU TCG boot of each
+kernel, `Skylake-Client` with `monitor=on`, 2 vCPUs, 2 GiB, generic
+KASAN with stack instrumentation and lockdep. This machine has no
+`/dev/kvm`. Stock QEMU 8.2.2 reports CPUID leaf 5 EDX as 0. The guest
+uses QEMU 8.2.2 with that EDX set to `0x10` when it was 0, and with
+MWAIT ECX bit 0 accepted. The driver is `intel_idle`. The states are
+`POLL`, `C1`, and `C1E`. The unpatched `uname -rv` was `7.4.0 #1 SMP
+PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the
+result was `intel-idle-cst: result kernel=old driver=intel_idle model=94 prefer_present=0 prefer_cst=missing`.
+The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec
+2025 00:00:00 +0000`. With this patch the result was
+`intel-idle-cst: result kernel=new driver=intel_idle model=94 prefer_present=1 prefer_cst=N`.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. `drivers/idle/intel_idle.o` has no warning with
+`W=1` for GCC 13.3.0 or Clang 18.1.3. An empty ACPI `_CST` table is not
+what this guest produces. Skylake uses the native table.
+`ci/intel-idle-cst-guard` runs that guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0153`, `prefer_cst` while `intel_idle` is bound on Skylake | `prefer_present=0` `prefer_cst=missing` | `prefer_cst=N` | one QEMU TCG boot of each kernel, `Skylake-Client` with `monitor=on`, leaf 5 EDX `0x10`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
+
 `0141` caps an `O_DIRECT` read at the last block of the file. It is
 Zizhi Wo's `7e51399bf330`. Only `fs/iomap/direct-io.c` changes. The hunk
 applies at line 749, offset 9, fuzz 0. Nothing else in the series edits
@@ -1525,6 +1554,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/hwid-boundary.yml` -- hardware serial numbers and power readings as root and as a user without privilege, in a virtual machine
 - `.github/workflows/hybrid-eas.yml` -- `intel_pstate.hybrid_eas_smt` unset and set to 1 on a mocked hybrid processor, in a virtual machine
 - `.github/workflows/i2c-hid-elan.yml` -- the ELAN devices of `rglat5340` in a virtual machine
+- `.github/workflows/intel-idle-cst-guard.yml` -- `intel_idle` `prefer_cst` on `Skylake-Client`, with `0153` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/io-uring-bpf-loop-timeout.yml` -- a BPF loop with no completion pending; without `0128` the program sets no deadline and waits for the 3 s alarm, and with `0128` `loop_step` sets `timeout_ns`, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/io-uring-copy-file-range.yml` -- `IORING_OP_COPY_FILE_RANGE` (patch `0099`) on btrfs reflink vs two-stage splice, ext4, cross-fs, fixed files, and error paths in plain and KASAN+lockdep virtual machines
 - `.github/workflows/io-uring-epoll-fixed.yml` -- `IORING_OP_EPOLL_CTL` with `IOSQE_FIXED_FILE` on a registered epoll fd, with `0118` and without it, with KASAN and lockdep, in a virtual machine

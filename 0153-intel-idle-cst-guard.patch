@@ -1,0 +1,104 @@
+From 61f0ab20b98e614e67374bab25fce6b556af3848 Mon Sep 17 00:00:00 2001
+From: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+Date: Wed, 25 Nov 2026 15:17:24 +0100
+Subject: intel_idle: disregard an empty ACPI _CST and allow _CST to be preferred
+
+Linux 7.4 does not contain 61f0ab20b98e ("intel_idle: Disregard ACPI _CST evaluation returning no states") or 1d7b1029b36f ("intel_idle: Allow ACPI _CST to be preferred to ACPI _LPI").
+
+acpi_processor_evaluate_cst() can return success with an empty idle
+state table. An empty count is ignored, and the driver keeps looking.
+prefer_cst tries _CST before _LPI when ACPI builds the idle list. The
+parameter defaults off, so the boot order stays _LPI and then _CST.
+
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+Reviewed-by: Artem Bityutskiy <artem.bityutskiy@intel.com>
+Tested-by: Zhang Rui <rui.zhang@intel.com>
+Link: https://patch.msgid.link/6218340.MhkbZ0Pkbq@rafael.j.wysocki
+Link: https://patch.msgid.link/2080993.usQuhbGJ8B@rafael.j.wysocki
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+---
+diff --git a/Documentation/admin-guide/pm/intel_idle.rst b/Documentation/admin-guide/pm/intel_idle.rst
+index d1a6251..01bf716 100644
+--- a/Documentation/admin-guide/pm/intel_idle.rst
++++ b/Documentation/admin-guide/pm/intel_idle.rst
+@@ -94,7 +94,9 @@ objects representing the CPUs in the system and ``_LPI`` processing produces a
+ non-empty list of valid idle states, it will be used.  Otherwise, ``_CST`` will
+ be used so long as it is present under at least one of the ACPI objects
+ representing the CPUs in the system and it returns a non-empty list of valid
+-idle states.  In either case, since the ``CPUIdle`` subsystem expects that the
++idle states.  [There is a module parameter that can be used to tell the driver
++to prefer ``_CST`` to ``_LPI`` and reverse the order in which they are tried.]
++In either case, since the ``CPUIdle`` subsystem expects that the
+ list of idle states supplied by the driver will be suitable for all of the CPUs
+ handled by it and ``intel_idle`` is registered as the ``CPUIdle`` driver for all
+ of the CPUs in the system, ``intel_idle`` looks for the first CPU where the
+@@ -223,10 +225,10 @@ even if they have been enumerated (see :ref:`cpu-pm-qos` in
+ Documentation/admin-guide/pm/cpuidle.rst).
+ Setting ``max_cstate`` to 0 causes the ``intel_idle`` initialization to fail.
+ 
+-The ``no_acpi``, ``use_acpi`` and ``no_native`` module parameters are
+-recognized by ``intel_idle`` if the kernel has been configured with ACPI
+-support.  In the case that ACPI is not configured these flags have no impact
+-on functionality.
++The ``no_acpi``, ``use_acpi``, ``no_native``, and ``prefer_cst`` module
++parameters are recognized by ``intel_idle`` if the kernel has been configured
++with ACPI support.  If ACPI is not configured, these flags have no impact on
++functionality.
+ 
+ ``no_acpi`` - Do not use ACPI at all.  Only native mode is available, no
+ ACPI mode.
+@@ -237,6 +239,10 @@ C-states on/off status in native mode.
+ ``no_native`` - Work only in ACPI mode, no native mode available (ignore
+ all custom tables).
+ 
++``prefer_cst`` - When using ACPI, try ``_CST`` first and fall back to
++``_LPI`` only if ``_CST`` does not provide usable idle states (by default,
++``_LPI`` is tried first and ``_CST`` is the fallback).
++
+ The value of the ``states_off`` module parameter (0 by default) represents a
+ list of idle states to be disabled by default in the form of a bitmask.
+ 
+diff --git a/drivers/idle/intel_idle.c b/drivers/idle/intel_idle.c
+index 9f5e1c4..8ae35dd 100644
+--- a/drivers/idle/intel_idle.c
++++ b/drivers/idle/intel_idle.c
+@@ -1779,6 +1779,10 @@ static bool no_native __read_mostly; /* No effect if no_acpi is set. */
+ module_param_named(no_native, no_native, bool, 0444);
+ MODULE_PARM_DESC(no_native, "Ignore cpu specific (native) idle states in lieu of ACPI idle states");
+ 
++static bool prefer_cst __read_mostly; /* No effect if no_acpi is set. */
++module_param(prefer_cst, bool, 0444);
++MODULE_PARM_DESC(prefer_cst, "Prefer ACPI _CST idle states to ACPI _LPI idle states");
++
+ static struct acpi_processor_power acpi_state_table __initdata;
+ static bool acpi_lpi_available __initdata;
+ 
+@@ -1837,7 +1841,8 @@ static bool __init intel_idle_acpi_extract_cst_cstates(void)
+ 		if (!pr)
+ 			continue;
+ 
+-		if (acpi_processor_evaluate_cst(pr->handle, cpu, &acpi_state_table))
++		if (acpi_processor_evaluate_cst(pr->handle, cpu, &acpi_state_table) ||
++		    !acpi_state_table.count)
+ 			continue;
+ 
+ 		acpi_state_table.count++;
+@@ -1854,13 +1859,12 @@ static bool __init intel_idle_acpi_extract_cst_cstates(void)
+ 
+ static bool __init intel_idle_acpi_extract_cstates(void)
+ {
+-	if (intel_idle_acpi_extract_lpi_cstates())
+-		return true;
++	if (prefer_cst)
++		return intel_idle_acpi_extract_cst_cstates() ||
++			intel_idle_acpi_extract_lpi_cstates();
+ 
+-	if (intel_idle_acpi_extract_cst_cstates())
+-		return true;
+-
+-	return false;
++	return intel_idle_acpi_extract_lpi_cstates() ||
++		intel_idle_acpi_extract_cst_cstates();
+ }
+ 
+ static bool __init intel_idle_acpi_probe(void)

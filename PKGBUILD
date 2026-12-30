@@ -170,6 +170,7 @@ _patches=(
   0150-r8169-runtime-pm-link-up.patch
   0151-thinkpad-acpi-charge-stop.patch
   0152-intel-rapl-hibernate-restore.patch
+  0153-intel-idle-cst-guard.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
