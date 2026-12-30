@@ -132,6 +132,50 @@ reason for each patch.
     measured boots used TCG, not KVM. `ci/sched-keep-params` runs the
     guest. Drop this patch when the base kernel has 9e86bd0f478d.
 
+- `0145` reads a volume argument only for the control ioctls that use
+  one. It is Filipe Manana's `9420a407be0c` ("btrfs: fix incorrect
+  memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES"), which Linux 7.4
+  does not contain. Only `fs/btrfs/super.c` changes. The hunks apply
+  with no edit. `0105` edits `btrfs_resize_thread_pool()` in that file,
+  where `fs_info->workers` uses `workqueue_set_max_active()`, and does
+  not edit `btrfs_control_ioctl()`. This patch does not edit
+  `fs/btrfs/file.c`, `fs/btrfs/inode.c`, `fs/btrfs/ioctl.c`, or
+  `fs/btrfs/volumes.c`. The control ioctl used to `memdup_user()` a
+  `struct btrfs_ioctl_vol_args`, 4096 bytes, before it looked at the
+  command. `BTRFS_IOC_GET_SUPPORTED_FEATURES` writes 72 bytes, three
+  `struct btrfs_ioctl_feature_flags`. A 72-byte buffer that ends on a
+  page boundary made that read return `EFAULT`. The copy now runs only
+  for `BTRFS_IOC_SCAN_DEV`, `BTRFS_IOC_FORGET_DEV`, and
+  `BTRFS_IOC_DEVICES_READY`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. This machine has no `/dev/kvm`. `CONFIG_BTRFS_FS=y`,
+    so `/dev/btrfs-control` exists with no mount.
+    `CONFIG_BTRFS_EXPERIMENTAL` is off. The guest opens that device.
+    One buffer is 72 bytes at offset 4024, and the next page is
+    `PROT_NONE`. The other buffer is page-aligned at offset 4096 in a
+    writable page. Supported compat-ro flags are bits 0-3, which is
+    15. Supported incompat flags are bits 0-12 and 16, which is 73727.
+    The safe-set incompat flag is `EXTENDED_IREF`, which is 64. The
+    other six words are 0.
+  - The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    Without this patch the result was `btrfs-features-ioctl: result kernel=old feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+    `edge_ret=-1` and `edge_errno=14`. The edge words stayed 0. The
+    page-aligned call returned 0.
+  - The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    With this patch the result was `btrfs-features-ioctl: result kernel=new feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+    `edge_ret=0`. The edge words matched the page-aligned words,
+    including `safe_supp_incompat=73727`.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0.
+    `fs/btrfs/super.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep. The guest does not call
+    `BTRFS_IOC_SCAN_DEV`, `BTRFS_IOC_FORGET_DEV`, or
+    `BTRFS_IOC_DEVICES_READY`, and it does not mount a filesystem.
+    The shipping config leaves KASAN and lockdep off. The measured
+    boots used TCG, not KVM. Drop this patch when the base kernel
+    has 9420a407be0c.
+
 - `0146` caches an `ENOSYS` reply to `FUSE_IOCTL`. It is Stanislav
   Kinsburskii's `3ad2a1439bb8` ("fuse: cache unsupported ioctl requests"),
   which Linux 7.4 does not contain. `fs/fuse/fuse_i.h` and `fs/fuse/ioctl.c`

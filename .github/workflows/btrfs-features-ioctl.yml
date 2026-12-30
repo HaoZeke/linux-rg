@@ -1,0 +1,99 @@
+name: btrfs features ioctl
+
+# BTRFS_IOC_GET_SUPPORTED_FEATURES on /dev/btrfs-control, with 0145 and
+# without it. QEMU, 2 vCPUs, 2 GiB, generic KASAN, and lockdep. One buffer
+# is 72 bytes at the end of a page whose next page is PROT_NONE. The kernel
+# without 0145 returns EFAULT. The kernel with 0145 returns 0 and fills the
+# buffer. The runner uses TCG. ACCEL=kvm is for a host with a KVM accelerator.
+# W=1 of fs/btrfs/super.c fails on a compiler diagnostic.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0145-btrfs-features-ioctl.patch
+      - 'ci/btrfs-features-ioctl/**'
+      - .github/workflows/btrfs-features-ioctl.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0145-btrfs-features-ioctl.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: btrfs-features-ioctl-${{ hashFiles('0145-btrfs-features-ioctl.patch', 'ci/btrfs-features-ioctl/guest.config') }}
+          restore-keys: btrfs-features-ioctl-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0145 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/btrfs-features-ioctl/run.sh "$tree" ~/work/new
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/btrfs-features-ioctl/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels, TCG, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 ACCEL=tcg TIMEOUT=900 SMP=2 MEM=2G
+          KERNEL=new ci/btrfs-features-ioctl/run.sh "$tree" ~/work/new
+          KERNEL=old ci/btrfs-features-ioctl/run.sh "$tree" ~/work/old
+          grep -H -E '^(btrfs-features-ioctl: result|btrfs-features-ioctl guest:)' \
+            ~/work/new/serial.log ~/work/old/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: btrfs-features-ioctl
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch python3
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/btrfs-features-ioctl/w1.sh ~/replay/linux-* ~/btrfs-features-ioctl-w1

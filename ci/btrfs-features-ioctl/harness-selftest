@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0145 and ci/btrfs-features-ioctl. No root, no kernel.
+# The changelog bullet is accepted under ## Unreleased and, after a later
+# release moves that same text, under ## 7.4-20 - YYYY-MM-DD. An empty
+# Unreleased section and a later bullet that only mentions 0145 both stay valid.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0145-btrfs-features-ioctl.patch
+dir=ci/btrfs-features-ioctl
+wf=.github/workflows/btrfs-features-ioctl.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+after=$(grep -A1 -x '  0144-sched-keep-params.patch' PKGBUILD | tail -n 1)
+[[ $after == "  $patch" ]] || fail "0145 is not the _patches entry after 0144"
+grep -q '^From 9420a407be0cade9e71b9984ff9e8bcd6ce65d94 ' "$patch" ||
+	fail "patch dropped the upstream commit id"
+grep -q '^From: Filipe Manana <fdmanana@suse.com>$' "$patch" ||
+	fail "patch dropped the author"
+grep -q '^Signed-off-by: Filipe Manana <fdmanana@suse.com>$' "$patch" ||
+	fail "patch dropped the author Signed-off-by"
+grep -q '^Signed-off-by: David Sterba <dsterba@suse.com>$' "$patch" ||
+	fail "patch dropped the maintainer Signed-off-by"
+grep -q '^Fixes: c5868f8362f5 ' "$patch" || fail "patch dropped the Fixes trailer"
+grep -q '^Reviewed-by: Qu Wenruo <wqu@suse.com>$' "$patch" ||
+	fail "patch dropped the Reviewed-by trailer"
+! grep -q '^Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/fs/btrfs/super.c b/fs/btrfs/super.c' ]] ||
+	fail "patch does not edit fs/btrfs/super.c alone"
+! grep -q '^diff --git a/fs/btrfs/file.c' "$patch" || fail "patch edits file.c"
+! grep -q '^diff --git a/fs/btrfs/inode.c' "$patch" || fail "patch edits inode.c"
+! grep -q '^diff --git a/fs/btrfs/ioctl.c' "$patch" || fail "patch edits ioctl.c"
+! grep -q '^diff --git a/fs/btrfs/volumes.c' "$patch" || fail "patch edits volumes.c"
+grep -q 'BTRFS_IOC_GET_SUPPORTED_FEATURES' "$patch" ||
+	fail "patch does not name the features ioctl"
+grep -q 'memdup_user' "$patch" || fail "patch does not keep memdup_user"
+
+for f in "$dir"/guest.config "$dir"/init "$dir"/features.c "$dir"/run.sh \
+	"$dir"/w1.sh "$dir"/console-drain.c "$dir"/harness-selftest "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail "init, run.sh, w1.sh, and harness-selftest must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+bash -n "$dir/harness-selftest"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'permissions:' "$wf" || fail "$wf has no permissions"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not force tcg"
+grep -q 'SMP=2' "$wf" || fail "$wf does not request 2 vCPUs"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "checkout is not pinned"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "cache is not pinned"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "upload-artifact is not pinned"
+if grep -q '/dev/kvm' "$wf"; then
+	fail "the workflow requires kvm"
+fi
+
+grep -qx 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -qx 'CONFIG_KASAN_STACK=y' "$dir/guest.config" ||
+	fail "guest.config has no KASAN stack instrumentation"
+grep -qx 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -qx 'CONFIG_BTRFS_FS=y' "$dir/guest.config" || fail "guest.config has no btrfs"
+grep -q 'if \[\[ -r /dev/kvm && -w /dev/kvm \]\]' "$dir/run.sh" ||
+	fail "run.sh does not check kvm before selecting it"
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' "$dir/run.sh" ||
+	fail "run.sh does not pass the hung-task timeout"
+grep -q 'Kernel panic' "$dir/run.sh" || fail "run.sh does not treat Kernel panic as a fault"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not treat KASAN as a fault"
+grep -q 'BUG:' "$dir/run.sh" || fail "run.sh does not treat BUG as a fault"
+grep -q 'Oops:' "$dir/run.sh" || fail "run.sh does not treat Oops as a fault"
+grep -q 'possible circular locking' "$dir/run.sh" ||
+	fail "run.sh does not treat lockdep as a fault"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "a qemu failure has no message"
+grep -q 'unpatched ioctl did not return EFAULT' "$dir/run.sh" ||
+	fail "the unpatched failure message is missing"
+grep -q 'patched ioctl did not fill the features buffer' "$dir/run.sh" ||
+	fail "the patched failure message is missing"
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' "$dir/run.sh" ||
+	fail "early boot text is not captured"
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' "$dir/run.sh"; then
+	fail "earlyprintk stays registered beside the serial console"
+fi
+grep -q '/dev/btrfs-control' "$dir/features.c" || fail "the guest does not open the control device"
+grep -q 'PROT_NONE' "$dir/features.c" || fail "the guest does not map a PROT_NONE page"
+grep -q 'BTRFS_IOC_GET_SUPPORTED_FEATURES' "$dir/features.c" ||
+	fail "the guest does not call the features ioctl"
+grep -q 'FEAT_BYTES == 72' "$dir/features.c" || fail "the guest does not require 72 bytes"
+grep -q 'console-drain' "$dir/init" || fail "guest does not drain the console"
+grep -q 'dmesg -n 1' "$dir/init" || fail "guest does not quiet the console"
+grep -q 'dmesg -n 5' "$dir/init" || fail "guest does not restore the console"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'fs/btrfs/super.o' "$dir/w1.sh" || fail "w1.sh does not build fs/btrfs/super.o"
+
+python3 - "$dir/init" << 'PY' || fail "dmesg -n 1 does not precede the guest marker"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "/bin/features",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'init $failed checks failed',
+    "console-drain",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit("missing " + key)
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+PY
+
+python3 - "$patch" "$dir/features.c" "$dir/init" "$dir/run.sh" "$dir/w1.sh" \
+	"$dir/guest.config" "$dir/console-drain.c" "$dir/harness-selftest" "$wf" \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org << 'PY'
+import pathlib, sys
+for name in sys.argv[1:]:
+    pathlib.Path(name).read_bytes().decode("ascii")
+PY
+
+# 0 when the 0145 bullet is under ## Unreleased, or under
+# ## 7.4-20 - YYYY-MM-DD with that bullet absent from Unreleased.
+# A later line may mention 0145 without being the bullet.
+changelog_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit("no Unreleased heading")
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line.strip()
+    if line.startswith("- `0145`"):
+        found = heading
+        break
+if not found:
+    raise SystemExit("no 0145 bullet")
+in_unreleased = any(line.startswith("- `0145`") for line in unreleased.splitlines())
+if found == "## Unreleased":
+    if not in_unreleased:
+        raise SystemExit("bullet heading and body disagree")
+    raise SystemExit(0)
+if not re.fullmatch(r"## 7\.4-20 - \d{4}-\d{2}-\d{2}", found):
+    raise SystemExit("bullet is under " + found)
+if in_unreleased:
+    raise SystemExit("promoted file still has the bullet under Unreleased")
+raise SystemExit(0)
+PY
+}
+
+changelog_ok CHANGELOG.md || fail "CHANGELOG.md does not keep 0145 in an accepted section"
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q '9420a407be0c' "$doc" || fail "9420a407be0c missing from $doc"
+	grep -q 'EFAULT' "$doc" || fail "EFAULT missing from $doc"
+	grep -q 'edge_ret=-1' "$doc" || fail "unpatched edge_ret missing from $doc"
+	grep -q 'edge_errno=14' "$doc" || fail "unpatched errno missing from $doc"
+	grep -q 'edge_ret=0' "$doc" || fail "patched edge_ret missing from $doc"
+	grep -q 'safe_supp_incompat=73727' "$doc" || fail "feature flags missing from $doc"
+	grep -q '0105' "$doc" || fail "0105 stacking note missing from $doc"
+	grep -q 'super.c' "$doc" || fail "super.c missing from $doc"
+	grep -q 'generic KASAN' "$doc" || fail "KASAN scope missing from $doc"
+	grep -q 'PENDING_OLD\|PENDING_NEW' "$doc" && fail "measured line still pending in $doc"
+done
+grep -q '0145-btrfs-features-ioctl.patch' docs/patches.org ||
+	fail "docs/patches.org has no 0145 row"
+grep -q 'btrfs-features-ioctl.yml' README.md || fail "README.md does not list the workflow"
+python3 scripts/linux-rg-patch-table --check || fail "README patch table is stale"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+python3 - CHANGELOG.md "$tmp/promoted.md" << 'PY' || fail "could not move the note under 7.4-20"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+start = text.find("\n- `0145`")
+end = text.find("\n## ", start + 1)
+if start < 0 or end < 0:
+    raise SystemExit("could not lift the 0145 entry")
+bullet = text[start + 1:end]
+rest = text[:start] + "\n" + text[end:]
+marker = "\n## Unreleased\n"
+at = rest.find(marker)
+if at < 0:
+    raise SystemExit("could not find Unreleased")
+# Empty Unreleased, then the tagged section, then the previous sections.
+# A later bullet mentions 0145 without being the changelog bullet.
+moved = (
+    rest[: at + len(marker)]
+    + "\n## 7.4-20 - 2026-12-31\n\n"
+    + bullet
+    + "\n## 7.4-21 - 2027-01-15\n\n"
+    + "- a later bullet mentions 0145 only in passing\n"
+    + rest[at + len(marker):]
+)
+pathlib.Path(sys.argv[2]).write_text(moved, encoding="ascii")
+PY
+changelog_ok "$tmp/promoted.md" || fail "a promoted 7.4-20 section was rejected"
+python3 - "$tmp/promoted.md" << 'PY' || fail "the promoted copy still hides 0145 under Unreleased"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+if any(line.startswith("- `0145`") for line in unreleased.splitlines()):
+    raise SystemExit("0145 stayed under Unreleased")
+if "- `0145`" not in text:
+    raise SystemExit("0145 changelog bullet is missing")
+if "a later bullet mentions 0145" not in text:
+    raise SystemExit("the later mention was dropped")
+PY
+
+cat >"$tmp/empty-unreleased.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-31
+
+- `0145` fixes the control ioctl.
+EOF
+changelog_ok "$tmp/empty-unreleased.md" ||
+	fail "an empty Unreleased heading above 7.4-20 was rejected"
+
+cat >"$tmp/wrong-version.md" << 'EOF'
+## Unreleased
+
+## 7.4-19 - 2026-12-30
+
+- `0145` fixes the control ioctl.
+EOF
+if changelog_ok "$tmp/wrong-version.md" >/dev/null 2>&1; then
+	fail "a 7.4-19 heading was accepted for 0145"
+fi
+python3 - CHANGELOG.md "$tmp/stripped.md" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+start = text.find("\n- `0145`")
+end = text.find("\n## ", start + 1)
+stripped = text[:start] + "\n" + text[end:]
+pathlib.Path(sys.argv[2]).write_text(stripped, encoding="ascii")
+PY
+if changelog_ok "$tmp/stripped.md" >/dev/null 2>&1; then
+	fail "a changelog without 0145 was accepted"
+fi
+
+flags_safe='safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0'
+flags_edge_zero='edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0'
+flags_edge_full='edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0'
+
+sample() {
+	local kind=$1 rest=$2 dest=$3
+	cat >"$dest" << EOF
+=== the guest
+Linux 7.4.0
+btrfs-features-ioctl: kasan on
+btrfs-features-ioctl: lockdep on
+btrfs-features-ioctl: result kernel=${kind} ${rest}
+=== dmesg
+btrfs-features-ioctl: debug_locks=1
+btrfs-features-ioctl: init 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+sample old "feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 ${flags_edge_zero} ${flags_safe}" \
+	"$tmp/old.log"
+sample new "feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 ${flags_edge_full} ${flags_safe}" \
+	"$tmp/new.log"
+out=$(KERNEL=old CHECK_ONLY=1 LOG="$tmp/old.log" "$dir/run.sh")
+grep -q 'guest: passed' <<<"$out" || fail "an unpatched log was rejected: $out"
+grep -q 'edge_ret=-1' <<<"$out" || fail "the unpatched pass line dropped EFAULT: $out"
+out=$(KERNEL=new CHECK_ONLY=1 LOG="$tmp/new.log" "$dir/run.sh")
+grep -q 'guest: passed' <<<"$out" || fail "a patched log was rejected: $out"
+grep -q 'edge_ret=0' <<<"$out" || fail "the patched pass line dropped the fill: $out"
+
+out=$(expect_fail 'unpatched as patched' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/old.log" "$dir/run.sh")
+grep -q 'want new' <<<"$out" || fail "unpatched log passed as patched: $out"
+out=$(expect_fail 'patched as unpatched' env KERNEL=old CHECK_ONLY=1 LOG="$tmp/new.log" "$dir/run.sh")
+grep -q 'want old' <<<"$out" || fail "patched log passed as unpatched: $out"
+
+# Filled words, so the flag check passes, and the call still returned EFAULT.
+sed -e 's/edge_ret=0/edge_ret=-1/' -e 's/edge_errno=0/edge_errno=14/' \
+	-e 's/edge_nz=1/edge_nz=0/' -e 's/match=1/match=0/' \
+	"$tmp/new.log" >"$tmp/mislabeled-new.log"
+out=$(expect_fail 'new tag with EFAULT' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/mislabeled-new.log" \
+	"$dir/run.sh")
+grep -q 'patched ioctl did not fill the features buffer' <<<"$out" ||
+	fail "EFAULT on a new tag was accepted: $out"
+# Zero edge words, so the unpatched flag check passes, and the call returned 0.
+sed -e 's/edge_ret=-1/edge_ret=0/' -e 's/edge_errno=14/edge_errno=0/' \
+	-e 's/edge_nz=0/edge_nz=1/' -e 's/match=0/match=1/' \
+	"$tmp/old.log" >"$tmp/mislabeled-old.log"
+out=$(expect_fail 'old tag with a success' env KERNEL=old CHECK_ONLY=1 LOG="$tmp/mislabeled-old.log" \
+	"$dir/run.sh")
+grep -q 'unpatched ioctl did not return EFAULT' <<<"$out" ||
+	fail "a success on an old tag was accepted: $out"
+
+out=$(expect_fail 'timeout' env KERNEL=new CHECK_ONLY=1 QEMU_STATUS=124 LOG="$tmp/new.log" \
+	"$dir/run.sh")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+out=$(expect_fail 'qemu status' env KERNEL=new CHECK_ONLY=1 QEMU_STATUS=2 LOG="$tmp/new.log" \
+	"$dir/run.sh")
+grep -q 'qemu exited 2' <<<"$out" || fail "a qemu failure was not reported: $out"
+
+cp "$tmp/new.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in btrfs_control_ioctl\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/kasan.log" "$dir/run.sh")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/new.log" "$tmp/lock.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lock.log"
+out=$(expect_fail 'lockdep' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/lock.log" "$dir/run.sh")
+grep -q 'reported a fault' <<<"$out" || fail "lockdep was not reported: $out"
+
+cp "$tmp/old.log" "$tmp/panic.log"
+printf 'Kernel panic - not syncing: Fatal exception\n' >>"$tmp/panic.log"
+out=$(expect_fail 'panic' env KERNEL=old CHECK_ONLY=1 LOG="$tmp/panic.log" "$dir/run.sh")
+grep -q 'reported a fault' <<<"$out" || fail "Kernel panic was not reported: $out"
+
+cp "$tmp/new.log" "$tmp/bug.log"
+printf 'BUG: unable to handle page fault\n' >>"$tmp/bug.log"
+expect_fail 'bug' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/bug.log" "$dir/run.sh" >/dev/null
+cp "$tmp/new.log" "$tmp/oops.log"
+printf 'Oops: 0000 [#1] SMP\n' >>"$tmp/oops.log"
+expect_fail 'oops' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/oops.log" "$dir/run.sh" >/dev/null
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/new.log" >"$tmp/locks.log"
+expect_fail 'debug_locks' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/locks.log" "$dir/run.sh" >/dev/null
+
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/features" "$dir/features.c"
+gcc -O2 -Wall -Wextra -Werror -static -o "$tmp/console-drain" "$dir/console-drain.c"
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "fs/btrfs/super.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+out=$(W1_STUB_CMD='printf "CC fs/btrfs/super.o\n"' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'btrfs-features-ioctl harness selftest: passed'

@@ -159,6 +159,7 @@ _patches=(
   0139-tcp-bind-odd-port.patch
   0143-tcp-zerocopy-leftover.patch
   0144-sched-keep-params.patch
+  0145-btrfs-features-ioctl.patch
   0146-fuse-ioctl-enotsys.patch
 )
 

@@ -1,0 +1,68 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# The console is quiet before any guest marker, so a kernel message cannot
+# split one. features opens /dev/btrfs-control and calls
+# BTRFS_IOC_GET_SUPPORTED_FEATURES twice. The lines that begin with
+# btrfs-features-ioctl are the result. A line that begins with FAIL is a
+# broken setup.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+
+# Boot messages are already in the ring. Keep later ones there until the
+# result lines have been printed as whole lines.
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+if [ -r /proc/lockdep_stats ]; then
+	echo 'btrfs-features-ioctl: lockdep on'
+else
+	echo 'btrfs-features-ioctl: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'btrfs-features-ioctl: kasan on'
+else
+	echo 'btrfs-features-ioctl: kasan off'
+	fail 'kasan is off'
+fi
+
+i=0
+while [ ! -e /dev/btrfs-control ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 30 ]; then
+		fail '/dev/btrfs-control did not appear'
+		break
+	fi
+	sleep 1
+done
+
+if [ -x /bin/features ]; then
+	/bin/features || fail 'features returned nonzero'
+else
+	fail 'features is missing'
+fi
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "btrfs-features-ioctl: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
+echo "btrfs-features-ioctl: init $failed checks failed"
+# poweroff prints on this UART. Wait until the line above has left it.
+console-drain || sleep 1
+poweroff -f
