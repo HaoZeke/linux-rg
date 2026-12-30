@@ -749,7 +749,7 @@ Neither guest reported a KASAN fault or a lockdep warning, and
 for GCC or Clang, with generic KASAN and lockdep. `psi.c` is included
 by `build_utility.c`, so that command sets `KASAN_SANITIZE_psi.o=y`.
 The booted image instruments the same file through `build_utility.o`.
-The guest does not measure a window above 10000000 or a second trigger
+The guest does not measure a window above 10000000, a zero threshold, or a second trigger
 on the same file descriptor. It is not a timing test. The shipping
 config leaves KASAN and lockdep off. `ci/psi-trigger-last-byte` runs
 that guest.
@@ -826,8 +826,8 @@ and lockdep off. The guest does not measure a sub-page tail.
 | --- | --- | --- | --- |
 | `0143`, two `TCP_ZEROCOPY_RECEIVE` calls of 4096 bytes on one 8192-byte loopback skb | `c1=34 clen1=64 len2=0` | `c1=0 clen1=0 len2=4096 b2=34 n22=4096` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the unpatched call copies `0x22` and the next map is empty |
 
-`0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request names another
-policy. Only `kernel/sched/syscalls.c` changes. Each hunk is 30 lines
+`0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request would change
+the policy or the scheduling class. Only `kernel/sched/syscalls.c` changes. Each hunk is 30 lines
 earlier than upstream and applies with no edit. `0089` deletes
 `idle_task()` earlier in that file and does not edit
 `__sched_setscheduler()`. `0111` edits `kernel/sched/deadline.c` and is
@@ -907,7 +907,9 @@ Neither guest reported a KASAN fault or a lockdep warning, and
 `debug_locks` stayed 1. `fs/fuse/ioctl.o` has no warning with `W=1` for
 GCC or Clang, with generic KASAN and lockdep. The shipping config leaves
 KASAN and lockdep off. The guest does not exercise a per-command
-`fuse_ioctl_out.result` of `-ENOSYS`. `ci/fuse-ioctl-enotsys` runs that
+`fuse_ioctl_out.result` of `-ENOSYS`, and it does not exercise the
+file-attribute ioctl path in `fuse_priv_ioctl_prepare()`, including
+`FS_IOC_GETFLAGS`. `ci/fuse-ioctl-enotsys` runs that
 guest.
 
 | Change | Before | After | Guest |

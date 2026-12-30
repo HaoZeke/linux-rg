@@ -38,7 +38,7 @@ export KBUILD_BUILD_TIMESTAMP
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 kernel_kind=${KERNEL:-new}
-fault='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:|possible circular locking|suspicious RCU'
+fault='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:|possible circular locking|suspicious RCU|Kernel panic'
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -187,6 +187,12 @@ EOF
 	if check_log "$bad" new 0 >/dev/null 2>&1; then
 		die 'a lockdep report was accepted'
 	fi
+	bad=$tmp/panic.log
+	cp -- "$tmp/new.log" "$bad"
+	printf 'Kernel panic - not syncing: Fatal exception\n' >>"$bad"
+	if check_log "$bad" new 0 >/dev/null 2>&1; then
+		die 'a kernel panic was accepted'
+	fi
 	bad=$tmp/overflow.log
 	sed 's/fionread=500/fionread=2147483647/' "$tmp/new.log" >"$bad"
 	if check_log "$bad" new 0 >/dev/null 2>&1; then
@@ -239,6 +245,9 @@ case $ACCEL in
 tcg | kvm) ;;
 *) die "ACCEL is tcg or kvm" ;;
 esac
+if [[ $ACCEL == kvm && ( ! -r /dev/kvm || ! -w /dev/kvm ) ]]; then
+	die "this run needs /dev/kvm"
+fi
 
 if [[ -z ${CPU:-} ]]; then
 	if [[ $ACCEL == kvm ]]; then

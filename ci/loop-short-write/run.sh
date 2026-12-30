@@ -214,6 +214,10 @@ selftest() {
 	printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lock.log"
 	out=$(check_log "$tmp/lock.log" new 0 2>&1 || true)
 	grep -q 'reported a fault' <<<"$out" || die "lockdep was not reported: $out"
+	cp "$tmp/new.log" "$tmp/panic.log"
+	printf 'Kernel panic - not syncing: Fatal exception\n' >>"$tmp/panic.log"
+	out=$(check_log "$tmp/panic.log" new 0 2>&1 || true)
+	grep -q 'reported a fault' <<<"$out" || die "Kernel panic was not reported: $out"
 	sed 's/debug_locks=1/debug_locks=0/' "$tmp/new.log" >"$tmp/locks.log"
 	out=$(check_log "$tmp/locks.log" new 0 2>&1 || true)
 	grep -q 'debug_locks is not 1' <<<"$out" || die "debug_locks=0 was accepted: $out"

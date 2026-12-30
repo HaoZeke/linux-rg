@@ -18,8 +18,12 @@ dir=ci/btrfs-features-ioctl
 wf=.github/workflows/btrfs-features-ioctl.yml
 
 [[ -f $patch ]] || fail "missing $patch"
-after=$(grep -A1 -x '  0144-sched-keep-params.patch' PKGBUILD | tail -n 1)
-[[ $after == "  $patch" ]] || fail "0145 is not the _patches entry after 0144"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+awk '
+	$0 == "  0144-sched-keep-params.patch" { seen = 1 }
+	$0 == "  0145-btrfs-features-ioctl.patch" { if (!seen) exit 1; found = 1 }
+	END { exit !found }
+' PKGBUILD || fail "0145 is not after 0144 in _patches"
 grep -q '^From 9420a407be0cade9e71b9984ff9e8bcd6ce65d94 ' "$patch" ||
 	fail "patch dropped the upstream commit id"
 grep -q '^From: Filipe Manana <fdmanana@suse.com>$' "$patch" ||
@@ -84,6 +88,8 @@ grep -qx 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has 
 grep -qx 'CONFIG_BTRFS_FS=y' "$dir/guest.config" || fail "guest.config has no btrfs"
 grep -q 'if \[\[ -r /dev/kvm && -w /dev/kvm \]\]' "$dir/run.sh" ||
 	fail "run.sh does not check kvm before selecting it"
+grep -q 'ACCEL == kvm && ( ! -r /dev/kvm || ! -w /dev/kvm )' "$dir/run.sh" ||
+	fail "an explicit ACCEL=kvm does not check read and write access"
 grep -q 'sysctl.kernel.hung_task_timeout_secs=600' "$dir/run.sh" ||
 	fail "run.sh does not pass the hung-task timeout"
 grep -q 'Kernel panic' "$dir/run.sh" || fail "run.sh does not treat Kernel panic as a fault"

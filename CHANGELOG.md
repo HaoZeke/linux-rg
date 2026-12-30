@@ -50,8 +50,9 @@ reason for each patch.
   trigger write"), which Linux 7.4 does not contain. Only
   `kernel/sched/psi.c` changes. The hunk is 7 lines later than upstream
   and applies with no edit. `0088` edits `kernel/sched/psi.c`, adding a
-  tracepoint include and a trace in `psi_avgs_work`. It does not edit
-  `psi_write()`. This patch does not edit `include/linux/psi_types.h`.
+  tracepoint include, a trace in `psi_avgs_work`, and
+  `cgroup->psi->cgroup_id = cgroup_id(cgroup)` in `psi_cgroup_alloc()`.
+  It does not edit `psi_write()`. This patch does not edit `include/linux/psi_types.h`.
   `psi_write()` copied at most 32 bytes and stored a NUL in the last
   copied byte. A write of `some 5000000 10000000` is 21 bytes and has
   no newline. The last byte became NUL, so the window parsed as
@@ -356,7 +357,9 @@ reason for each patch.
     `ci/fuse-ioctl-enotsys` runs the guest. The shipping `config.x86_64`
     leaves `CONFIG_KASAN` and `CONFIG_PROVE_LOCKING` unset; this guest
     turns both on. The guest does not exercise a per-command
-    `fuse_ioctl_out.result` of `-ENOSYS`. Drop it when the base kernel
+    `fuse_ioctl_out.result` of `-ENOSYS`, and it does not exercise the
+    file-attribute ioctl path in `fuse_priv_ioctl_prepare()`, including
+    `FS_IOC_GETFLAGS`. Drop it when the base kernel
     has 3ad2a1439bb8.
 
 ## 7.4-19 - 2026-12-30
