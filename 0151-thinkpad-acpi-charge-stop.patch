@@ -1,0 +1,65 @@
+From 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 Mon Sep 17 00:00:00 2001
+From: Tom Hu <huxiaoying@kylinos.cn>
+Date: Tue, 15 Dec 2026 09:17:54 +0800
+Subject: [PATCH] platform/x86: thinkpad_acpi: Update charge_stop after it was applied and default it to 100
+
+Backport of 9922b7609948781556189d6494508823de6b0fb2 ("platform/x86: thinkpad_acpi: Update charge_stop only after it was applied") and 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when unsupported"). Linux 7.4 does not contain either commit. Only drivers/platform/x86/lenovo/thinkpad_acpi.c changes. The probe hunk applies at line 9698 and the store hunk at line 9847, with fuzz 0. Nothing else in the series edits that file.
+
+The charge_stop store wrote the new value into the cached battery info before the EC accepted it. A failed ACPI call left the cache ahead of the hardware, and a later charge_start write was checked against that stale stop. The cache is updated only after tpacpi_battery_set() succeeds. A failure returns -ENODEV, as the charge_start path already does. Passing 100 still sends 0 to the EC, which treats that as the default full charge.
+
+When the EC has no GET_STOP method, stop_support stays clear and charge_stop was never probed, so the memset left it at 0. charge_start is still rejected when it is above that cached stop, which rejects every start threshold above 0. The probe now defaults charge_stop to 100. A successful GET_STOP overwrites the default with the value the EC reports. The procfs and hotkey-lock work that landed beside these two commits is not included.
+
+Fixes: 2801b9683f74 ("thinkpad_acpi: Add support for battery thresholds")
+Suggested-by: Rong Zhang <i@rong.moe>
+Link: https://lore.kernel.org/all/d776d4ca05cd2378e344881b82725fda168f6556.camel@rong.moe/
+Reviewed-by: Rong Zhang <i@rong.moe>
+Reviewed-by: Mark Pearson <mpearson-lenovo@squebb.ca>
+Signed-off-by: Tom Hu <huxiaoying@kylinos.cn>
+Link: https://patch.msgid.link/20261215011754.1036533-2-huxiaoying@kylinos.cn
+Link: https://patch.msgid.link/20261215011754.1036533-3-huxiaoying@kylinos.cn
+Reviewed-by: Ilpo Jarvinen <ilpo.jarvinen@linux.intel.com>
+Signed-off-by: Ilpo Jarvinen <ilpo.jarvinen@linux.intel.com>
+---
+ drivers/platform/x86/lenovo/thinkpad_acpi.c | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/platform/x86/lenovo/thinkpad_acpi.c b/drivers/platform/x86/lenovo/thinkpad_acpi.c
+index 4f81855..0c27e0b 100644
+--- a/drivers/platform/x86/lenovo/thinkpad_acpi.c
++++ b/drivers/platform/x86/lenovo/thinkpad_acpi.c
+@@ -9698,6 +9698,14 @@ static int tpacpi_battery_probe(int battery)
+ 	memset(&battery_info.batteries[battery], 0,
+ 		sizeof(battery_info.batteries[battery]));
+ 
++	/*
++	 * If the EC does not provide GET_STOP, stop_support stays clear and
++	 * charge_stop is never probed.  Default it to 100 (no upper limit)
++	 * so that the cross check in tpacpi_battery_store() does not reject
++	 * every charge_start value.
++	 */
++	battery_info.batteries[battery].charge_stop = 100;
++
+ 	/*
+ 	 * 1) Get the current start threshold
+ 	 * 2) Check for support
+@@ -9847,16 +9855,15 @@ static ssize_t tpacpi_battery_store(int what,
+ 			return -EINVAL;
+ 		if (value < battery_info.batteries[battery].charge_start)
+ 			return -EINVAL;
+-		battery_info.batteries[battery].charge_stop = value;
+ 		/*
+ 		 * When 100 is passed to stop, we need to flip
+ 		 * it to 0 as that the EC understands that as
+ 		 * "Default", which will charge to 100%
+ 		 */
+-		if (value == 100)
+-			value = 0;
+-		if (tpacpi_battery_set(THRESHOLD_STOP, battery, value))
+-			return -EINVAL;
++		if (tpacpi_battery_set(THRESHOLD_STOP, battery,
++				       value == 100 ? 0 : value))
++			return -ENODEV;
++		battery_info.batteries[battery].charge_stop = value;
+ 		return count;
+ 	default:
+ 		pr_crit("Wrong parameter: %d", what);

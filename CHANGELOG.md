@@ -40,6 +40,48 @@ reason for each patch.
     every substate disabled was not run on hardware. Drop the patch
     when the base kernel has a3418c3fe52e and 6af355b5a012.
 
+- `0151` updates the ThinkPad `charge_stop` cache only after the EC
+  accepts the write, and defaults that cache to 100 when `GET_STOP` is
+  missing. It is Tom Hu's `9922b7609948781556189d6494508823de6b0fb2`
+  ("platform/x86: thinkpad_acpi: Update charge_stop only after it was
+  applied") and `8ccaa116651bd33e0ec9a80cf41ad753e39dfa04`
+  ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when
+  unsupported"), which Linux 7.4 does not contain. Only
+  `drivers/platform/x86/lenovo/thinkpad_acpi.c` changes. The probe hunk
+  applies at line 9698 and the store hunk at line 9847, with fuzz 0.
+  Nothing else in the series edits that file. The procfs and hotkey-lock
+  rewrite is not included. The store used to set `charge_stop` before
+  `tpacpi_battery_set()` and return `-EINVAL` on failure, so a failed
+  EC write left the cache ahead of the hardware. A later `charge_start`
+  write was checked against a stop the EC had not accepted. The cache
+  is now written after a successful call, and failure returns `-ENODEV`.
+  A requested stop of 100 is still sent to the EC as 0. A missing
+  `GET_STOP` left the cached stop at 0 after the probe memset, which
+  rejects every `charge_start` above 0. The probe now sets the cached
+  stop to 100 first. A successful `GET_STOP` overwrites that default.
+  `GET_STOP` on the ThinkPad X1 Carbon Gen 11 (`rgx1gen11`) was not
+  read from that EC. When the firmware provides `GET_STOP`, the probe
+  overwrites the default, and the cache-after-success change is the
+  one that changes that machine.
+  `charge_control_end_threshold` is the sysfs name of the stop
+  threshold.
+  - On this branch the series is 124 patches, `0000` through `0152`,
+    including `0149` and `0151`. Each applies with `patch -Np1 -F0`.
+    On the tree after `0146`,
+    `scripts/linux-rg-reject-audit.py --unique` reports no ambiguous
+    hunk in this patch.
+  - `drivers/platform/x86/lenovo/thinkpad_acpi.o` was built with
+    `make W=1` and `CONFIG_THINKPAD_ACPI=m` on the patched Linux 7.4
+    tree. The base config is x86 defconfig, which sets
+    `CONFIG_WERROR=y`.
+    GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
+    Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`.
+    The GCC log has 0 warnings. The Clang log has 0 warnings.
+  - A live read and write of `charge_control_end_threshold` needs the
+    ThinkPad EC HKEY firmware (`rgx1gen11`). This record does not
+    include that read or write. Drop the patch when the base kernel
+    has 9922b7609948 and 8ccaa116651b.
+
 - `0152` restores Intel RAPL package power limits after hibernation. It is
   Sebastien WALD's `a41dba949a2e` ("powercap: intel_rapl: Restore power
   limits after hibernation"), which Linux 7.4 does not contain. The patch
