@@ -90,6 +90,7 @@ The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
 The before and after for `0139` through `0146`, which shipped in v7.4-20:
 `CHANGELOG.md`.
+`0148` is unreleased, and its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -222,6 +223,7 @@ block does not match.
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
 | 0145 | btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES | Filipe Manana <fdmanana@suse.com>: In btrfs_control_ioctl() we always assume the argument from user space matches a 4096 bytes buffer, for a struct btrfs_ioctl_vol_args. commit 9420a407be0c |
 | 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
+| 0148 | cpuidle: Do not reinstall the idle handler while paused | Wondertan <hlibwondertan@gmail.com>: The PM core pauses cpuidle before taking secondary CPUs offline during system-wide transitions and resumes it after bringing them back online (pm_sleep_disable_secondary_cpus()/pm_sleep_enable_secondary_cpus()), so that CPUs do not enter cpuidle-managed idle states in that window. commit e70bfb144a97 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -903,6 +905,38 @@ guest.
 | --- | --- | --- | --- |
 | `0146`, two ioctls after `FUSE_IOCTL` returns `ENOSYS` | `ioctls=2` `cmd=62722` `second_errno=25` | `ioctls=1` `second_errno=25` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the second request is forwarded without the patch |
 
+`0148` keeps the idle handler uninstalled while cpuidle is paused. It is
+Wondertan's `e70bfb144a97`. Only `drivers/cpuidle/cpuidle.c` changes. The
+hunks apply with no offset and fuzz 0. `0016` and `0017` edit
+`drivers/cpuidle/governors/teo.c`. This patch leaves `teo.c` unchanged.
+`cpuidle_pause()` sets `paused`, and `cpuidle_resume_and_unlock()` leaves
+the handler uninstalled until `cpuidle_resume()`.
+
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+lockdep. This machine has no `/dev/kvm`. Hibernation stays off. The
+registered driver was `pause-probe` (`fallback=1`, `enabled=2`), because
+this QEMU boot registered neither `intel_idle` nor `acpi_idle`. The
+SystemIO C2/C3 IPI hang is hardware-specific. This guest proves the
+handler-reinstall invariant. Both kernels printed `uname -rv` as
+`7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without
+this patch the result was `cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+With this patch the result was `cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+`after_nested=1` before, `after_nested=0` after, and `after_resume=1`
+on both. CPU online left `after_hotplug=0` on both.
+
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. The init check count was 0.
+`drivers/cpuidle/cpuidle.o` has no warning with `W=1` for GCC or Clang,
+with generic KASAN and lockdep. The shipping config leaves KASAN and
+lockdep off. The measured boots used TCG, not KVM.
+`ci/cpuidle-keep-paused` runs that guest. Drop it when the base kernel
+has e70bfb144a97.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0148`, `cpuidle_resume_and_unlock` while cpuidle is paused | `after_nested=1` | `after_nested=0` `after_resume=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the handler is reinstalled without the patch |
+
 `0141` caps an `O_DIRECT` read at the last block of the file. It is
 Zizhi Wo's `7e51399bf330`. Only `fs/iomap/direct-io.c` changes. The hunk
 applies at line 749, offset 9, fuzz 0. Nothing else in the series edits
@@ -1356,6 +1390,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/choke-ring-wrap.yml` -- interior CHOKe drops that wrap the packet ring, with `0131` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
+- `.github/workflows/cpuidle-keep-paused.yml` -- `cpuidle_resume_and_unlock` while `cpuidle_pause()` is in effect, with `0148` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
 - `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, a dry-run when a newer 7.4.y tarball is published, and a run when its scripts change
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
