@@ -1,0 +1,108 @@
+name: kvm-max-vcpu-id
+
+# KVM_SET_BOOT_CPU_ID for ids 4095, 4096, and 4097, on a VM with no vCPU,
+# on the KVM without 0142 and with it. QEMU, 2 vCPUs, 2 GiB, generic KASAN
+# and lockdep. The guest kernel is the KVM under test, so the runner needs
+# /dev/kvm. The harness can boot the same guest with ACCEL=tcg. TCG uses
+# qemu64,+svm, or qemu64,+vmx when CPU is set to that, and the guest still
+# gets /dev/kvm. W=1 of arch/x86/kvm/x86.o is piped under pipefail and fails
+# on a warning or an error.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0142-kvm-max-vcpu-id.patch
+      - 'ci/kvm-max-vcpu-id/**'
+      - .github/workflows/kvm-max-vcpu-id.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0142-kvm-max-vcpu-id.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: kvm-max-vcpu-id-${{ hashFiles('0142-kvm-max-vcpu-id.patch', 'ci/kvm-max-vcpu-id/guest.config') }}
+          restore-keys: kvm-max-vcpu-id-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch
+          sudo udevadm settle
+          if [ ! -c /dev/kvm ]; then
+            echo 'FAIL: /dev/kvm is missing' >&2
+            exit 1
+          fi
+          sudo chmod 666 /dev/kvm
+          grep -H . /sys/module/kvm_*/parameters/nested
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build and run with 0142
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/kvm-max-vcpu-id/run.sh "$tree" ~/work/new
+      - name: Build and run without 0142
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/kvm-max-vcpu-id/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-max-vcpu-id
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/kvm-max-vcpu-id/w1.sh ~/replay/linux-* ~/kvm-max-vcpu-id-w1
+      - name: Keep the compiler log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvm-max-vcpu-id-w1
+          path: ~/kvm-max-vcpu-id-w1/*.log
+          if-no-files-found: warn

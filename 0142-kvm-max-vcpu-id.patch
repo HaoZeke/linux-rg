@@ -1,0 +1,45 @@
+From c36d436e7335cf3a5e0af55c607fd94cc637b03f Mon Sep 17 00:00:00 2001
+From: Dmytro Maluka <dmaluka@chromium.org>
+Date: Fri, 31 Jul 2026 15:08:43 +0000
+Subject: [PATCH] KVM: x86: Fix off-by-one in max_vcpu_ids bounds checks
+
+max_vcpu_ids and KVM_CAP_MAX_VCPU_ID are exclusive, i.e. the maximum
+allowed vcpu_id value is max_vcpu_ids minus one, not max_vcpu_ids.
+
+Fix sanity checks for KVM_SET_BOOT_CPU_ID and KVM_CAP_MAX_VCPU_ID to
+correctly fail when bsp_vcpu_id is set to max_vcpu_ids, not to a value
+below max_vcpu_ids.
+
+Fixes: 7c305d5118e6 ("KVM: x86: Limit check IDs for KVM_SET_BOOT_CPU_ID")
+Fixes: d29bf2ca1404 ("KVM: x86: Prevent excluding the BSP on setting max_vcpu_ids")
+Signed-off-by: Dmytro Maluka <dmaluka@chromium.org>
+Link: https://patch.msgid.link/20260731150846.1728164-3-dmaluka@chromium.org
+Signed-off-by: Sean Christopherson <seanjc@google.com>
+---
+ arch/x86/kvm/x86.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 26e7beaff8a03c..c5e9b255670365 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -4173,7 +4173,7 @@ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
+ 			break;
+ 
+ 		mutex_lock(&kvm->lock);
+-		if (kvm->arch.bsp_vcpu_id > cap->args[0]) {
++		if (kvm->arch.bsp_vcpu_id >= cap->args[0]) {
+ 			;
+ 		} else if (kvm->arch.max_vcpu_ids == cap->args[0]) {
+ 			r = 0;
+@@ -4636,8 +4636,8 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
+ 		mutex_lock(&kvm->lock);
+ 		if (kvm->created_vcpus)
+ 			r = -EBUSY;
+-		else if (arg > KVM_MAX_VCPU_IDS ||
+-			 (kvm->arch.max_vcpu_ids && arg > kvm->arch.max_vcpu_ids))
++		else if (arg >= KVM_MAX_VCPU_IDS ||
++			 (kvm->arch.max_vcpu_ids && arg >= kvm->arch.max_vcpu_ids))
+ 			r = -EINVAL;
+ 		else
+ 			kvm->arch.bsp_vcpu_id = arg;

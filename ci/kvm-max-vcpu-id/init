@@ -1,0 +1,77 @@
+#!/bin/sh
+# First process of the guest that run.sh starts.
+#
+# The console is quiet before any guest marker, so a kernel message cannot
+# split one. bootcpu creates a VM and does not create a vCPU, then calls
+# KVM_SET_BOOT_CPU_ID. The lines that begin with kvm-max-vcpu-id are the
+# result. A line that begins with FAIL is a broken setup.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+
+# Boot messages are already in the ring. Keep later ones there until the
+# result lines have been printed as whole lines.
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+if [ -r /proc/lockdep_stats ]; then
+	echo 'kvm-max-vcpu-id: lockdep on'
+else
+	echo 'kvm-max-vcpu-id: lockdep off'
+	fail 'lockdep is off'
+fi
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'kvm-max-vcpu-id: kasan on'
+else
+	echo 'kvm-max-vcpu-id: kasan off'
+	fail 'kasan is off'
+fi
+
+if [ -r /sys/module/kvm_amd/parameters/npt ]; then
+	echo "kvm-max-vcpu-id: kvm_amd npt $(cat /sys/module/kvm_amd/parameters/npt)"
+fi
+if [ -r /sys/module/kvm_intel/parameters/ept ]; then
+	echo "kvm-max-vcpu-id: kvm_intel ept $(cat /sys/module/kvm_intel/parameters/ept)"
+fi
+if [ ! -r /sys/module/kvm_amd/parameters/npt ] && [ ! -r /sys/module/kvm_intel/parameters/ept ]; then
+	fail 'kvm_amd and kvm_intel are both absent'
+fi
+
+i=0
+while [ ! -e /dev/kvm ]; do
+	i=$((i + 1))
+	if [ "$i" -gt 30 ]; then
+		fail '/dev/kvm did not appear'
+		break
+	fi
+	sleep 1
+done
+
+if [ -x /bin/bootcpu ]; then
+	/bin/bootcpu || fail 'bootcpu returned nonzero'
+else
+	fail 'bootcpu is missing'
+fi
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "kvm-max-vcpu-id: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
+echo "kvm-max-vcpu-id test: $failed checks failed"
+# poweroff prints on this UART. Wait until the line above has left it.
+console-drain || sleep 1
+poweroff -f

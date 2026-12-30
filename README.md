@@ -89,6 +89,8 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
 `0139` is unreleased. Its before and after are in `CHANGELOG.md`.
+`0142` is unreleased. Its before and after are in `CHANGELOG.md` under
+Unreleased.
 The before and after for `0143`, which is not in a release tag yet:
 `CHANGELOG.md` under Unreleased.
 The before and after for `0144`, which is not in a tagged release yet:
@@ -222,6 +224,7 @@ block does not match.
 | 0137 | KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating state | Daolong Zhang <dlzhangak@isoftstone.com>: In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is not enabled) are performed after mutating vCPU state. commit 6aadc7e0642e |
 | 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
 | 0139 | tcp: avoid false bind exhaustion with odd-sized port ranges | Florin Badita-Nistor <baditaflorin@gmail.com>: inet_csk_find_open_port() rounds the range length down to an even number but keeps the original exclusive upper bound for wrapping. commit c7d11f97e8a2 |
+| 0142 | KVM: x86: Fix off-by-one in max_vcpu_ids bounds checks | Dmytro Maluka <dmaluka@chromium.org>: max_vcpu_ids and KVM_CAP_MAX_VCPU_ID are exclusive, i.e. the maximum allowed vcpu_id value is max_vcpu_ids minus one, not max_vcpu_ids. commit c36d436e7335 |
 | 0143 | tcp: avoid spurious leftover copy in tcp_zerocopy_receive() | Octavian Purdila <tavip@google.com>: Backport of 0c4c1066d3ed ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"). commit 0c4c1066d3ed |
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
 | 0145 | btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES | Filipe Manana <fdmanana@suse.com>: In btrfs_control_ioctl() we always assume the argument from user space matches a 4096 bytes buffer, for a struct btrfs_ioctl_vol_args. commit 9420a407be0c |
@@ -714,6 +717,42 @@ guest.
 | --- | --- | --- | --- |
 | `0139`, `bind()` to port 0 in a three-port `ip_local_port_range` | `bind0=-1 bind0_errno=98 port=0` for IPv4 and IPv6 | `bind0=0 bind0_errno=0 port=40002` for IPv4 and IPv6 | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EADDRINUSE` without the patch, port 40002 with it |
 
+`0142` rejects `KVM_SET_BOOT_CPU_ID` when the id equals `max_vcpu_ids`.
+`max_vcpu_ids` and `KVM_CAP_MAX_VCPU_ID` are exclusive, so the highest
+legal vCPU id is one less than that limit. `KVM_MAX_VCPU_IDS` is 4096
+because `CONFIG_KVM_MAX_NR_VCPUS` is 1024 and `KVM_VCPU_ID_RATIO` is 4.
+The shipping `config.x86_64` sets `CONFIG_MAXSMP=y` and keeps
+`CONFIG_KVM_MAX_NR_VCPUS` at 1024, so that boundary stays 4096. A build
+with a larger `CONFIG_KVM_MAX_NR_VCPUS` moves it.
+The guest creates a VM and does not create a vCPU, so `max_vcpu_ids`
+stays 0 and only the `KVM_MAX_VCPU_IDS` comparison runs. The
+`KVM_CAP_MAX_VCPU_ID` hunk is fixed and is not what this guest measures.
+One QEMU TCG boot of each kernel, `qemu64,+svm,vendor=AuthenticAMD` with
+`thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The host has
+no `/dev/kvm`. The CI job requires `/dev/kvm`. `CPU=qemu64,+vmx` is
+accepted, and the QEMU used here drops VMX under TCG, so the measured
+boots use SVM. `qemu64` SVM leaves nested paging off. `uname` prints
+7.4.0. The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+The log prints `BORE CPU Scheduler modification 7.0.6`. Both guests
+printed `kvm_amd npt N` and `debug_locks=1`. `kvm_amd` reported
+`Nested Paging disabled`. `kvm_intel` reported `VMX not supported by CPU`,
+and its `ept` parameter still read Y. Id 4095 returned 0 on both
+kernels. Id 4097 returned -22 on both. Without the patch the result was
+`api=12 cap=4096 id4095=0 id4096=0 id4097=-22 kasan=0 lockdep=0`.
+With it the result was
+`api=12 cap=4096 id4095=0 id4096=-22 id4097=-22 kasan=0 lockdep=0`.
+Both of those lines are prefixed `kvm-max-vcpu-id: result`. Neither
+guest reported a KASAN fault or a lockdep warning. `arch/x86/kvm/x86.o`
+has no warning with `W=1` for GCC or Clang, with generic KASAN and
+lockdep. Only `arch/x86/kvm/x86.c` changes. `0051`, `0062`, and `0137`
+edit other functions in that file. The hunks apply at an offset of 24
+lines, with fuzz 0. `ci/kvm-max-vcpu-id` runs the guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0142`, `KVM_SET_BOOT_CPU_ID` with id 4096, and no vCPU created | `id4096=0` | `id4096=-22` | one QEMU TCG boot of each kernel, `qemu64,+svm,vendor=AuthenticAMD` with `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; id 4095 returns 0 and id 4097 returns -22 on both |
+
 `0143` stops `tcp_zerocopy_receive()` from copying out of the next page
 after the requested map is full. Only `net/ipv4/tcp.c` changes. The hunk
 applies 8 lines later than upstream, with fuzz 0. `0003` edits
@@ -1124,8 +1163,8 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 v7.4-18 shipped `0125` through `0131`, and
 v7.4-19 shipped `0132` through `0138`.
 `0139` is unreleased. Its before and after are in `CHANGELOG.md`.
-`0143`, `0144`, `0145`, and `0146` are not in a release tag yet. Their before
-and after are under Unreleased in `CHANGELOG.md`.
+`0142`, `0143`, `0144`, `0145`, and `0146` are not in a release tag yet.
+Their before and after are under Unreleased in `CHANGELOG.md`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -1295,6 +1334,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/kvm-coalesced-mmio.yml` -- a coalesced MMIO zone of size `0x80000000` and a 4-byte zone, with `0126` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/kvm-dirty-ring.yml` -- an unpushed dirty ring entry and one guest page, with `0110` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/kvm-ioeventfd-post-write.yml` -- doorbells of a small VM whose value a device thread gets, with `0107` and without it, plain and with KASAN+lockdep, in a virtual machine
+- `.github/workflows/kvm-max-vcpu-id.yml` -- `KVM_SET_BOOT_CPU_ID` for ids 4095, 4096, and 4097 on a VM with no vCPU, with `0142` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/kvm-set-vcpu-events.yml` -- `KVM_SET_VCPU_EVENTS` with `KVM_VCPUEVENT_VALID_TRIPLE_FAULT` on a VM that did not enable `KVM_CAP_X86_TRIPLE_FAULT_EVENT`, with `0137` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/kvm.yml` -- the clocks a guest can read and the halt polling of KVM, in a virtual machine
 - `.github/workflows/landlock-tsync.yml` -- `/proc` while threads call `landlock_restrict_self` with TSYNC, in a virtual machine

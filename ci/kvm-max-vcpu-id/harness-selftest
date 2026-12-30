@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0142 and ci/kvm-max-vcpu-id. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0142-kvm-max-vcpu-id.patch
+dir=ci/kvm-max-vcpu-id
+wf=.github/workflows/kvm-max-vcpu-id.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q '^From c36d436e7335cf3a5e0af55c607fd94cc637b03f ' "$patch" ||
+	fail "patch dropped the upstream commit id"
+grep -q '^From: Dmytro Maluka <dmaluka@chromium.org>$' "$patch" ||
+	fail "patch dropped the author"
+grep -q '^Signed-off-by: Dmytro Maluka <dmaluka@chromium.org>$' "$patch" ||
+	fail "patch dropped the author Signed-off-by"
+grep -q '^Signed-off-by: Sean Christopherson <seanjc@google.com>$' "$patch" ||
+	fail "patch dropped the committer Signed-off-by"
+grep -q '^Fixes: 7c305d5118e6 ' "$patch" || fail "patch dropped a Fixes trailer"
+grep -q '^Fixes: d29bf2ca1404 ' "$patch" || fail "patch dropped a Fixes trailer"
+! grep -q '^Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c' ]] ||
+	fail "patch does not edit arch/x86/kvm/x86.c alone"
+! grep -q '^diff --git a/virt/kvm/kvm_main.c' "$patch" || fail "patch edits kvm_main.c"
+! grep -q '^diff --git a/arch/x86/kvm/regs.c' "$patch" || fail "patch edits regs.c"
+grep -q 'arg >= KVM_MAX_VCPU_IDS' "$patch" ||
+	fail "patch does not reject KVM_MAX_VCPU_IDS"
+grep -q 'bsp_vcpu_id >= cap->args\[0\]' "$patch" ||
+	fail "patch does not fix KVM_CAP_MAX_VCPU_ID"
+
+for f in "$dir"/guest.config "$dir"/init "$dir"/bootcpu.c "$dir"/run.sh "$dir"/w1.sh \
+	"$dir"/console-drain.c "$dir"/harness-selftest "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail "init, run.sh, w1.sh, and harness-selftest must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+bash -n "$dir/harness-selftest"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'permissions:' "$wf" || fail "$wf missing permissions"
+grep -q 'contents: read' "$wf" || fail "$wf permissions are not contents: read"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "$wf does not pin actions/checkout by SHA"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "$wf does not pin actions/cache by SHA"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "$wf does not pin actions/upload-artifact by SHA"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q '/dev/kvm' "$wf" || fail "$wf does not require /dev/kvm"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -qx 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -qx 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -qx 'CONFIG_KVM=y' "$dir/guest.config" || fail "guest.config has no KVM"
+grep -qx 'CONFIG_KVM_MAX_NR_VCPUS=1024' "$dir/guest.config" ||
+	fail "guest.config does not set 1024 vCPUs"
+grep -q 'smp 2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm 2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q '\-r /dev/kvm && \-w /dev/kvm' "$dir/run.sh" ||
+	fail "run.sh does not require a readable and writable /dev/kvm"
+grep -q 'qemu64,+vmx' "$dir/run.sh" || fail "tcg does not accept qemu64,+vmx"
+grep -q 'qemu64,+svm' "$dir/run.sh" || fail "tcg does not accept qemu64,+svm"
+grep -q 'hung_task_timeout_secs=600' "$dir/run.sh" ||
+	fail "run.sh does not pass hung_task_timeout_secs=600"
+grep -q 'Kernel panic' "$dir/run.sh" || fail "run.sh does not fail a kernel panic"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "run.sh does not fail a QEMU error"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not fail a KASAN report"
+grep -q 'KVM_SET_BOOT_CPU_ID' "$dir/bootcpu.c" ||
+	fail "the guest does not call KVM_SET_BOOT_CPU_ID"
+grep -q '4095' "$dir/bootcpu.c" || fail "the guest does not try id 4095"
+grep -q '4096' "$dir/bootcpu.c" || fail "the guest does not try id 4096"
+grep -q '4097' "$dir/bootcpu.c" || fail "the guest does not try id 4097"
+! grep -q 'KVM_CREATE_VCPU' "$dir/bootcpu.c" || fail "the guest creates a vCPU"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'arch/x86/kvm/x86.o' "$dir/w1.sh" || fail "w1.sh does not build arch/x86/kvm/x86.o"
+grep -q 'console-drain' "$dir/init" || fail "guest does not drain the console"
+grep -q 'dmesg -n 1' "$dir/init" || fail "guest does not quiet the console"
+grep -q 'dmesg -n 5' "$dir/init" || fail "guest does not restore the console"
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' "$dir/run.sh"; then
+	fail "earlyprintk stays registered beside the serial console"
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' "$dir/run.sh" ||
+	fail "early boot text is not captured"
+
+python3 - "$dir/init" << 'PY' || fail "dmesg -n 1 does not precede the guest marker"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "/bin/bootcpu",
+    "dmesg -n 5",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'test: $failed checks failed',
+    "console-drain",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit(f"missing {key}")
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+PY
+
+# The 0142 note can sit under Unreleased, or later under a tagged release.
+# Either file passes when the changelog bullet and both measured id 4096
+# values are present. A checker that only reads Unreleased fails the tagged
+# copy. A later bullet that mentions 0142 without being the changelog
+# bullet stays allowed. An empty Unreleased heading still splits off.
+note_present() {
+	local file=$1
+	python3 - "$file" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+if "## Unreleased\n" not in text:
+    raise SystemExit("no Unreleased heading")
+bullets = [line for line in text.splitlines() if line.startswith("- `0142`")]
+if len(bullets) != 1:
+    raise SystemExit("want one changelog bullet for 0142")
+if "id4096=0" not in text or "id4096=-22" not in text:
+    raise SystemExit("measured id 4096 values are missing")
+# The bullet may sit in the Unreleased body or in a later release.
+# A later line that mentions 0142 without starting the bullet is ignored.
+PY
+}
+
+note_present CHANGELOG.md || fail "CHANGELOG.md does not record 0142"
+python3 - README.md << 'PY' || fail "README.md does not record 0142"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+if not any(line.startswith("- `0142`") or line.startswith("| `0142`") or "`0142`" in line for line in text.splitlines()):
+    raise SystemExit("README does not mention 0142")
+if "id4096=0" not in text or "id4096=-22" not in text:
+    raise SystemExit("README is missing the measured id 4096 values")
+PY
+grep -q '0142-kvm-max-vcpu-id.patch' docs/patches.org ||
+	fail "docs/patches.org does not name 0142"
+grep -q 'c36d436e7335' docs/literature.org ||
+	fail "docs/literature.org does not name c36d436e7335"
+grep -q 'kvm-max-vcpu-id.yml' README.md ||
+	fail "README.md does not list the workflow"
+
+ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
+	"$patch" "$dir/bootcpu.c" "$dir/init" "$dir/run.sh" "$dir/w1.sh" \
+	"$dir/guest.config" "$dir/console-drain.c" "$dir/harness-selftest" "$wf" \
+	|| true)
+[[ -z $ascii ]] || fail "non-ascii byte: $ascii"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+gcc -O2 -Wall -Wextra -Werror -c -o "$tmp/bootcpu.o" "$dir/bootcpu.c"
+gcc -O2 -Wall -Wextra -Werror -c -o "$tmp/console-drain.o" "$dir/console-drain.c"
+
+python3 - CHANGELOG.md "$tmp/tagged.md" << 'PY' || fail "could not move the note under a tag"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+marker = "## Unreleased\n"
+start = text.find(marker)
+if start < 0:
+    raise SystemExit("no Unreleased heading")
+body_at = start + len(marker)
+rest = text[body_at:]
+nxt = rest.find("\n## ")
+if nxt < 0:
+    raise SystemExit("no section after Unreleased")
+body = rest[:nxt]
+tail = rest[nxt + 1:]
+tagged = (
+    "## 7.4-20 - 2026-12-30\n"
+    + body
+    + "\n## Unreleased\n"
+    + tail
+)
+pathlib.Path(sys.argv[2]).write_text(tagged)
+if "## Unreleased\n" not in tagged:
+    raise SystemExit("tagged copy lost Unreleased")
+PY
+note_present "$tmp/tagged.md" || fail "a tagged release section was rejected"
+python3 - "$tmp/tagged.md" << 'PY' || fail "the tagged copy still hides 0142 under Unreleased"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+if any(line.startswith("- `0142`") for line in unreleased.splitlines()):
+    raise SystemExit("0142 stayed under Unreleased")
+if not any(line.startswith("- `0142`") for line in text.splitlines()):
+    raise SystemExit("0142 changelog bullet is missing")
+if "id4096=0" not in text or "id4096=-22" not in text:
+    raise SystemExit("measured values were dropped")
+PY
+# Empty Unreleased, then the tagged section. A later bullet mentions 0142
+# and is not the changelog bullet. A missing blank line still splits.
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+## 7.4-20 - 2026-12-30
+
+- `0142` rejects KVM_SET_BOOT_CPU_ID 4096
+  id4096=0 and id4096=-22
+
+- the notes below mention 0142 only as a number
+EOF
+note_present "$tmp/promoted.md" || fail "an empty Unreleased heading above 7.4-20 was rejected"
+python3 - "$tmp/promoted.md" << 'PY' || fail "an empty Unreleased heading above 7.4-20 was rejected"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+if any(line.startswith("- `0142`") for line in unreleased.splitlines()):
+    raise SystemExit("0142 stayed under Unreleased")
+if not any("0142" in line and not line.startswith("- `0142`") for line in text.splitlines()):
+    raise SystemExit("the later mention of 0142 was dropped")
+if not any(line.startswith("- `0142`") for line in text.splitlines()):
+    raise SystemExit("0142 changelog bullet is missing")
+PY
+
+old_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+kvm-max-vcpu-id: lockdep on
+kvm-max-vcpu-id: kasan on
+kvm-max-vcpu-id: kvm_amd npt Y
+kvm-max-vcpu-id: set id=4095
+kvm-max-vcpu-id: set id=4096
+kvm-max-vcpu-id: set id=4097
+kvm-max-vcpu-id: cap=4096
+kvm-max-vcpu-id: id 4095 ret=0
+kvm-max-vcpu-id: id 4096 ret=0
+kvm-max-vcpu-id: id 4097 ret=-22
+kvm-max-vcpu-id: result api=12 cap=4096 id4095=0 id4096=0 id4097=-22 kasan=0 lockdep=0
+=== dmesg
+kvm-max-vcpu-id: debug_locks=1
+kvm-max-vcpu-id test: 0 checks failed
+EOF
+}
+
+new_log() {
+	cat >"$1" << 'EOF'
+=== the guest
+Linux 7.4.0
+kvm-max-vcpu-id: lockdep on
+kvm-max-vcpu-id: kasan on
+kvm-max-vcpu-id: kvm_amd npt Y
+kvm-max-vcpu-id: set id=4095
+kvm-max-vcpu-id: set id=4096
+kvm-max-vcpu-id: set id=4097
+kvm-max-vcpu-id: cap=4096
+kvm-max-vcpu-id: id 4095 ret=0
+kvm-max-vcpu-id: id 4096 ret=-22
+kvm-max-vcpu-id: id 4097 ret=-22
+kvm-max-vcpu-id: result api=12 cap=4096 id4095=0 id4096=-22 id4097=-22 kasan=0 lockdep=0
+=== dmesg
+kvm-max-vcpu-id: debug_locks=1
+kvm-max-vcpu-id test: 0 checks failed
+EOF
+}
+
+expect_fail() {
+	local name=$1
+	shift
+	local out rc
+	set +e
+	out=$("$@" 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "$name exited 0: $out"
+	printf '%s\n' "$out"
+}
+
+old_log "$tmp/old.log"
+new_log "$tmp/new.log"
+out=$(REPLAY_LOG="$tmp/old.log" REPLAY_STATUS=0 KERNEL=old \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'guest: passed' <<<"$out" || fail "an unpatched log was rejected: $out"
+grep -q 'id4096=0' <<<"$out" || fail "the unpatched pass line dropped id 4096: $out"
+out=$(REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=0 KERNEL=new \
+	"$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'guest: passed' <<<"$out" || fail "a patched log was rejected: $out"
+grep -q 'id4096=-22' <<<"$out" || fail "the patched pass line dropped id 4096: $out"
+
+out=$(expect_fail 'unpatched as patched' env REPLAY_LOG="$tmp/old.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'want -22 on the patched kernel' <<<"$out" ||
+	fail "unpatched log passed the patched checks: $out"
+
+out=$(expect_fail 'patched as unpatched' env REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=0 \
+	KERNEL=old "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'want 0 on the unpatched kernel' <<<"$out" ||
+	fail "patched log passed the unpatched check: $out"
+
+out=$(expect_fail 'timeout' env REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=124 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "timeout was not reported: $out"
+
+out=$(expect_fail 'killed timeout' env REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=137 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'QEMU timed out' <<<"$out" || fail "status 137 was not a timeout: $out"
+
+out=$(expect_fail 'qemu status' env REPLAY_LOG="$tmp/new.log" REPLAY_STATUS=1 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'qemu exited 1' <<<"$out" || fail "qemu exit was not reported: $out"
+
+cp "$tmp/new.log" "$tmp/kasan.log"
+printf 'KASAN: slab-out-of-bounds in kvm_arch_vm_ioctl\n' >>"$tmp/kasan.log"
+out=$(expect_fail 'kasan' env REPLAY_LOG="$tmp/kasan.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "KASAN was not reported: $out"
+
+cp "$tmp/old.log" "$tmp/lockdep.log"
+printf '] WARNING: possible circular locking dependency detected\n' >>"$tmp/lockdep.log"
+out=$(expect_fail 'lockdep' env REPLAY_LOG="$tmp/lockdep.log" REPLAY_STATUS=0 \
+	KERNEL=old "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "lockdep was not reported: $out"
+
+cp "$tmp/new.log" "$tmp/panic.log"
+printf 'Kernel panic - not syncing: Fatal exception\n' >>"$tmp/panic.log"
+out=$(expect_fail 'kernel panic' env REPLAY_LOG="$tmp/panic.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work")
+grep -q 'reported a fault' <<<"$out" || fail "Kernel panic was not reported: $out"
+
+sed 's/debug_locks=1/debug_locks=0/' "$tmp/new.log" >"$tmp/locks.log"
+expect_fail 'debug_locks' env REPLAY_LOG="$tmp/locks.log" REPLAY_STATUS=0 \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/work" >/dev/null
+
+out=$(expect_fail 'bad cpu' env ACCEL=tcg CPU=pentium BOOT_ONLY=1 IMAGE=/bin/true \
+	KERNEL=new "$dir/run.sh" "$repo" "$tmp/cpu-bad")
+grep -q 'CPU must be qemu64,+vmx or qemu64,+svm' <<<"$out" ||
+	fail "a bad TCG cpu was accepted: $out"
+
+out=$(expect_fail 'warning' env W1_STUB_CMD='printf "arch/x86/kvm/x86.o: warning: unused\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-warn")
+grep -q 'diagnostic' <<<"$out" || fail "warning was not a diagnostic: $out"
+
+out=$(expect_fail 'error text' env W1_STUB_CMD='printf "error: turned warning\n"; exit 0' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-error")
+grep -q 'diagnostic' <<<"$out" || fail "error: was not a diagnostic: $out"
+
+out=$(expect_fail 'compile status' env W1_STUB_CMD='exit 2' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-status")
+grep -q 'exited 2' <<<"$out" || fail "a failed compile was ignored: $out"
+
+out=$(W1_STUB_CMD='printf "CC arch/x86/kvm/x86.o\n"' \
+	"$dir/w1.sh" "$repo" "$tmp/w1-ok")
+grep -q 'W=1: passed' <<<"$out" || fail "a clean W=1 log was rejected: $out"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'kvm-max-vcpu-id harness selftest: passed'
