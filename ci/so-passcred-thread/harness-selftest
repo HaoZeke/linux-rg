@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0138 and ci/so-passcred-thread. No root, no kernel.
+# The changelog entry is accepted under ## Unreleased and, after a later
+# release moves that same text, under a ## 7.x version heading.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0138-so-passcred-thread.patch
+grep -qx "  $patch" PKGBUILD || fail 'PKGBUILD does not list 0138'
+grep -q 'SO_PASSCRED_THREAD' "$patch" || fail 'the patch does not add the option'
+grep -q 'SCM_CREDENTIALS_THREAD' "$patch" || fail 'the patch does not add the cmsg'
+grep -q 'Signed-off-by: Andrew Halaney <andrew@amutable.com>' "$patch" ||
+	fail 'the patch dropped the author trailer'
+grep -q 'Signed-off-by: Paolo Abeni <pabeni@redhat.com>' "$patch" ||
+	fail 'the patch dropped the maintainer trailer'
+grep -q 'Link: https://patch.msgid.link/20261102-halaney-scm-creds-thread-v1-2-0b4d75dbf35f@amutable.com' "$patch" ||
+	fail 'the patch dropped the upstream link'
+grep -q '0045' "$patch" || fail 'the patch does not name 0045'
+grep -q '0057' "$patch" || fail 'the patch does not name 0057'
+if grep -q '^diff --git a/net/socket.c' "$patch"; then
+	fail 'the patch edits net/socket.c'
+fi
+files=$(grep '^diff --git ' "$patch")
+want=$(printf '%s\n' \
+	'diff --git a/arch/alpha/include/uapi/asm/socket.h b/arch/alpha/include/uapi/asm/socket.h' \
+	'diff --git a/arch/mips/include/uapi/asm/socket.h b/arch/mips/include/uapi/asm/socket.h' \
+	'diff --git a/arch/parisc/include/uapi/asm/socket.h b/arch/parisc/include/uapi/asm/socket.h' \
+	'diff --git a/arch/sparc/include/uapi/asm/socket.h b/arch/sparc/include/uapi/asm/socket.h' \
+	'diff --git a/include/linux/socket.h b/include/linux/socket.h' \
+	'diff --git a/include/net/sock.h b/include/net/sock.h' \
+	'diff --git a/include/uapi/asm-generic/socket.h b/include/uapi/asm-generic/socket.h' \
+	'diff --git a/net/core/scm.c b/net/core/scm.c' \
+	'diff --git a/net/core/sock.c b/net/core/sock.c' \
+	'diff --git a/net/unix/af_unix.c b/net/unix/af_unix.c')
+[[ $files == "$want" ]] || fail "the patch does not edit the expected files: $files"
+
+python3 - "$patch" ci/so-passcred-thread/passcred.c ci/so-passcred-thread/init \
+	ci/so-passcred-thread/run.sh ci/so-passcred-thread/w1.sh \
+	ci/so-passcred-thread/harness-selftest ci/so-passcred-thread/guest.config \
+	ci/so-passcred-thread/console-drain.c .github/workflows/so-passcred-thread.yml \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org <<'PY'
+import pathlib, sys
+for name in sys.argv[1:]:
+    pathlib.Path(name).read_bytes().decode("ascii")
+PY
+
+bash -n ci/so-passcred-thread/run.sh
+bash -n ci/so-passcred-thread/init
+bash -n ci/so-passcred-thread/w1.sh
+bash -n ci/so-passcred-thread/harness-selftest
+
+dmesg_at=$(grep -n 'dmesg -n 1' ci/so-passcred-thread/init | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' ci/so-passcred-thread/init | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+if grep -n 'so-passcred-thread:' ci/so-passcred-thread/init | head -n 1 | cut -d: -f1 |
+	awk -v dmesg="$dmesg_at" 'NR == 1 && $1 < dmesg { exit 1 }'; then
+	:
+else
+	fail 'a guest marker precedes dmesg -n 1'
+fi
+grep -q 'console-drain' ci/so-passcred-thread/init || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' ci/so-passcred-thread/init || fail 'console is not restored'
+grep -q 'console-drain.c' ci/so-passcred-thread/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/so-passcred-thread/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/so-passcred-thread/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'timeout --kill-after=' ci/so-passcred-thread/run.sh || fail 'qemu has no timeout'
+grep -q 'qemu exited' ci/so-passcred-thread/run.sh || fail 'a qemu timeout is ignored'
+grep -q 'KASAN:' ci/so-passcred-thread/run.sh || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' ci/so-passcred-thread/run.sh ||
+	fail 'a lockdep report is ignored'
+grep -q 'so-passcred-thread: kasan on' ci/so-passcred-thread/run.sh ||
+	fail 'the run does not require kasan'
+grep -q 'ENOPROTOOPT' ci/so-passcred-thread/run.sh ||
+	fail 'the run does not require ENOPROTOOPT'
+grep -q 'thread_type -eq 6' ci/so-passcred-thread/run.sh ||
+	fail 'the run does not require SCM_CREDENTIALS_THREAD'
+grep -q 'set -euo pipefail' ci/so-passcred-thread/w1.sh || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' ci/so-passcred-thread/w1.sh || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' ci/so-passcred-thread/w1.sh || fail 'W=1 does not keep the compiler log'
+grep -q 'net/core/scm.o' ci/so-passcred-thread/w1.sh || fail 'W=1 does not build scm.o'
+grep -q 'net/core/sock.o' ci/so-passcred-thread/w1.sh || fail 'W=1 does not build sock.o'
+grep -q 'net/unix/af_unix.o' ci/so-passcred-thread/w1.sh || fail 'W=1 does not build af_unix.o'
+grep -q 'CONFIG_UNIX=y' ci/so-passcred-thread/guest.config || fail 'AF_UNIX is not built in'
+grep -q 'CONFIG_KASAN_GENERIC=y' ci/so-passcred-thread/guest.config ||
+	fail 'generic KASAN is not requested'
+grep -q 'CONFIG_KASAN_STACK=y' ci/so-passcred-thread/guest.config ||
+	fail 'KASAN stack instrumentation is not requested'
+grep -q 'CONFIG_PROVE_LOCKING=y' ci/so-passcred-thread/guest.config ||
+	fail 'lockdep is not requested'
+
+wf=.github/workflows/so-passcred-thread.yml
+grep -q 'ubuntu-24.04' "$wf" || fail 'the workflow runner is not ubuntu-24.04'
+grep -q -F "branches: ['**']" "$wf" || fail 'the workflow does not run on every branch'
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail 'the workflow does not cancel superseded runs'
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail 'checkout is not pinned'
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail 'cache is not pinned'
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail 'upload-artifact is not pinned'
+grep -q 'KERNEL=new' "$wf" || fail 'the workflow does not boot the patched kernel'
+grep -q 'KERNEL=old' "$wf" || fail 'the workflow does not boot the kernel without the patch'
+grep -q 'ACCEL=tcg' "$wf" || fail 'the guest is not forced onto tcg'
+grep -q 'SMP=2' "$wf" || fail 'the guest does not have 2 cpus'
+grep -q 'MEM=2G' "$wf" || fail 'the guest memory is not 2G'
+grep -q 'w1.sh' "$wf" || fail 'the workflow does not run the W=1 check'
+if grep -q '/dev/kvm' "$wf"; then
+	fail 'the workflow requires kvm'
+fi
+
+# Heading of the changelog section that carries 0138. Unreleased and a
+# later tagged section are both valid. A file with no 0138 entry fails.
+changelog_heading() {
+	python3 - "$1" << 'PY'
+import sys
+heading = ""
+found = ""
+for line in open(sys.argv[1], encoding="ascii"):
+    if line.startswith("## "):
+        heading = line.strip()
+    if line.startswith("- `0138`"):
+        found = heading
+        break
+if not found:
+    raise SystemExit(2)
+print(found)
+PY
+}
+
+heading_ok() {
+	local heading=$1
+	[[ $heading == "## Unreleased" ]] && return 0
+	[[ $heading =~ ^##\ 7\.[0-9]+(\.[0-9]+)?-[0-9]+ ]] && return 0
+	return 1
+}
+
+live=$(changelog_heading CHANGELOG.md) || fail 'CHANGELOG.md does not name 0138'
+heading_ok "$live" || fail "0138 is under an unexpected heading: $live"
+
+tmp=$(mktemp -d)
+python3 - CHANGELOG.md "$tmp/released.md" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+start = text.find("\n- `0138`")
+end = text.find("\n## ", start + 1)
+if start < 0 or end < 0:
+    raise SystemExit("could not lift the 0138 entry")
+bullet = text[start + 1:end]
+if "PENDING_OLD" in bullet or "PENDING_NEW" in bullet:
+    raise SystemExit("measured results are still pending")
+rest = text[:start] + "\n" + text[end:]
+# Insert a tagged section ahead of the previous release. The bullet text
+# is unchanged, so a checker that only accepts ## Unreleased fails here.
+marker = "\n## 7.4-18 - 2026-12-29\n"
+at = rest.find(marker)
+if at < 0:
+    raise SystemExit("could not find the 7.4-18 heading")
+moved = rest[:at] + "\n## 7.4-19 - 2026-12-30\n\n" + bullet + rest[at:]
+pathlib.Path(sys.argv[2]).write_text(moved, encoding="ascii")
+PY
+moved=$(changelog_heading "$tmp/released.md") || fail 'moved changelog lost 0138'
+[[ $moved == "## 7.4-19 - 2026-12-30" ]] ||
+	fail "a tagged section was not accepted: $moved"
+heading_ok "$moved" || fail "tagged heading rejected: $moved"
+python3 - CHANGELOG.md "$tmp/stripped.md" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+start = text.find("\n- `0138`")
+end = text.find("\n## ", start + 1)
+stripped = text[:start] + "\n" + text[end:]
+pathlib.Path(sys.argv[2]).write_text(stripped, encoding="ascii")
+PY
+if changelog_heading "$tmp/stripped.md" >/dev/null 2>&1; then
+	fail 'a changelog without 0138 was accepted'
+fi
+rm -rf -- "$tmp"
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q 'ENOPROTOOPT' "$doc" || fail "ENOPROTOOPT missing from $doc"
+	grep -q 'SCM_CREDENTIALS_THREAD' "$doc" || fail "SCM_CREDENTIALS_THREAD missing from $doc"
+	grep -q 'PENDING_OLD\|PENDING_NEW' "$doc" && fail "measured line still pending in $doc"
+	grep -q 'setsockopt=-1 errno=92' "$doc" || fail "unpatched result missing from $doc"
+	grep -q 'thread_type=6' "$doc" || fail "patched cmsg type missing from $doc"
+	grep -q 'generic KASAN' "$doc" || fail "KASAN scope missing from $doc"
+done
+grep -q '0138-so-passcred-thread.patch' docs/patches.org ||
+	fail 'docs/patches.org has no 0138 row'
+grep -q 'so-passcred-thread.yml' README.md || fail 'README.md does not list the workflow'
+
+bash ci/so-passcred-thread/run.sh --selftest
+bash ci/so-passcred-thread/w1.sh --selftest
+echo 'so-passcred-thread harness selftest: passed'

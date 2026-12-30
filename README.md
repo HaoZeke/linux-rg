@@ -90,6 +90,7 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `0134` is not in a tagged release. Its before and after are in `CHANGELOG.md`.
 `0136` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
 `0137` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
+`0138` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -213,6 +214,7 @@ block does not match.
 | 0135 | xfs: don't drop inode32 on a remount without inode32 or inode64 | Yifan Feng <evanfengff@gmail.com>: Backport of 20aad2c2cca73c7fcc87d586f6d76dbdfa955856 ("xfs: don't drop inode32 on a remount without inode32 or inode64"). commit 20aad2c2cca7 |
 | 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
 | 0137 | KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating state | Daolong Zhang <dlzhangak@isoftstone.com>: In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is not enabled) are performed after mutating vCPU state. commit 6aadc7e0642e |
+| 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -646,6 +648,31 @@ a lockdep warning. `arch/x86/kvm/x86.o` has no warning with `W=1` for
 GCC or Clang, with generic KASAN and lockdep. Only `arch/x86/kvm/x86.c` changes.
 `0051` and `0062` edit other parts of that file. The hunks apply at an
 offset of 9 lines, with fuzz 0. `ci/kvm-set-vcpu-events` runs the guest.
+`0138` adds `SO_PASSCRED_THREAD` beside `SO_PASSCRED`. `SCM_CREDENTIALS`
+still carries the thread-group leader. `SCM_CREDENTIALS_THREAD` carries
+the sending thread's tid. x86 uses option number 88 from
+`asm-generic/socket.h`. `0045` and `0057` already edit `net/core/scm.c`
+and `net/core/sock.c`. This patch does not edit `net/socket.c`. One QEMU
+TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2
+vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep. An
+`AF_UNIX` `SOCK_DGRAM` pair. The receiver calls
+`setsockopt(SO_PASSCRED_THREAD)`. A thread that is not the group leader
+is created on both kernels. The unpatched `uname -rv` was `7.4.0 #1 SMP
+PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the
+result was `so-passcred-thread: result kernel=old opt=88 setsockopt=-1 errno=92 getsockopt=-1 tid=57 pid=56 leader_type=0 leader_ucred=0 thread_type=0 thread_ucred=0 trunc=0`.
+`setsockopt` failed with `ENOPROTOOPT`. The patched `uname -rv` was
+`7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. With
+this patch the result was `so-passcred-thread: result kernel=new opt=88 setsockopt=0 errno=0 getsockopt=1 tid=58 pid=57 leader_type=2 leader_ucred=57 thread_type=6 thread_ucred=58 trunc=0`.
+`SCM_CREDENTIALS_THREAD` carried tid 58, and `SCM_CREDENTIALS` carried
+leader pid 57. Neither guest reported a KASAN fault or a lockdep
+warning, and `debug_locks` stayed 1. `net/core/scm.o`, `net/core/sock.o`,
+and `net/unix/af_unix.o` have no warning with `W=1` for GCC or Clang.
+The guest is `SOCK_DGRAM` only and does not call the option on a socket
+that is not `AF_UNIX`. `ci/so-passcred-thread` runs that guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `setsockopt=-1 errno=92 tid=57 pid=56` | `setsockopt=0 thread_type=6 thread_ucred=58 tid=58 pid=57` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -1139,6 +1166,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/scx-rg-seat.yml` -- `cpu.weight`, `cpu.max`, and the longest stall of a task under `scx_rg_seat`, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/slab-canary.yml` -- overflows, double frees, and bad frees of slab objects, with `CONFIG_SLAB_CANARY` and without it
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
+- `.github/workflows/so-passcred-thread.yml` -- `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` datagram socket, with `0138` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
 - `.github/workflows/tcp-v6-reconnect.yml` -- an IPv6 socket reconnects from `::ffff:127.0.0.1` through `AF_UNSPEC` to `::1` and injects 24 segments, with `0124` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk regressions, multi-run benchmark against `none` and `mq-deadline`, and live attach/detach stress, in a virtual machine
