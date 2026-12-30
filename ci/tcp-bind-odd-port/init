@@ -1,0 +1,90 @@
+#!/bin/sh
+# First process of the guest. bindodd.kernel on the command line is old
+# or new. old is the series without 0139. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+echo '=== the guest'
+
+if [ ! -w /proc/sys/kernel/hung_task_timeout_secs ]; then
+	echo 'FAIL  hung_task_timeout_secs is missing'
+	failed=$((failed + 1))
+elif ! echo 600 >/proc/sys/kernel/hung_task_timeout_secs; then
+	echo 'FAIL  could not set hung_task_timeout_secs'
+	failed=$((failed + 1))
+fi
+
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'tcp-bind-odd-port: kasan on'
+else
+	echo 'FAIL  kasan is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'tcp-bind-odd-port: lockdep on'
+else
+	echo 'FAIL  lockdep is off'
+	failed=$((failed + 1))
+fi
+
+ip link set lo up || {
+	echo 'FAIL  could not bring the loopback up'
+	failed=$((failed + 1))
+}
+
+if [ ! -w /proc/sys/net/ipv4/ip_local_port_range ]; then
+	echo 'FAIL  ip_local_port_range is missing'
+	failed=$((failed + 1))
+elif ! printf '40000\t40002\n' >/proc/sys/net/ipv4/ip_local_port_range; then
+	echo 'FAIL  could not set ip_local_port_range'
+	failed=$((failed + 1))
+fi
+# shellcheck disable=SC2046
+set -- $(cat /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || true)
+echo "tcp-bind-odd-port: port-range lo=${1:-missing} hi=${2:-missing}"
+if [ "$1" != 40000 ] || [ "$2" != 40002 ]; then
+	echo 'FAIL  port range is not 40000 40002'
+	failed=$((failed + 1))
+fi
+
+if [ -x /bin/probe ]; then
+	probe || failed=$((failed + 1))
+else
+	echo 'FAIL  probe is missing'
+	failed=$((failed + 1))
+fi
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 7 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "tcp-bind-odd-port: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL  debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "tcp-bind-odd-port: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f

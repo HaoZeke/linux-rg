@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0139 and ci/tcp-bind-odd-port. No root, no kernel.
+# The changelog bullet may sit under ## Unreleased or, after promotion,
+# under ## 7.4-20 - YYYY-MM-DD. An empty Unreleased heading is valid.
+# A later bullet may mention 0139 without being the 0139 bullet.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0139-tcp-bind-odd-port.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q 'From c7d11f97e8a2566836966ca9ec490cd29491bab4 ' "$patch" ||
+	fail 'the patch does not carry the upstream commit id'
+grep -q 'remaining &= ~1U' "$patch" ||
+	fail 'the patch does not remove the even-length rounding'
+grep -q 'Signed-off-by: Florin Badita-Nistor <baditaflorin@gmail.com>' "$patch" ||
+	fail 'the patch dropped the author trailer'
+grep -q 'Reviewed-by: Eric Dumazet <edumazet@kernel.org>' "$patch" ||
+	fail 'the patch dropped the review trailer'
+grep -q 'Signed-off-by: Jakub Kicinski <kuba@kernel.org>' "$patch" ||
+	fail 'the patch dropped the maintainer trailer'
+grep -q 'Link: https://patch.msgid.link/20261106171442.31811-2-baditaflorin@gmail.com' "$patch" ||
+	fail 'the patch dropped the upstream link'
+if grep -q 'Co-authored-by:' "$patch"; then
+	fail 'the patch carries a trailer that was not in the upstream commit'
+fi
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/net/ipv4/inet_connection_sock.c b/net/ipv4/inet_connection_sock.c' ]] ||
+	fail 'the patch does not edit net/ipv4/inet_connection_sock.c alone'
+
+dir=ci/tcp-bind-odd-port
+wf=.github/workflows/tcp-bind-odd-port.yml
+for f in "$patch" "$dir"/probe.c "$dir"/init "$dir"/run.sh "$dir"/w1.sh \
+	"$dir"/guest.config "$dir"/console-drain.c "$dir"/harness-selftest "$wf" \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	[[ -f $f ]] || fail "missing $f"
+done
+python3 - "$patch" "$dir"/probe.c "$dir"/init "$dir"/run.sh "$dir"/w1.sh \
+	"$dir"/guest.config "$dir"/console-drain.c "$dir"/harness-selftest "$wf" \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail 'init, run.sh, w1.sh, and harness-selftest must be executable'
+bash -n "$dir/run.sh"
+bash -n "$dir/init"
+bash -n "$dir/w1.sh"
+bash -n "$dir/harness-selftest"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'permissions:' "$wf" || fail "$wf has no permissions"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "$wf does not pin checkout"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "$wf does not pin cache"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "$wf does not pin upload-artifact"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'chmod 666 /dev/kvm' "$wf" || fail "$wf does not make /dev/kvm usable"
+grep -q '\[\[ -r /dev/kvm && -w /dev/kvm \]\]' "$wf" ||
+	fail "$wf does not require /dev/kvm to be readable and writable"
+grep -q 'ACCEL=kvm' "$wf" || fail "$wf does not pass KVM to the harness"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf has no TCG fallback"
+grep -q 'SMP=2' "$wf" || fail "$wf does not request 2 vCPUs"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'ci/tcp-bind-odd-port' "$wf" || fail 'the workflow does not call the harness'
+
+grep -q 'CONFIG_INET=y' "$dir/guest.config" || fail 'IPv4 is not built in'
+grep -q 'CONFIG_IPV6=y' "$dir/guest.config" || fail 'IPv6 is not built in'
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail 'generic KASAN is not requested'
+grep -q 'CONFIG_KASAN_STACK=y' "$dir/guest.config" ||
+	fail 'KASAN stack instrumentation is not requested'
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail 'lockdep is not requested'
+grep -q 'CONFIG_DETECT_HUNG_TASK=y' "$dir/guest.config" ||
+	fail 'hung task detection is not requested'
+
+dmesg_at=$(grep -n 'dmesg -n 1' "$dir/init" | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' "$dir/init" | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+if grep -n 'tcp-bind-odd-port:' "$dir/init" | head -n 1 | cut -d: -f1 |
+	awk -v dmesg="$dmesg_at" 'NR == 1 && $1 < dmesg { exit 1 }'; then
+	:
+else
+	fail 'a guest marker precedes dmesg -n 1'
+fi
+grep -q 'console-drain' "$dir/init" || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' "$dir/init" || fail 'console is not restored'
+grep -q 'ip_local_port_range' "$dir/init" || fail 'guest does not set the port range'
+grep -q '40000' "$dir/init" || fail 'guest does not use port 40000'
+grep -q '40002' "$dir/init" || fail 'guest does not use port 40002'
+grep -q 'console-drain.c' "$dir/run.sh" || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' "$dir/run.sh"; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' "$dir/run.sh" ||
+	fail 'early boot text is not captured'
+grep -q 'if \[\[ -r /dev/kvm && -w /dev/kvm \]\]' "$dir/run.sh" ||
+	fail 'run.sh does not use KVM when it is readable and writable'
+grep -q 'this run needs /dev/kvm' "$dir/run.sh" ||
+	fail 'ACCEL=kvm does not fail when /dev/kvm is unusable'
+grep -q 'tcg,thread=multi' "$dir/run.sh" || fail 'TCG does not use thread=multi'
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' "$dir/run.sh" ||
+	fail 'the guest command line does not set hung_task_timeout_secs'
+grep -q 'Kernel panic' "$dir/run.sh" || fail 'a kernel panic is ignored'
+grep -q 'timeout --kill-after=' "$dir/run.sh" || fail 'qemu has no timeout'
+grep -q 'QEMU timed out' "$dir/run.sh" || fail 'a qemu timeout is ignored'
+grep -q 'qemu exited' "$dir/run.sh" || fail 'a qemu error is ignored'
+grep -q 'KASAN:' "$dir/run.sh" || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' "$dir/run.sh" || fail 'a lockdep report is ignored'
+grep -q 'tcp-bind-odd-port: kasan on' "$dir/run.sh" || fail 'the run does not require kasan'
+grep -q 'EADDRINUSE' "$dir/run.sh" || fail 'the run does not require EADDRINUSE'
+grep -q '40002' "$dir/run.sh" || fail 'the run does not require port 40002'
+grep -q 'bind_port(family, 0)' "$dir/probe.c" || fail 'the probe does not bind to port 0'
+grep -q '40000' "$dir/probe.c" || fail 'the probe does not hold port 40000'
+grep -q '40001' "$dir/probe.c" || fail 'the probe does not hold port 40001'
+grep -q '40002' "$dir/probe.c" || fail 'the probe does not bind port 40002 explicitly'
+grep -q 'AF_INET6' "$dir/probe.c" || fail 'the probe does not cover IPv6'
+grep -q 'IPV6_V6ONLY' "$dir/probe.c" || fail 'the IPv6 socket is not v6-only'
+grep -q 'set -euo pipefail' "$dir/w1.sh" || fail 'W=1 has no pipefail'
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail 'W=1 make is not under pipefail'
+grep -q 'warning:|error:' "$dir/w1.sh" || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' "$dir/w1.sh" || fail 'W=1 does not keep the compiler log'
+grep -q 'net/ipv4/inet_connection_sock.o' "$dir/w1.sh" ||
+	fail 'W=1 does not build inet_connection_sock.o'
+
+# 0 when one line starts with "- `0139`" and that bullet is either in the
+# Unreleased body or under a ## 7.4-20 - YYYY-MM-DD heading. The Unreleased
+# body is ("\n" + split on the heading).split("\n## ", 1)[0]. A later
+# bullet that merely mentions 0139 does not count.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(1)
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+bullets = [line for line in text.splitlines() if line.startswith("- `0139`")]
+if len(bullets) != 1:
+    raise SystemExit(1)
+in_unreleased = any(line.startswith("- `0139`") for line in unreleased.splitlines())
+if in_unreleased:
+    raise SystemExit(0)
+promoted = re.search(
+    r"(?m)^## 7\.4-20 - [0-9]{4}-[0-9]{2}-[0-9]{2}\n(.*?)(?=^## |\Z)",
+    text,
+    re.S,
+)
+if promoted and any(line.startswith("- `0139`") for line in promoted.group(1).splitlines()):
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cat >"$tmp/unreleased.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- `0139` keeps the odd port. bind0=-1 bind0_errno=98 port=0 then port=40002.
+
+## 7.4-19 - 2026-12-30
+
+- `0138` shipped earlier and the notes mention 0139 only as history.
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+## 7.4-20 - 2026-12-31
+
+- `0139` keeps the odd port. bind0=-1 bind0_errno=98 port=0 then port=40002.
+
+## 7.4-19 - 2026-12-30
+
+- `0138` shipped earlier and the notes mention 0139 only as history.
+EOF
+cat >"$tmp/noblank.md" << 'EOF'
+# Changelog
+
+## Unreleased
+## 7.4-20 - 2026-12-31
+
+- `0139` keeps the odd port. bind0=-1 bind0_errno=98 port=0 then port=40002.
+
+## 7.4-19 - 2026-12-30
+
+- later text mentions 0139 without a 0139 bullet.
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- nothing about this slot
+
+## 7.4-19 - 2026-12-30
+
+- older, and this line mentions 0139 in passing.
+EOF
+cat >"$tmp/decoy.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+The series mentions 0139 only as a number here.
+
+## 7.4-20 - 2099-01-02
+
+- `0139` keeps the odd port.
+
+## 7.4-19 - 2026-12-30
+
+- `0138` remains, and the paragraph mentions 0139 again.
+EOF
+placement_ok "$tmp/unreleased.md" || fail 'Unreleased 0139 was rejected'
+placement_ok "$tmp/promoted.md" || fail 'a promoted 7.4-20 section was rejected'
+placement_ok "$tmp/noblank.md" || fail 'an empty Unreleased heading without a blank line was rejected'
+placement_ok "$tmp/decoy.md" || fail 'a decoy mention above 7.4-20 was rejected'
+if placement_ok "$tmp/missing.md"; then
+	fail 'a changelog without a 0139 bullet was accepted'
+fi
+placement_ok CHANGELOG.md ||
+	fail 'CHANGELOG.md does not put 0139 under Unreleased or 7.4-20'
+
+python3 - CHANGELOG.md "$tmp/moved.md" << 'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+found = re.findall(r"(?ms)^- `0139`.*?(?=^- |^## |\Z)", text)
+if len(found) != 1:
+    raise SystemExit("want one live 0139 bullet")
+moved = (
+    "# Changelog\n\n## Unreleased\n\n## 7.4-20 - 2026-12-31\n\n"
+    + found[0]
+    + "\n## 7.4-19 - 2026-12-30\n\n- older notes mention 0139 again.\n"
+)
+pathlib.Path(sys.argv[2]).write_text(moved, encoding="ascii")
+PY
+placement_ok "$tmp/moved.md" ||
+	fail '0139 was rejected after it moved under 7.4-20'
+
+old_line='kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0'
+new_line='kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002'
+old6='kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0'
+new6='kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002'
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q '0139' "$doc" || fail "0139 missing from $doc"
+	grep -q 'EADDRINUSE' "$doc" || fail "EADDRINUSE missing from $doc"
+	grep -q "$old_line" "$doc" || fail "unpatched IPv4 result missing from $doc"
+	grep -q "$new_line" "$doc" || fail "patched IPv4 result missing from $doc"
+	grep -q "$old6" "$doc" || fail "unpatched IPv6 result missing from $doc"
+	grep -q "$new6" "$doc" || fail "patched IPv6 result missing from $doc"
+	grep -q 'ip_local_port_step_width' "$doc" || fail "step width missing from $doc"
+	grep -q 'generic KASAN' "$doc" || fail "KASAN scope missing from $doc"
+	grep -q 'connect()' "$doc" || fail "connect() caveat missing from $doc"
+	grep -q 'PENDING_OLD\|PENDING_NEW' "$doc" && fail "measured line still pending in $doc"
+done
+grep -q '0139-tcp-bind-odd-port.patch' docs/patches.org ||
+	fail 'docs/patches.org has no 0139 row'
+grep -q 'c7d11f97e8a2566836966ca9ec490cd29491bab4' docs/literature.org ||
+	fail 'docs/literature.org does not name the upstream commit'
+grep -q 'tcp-bind-odd-port.yml' README.md || fail 'README.md does not list the workflow'
+grep -q '51-linux-rg-net-rgam5terra.conf' CHANGELOG.md ||
+	fail 'CHANGELOG.md does not name the terra sysctl'
+
+bash "$dir/run.sh" --selftest
+bash "$dir/w1.sh" --selftest
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+echo 'tcp-bind-odd-port harness selftest: passed'
