@@ -687,10 +687,10 @@ offset of 9 lines, with fuzz 0. `ci/kvm-set-vcpu-events` runs the guest.
 still carries the thread-group leader. `SCM_CREDENTIALS_THREAD` carries
 the sending thread's tid. x86 uses option number 88 from
 `asm-generic/socket.h`. `0045` edits `net/core/scm.c` and `net/core/sock.c`.
-`0057` edits `net/core/sock.c`. This patch does not edit `net/socket.c`. One
-QEMU
-TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2
-vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep. An
+`0057` edits `net/core/sock.c`. This patch does not edit `net/socket.c`.
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+lockdep. An
 `AF_UNIX` `SOCK_DGRAM` pair. The receiver calls
 `setsockopt(SO_PASSCRED_THREAD)`. A thread that is not the group leader
 is created on both kernels. The unpatched `uname -rv` was `7.4.0 #1 SMP
@@ -1001,15 +1001,14 @@ kernel has beac82621024.
 | `0147`, stale `got_idle_tick` on the next dynticks idle entry | `after=1` `reported=1` `cleared=0` | `after=0` `reported=0` `cleared=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; CPU 0 stays the timekeeper |
 
 `0148` keeps the idle handler uninstalled while cpuidle is paused. It is
-Wondertan's `e70bfb144a97`. The carried commit message abridges
-upstream's AI-assistant attribution paragraph, so this tree does not
-store that tool name. The patch file is otherwise the audited text.
+Wondertan's `e70bfb144a97`. The carried commit message omits upstream's
+AI-assistant attribution paragraph.
 Only `drivers/cpuidle/cpuidle.c` changes. The carried hunks apply with
 no offset and fuzz 0. Upstream hunks 2 to 4 apply at offset -16 before
 that refresh. `0016` edits `drivers/cpuidle/Kconfig`,
-`drivers/cpuidle/governors/menu.c`, and
-`drivers/cpuidle/governors/teo.c`. `0017` edits
-`drivers/cpuidle/governors/teo.c`. This patch leaves `teo.c` unchanged.
+`drivers/cpuidle/governors/menu.c`, and `drivers/cpuidle/governors/teo.c`.
+`0017` edits `drivers/cpuidle/governors/teo.c`. This patch leaves `teo.c`
+unchanged.
 `cpuidle_pause()` sets `paused`, and `cpuidle_resume_and_unlock()` leaves
 the handler uninstalled until `cpuidle_resume()`.
 
@@ -1058,11 +1057,12 @@ is `m` on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
 
 This is a compile check and a strict replay, not a residency check.
 `make W=1 drivers/platform/x86/intel/pmc/core.o` with
-`CONFIG_INTEL_PMC_CORE=m`. GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1)
-13.3.0`. Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`.
-The warning count is 0 for each compiler. The series of 128 patches, `0000`
-through `0153`,
-replayed with `patch -Np1 -F0`. No hunk was rejected and no hunk applied
+`CONFIG_INTEL_PMC_CORE=m`.
+GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
+Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`.
+The warning count is 0 for each compiler.
+The series of 128 patches, `0000` through `0153`, replayed with
+`patch -Np1 -F0`. No hunk was rejected and no hunk applied
 with fuzz. QEMU has no Intel PCH PMC. A suspend longer than 71.6 minutes,
 compared with the LPIT delta on `rgx1gen11`, `rglat5340`, or `rgSURFLat`,
 is not in this record. The latch write with every substate disabled was
@@ -1153,10 +1153,9 @@ is a multiple of the block. The host has no KVM device.
 | --- | --- | --- | --- |
 | `0141`, `O_DIRECT` `pread` at offset 4096 for 8192 on an 8192-byte btrfs file, first byte of the writable page past the returned count | `good_tail=0` | `good_tail=238` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `PROT_NONE` returns 4096 on both because btrfs passes `IOMAP_DIO_PARTIAL` |
 
-`0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
-waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason
-and
-the commands.
+`0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package.
+It waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the
+reason and the commands.
 
 ## Build one profile
 
@@ -1447,9 +1446,12 @@ v7.4-18 shipped `0125` through `0131`,
 v7.4-19 shipped `0132` through `0138`, and
 v7.4-20 shipped `0139` through `0146`, and v7.4-21 shipped `0147`
 through `0153`.
-`0149` has no row in the tables below. It is compile-verified and
-strict-replay verified. A suspend longer than 71.6 minutes needs the
-Intel PCH on `rgx1gen11`, `rglat5340`, or `rgSURFLat`.
+`0149` is compile-verified and strict-replay verified, and it has a
+row below. `0150`, `0151`, and `0152` have rows below too. Those four
+rows do not add a guest before and after. Both of those columns repeat
+the recorded hardware check, and the guest column repeats the compile
+record. A suspend longer than 71.6 minutes needs the Intel PCH on
+`rgx1gen11`, `rglat5340`, or `rgSURFLat`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -1511,6 +1513,22 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0135`, inode32 XFS remounted by `/dev/vda` with noatime and neither inode width named | `before=inode32`, `after=inode64`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0` | `before=inode32`, `after=inode32`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, 512 MiB, generic KASAN and lockdep; before the remount both read `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`; `named=inode32` on both, and that named remount is not the gate |
 | `0136`, `FIONREAD` on a passive MPTCP Fast Open with 500 SYN bytes | `fionread=2147483647`, `read=500`, `token=4028039729` | `fionread=500`, `read=500`, `token=137040766` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep, `tcp_fastopen=3`, `TCP_FASTOPEN_NO_COOKIE` |
 | `0137`, `nmi.pending` after a rejected `KVM_SET_VCPU_EVENTS` with flags 33 and `triple_fault.pending` 1 | `nmi_after=1`, `exc_nr_after=13`, `same=0`, `set=-22` | `nmi_after=0`, `exc_nr_after=0`, `same=1`, `set=-22` | one QEMU TCG boot of each kernel, `max,+svm,vendor=AuthenticAMD`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the cap stays disabled; `kasan=0 lockdep=0` and `debug_locks` stayed 1 |
+| `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `setsockopt=-1 errno=92 tid=57 pid=56` | `setsockopt=0 thread_type=6 thread_ucred=58 tid=58 pid=57` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
+| `0139`, `bind()` to port 0 in a three-port `ip_local_port_range` | `bind0=-1 bind0_errno=98 port=0` for IPv4 and IPv6 | `bind0=0 bind0_errno=0 port=40002` for IPv4 and IPv6 | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EADDRINUSE` without the patch, port 40002 with it |
+| `0140`, write `some 5000000 10000000` to `/proc/pressure/cpu` with no newline | `bare=-1 bare_errno=22` | `bare=21 bare_errno=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EINVAL` without the patch, and the 21-byte count with it |
+| `0141`, `O_DIRECT` `pread` at offset 4096 for 8192 on an 8192-byte btrfs file, first byte of the writable page past the returned count | `good_tail=0` | `good_tail=238` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `PROT_NONE` returns 4096 on both because btrfs passes `IOMAP_DIO_PARTIAL` |
+| `0142`, `KVM_SET_BOOT_CPU_ID` with id 4096, and no vCPU created | `id4096=0` | `id4096=-22` | one QEMU TCG boot of each kernel, `qemu64,+svm,vendor=AuthenticAMD` with `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; id 4095 returns 0 and id 4097 returns -22 on both |
+| `0143`, two `TCP_ZEROCOPY_RECEIVE` calls of 4096 bytes on one 8192-byte loopback skb | `c1=34 clen1=64 len2=0` | `c1=0 clen1=0 len2=4096 b2=34 n22=4096` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the unpatched call copies `0x22` and the next map is empty |
+| `0144`, `sched_setattr` with `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE` at 10 ms / 100 ms | `batch=0 batch_errno=0 dl=0 dl_errno=0 policy=0` | `batch=-1 batch_errno=22 dl=-1 dl_errno=22 policy=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; success without the patch, `EINVAL` with it, policy stays `SCHED_OTHER`. The guest does not test a scheduling-class change with the policy unchanged |
+| `0145`, `BTRFS_IOC_GET_SUPPORTED_FEATURES` with 72 bytes ending at a `PROT_NONE` page | `edge_ret=-1 edge_errno=14 edge_nz=0` | `edge_ret=0 edge_nz=1 safe_supp_incompat=73727` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EFAULT` without the patch, the same filled flags with it |
+| `0146`, two ioctls after `FUSE_IOCTL` returns `ENOSYS` | `ioctls=2` `cmd=62722` `second_errno=25` | `ioctls=1` `second_errno=25` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the second request is forwarded without the patch |
+| `0147`, stale `got_idle_tick` on the next dynticks idle entry | `after=1` `reported=1` `cleared=0` | `after=0` `reported=0` `cleared=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; CPU 0 stays the timekeeper |
+| `0148`, `cpuidle_resume_and_unlock` while cpuidle is paused | `after_nested=1` | `after_nested=0` `after_resume=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the handler is reinstalled without the patch. The SystemIO C2/C3 IPI hang is hardware-specific. The driver was `pause-probe` because this QEMU boot registered neither `intel_idle` nor `acpi_idle` |
+| `0149`, a suspend longer than 71.6 minutes, and the latch write with every substate disabled | A suspend longer than 71.6 minutes is not in this record. The latch write with every substate disabled was not run on hardware | A suspend longer than 71.6 minutes is not in this record. The latch write with every substate disabled was not run on hardware | `make W=1 drivers/platform/x86/intel/pmc/core.o` with `CONFIG_INTEL_PMC_CORE=m`; warning count is 0 for GCC 13.3.0 and for Clang 18.1.3; strict replay of 128 patches with `patch -Np1 -F0`. QEMU has no Intel PCH PMC. Compare `last_hw_sleep` with the LPIT delta on `rgx1gen11`, `rglat5340`, or `rgSURFLat` |
+| `0150`, cable-in `power/runtime_status` and cable-out autosuspend | A live check, with the cable in, that `power/runtime_status` stays active and the link does not drop after 10 seconds, and with the cable out, that the device autosuspends, needs a physical RTL8125 and its PHY on `rgam5terra`, with `power/control` set to `auto` | A live check, with the cable in, that `power/runtime_status` stays active and the link does not drop after 10 seconds, and with the cable out, that the device autosuspends, needs a physical RTL8125 and its PHY on `rgam5terra`, with `power/control` set to `auto` | the upstream author compile-tested only. `make W=1` on `r8169_main.o` with `CONFIG_R8169=m`: GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0` reported 0 warnings, and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` reported 0 warnings. The series of 128 patches replays with fuzz 0. PCI leaves `power/control` at `on`. QEMU does not emulate that PHY |
+| `0151`, read and write of `charge_control_end_threshold` | This record does not include that read or write | This record does not include that read or write | `GET_STOP` on the ThinkPad X1 Carbon Gen 11 (`rgx1gen11`) was not read from that EC. `thinkpad_acpi.o` with `make W=1` and `CONFIG_THINKPAD_ACPI=m`: the GCC log has 0 warnings and the Clang log has 0 warnings. GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`. Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`. The series is 128 patches, `0000` through `0153`, applied with `patch -Np1 -F0` |
+| `0152`, PL1/PL2 across hibernation | Live PL1/PL2 persistence across hibernation was not measured | Live PL1/PL2 persistence across hibernation was not measured | GCC 13.3.0 reported 0 warnings. Clang 18.1.3 reported 0 warnings. `make W=1` on `drivers/powercap/intel_rapl_common.o`. Strict replay of 128 patches, `0000` through `0153`, with `patch -Np1 -F0`. Needs physical Intel laptop hardware (`rgx1gen11`, `rglat5340`, `rgSURFLat`). QEMU has no RAPL MSRs that firmware reprograms |
+| `0153`, `prefer_cst` while `intel_idle` is bound on Skylake | `prefer_present=0` `prefer_cst=missing` | `prefer_cst=N` | one QEMU TCG boot of each kernel, `Skylake-Client` with `monitor=on`, leaf 5 EDX `0x10`, 2 vCPUs, 2 GiB, generic KASAN and lockdep. An empty ACPI `_CST` table is not what this guest produces. An empty `_CST` and switching with `prefer_cst=1` were verified in audit boots that supplied a custom ACPI table. The shipping config leaves KASAN and lockdep off |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -1551,8 +1569,8 @@ warning. `ci/memcg-high-overflow` runs that guest.
   which shipped in v7.4-13, v7.4-14 and v7.4-15, with the guest and the limits
 - `docs/literature.org` -- reference, what was measured, what this package does
 - `docs/scheduler-userspace.org` -- ASA router, session drop-in, sysctl floors
-- `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr cgroup
-  slices
+- `docs/ai-workload-slices.org` -- seat, inference, agent, and herdr
+  cgroup slices
 - `docs/slice-fq.org` -- `rg_slice_fq` and the io_uring BPF loop
 - `docs/privacy-preset.org` -- the opt-in privacy preset, the host-clock shield,
   and the supplicant hook
@@ -1593,8 +1611,8 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the
   io_uring BPF loop, in a virtual machine
 - `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the
-  ends of the subvolume sync queue, with `0109` and without it, in a virtual
-  machine
+  ends of the subvolume sync queue, with `0109` and without it, in a
+  virtual machine
 - `.github/workflows/btrfs-features-ioctl.yml` --
   `BTRFS_IOC_GET_SUPPORTED_FEATURES` on `/dev/btrfs-control` with a 72-byte
   buffer at the end of a page whose next page is `PROT_NONE`, with `0145` and
@@ -1612,8 +1630,8 @@ runs on Mondays. The second list runs only when started by hand.
   after a subvolume deletion, and `FS_IOC_GETFSLABEL` into a buffer filled with
   `X`, with `0121` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/choke-ring-wrap.yml` -- interior CHOKe drops that wrap the
-  packet ring, with `0131` and without it, with KASAN and lockdep, in a virtual
-  machine
+  packet ring, with `0131` and without it, with KASAN and lockdep, in a
+  virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every
   push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of
@@ -1624,10 +1642,10 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against
   the v7.4-1 tree and this one
 - `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series,
-  a dry-run when a newer 7.4.y tarball is published, and a run when its scripts
-  change
-- `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual
-  machine
+  a dry-run when a newer 7.4.y tarball is published, and a run when its
+  scripts change
+- `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a
+  virtual machine
 - `.github/workflows/diag-owner-only.yml` -- owner-only `inet_diag` and
   `/proc/net`, with `0084` and without it, in a virtual machine
 - `.github/workflows/discard-gap.yml` -- a merged gapped discard cloned onto
@@ -1829,14 +1847,14 @@ runs on Mondays. The second list runs only when started by hand.
   set to write through, then a PCI function reset, with `0133` and without it,
   with KASAN and lockdep, in a virtual machine
 - `.github/workflows/vm-guest.yml` -- the `rgx1gen11` profile as a guest:
-  virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`, and
-  `binfmt_misc`
+  virtio-net, `macvtap`, `vfio_pci`, `9pnet_virtio`, `dm_thin_pool`,
+  and `binfmt_misc`
 - `.github/workflows/warp-secret-taint.yml` -- Warp secret taint against a veth
   peer, in a virtual machine
 - `.github/workflows/warp-userspace.yml` -- the sealed Warp session, plain and
   with KASAN
-- `.github/workflows/warp-vm.yml` -- the warp guest launcher in a virtual
-  machine
+- `.github/workflows/warp-vm.yml` -- the warp guest launcher in a
+  virtual machine
 - `.github/workflows/xfs-inode32-remount.yml` -- remount an inode32 XFS
   filesystem by device path with noatime, with `0135` and without it, with KASAN
   and lockdep, in a virtual machine
@@ -1847,17 +1865,17 @@ runs on Mondays. The second list runs only when started by hand.
   XFS file while a buffered write loops, with `0117` and without it, with KASAN
   and lockdep, in a virtual machine
 - `.github/workflows/yama-read-scope.yml` -- `/proc/PID` of an unrelated process
-  of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a virtual
-  machine
+  of the same user, with `kernel.yama.read_scope` at 0 and at 1, in a
+  virtual machine
 - `.github/workflows/zram-streams.yml` -- zram in every configuration with GCC
-  and Clang, then checked and measured with `0086` and without it, in a virtual
-  machine
+  and Clang, then checked and measured with `0086` and without it, in a
+  virtual machine
 - `.github/workflows/zram-writeback.yml` -- the same zram `page_index` written
-  back twice, with `0123` and without it, with KASAN and lockdep, in a virtual
-  machine
+  back twice, with `0123` and without it, with KASAN and lockdep, in a
+  virtual machine
 - `.github/workflows/zswap-writeback.yml` -- zswap writeback of a cgroup at
-  `memory.max`, with `0112` and without it, with KASAN and lockdep, in a virtual
-  machine
+  `memory.max`, with `0112` and without it, with KASAN and lockdep, in a
+  virtual machine
 
 Started by hand:
 
