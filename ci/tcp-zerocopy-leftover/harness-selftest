@@ -3,7 +3,9 @@
 # The changelog bullet is accepted under ## Unreleased and, after a later
 # release moves that same text, under ## 7.4-20 - YYYY-MM-DD. A later bullet
 # that only mentions 0143 does not hide the entry. An empty ## Unreleased
-# above the tagged section is accepted.
+# above the tagged section is accepted. Neighbouring bullets and two later
+# releases that mention 0143 do not move the heading. The fixtures find the
+# bullet in whichever section holds it.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -64,6 +66,9 @@ grep -q 'sysctl.kernel.hung_task_timeout_secs=600' ci/tcp-zerocopy-leftover/run.
 	fail 'the guest does not extend the hung-task timeout'
 grep -q -- '-r /dev/kvm && -w /dev/kvm' ci/tcp-zerocopy-leftover/run.sh ||
 	fail 'kvm is selected without a read and write check'
+grep -q 'ACCEL == kvm && ( ! -r /dev/kvm || ! -w /dev/kvm )' \
+	ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'an explicit kvm accel does not check read and write access'
 grep -q 'timeout --kill-after=' ci/tcp-zerocopy-leftover/run.sh || fail 'qemu has no timeout'
 grep -q 'QEMU timed out' ci/tcp-zerocopy-leftover/run.sh || fail 'a qemu timeout is ignored'
 grep -q 'qemu exited' ci/tcp-zerocopy-leftover/run.sh || fail 'a qemu failure is ignored'
@@ -164,27 +169,43 @@ else
 fi
 
 tmp=$(mktemp -d)
-python3 - CHANGELOG.md "$tmp/promoted.md" "$tmp/empty.md" "$tmp/decoy.md" "$tmp/stripped.md" "$tmp/junk.md" << 'PY'
+python3 - CHANGELOG.md "$tmp/promoted.md" "$tmp/empty.md" "$tmp/decoy.md" \
+	"$tmp/stripped.md" "$tmp/junk.md" "$tmp/neighbours.md" << 'PY'
 import pathlib, sys
 text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
 if "## Unreleased\n" not in text:
     raise SystemExit("no Unreleased heading")
-unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
-lines = [line for line in unreleased.splitlines() if line.startswith("- `0143`")]
+# The bullet may already have moved out of ## Unreleased. Find the section
+# that holds the line starting with "- `0143`", not only the live Unreleased
+# body. A later bullet that merely mentions 0143 does not start that way.
+sections = ("\n" + text).split("\n## ")[1:]
+try:
+    section = next(
+        s for s in sections
+        if any(line.startswith("- `0143`") for line in s.splitlines())
+    )
+except StopIteration:
+    raise SystemExit("changelog has no 0143 bullet")
+title, section_body = section.split("\n", 1)
+lines = [line for line in section_body.splitlines() if line.startswith("- `0143`")]
 if not lines:
-    raise SystemExit("live Unreleased has no 0143 bullet")
+    raise SystemExit("changelog has no 0143 bullet")
 bullet = lines[0]
-rest_lines = [line for line in unreleased.splitlines() if line != bullet]
+rest_lines = [line for line in section_body.splitlines() if line != bullet]
 body = "\n".join(rest_lines).strip("\n")
 tail = text.split("## Unreleased\n", 1)[1].split("\n## ", 1)[1]
 promoted = (
     "## Unreleased\n\n"
     "A later note can mention 0143 without being the bullet.\n\n"
     "## 7.4-20 - 2026-12-31\n\n"
+    "- `0139` sits above 0143.\n"
     + bullet + "\n"
     + body
+    + "\n- `0145` sits below 0143 and mentions 0143.\n"
     + "\n## 7.4-21 - 2027-01-15\n\n"
-    + "- `0144` also mentions 0143 in passing.\n\n## "
+    + "- `0146` mentions 0143 in a later release.\n\n"
+    + "## 7.4-22 - 2027-02-01\n\n"
+    + "- `0147` mentions 0143 in a second later release.\n\n## "
     + tail
 )
 empty = (
@@ -200,13 +221,21 @@ decoy = (
     + bullet + "\n\n## "
     + tail
 )
+neighbours = (
+    "## Unreleased\n\n"
+    "- `0139` sits above 0143.\n"
+    + bullet + "\n"
+    "- `0144` sits below 0143 and mentions 0143.\n\n"
+    "## 7.4-19 - 2026-12-30\n"
+)
 stripped = text.replace(bullet + "\n", "", 1)
-junk = text.replace("## Unreleased\n", "## Notes\n", 1)
+junk = text.replace("## " + title + "\n", "## Notes\n", 1)
 pathlib.Path(sys.argv[2]).write_text(promoted, encoding="ascii")
 pathlib.Path(sys.argv[3]).write_text(empty, encoding="ascii")
 pathlib.Path(sys.argv[4]).write_text(decoy, encoding="ascii")
 pathlib.Path(sys.argv[5]).write_text(stripped, encoding="ascii")
 pathlib.Path(sys.argv[6]).write_text(junk, encoding="ascii")
+pathlib.Path(sys.argv[7]).write_text(neighbours, encoding="ascii")
 PY
 
 promoted=$(changelog_heading "$tmp/promoted.md") || fail 'promoted changelog lost 0143'
@@ -236,6 +265,28 @@ fi
 decoy=$(changelog_heading "$tmp/decoy.md") || fail 'a decoy bullet hid 0143'
 [[ $decoy == "## 7.4-20 - 2026-12-31" ]] ||
 	fail "a later mention was treated as the entry: $decoy"
+
+python3 - "$tmp/promoted.md" << 'PY' || fail 'neighbouring bullets or later releases hid 0143'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+at20 = text.find("## 7.4-20 - 2026-12-31")
+at21 = text.find("## 7.4-21 - 2027-01-15")
+at22 = text.find("## 7.4-22 - 2027-02-01")
+if at20 < 0 or at21 < at20 or at22 < at21:
+    raise SystemExit("the two later releases are missing")
+section = text[at20:at21]
+above = section.find("- `0139`")
+entry = section.find("- `0143`")
+below = section.find("- `0145`")
+if above < 0 or entry < 0 or below < 0 or not (above < entry < below):
+    raise SystemExit("the neighbouring bullets are out of order")
+if "0143" not in text[at21:at22] or "0143" not in text[at22:]:
+    raise SystemExit("a later release dropped the mention")
+PY
+
+near=$(changelog_heading "$tmp/neighbours.md") || fail 'neighbouring bullets hid 0143'
+[[ $near == "## Unreleased" ]] ||
+	fail "a neighbour was treated as the entry: $near"
 
 if changelog_heading "$tmp/stripped.md" >/dev/null 2>&1; then
 	fail 'a changelog without the 0143 bullet was accepted'
