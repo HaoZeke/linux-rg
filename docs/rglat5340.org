@@ -1,5 +1,5 @@
 #+TITLE: rglat5340
-#+DATE: [2026-12-25 Fri]
+#+DATE: [2026-12-30 Wed]
 
 Dell Latitude 5340. Build with =LINUX_RG_PROFILE=rglat5340=. The overlay is
 =rglat5340.config= and the snapshot is =rglat5340.lsmod=. The module cap is
@@ -159,6 +159,75 @@ transparent hugepage orders to =madvise= at boot. The 2M order keeps
 the top-level policy. Orders from 128K through 1024K stay =never=.
 The package also installs the shared mains rule that
 sets =kvm.low_power_mode= from the AC adapter. =README.md= describes it.
+
+* v7.4-21 checks
+
+Patches =0147= through =0153= shipped in 7.4-21.
+=CHANGELOG.md= has a before and after for =0147=, =0148=, and =0153=.
+=0149=, =0150=, =0151=, and =0152= do not.
+
+=0147= clears a stale =got_idle_tick= when a CPU enters dynticks idle. The
+recorded check is one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. CPU 0
+stays the timekeeper. Without the patch, =after=1=, =reported=1=, and
+=cleared=0=, and the test printed 1 checks failed. With the patch,
+=after=0=, =reported=0=, and =cleared=1=, and the test printed 0 checks
+failed. This machine is not named in that record.
+
+=0148= leaves the idle handler uninstalled while cpuidle is paused. The
+recorded check is one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. That
+boot registered neither =intel_idle= nor =acpi_idle=, so the probe used a
+driver named =pause-probe=. Without the patch, =after_nested=1= and
+=after_resume=1=. With the patch, =after_nested=0= and
+=after_resume=1=. The SystemIO C2/C3 IPI hang is
+hardware-specific. This guest does not enter SystemIO C2 or C3. The base
+=config.x86_64= sets =CONFIG_INTEL_IDLE=y=, and this overlay does not change
+that symbol. This profile selects TEO. The recorded guest did not register
+=intel_idle=.
+
+=0149= keeps the S0ix residency passed to =pm_report_hw_sleep_time()= and
+stops the LPM latch write from reading an uninitialized mode.
+=CONFIG_INTEL_PMC_CORE= is =m= on this profile. The record is a compile
+check, not a residency check. =make W=1= on
+=drivers/platform/x86/intel/pmc/core.o=. The warning count is 0 for GCC
+13.3.0 and for Clang 18.1.3. The series of 128 patches replayed
+with =patch -Np1 -F0=. A suspend longer than 71.6 minutes is not in
+this record. QEMU has no Intel PCH PMC.
+Compare =last_hw_sleep= with the LPIT delta on this
+machine. The latch write with every substate disabled was not run on
+hardware. =linux-rg-s0ix-preflight= reads =slp_s0_residency_usec=, which is
+not =last_hw_sleep=. The hardware table on this page records s2idle only.
+Upstream recorded a Tiger Lake suspend of 22559 s whose =last_hw_sleep= read
+1085 s. That figure is not a boot of this machine.
+
+=0150= holds a runtime PM reference while an RTL8125 link is up. A live
+check of =power/runtime_status= was not run. It needs the RTL8125 on
+=rgam5terra=, not this laptop. QEMU does not emulate that PHY.
+
+=0151= updates the ThinkPad =charge_stop= cache. This profile replaces
+ThinkPad ACPI with the Dell platform drivers. A live read and write of
+=charge_control_end_threshold= was not run. It needs the ThinkPad EC on
+=rgx1gen11=. It is not a measurement of the charge thresholds on this
+Dell.
+
+=0152= restores Intel RAPL package power limits after hibernation. Live
+PL1/PL2 persistence across hibernation was not measured. The check needs
+physical Intel laptop hardware, and this profile is one of =rgx1gen11=,
+=rglat5340=, and =rgSURFLat=. QEMU has no RAPL MSRs that firmware
+reprograms. =intel_rapl_common.o= is compile-verified with =make W=1=. GCC
+13.3.0 reported 0 warnings. Clang 18.1.3 reported 0 warnings.
+
+=0153= ignores an empty ACPI =_CST= and adds =prefer_cst=, which defaults
+off. The base =config.x86_64= sets =CONFIG_INTEL_IDLE=y=, and this overlay
+does not change that symbol. The recorded guest is =Skylake-Client= with
+=monitor=on=, leaf 5 EDX =0x10=, family 6 model 94, 2 vCPUs, and 2 GiB, with
+generic KASAN and lockdep. It is not this i5-1345U. Without the patch,
+=prefer_present=0= and =prefer_cst=missing=. With the patch the file read
+=prefer_cst=N=. An empty ACPI =_CST= table is not what this guest produces.
+An empty =_CST= and switching with =prefer_cst=1= were verified in audit
+boots that supplied a custom ACPI table. The shipping config leaves KASAN
+and lockdep off.
 
 * Targets
 

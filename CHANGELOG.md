@@ -63,11 +63,10 @@ reason for each patch.
   Wondertan's `e70bfb144a97` ("cpuidle: Do not reinstall the idle handler
   while paused"), which Linux 7.4 does not contain. The patch file keeps
   the description of the hang, the Fixes trailer, the Link, and both
-  Signed-off-by lines. The carried commit message abridges upstream's
-  AI-assistant attribution paragraph, so this tree does not store that
-  tool name. The patch file is otherwise the audited text. Only
-  `drivers/cpuidle/cpuidle.c` changes. The carried hunks apply with no
-  offset and fuzz 0. Upstream hunks 2 to 4 apply at offset -16 before
+  Signed-off-by lines. The carried commit message omits upstream's
+  AI-assistant attribution paragraph. Only `drivers/cpuidle/cpuidle.c`
+  changes. The carried hunks apply with no offset and fuzz 0.
+  Upstream hunks 2 to 4 apply at offset -16 before
   that refresh. Nothing else in the series edits that file. `0016`
   edits `drivers/cpuidle/Kconfig`, `drivers/cpuidle/governors/menu.c`,
   and `drivers/cpuidle/governors/teo.c`. `0017` edits
@@ -137,11 +136,12 @@ reason for each patch.
   `m` on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
   `linux-rg-s0ix-preflight` reads `slp_s0_residency_usec`. That file
   is not `last_hw_sleep`.
-  - Compile check, not a residency check. `make W=1
-    drivers/platform/x86/intel/pmc/core.o` with
-    `CONFIG_INTEL_PMC_CORE=m`. GCC is `gcc (Ubuntu
-    13.3.0-6ubuntu2~24.04.1) 13.3.0`. Clang is `Ubuntu clang version
-    18.1.3 (1ubuntu1)`. The warning count is 0 for each compiler.
+  - Compile check, not a residency check.
+    `make W=1 drivers/platform/x86/intel/pmc/core.o` with
+    `CONFIG_INTEL_PMC_CORE=m`.
+    GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
+    Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`.
+    The warning count is 0 for each compiler.
   - Strict replay of 128 patches, `0000` through `0153`, with
     `patch -Np1 -F0`. Each hunk's context is unique. No hunk was
     rejected and no hunk applied with fuzz.
@@ -195,8 +195,7 @@ reason for each patch.
     cable out, that the device autosuspends, needs a physical RTL8125
     and its PHY on `rgam5terra`, with `power/control` set to `auto`.
     PCI leaves `power/control` at `on`. QEMU does not emulate that PHY.
-  - Drop the patch when the base kernel has 4b1a661697a3 and
-    b297340771f7.
+  - Drop the patch when the base kernel has 4b1a661697a3 and b297340771f7.
 
 - `0151` updates the ThinkPad `charge_stop` cache only after the EC
   accepts the write, and defaults that cache to 100 when `GET_STOP` is
@@ -221,8 +220,7 @@ reason for each patch.
   read from that EC. When the firmware provides `GET_STOP`, the probe
   overwrites the default, and the cache-after-success change is the
   one that changes that machine.
-  `charge_control_end_threshold` is the sysfs name of the stop
-  threshold.
+  `charge_control_end_threshold` is the sysfs name of the stop threshold.
   - The series is 128 patches, `0000` through `0153`,
     including `0149` and `0151`. Each applies with `patch -Np1 -F0`.
     On the tree after `0146`,
@@ -675,13 +673,13 @@ reason for each patch.
     initialized (generic)`.
   - Without this patch the daemon logged
     `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721` and
-    `fuse-ioctl-enotsys: IOCTL n=2 cmd=62722`, and `ioctls=2`. The result
-    was
+    `fuse-ioctl-enotsys: IOCTL n=2 cmd=62722`, and `ioctls=2`.
+    The result was
     `fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
     The gate printed `ok: KERNEL=old ioctls=2 second_errno=25`.
   - With this patch the daemon logged only
-    `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721`, and `ioctls=1`. The result
-    was
+    `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721`, and `ioctls=1`.
+    The result was
     `fuse-ioctl-enotsys: result kernel=new first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
     The second ioctl returned `ENOTTY` (errno 25) and the daemon did not
     see `cmd=62722`. The gate printed `ok: KERNEL=new ioctls=1 second_errno=25`.
@@ -846,11 +844,11 @@ reason for each patch.
     option and is not the gate.
   - Both kernels reported
     `mount_ret=0 mount_errno=0 before=inode32 remount_ret=0 remount_errno=0 noatime=1 named_ret=0 named_errno=0 named=inode32`.
-  - Without this patch the result was `after=inode64`. `/proc/mounts`
-    read
+  - Without this patch the result was `after=inode64`.
+    `/proc/mounts` read
     `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0`.
-  - With this patch the result was `after=inode32`. `/proc/mounts`
-    read
+  - With this patch the result was `after=inode32`.
+    `/proc/mounts` read
     `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
   - Before the remount both kernels read
     `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`.
@@ -1934,9 +1932,8 @@ reason for each patch.
     than half of that. The test VM is a guest in a guest of a cloud host, where
     the exit itself is slow. Nothing was timed on the four machines.
   - If KVM cannot write the address, it does not signal, and the doorbell
-    returns
-    to the VMM. A second doorbell before the device reads the value overwrites
-    the first.
+    returns to the VMM. A second doorbell before the device reads the
+    value overwrites the first.
   - While one thread added and removed the ioeventfd and another replaced the
     page, each of 698590 doorbells was one signal or one return. KASAN and
     lockdep reported nothing.
@@ -2089,8 +2086,7 @@ reason for each patch.
 - `scx_rg_seat` is a sched_ext scheduler that follows `cpu.weight` and
   `cpu.max` of cgroups. The `scx` schedulers that the package recommends ignore
   the weights. Nothing starts it. `docs/scheduler-userspace.org` has the use,
-  the
-  measurements and the limits.
+  the measurements and the limits.
   - Each CPU has its own queue and its own virtual clock, so what a cgroup runs
     on one CPU does not delay its threads on another.
   - 150 busy threads in a group of weight 5 beside four of weight 100 get their
@@ -2099,8 +2095,7 @@ reason for each patch.
     for 30 s. A thread here waits for at most 4.3 s and one short turn of each
     thread before it, also with a weight ratio of 100 million to 1.
   - `ci/scx-rg-seat` checks weights, quotas and the longest wait of any thread
-    in
-    a KVM guest.
+    in a KVM guest.
 
 ## 7.4-11 - 2026-12-26
 
@@ -2154,8 +2149,8 @@ time is software emulation. It is not a time on the four machines.
   - `linux-rg-oomd.service` is installed and not enabled. `docs/oomd.org` has
     the rules.
   - In a 1 GiB QEMU TCG guest with no swap, a 300 MiB seat with
-    `user.oomd_omit=1`
-    survived 0 of 10 rounds before the policy and 10 of 10 after. The agent
+    `user.oomd_omit=1` survived 0 of 10 rounds before the policy and
+    10 of 10 after. The agent
     (`user.oomd_priority=100`) was terminated 0 of 10 before and 10 of 10
     after. On the pressure path the agent died with 658 MiB still available.
     A KVM run gave the same round counts and 656 MiB available.
@@ -2394,8 +2389,7 @@ time is software emulation. It is not a time on the four machines.
     pages to a private mapping of a regular file. `BPF_LINK_FAULT_OPS_CMD`
     protects a range.
   - A program can put each page into a BPF ring buffer before it is written.
-    When
-    the buffer is full, it returns `-EAGAIN` and the write waits.
+    When the buffer is full, it returns `-EAGAIN` and the write waits.
   - `userfaultfd` works as before, and other memory has no program to run.
   - `Documentation/admin-guide/mm/bpf_fault.rst` in the kernel tree has the
     interface and its limits, and `ci/bpf-fault` compares it with userfaultfd
@@ -2441,14 +2435,12 @@ time is software emulation. It is not a time on the four machines.
 - `0095` adds `intel_pstate.hybrid_eas_smt`, off by default. With
   `intel_pstate.hybrid_eas_smt=1` on the kernel command line, a hybrid Intel
   processor gets energy-aware scheduling with SMT as well, and in the active
-  mode
-  of `intel_pstate` without schedutil.
+  mode of `intel_pstate` without schedutil.
   - A task that wakes up then takes an idle CPU in place of a busy one when that
     costs up to a half more energy by the Energy Model, first in the same
     cluster.
   - A task with a `uclamp_max` below 1024 goes to E-cores instead while they
-    have
-    the room.
+    have the room.
   - This is tested in a guest with a mocked hybrid processor. The power it saves
     on a real one is not measured.
 
@@ -2476,9 +2468,9 @@ time is software emulation. It is not a time on the four machines.
   `lsm_cgroup/{file_open,file_receive}` and global
   `lsm/{socket_connect,socket_sendmsg}`
   hooks keyed on the calling task's cgroup to enforce in-kernel
-  anti-exfiltration
-  taint tracking. Opening a marked sensitive file or a file under a marked
-  sensitive directory latches `AGENT_TAINT_SECRET_READ` in
+  anti-exfiltration taint tracking. Opening a marked sensitive file
+  or a file under a marked sensitive directory latches
+  `AGENT_TAINT_SECRET_READ` in
   `BPF_MAP_TYPE_CGRP_STORAGE` and denies non-loopback `AF_INET`/`AF_INET6`
   `connect()`, `sendmsg()` (including established TCP with spoofed `msg_name`
   and pre-taint inherited or `SCM_RIGHTS`-imported socket FDs), and post-taint
@@ -2755,8 +2747,8 @@ time is software emulation. It is not a time on the four machines.
     Zen 6 does, keep the name that was written. That alias change is in
     the same three files.
 
-- `0093` backports Andreas Hindborg's `RingBuffer` v5 (
-  `rust/kernel/alloc/ringbuffer.rs`,
+- `0093` backports Andreas Hindborg's `RingBuffer` v5
+  (`rust/kernel/alloc/ringbuffer.rs`,
   re-exported as `kernel::ringbuffer`, with KUnit suite
   `CONFIG_RUST_RINGBUFFER_KUNIT_TEST`) and adds `/dev/rg_shmring`
   (`CONFIG_RG_SHMRING=m`, strictly `depends on RUST`, zero `unsafe` in driver
@@ -3025,8 +3017,8 @@ time is software emulation. It is not a time on the four machines.
   `linux-rg-ctl fence bluetooth`). It refuses `AF_BLUETOOTH` socket creation
   (`BTPROTO_HCI`, `BTPROTO_L2CAP`, `BTPROTO_SCO`, `BTPROTO_RFCOMM`, and
   other protocols) with `EPERM` unless the caller runs in the initial user
-  namespace from an allowlisted executable inode (
-  `/usr/lib/bluetooth/bluetoothd`,
+  namespace from an allowlisted executable inode
+  (`/usr/lib/bluetooth/bluetoothd`,
   `/usr/libexec/bluetooth/bluetoothd`, or `--allow-bt-bin`). The allowlist
   map is frozen after population. `linux-rg-fence-bluetooth.service` is
   installed and left disabled; `80-linux-rg-privacy.preset` enables it, and
