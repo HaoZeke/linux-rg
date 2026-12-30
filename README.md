@@ -93,6 +93,8 @@ The before and after for `0143`, which is not in a release tag yet:
 `CHANGELOG.md` under Unreleased.
 The before and after for `0144`, which is not in a tagged release yet:
 `CHANGELOG.md`.
+The before and after for `0145` are in `CHANGELOG.md`. It is not in a
+tagged release yet.
 
 `0146` is unreleased. Its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
@@ -770,6 +772,33 @@ it does not read `total_bw`. The measured boots used TCG, not KVM.
 | --- | --- | --- | --- |
 | `0144`, `sched_setattr` with `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE` at 10 ms / 100 ms | `batch=0 batch_errno=0 dl=0 dl_errno=0 policy=0` | `batch=-1 batch_errno=22 dl=-1 dl_errno=22 policy=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; success without the patch, `EINVAL` with it, policy stays `SCHED_OTHER` |
 
+`0145` stops `btrfs_control_ioctl()` from reading a 4096-byte
+`struct btrfs_ioctl_vol_args` for `BTRFS_IOC_GET_SUPPORTED_FEATURES`.
+That ioctl writes 72 bytes. `0105` edits `btrfs_resize_thread_pool()`
+in `fs/btrfs/super.c` and does not edit this function. The hunks apply
+with no edit. One QEMU TCG boot of each kernel, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation and lockdep. This machine has no `/dev/kvm`.
+`CONFIG_BTRFS_EXPERIMENTAL` is off. The guest opens `/dev/btrfs-control`
+and places 72 bytes at the end of a page whose next page is `PROT_NONE`.
+A second buffer is page-aligned in a writable page. The unpatched
+`uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+Without this patch the result was `btrfs-features-ioctl: result kernel=old feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+`edge_ret=-1` and `edge_errno=14` are `EFAULT`, and the edge words stayed 0.
+The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+With this patch the result was `btrfs-features-ioctl: result kernel=new feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0`.
+`edge_ret=0` and the edge words matched, including `safe_supp_incompat=73727`.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. `fs/btrfs/super.o` has no warning with `W=1`
+for GCC or Clang. The guest does not call the device-scan ioctls and
+does not mount a filesystem. The measured boots used TCG, not KVM.
+`ci/btrfs-features-ioctl` runs that guest. Drop it when the base kernel
+has 9420a407be0c.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0145`, `BTRFS_IOC_GET_SUPPORTED_FEATURES` with 72 bytes ending at a `PROT_NONE` page | `edge_ret=-1 edge_errno=14 edge_nz=0` | `edge_ret=0 edge_nz=1 safe_supp_incompat=73727` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EFAULT` without the patch, the same filled flags with it |
+
 `0146` caches an `ENOSYS` reply to `FUSE_IOCTL` and returns `ENOTTY` for a
 later ioctl without a second request. `fs/fuse/fuse_i.h` and
 `fs/fuse/ioctl.c` change. The `fuse_i.h` hunk applies at an offset of 20
@@ -1095,7 +1124,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 v7.4-18 shipped `0125` through `0131`, and
 v7.4-19 shipped `0132` through `0138`.
 `0139` is unreleased. Its before and after are in `CHANGELOG.md`.
-`0143`, `0144`, and `0146` are not in a release tag yet. Their before
+`0143`, `0144`, `0145`, and `0146` are not in a release tag yet. Their before
 and after are under Unreleased in `CHANGELOG.md`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
@@ -1225,6 +1254,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/bpf-oom.yml` -- a leak beside a larger process, without an OOM policy and with one, in a virtual machine
 - `.github/workflows/bpf-qdisc-uring.yml` -- `rg_slice_fq` against `fq`, and the io_uring BPF loop, in a virtual machine
 - `.github/workflows/btrfs-evict-fsync.yml` -- an evicted file's fsync and the ends of the subvolume sync queue, with `0109` and without it, in a virtual machine
+- `.github/workflows/btrfs-features-ioctl.yml` -- `BTRFS_IOC_GET_SUPPORTED_FEATURES` on `/dev/btrfs-control` with a 72-byte buffer at the end of a page whose next page is `PROT_NONE`, with `0145` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/btrfs-nowait-folio.yml` -- a delayed btrfs read holding a folio while another task calls `pwritev2` with `RWF_NOWAIT`, with `0134` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/btrfs-qgroup-sysfs.yml` -- quota off and on while another task reads `qgroups/0_<id>/referenced`, with `0129` and without it, with KASAN, lockdep, and delayed kobject release, in a virtual machine
 - `.github/workflows/btrfs-shrink-enospc.yml` -- a device shrink that fails relocation with `-ENOSPC`, then a write that needs a new chunk, with `0122` and without it, in a virtual machine

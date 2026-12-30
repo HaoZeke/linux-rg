@@ -1,5 +1,5 @@
 #+TITLE: Literature
-#+DATE: [2026-12-29 Tue]
+#+DATE: [2026-12-30 Wed]
 
 Each entry is a reference, what it measured or recorded, and what this
 package does because of that. Papers are not re-run here. The local rows
@@ -11,7 +11,7 @@ which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
 and =0131=, which shipped in 7.4-18, for =0132= through =0138=,
 which shipped in 7.4-19. =0139= is unreleased, and its before and
-after are in =CHANGELOG.md=. =0143=, =0144=, and =0146= are not in a
+after are in =CHANGELOG.md=. =0143=, =0144=, =0145=, and =0146= are not in a
 release tag yet. Those before and after are under Unreleased in
 =CHANGELOG.md=.
 
@@ -1019,6 +1019,49 @@ leaves KASAN and lockdep off.
 
 For this package: =ci/sched-keep-params= runs that guest. Drop =0144=
 when the base kernel has 9e86bd0f478d.
+
+* Manana, 2026, supported features ioctl
+
+Reference: Filipe Manana, commit 9420a407be0cade9e71b9984ff9e8bcd6ce65d94
+("btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES"),
+19 Nov 2026. Linux 7.4 does not contain it. This package carries it as
+=0145=, which is not in a tagged release yet.
+
+Recorded: =btrfs_control_ioctl()= copied a 4096-byte
+=struct btrfs_ioctl_vol_args= before it looked at the command.
+=BTRFS_IOC_GET_SUPPORTED_FEATURES= writes 72 bytes, three
+=struct btrfs_ioctl_feature_flags=. A buffer that ends on an unmapped
+page returns =EFAULT= from that copy.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. This machine has no =/dev/kvm=.
+=CONFIG_BTRFS_FS=y=, so =/dev/btrfs-control= exists with no mount.
+=CONFIG_BTRFS_EXPERIMENTAL= is off. =0105= edits
+=btrfs_resize_thread_pool()= in =fs/btrfs/super.c= and does not edit
+=btrfs_control_ioctl()=. The guest opens the control device. One buffer
+is 72 bytes at offset 4024 and the next page is =PROT_NONE=. The other
+is page-aligned at offset 4096 in a writable page. The unpatched
+=uname -rv= was =7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+Without the patch the result was
+=btrfs-features-ioctl: result kernel=old feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=-1 edge_errno=14 edge_nz=0 safe_ret=0 safe_errno=0 safe_nz=1 match=0 edge_supp_compat=0 edge_supp_ro=0 edge_supp_incompat=0 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=0 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0=.
+=edge_ret=-1= and =edge_errno=14= are =EFAULT=. The edge words stayed 0.
+The page-aligned call returned 0, with =safe_supp_ro=15=,
+=safe_supp_incompat=73727=, and =safe_set_incompat=64=.
+The patched =uname -rv= was =7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+With the patch the result was
+=btrfs-features-ioctl: result kernel=new feat_bytes=72 edge_off=4024 safe_off=4096 edge_ret=0 edge_errno=0 edge_nz=1 safe_ret=0 safe_errno=0 safe_nz=1 match=1 edge_supp_compat=0 edge_supp_ro=15 edge_supp_incompat=73727 edge_set_compat=0 edge_set_ro=0 edge_set_incompat=64 edge_clear_compat=0 edge_clear_ro=0 edge_clear_incompat=0 safe_supp_compat=0 safe_supp_ro=15 safe_supp_incompat=73727 safe_set_compat=0 safe_set_ro=0 safe_set_incompat=64 safe_clear_compat=0 safe_clear_ro=0 safe_clear_incompat=0=.
+=edge_ret=0=. The edge words matched the page-aligned words.
+Neither guest reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1. =fs/btrfs/super.o= has no warning with =W=1=
+for GCC or Clang, with generic KASAN and lockdep. The guest does not
+call =BTRFS_IOC_SCAN_DEV=, =BTRFS_IOC_FORGET_DEV=, or
+=BTRFS_IOC_DEVICES_READY=, and it does not mount a filesystem. The
+shipping config leaves KASAN and lockdep off. The measured boots used
+TCG, not KVM.
+
+For this package: =ci/btrfs-features-ioctl= runs that guest. Drop
+=0145= when the base kernel has 9420a407be0c.
 
 * Kinsburskii, 2026, unsupported ioctl
 

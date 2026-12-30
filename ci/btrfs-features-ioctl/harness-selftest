@@ -318,16 +318,22 @@ grep -q 'want new' <<<"$out" || fail "unpatched log passed as patched: $out"
 out=$(expect_fail 'patched as unpatched' env KERNEL=old CHECK_ONLY=1 LOG="$tmp/new.log" "$dir/run.sh")
 grep -q 'want old' <<<"$out" || fail "patched log passed as unpatched: $out"
 
-sed 's/kernel=old/kernel=new/' "$tmp/old.log" >"$tmp/mislabeled-new.log"
+# Filled words, so the flag check passes, and the call still returned EFAULT.
+sed -e 's/edge_ret=0/edge_ret=-1/' -e 's/edge_errno=0/edge_errno=14/' \
+	-e 's/edge_nz=1/edge_nz=0/' -e 's/match=1/match=0/' \
+	"$tmp/new.log" >"$tmp/mislabeled-new.log"
 out=$(expect_fail 'new tag with EFAULT' env KERNEL=new CHECK_ONLY=1 LOG="$tmp/mislabeled-new.log" \
 	"$dir/run.sh")
 grep -q 'patched ioctl did not fill the features buffer' <<<"$out" ||
 	fail "EFAULT on a new tag was accepted: $out"
-sed 's/kernel=new/kernel=old/' "$tmp/new.log" >"$tmp/mislabeled-old.log"
-out=$(expect_fail 'old tag with a fill' env KERNEL=old CHECK_ONLY=1 LOG="$tmp/mislabeled-old.log" \
+# Zero edge words, so the unpatched flag check passes, and the call returned 0.
+sed -e 's/edge_ret=-1/edge_ret=0/' -e 's/edge_errno=14/edge_errno=0/' \
+	-e 's/edge_nz=0/edge_nz=1/' -e 's/match=0/match=1/' \
+	"$tmp/old.log" >"$tmp/mislabeled-old.log"
+out=$(expect_fail 'old tag with a success' env KERNEL=old CHECK_ONLY=1 LOG="$tmp/mislabeled-old.log" \
 	"$dir/run.sh")
 grep -q 'unpatched ioctl did not return EFAULT' <<<"$out" ||
-	fail "a filled buffer on an old tag was accepted: $out"
+	fail "a success on an old tag was accepted: $out"
 
 out=$(expect_fail 'timeout' env KERNEL=new CHECK_ONLY=1 QEMU_STATUS=124 LOG="$tmp/new.log" \
 	"$dir/run.sh")
