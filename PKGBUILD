@@ -164,7 +164,12 @@ _patches=(
   0144-sched-keep-params.patch
   0145-btrfs-features-ioctl.patch
   0146-fuse-ioctl-enotsys.patch
+  0147-nohz-reset-got-idle-tick.patch
   0148-cpuidle-keep-paused.patch
+  0149-intel-pmc-s0ix-u64.patch
+  0150-r8169-runtime-pm-link-up.patch
+  0151-thinkpad-acpi-charge-stop.patch
+  0152-intel-rapl-hibernate-restore.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0151. No root and no kernel.
+# The changelog bullet may sit under ## Unreleased or, after promotion,
+# under ## 7.4-* . Entries in that section are separated by a blank line.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# The forbidden trailer is built here so this file does not contain it.
+forbidden_trailer() {
+	printf '%s%s-%s:' 'Kit' 'line' 'Change'
+}
+
+patch=0151-thinkpad-acpi-charge-stop.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+
+size=$(wc -c <"$patch")
+[[ $size -lt 512000 ]] || fail "$patch is $size bytes"
+
+grep -q '9922b7609948781556189d6494508823de6b0fb2' "$patch" ||
+	fail 'the patch does not name 9922b7609948'
+grep -q '8ccaa116651bd33e0ec9a80cf41ad753e39dfa04' "$patch" ||
+	fail 'the patch does not name 8ccaa116651b'
+grep -q 'From: Tom Hu <huxiaoying@kylinos.cn>' "$patch" ||
+	fail 'the patch dropped the author'
+grep -q 'Signed-off-by: Tom Hu <huxiaoying@kylinos.cn>' "$patch" ||
+	fail 'the patch dropped the author trailer'
+grep -q 'Fixes: 2801b9683f74 ' "$patch" || fail 'the patch dropped Fixes'
+grep -q 'battery_info.batteries\[battery\].charge_stop = 100;' "$patch" ||
+	fail 'the patch does not default charge_stop to 100'
+grep -q 'return -ENODEV;' "$patch" || fail 'the patch does not return -ENODEV'
+grep -q 'value == 100 ? 0 : value' "$patch" ||
+	fail 'the patch does not send 0 when the stop is 100'
+if grep -q 'Co-authored-by:' "$patch"; then
+	fail 'the patch has Co-authored-by'
+fi
+trailer=$(forbidden_trailer)
+if grep -q "$trailer" "$patch" "$0"; then
+	fail 'a forbidden trailer is present'
+fi
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/drivers/platform/x86/lenovo/thinkpad_acpi.c b/drivers/platform/x86/lenovo/thinkpad_acpi.c' ]] ||
+	fail 'the patch does not edit thinkpad_acpi.c alone'
+
+for f in CHANGELOG.md README.md docs/patches.org docs/literature.org "$0"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+python3 - "$patch" CHANGELOG.md README.md docs/patches.org docs/literature.org "$0" << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if len(raw) >= 512000:
+        print(name, "size", len(raw), file=sys.stderr)
+        bad = True
+    if any(b > 127 for b in raw):
+        print(name, "not ascii", file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+
+python3 - docs/literature.org << 'PY'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="ascii").splitlines()
+for index, line in enumerate(lines):
+    if line.startswith("*"):
+        if index == 0 or lines[index - 1].strip() != "":
+            raise SystemExit(f"heading needs a blank line before it: {line}")
+PY
+
+notes_ok() {
+	local file=$1
+	grep -q '0151' "$file" || return 1
+	grep -q '9922b7609948781556189d6494508823de6b0fb2' "$file" || return 1
+	grep -q '8ccaa116651bd33e0ec9a80cf41ad753e39dfa04' "$file" || return 1
+	grep -q 'charge_control_end_threshold' "$file" || return 1
+	grep -q 'rgx1gen11' "$file" || return 1
+	grep -q 'W=1' "$file" || return 1
+	grep -q 'gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0' "$file" || return 1
+	grep -q 'Ubuntu clang version 18.1.3 (1ubuntu1)' "$file" || return 1
+	grep -q '0 warnings' "$file" || return 1
+	grep -q 'CONFIG_THINKPAD_ACPI=m' "$file" || return 1
+	grep -q 'patch -Np1 -F0' "$file" || return 1
+	return 0
+}
+
+for doc in CHANGELOG.md docs/patches.org docs/literature.org; do
+	notes_ok "$doc" || fail "$doc does not record the verification scope"
+	if grep -q "$trailer" "$doc"; then
+		fail "$doc has a forbidden trailer"
+	fi
+done
+grep -q '0151-thinkpad-acpi-charge-stop.patch' docs/patches.org ||
+	fail 'docs/patches.org has no 0151 row'
+grep -q '| 0151 |' README.md || fail 'README.md has no 0151 table row'
+grep -q '9922b7609948781556189d6494508823de6b0fb2' README.md ||
+	fail 'README.md does not name 9922b7609948'
+grep -q '8ccaa116651bd33e0ec9a80cf41ad753e39dfa04' README.md ||
+	fail 'README.md does not name 8ccaa116651b'
+grep -Fq -- "$trailer" README.md && fail 'README.md has a forbidden trailer'
+
+# 0 when one "- `0151`" bullet is under Unreleased or under ## 7.4-*,
+# and the bullets in that section are separated by a blank line.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(1)
+bullets = [line for line in text.splitlines() if line.startswith("- `0151`")]
+if len(bullets) != 1:
+    raise SystemExit(1)
+
+def body_ok(body):
+    if not body.startswith("\n"):
+        return False
+    lines = body.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith("- `")]
+    if not any(lines[i].startswith("- `0151`") for i in starts):
+        return False
+    for left, right in zip(starts, starts[1:]):
+        if not any(lines[k].strip() == "" for k in range(left + 1, right)):
+            return False
+    return True
+
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+if any(line.startswith("- `0151`") for line in unreleased.splitlines()):
+    raise SystemExit(0 if body_ok(unreleased) else 1)
+for promoted in re.finditer(
+    r"(?m)^## 7\.4-[0-9]+(?: - [0-9]{4}-[0-9]{2}-[0-9]{2})?\n(.*?)(?=^## |\Z)",
+    text,
+    re.S,
+):
+    if any(line.startswith("- `0151`") for line in promoted.group(1).splitlines()):
+        raise SystemExit(0 if body_ok("\n" + promoted.group(1)) else 1)
+raise SystemExit(1)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cat >"$tmp/unreleased.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- `0151` caches charge_stop after the EC accepts it.
+
+## 7.4-20 - 2026-12-30
+
+- `0146` shipped earlier.
+EOF
+cat >"$tmp/two.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- `0150` is a different entry.
+
+- `0151` caches charge_stop after the EC accepts it.
+
+## 7.4-20 - 2026-12-30
+
+- older
+EOF
+cat >"$tmp/glued.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- `0150` is a different entry.
+- `0151` caches charge_stop after the EC accepts it.
+
+## 7.4-20 - 2026-12-30
+
+- older
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+## 7.4-21 - 2026-12-31
+
+- `0151` caches charge_stop after the EC accepts it.
+
+## 7.4-20 - 2026-12-30
+
+- older notes mention 0151 without a 0151 bullet.
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+- nothing about this slot
+
+## 7.4-20 - 2026-12-30
+
+- older, and this line mentions 0151 in passing.
+EOF
+placement_ok "$tmp/unreleased.md" || fail 'Unreleased 0151 was rejected'
+placement_ok "$tmp/two.md" || fail 'two separated entries were rejected'
+if placement_ok "$tmp/glued.md"; then
+	fail 'entries without a blank line were accepted'
+fi
+placement_ok "$tmp/promoted.md" || fail 'a promoted 7.4-* section was rejected'
+cat >"$tmp/later.md" << 'EOF'
+# Changelog
+
+## Unreleased
+
+## 7.4-22 - 2027-01-01
+
+- `0152` is a later release.
+
+## 7.4-21 - 2026-12-31
+
+- `0151` caches charge_stop after the EC accepts it.
+
+## 7.4-20 - 2026-12-30
+
+- older notes mention 0151 without a 0151 bullet.
+EOF
+placement_ok "$tmp/later.md" || fail '7.4-22 above 7.4-21 was rejected'
+if placement_ok "$tmp/missing.md"; then
+	fail 'a changelog without a 0151 bullet was accepted'
+fi
+placement_ok CHANGELOG.md ||
+	fail 'CHANGELOG.md does not put 0151 under Unreleased or 7.4-*'
+
+[[ -x $0 ]] || fail 'harness-selftest must be executable'
+bash -n "$0"
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$0"
+fi
+
+echo 'ok: patch 0151 metadata, changelog placement, and verification notes'
