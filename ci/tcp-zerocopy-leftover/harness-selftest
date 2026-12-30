@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0143 and ci/tcp-zerocopy-leftover. No root, no kernel.
+# The changelog bullet is accepted under ## Unreleased and, after a later
+# release moves that same text, under ## 7.4-20 - YYYY-MM-DD. A later bullet
+# that only mentions 0143 does not hide the entry. An empty ## Unreleased
+# above the tagged section is accepted.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0143-tcp-zerocopy-leftover.patch
+grep -qx "  $patch" PKGBUILD || fail 'PKGBUILD does not list 0143'
+grep -q 'tcp_zerocopy_receive' "$patch" || fail 'the patch does not name the function'
+grep -q 'tcp_zc_handle_leftover' "$patch" || fail 'the patch does not name the leftover helper'
+grep -q 'Signed-off-by: Octavian Purdila <tavip@google.com>' "$patch" ||
+	fail 'the patch dropped the author trailer'
+grep -q 'Signed-off-by: Willem de Bruijn <willemb@google.com>' "$patch" ||
+	fail 'the patch dropped the maintainer trailer'
+grep -q 'Link: https://patch.msgid.link/20261207215739.3458898-2-tavip@google.com' "$patch" ||
+	fail 'the patch dropped the upstream link'
+grep -q '0003' "$patch" || fail 'the patch does not name 0003'
+grep -q '0041' "$patch" || fail 'the patch does not name 0041'
+files=$(grep '^diff --git ' "$patch")
+want='diff --git a/net/ipv4/tcp.c b/net/ipv4/tcp.c'
+[[ $files == "$want" ]] || fail "the patch does not edit only tcp.c: $files"
+
+python3 - "$patch" ci/tcp-zerocopy-leftover/zc.c ci/tcp-zerocopy-leftover/init \
+	ci/tcp-zerocopy-leftover/run.sh ci/tcp-zerocopy-leftover/w1.sh \
+	ci/tcp-zerocopy-leftover/harness-selftest ci/tcp-zerocopy-leftover/guest.config \
+	ci/tcp-zerocopy-leftover/console-drain.c .github/workflows/tcp-zerocopy-leftover.yml \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org <<'PY'
+import pathlib, sys
+for name in sys.argv[1:]:
+    pathlib.Path(name).read_bytes().decode("ascii")
+PY
+
+bash -n ci/tcp-zerocopy-leftover/run.sh
+bash -n ci/tcp-zerocopy-leftover/init
+bash -n ci/tcp-zerocopy-leftover/w1.sh
+bash -n ci/tcp-zerocopy-leftover/harness-selftest
+
+dmesg_at=$(grep -n 'dmesg -n 1' ci/tcp-zerocopy-leftover/init | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' ci/tcp-zerocopy-leftover/init | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+if grep -n 'tcp-zerocopy-leftover:' ci/tcp-zerocopy-leftover/init | head -n 1 | cut -d: -f1 |
+	awk -v dmesg="$dmesg_at" 'NR == 1 && $1 < dmesg { exit 1 }'; then
+	:
+else
+	fail 'a guest marker precedes dmesg -n 1'
+fi
+grep -q 'console-drain' ci/tcp-zerocopy-leftover/init || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' ci/tcp-zerocopy-leftover/init || fail 'console is not restored'
+grep -q '127.0.0.1' ci/tcp-zerocopy-leftover/init || fail 'loopback address is not installed'
+grep -q 'console-drain.c' ci/tcp-zerocopy-leftover/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/tcp-zerocopy-leftover/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'the guest does not extend the hung-task timeout'
+grep -q -- '-r /dev/kvm && -w /dev/kvm' ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'kvm is selected without a read and write check'
+grep -q 'timeout --kill-after=' ci/tcp-zerocopy-leftover/run.sh || fail 'qemu has no timeout'
+grep -q 'QEMU timed out' ci/tcp-zerocopy-leftover/run.sh || fail 'a qemu timeout is ignored'
+grep -q 'qemu exited' ci/tcp-zerocopy-leftover/run.sh || fail 'a qemu failure is ignored'
+grep -q 'KASAN:' ci/tcp-zerocopy-leftover/run.sh || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'a lockdep report is ignored'
+grep -q 'Kernel panic' ci/tcp-zerocopy-leftover/run.sh || fail 'a kernel panic is ignored'
+grep -q 'BUG:' ci/tcp-zerocopy-leftover/run.sh || fail 'a BUG report is ignored'
+grep -q 'Oops:' ci/tcp-zerocopy-leftover/run.sh || fail 'an Oops is ignored'
+grep -q 'tcp-zerocopy-leftover: kasan on' ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'the run does not require kasan'
+grep -q 'c1 -eq 0' ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'the run does not require a zero copy buffer'
+grep -q 'len2 -eq 4096' ci/tcp-zerocopy-leftover/run.sh ||
+	fail 'the run does not require the second map'
+grep -q 'set -euo pipefail' ci/tcp-zerocopy-leftover/w1.sh || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' ci/tcp-zerocopy-leftover/w1.sh || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' ci/tcp-zerocopy-leftover/w1.sh || fail 'W=1 does not keep the compiler log'
+grep -q 'net/ipv4/tcp.o' ci/tcp-zerocopy-leftover/w1.sh || fail 'W=1 does not build tcp.o'
+grep -q 'CONFIG_INET=y' ci/tcp-zerocopy-leftover/guest.config || fail 'IPv4 is not built in'
+grep -q 'CONFIG_KASAN_GENERIC=y' ci/tcp-zerocopy-leftover/guest.config ||
+	fail 'generic KASAN is not requested'
+grep -q 'CONFIG_KASAN_STACK=y' ci/tcp-zerocopy-leftover/guest.config ||
+	fail 'KASAN stack instrumentation is not requested'
+grep -q 'CONFIG_PROVE_LOCKING=y' ci/tcp-zerocopy-leftover/guest.config ||
+	fail 'lockdep is not requested'
+
+wf=.github/workflows/tcp-zerocopy-leftover.yml
+grep -q 'ubuntu-24.04' "$wf" || fail 'the workflow runner is not ubuntu-24.04'
+grep -q -F "branches: ['**']" "$wf" || fail 'the workflow does not run on every branch'
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail 'the workflow does not cancel superseded runs'
+grep -q 'permissions:' "$wf" || fail 'the workflow does not set permissions'
+grep -q 'contents: read' "$wf" || fail 'the workflow is not read-only'
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail 'checkout is not pinned'
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail 'cache is not pinned'
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail 'upload-artifact is not pinned'
+grep -q 'KERNEL=new' "$wf" || fail 'the workflow does not boot the patched kernel'
+grep -q 'KERNEL=old' "$wf" || fail 'the workflow does not boot the kernel without the patch'
+grep -q 'ACCEL=tcg' "$wf" || fail 'the guest is not forced onto tcg'
+grep -q 'SMP=2' "$wf" || fail 'the guest does not have 2 cpus'
+grep -q 'MEM=2G' "$wf" || fail 'the guest memory is not 2G'
+grep -q 'w1.sh' "$wf" || fail 'the workflow does not run the W=1 check'
+if grep -q '/dev/kvm' "$wf"; then
+	fail 'the workflow requires kvm'
+fi
+
+# Heading of the changelog section that carries the 0143 bullet. A later
+# line that merely mentions 0143 is not the bullet. Unreleased and a
+# promoted 7.4-20 section are both valid.
+changelog_heading() {
+	python3 - "$1" << 'PY'
+import sys
+heading = ""
+found = ""
+for line in open(sys.argv[1], encoding="ascii"):
+    if line.startswith("## "):
+        heading = line.strip()
+    if line.startswith("- `0143`"):
+        found = heading
+        break
+if not found:
+    raise SystemExit(2)
+print(found)
+PY
+}
+
+unreleased_has_bullet() {
+	python3 - "$1" << 'PY'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+for line in unreleased.splitlines():
+    if line.startswith("- `0143`"):
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+heading_ok() {
+	local heading=$1
+	[[ $heading == "## Unreleased" ]] && return 0
+	[[ $heading =~ ^##\ 7\.[0-9]+-[0-9]+\ -\ [0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && return 0
+	return 1
+}
+
+live=$(changelog_heading CHANGELOG.md) || fail 'CHANGELOG.md does not name 0143'
+heading_ok "$live" || fail "0143 is under an unexpected heading: $live"
+if [[ $live == "## Unreleased" ]]; then
+	unreleased_has_bullet CHANGELOG.md || fail 'the 0143 bullet is not under Unreleased'
+else
+	if unreleased_has_bullet CHANGELOG.md; then
+		fail 'a promoted changelog still has the 0143 bullet under Unreleased'
+	fi
+fi
+
+tmp=$(mktemp -d)
+python3 - CHANGELOG.md "$tmp/promoted.md" "$tmp/empty.md" "$tmp/decoy.md" "$tmp/stripped.md" "$tmp/junk.md" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+if "## Unreleased\n" not in text:
+    raise SystemExit("no Unreleased heading")
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+lines = [line for line in unreleased.splitlines() if line.startswith("- `0143`")]
+if not lines:
+    raise SystemExit("live Unreleased has no 0143 bullet")
+bullet = lines[0]
+rest_lines = [line for line in unreleased.splitlines() if line != bullet]
+body = "\n".join(rest_lines).strip("\n")
+tail = text.split("## Unreleased\n", 1)[1].split("\n## ", 1)[1]
+promoted = (
+    "## Unreleased\n\n"
+    "A later note can mention 0143 without being the bullet.\n\n"
+    "## 7.4-20 - 2026-12-31\n\n"
+    + bullet + "\n"
+    + body
+    + "\n## 7.4-21 - 2027-01-15\n\n"
+    + "- `0144` also mentions 0143 in passing.\n\n## "
+    + tail
+)
+empty = (
+    "## Unreleased\n"
+    "## 7.4-20 - 2026-12-31\n\n"
+    + bullet + "\n\n## "
+    + tail
+)
+decoy = (
+    "## Unreleased\n\n"
+    "- `0144` mentions 0143 before the real entry is not how this file is checked.\n\n"
+    "## 7.4-20 - 2026-12-31\n\n"
+    + bullet + "\n\n## "
+    + tail
+)
+stripped = text.replace(bullet + "\n", "", 1)
+junk = text.replace("## Unreleased\n", "## Notes\n", 1)
+pathlib.Path(sys.argv[2]).write_text(promoted, encoding="ascii")
+pathlib.Path(sys.argv[3]).write_text(empty, encoding="ascii")
+pathlib.Path(sys.argv[4]).write_text(decoy, encoding="ascii")
+pathlib.Path(sys.argv[5]).write_text(stripped, encoding="ascii")
+pathlib.Path(sys.argv[6]).write_text(junk, encoding="ascii")
+PY
+
+promoted=$(changelog_heading "$tmp/promoted.md") || fail 'promoted changelog lost 0143'
+[[ $promoted == "## 7.4-20 - 2026-12-31" ]] ||
+	fail "a tagged section was not accepted: $promoted"
+heading_ok "$promoted" || fail "tagged heading rejected: $promoted"
+if unreleased_has_bullet "$tmp/promoted.md"; then
+	fail 'the promoted Unreleased section still holds the 0143 bullet'
+fi
+python3 - "$tmp/promoted.md" << 'PY' || fail 'a later 0143 mention hid the bullet'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+if "0143" not in unreleased:
+    raise SystemExit("the decoy mention was dropped")
+if any(line.startswith("- `0143`") for line in unreleased.splitlines()):
+    raise SystemExit("the bullet stayed under Unreleased")
+PY
+
+empty=$(changelog_heading "$tmp/empty.md") || fail 'empty Unreleased lost 0143'
+[[ $empty == "## 7.4-20 - 2026-12-31" ]] ||
+	fail "an empty Unreleased heading was rejected: $empty"
+if unreleased_has_bullet "$tmp/empty.md"; then
+	fail 'an empty Unreleased section looked like it held the bullet'
+fi
+
+decoy=$(changelog_heading "$tmp/decoy.md") || fail 'a decoy bullet hid 0143'
+[[ $decoy == "## 7.4-20 - 2026-12-31" ]] ||
+	fail "a later mention was treated as the entry: $decoy"
+
+if changelog_heading "$tmp/stripped.md" >/dev/null 2>&1; then
+	fail 'a changelog without the 0143 bullet was accepted'
+fi
+if junk=$(changelog_heading "$tmp/junk.md"); then
+	heading_ok "$junk" && fail "a junk heading was accepted: $junk"
+fi
+rm -rf -- "$tmp"
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q 'tcp_zerocopy_receive' "$doc" || fail "tcp_zerocopy_receive missing from $doc"
+	grep -q '0003' "$doc" || fail "0003 missing from $doc"
+	grep -q '0041' "$doc" || fail "0041 missing from $doc"
+	grep -q 'PENDING_OLD\|PENDING_NEW' "$doc" && fail "measured line still pending in $doc"
+	grep -q 'c1=34' "$doc" || fail "unpatched copy byte missing from $doc"
+	grep -q 'len2=0' "$doc" || fail "unpatched second map missing from $doc"
+	grep -q 'c1=0' "$doc" || fail "patched copy byte missing from $doc"
+	grep -q 'len2=4096' "$doc" || fail "patched second map missing from $doc"
+	grep -q 'generic KASAN' "$doc" || fail "KASAN scope missing from $doc"
+done
+grep -q '0143-tcp-zerocopy-leftover.patch' docs/patches.org ||
+	fail 'docs/patches.org has no 0143 row'
+grep -q 'tcp-zerocopy-leftover.yml' README.md || fail 'README.md does not list the workflow'
+
+bash ci/tcp-zerocopy-leftover/run.sh --selftest
+bash ci/tcp-zerocopy-leftover/w1.sh --selftest
+echo 'tcp-zerocopy-leftover harness selftest: passed'
