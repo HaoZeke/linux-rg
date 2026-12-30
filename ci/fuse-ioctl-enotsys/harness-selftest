@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0146 and ci/fuse-ioctl-enotsys. No root, no kernel.
+# The changelog entry is accepted under ## Unreleased and, after a later
+# release moves that same text, under ## 7.4-20 - YYYY-MM-DD.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0146-fuse-ioctl-enotsys.patch
+dir=ci/fuse-ioctl-enotsys
+wf=.github/workflows/fuse-ioctl-enotsys.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q '^From 3ad2a1439bb8a3ff3f95ae47b80e7f0f2286b442 ' "$patch" ||
+	fail "patch dropped the upstream commit id"
+grep -q '^From: Stanislav Kinsburskii <skinsburskii@gmail.com>$' "$patch" ||
+	fail "patch dropped the author"
+grep -q '^Signed-off-by: Robet Byrnes <byrnes@wildpumpkin.net>$' "$patch" ||
+	fail "patch dropped the first Signed-off-by"
+grep -q '^Signed-off-by: Stanislav Kinsburskii <skinsburskii@gmail.com>$' "$patch" ||
+	fail "patch dropped the author Signed-off-by"
+grep -q '^Signed-off-by: Miklos Szeredi <mszeredi@redhat.com>$' "$patch" ||
+	fail "patch dropped the maintainer Signed-off-by"
+! grep -q '^Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q 'Kitline-Change:' "$patch" || fail "patch has Kitline-Change"
+grep -q 'no_ioctl' "$patch" || fail "patch does not cache no_ioctl"
+grep -q 'fuse_ioctl_out.result' "$patch" ||
+	fail "patch does not keep the per-command result"
+files=$(grep '^diff --git ' "$patch")
+want=$(printf '%s\n' \
+	'diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h' \
+	'diff --git a/fs/fuse/ioctl.c b/fs/fuse/ioctl.c')
+[[ $files == "$want" ]] || fail "patch does not edit the expected files: $files"
+! grep -q '^diff --git a/fs/fuse/file.c' "$patch" || fail "patch edits fs/fuse/file.c"
+
+for f in "$dir"/guest.config "$dir"/init "$dir"/fuse-ioctl.c "$dir"/run.sh \
+	"$dir"/w1.sh "$dir"/harness-selftest "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/harness-selftest ]] ||
+	fail "init, run.sh, w1.sh, and harness-selftest must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/init"
+bash -n "$dir/harness-selftest"
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'permissions:' "$wf" || fail "$wf has no permissions"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "checkout is not pinned"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "cache is not pinned"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "upload-artifact is not pinned"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'SMP=2' "$wf" || fail "$wf does not request 2 vCPUs"
+grep -q 'MEM=2G' "$wf" || fail "$wf does not request 2G"
+if grep -q 'contents: write' "$wf"; then
+	fail "$wf requests write permission"
+fi
+
+grep -qx 'CONFIG_FUSE_FS=y' "$dir/guest.config" || fail "guest.config has no FUSE"
+grep -qx 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -qx 'CONFIG_KASAN_STACK=y' "$dir/guest.config" ||
+	fail "guest.config has no KASAN stack instrumentation"
+grep -qx 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -qx 'CONFIG_DETECT_HUNG_TASK=y' "$dir/guest.config" ||
+	fail "guest.config has no hung task detection"
+grep -q 'if \[\[ -r /dev/kvm && -w /dev/kvm \]\]' "$dir/run.sh" ||
+	fail "run.sh does not check that /dev/kvm is readable and writable"
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' "$dir/run.sh" ||
+	fail "run.sh does not pass hung_task_timeout_secs"
+grep -q 'Kernel panic' "$dir/run.sh" || fail "run.sh does not treat Kernel panic as a fault"
+grep -q 'KASAN:' "$dir/run.sh" || fail "a KASAN report is ignored"
+grep -q 'possible circular locking' "$dir/run.sh" || fail "a lockdep report is ignored"
+grep -q 'QEMU timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "a qemu failure is ignored"
+grep -q 'fuse-ioctl-enotsys: kasan on' "$dir/run.sh" || fail "the run does not require kasan"
+grep -q 'ENOTTY' "$dir/run.sh" || fail "the run does not require ENOTTY"
+grep -q 'tcg,thread=multi' "$dir/run.sh" || fail "TCG does not use thread=multi"
+grep -q 'smp "${SMP:-2}"' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'm "${MEM:-2G}"' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'timeout --kill-after=' "$dir/run.sh" || fail "qemu has no timeout"
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' "$dir/run.sh"; then
+	fail "earlyprintk stays registered beside the serial console"
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' "$dir/run.sh" ||
+	fail "early boot text is not captured"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "W=1 has no pipefail"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "W=1 ignores a diagnostic"
+grep -q '| tee ' "$dir/w1.sh" || fail "W=1 does not keep the compiler log"
+grep -q 'fs/fuse/ioctl.o' "$dir/w1.sh" || fail "W=1 does not build ioctl.o"
+grep -q 'ENOSYS' "$dir/fuse-ioctl.c" || fail "the daemon does not return ENOSYS"
+grep -q 'FUSE_IOCTL' "$dir/fuse-ioctl.c" || fail "the daemon does not count FUSE_IOCTL"
+grep -q 'IOCTL_A' "$dir/fuse-ioctl.c" || fail "the client does not issue two ioctls"
+grep -q '62721' "$dir/fuse-ioctl.c" || fail "the client does not pin the first ioctl number"
+grep -q '62722' "$dir/fuse-ioctl.c" || fail "the client does not pin the second ioctl number"
+grep -q 'dmesg -n 1' "$dir/init" || fail "guest does not quiet the console"
+grep -q 'dmesg -n 7' "$dir/init" || fail "guest does not restore the console"
+grep -q '=== the guest' "$dir/init" || fail "guest has no marker"
+grep -q '=== dmesg' "$dir/init" || fail "guest does not dump dmesg"
+
+python3 - "$dir/init" << 'PY' || fail "dmesg -n 1 does not precede the guest marker"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "/bin/fuse-ioctl",
+    "echo '=== dmesg'",
+    "dmesg -n 7",
+    "debug_locks",
+    'init $failed checks failed',
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit("missing " + key)
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+PY
+
+# A line that starts with "- `0146`" is the changelog bullet. The
+# Unreleased body is the slice below. An empty Unreleased heading still
+# splits off, including when the next heading is ## 7.4-20 - YYYY-MM-DD
+# and a later bullet only mentions 0146.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+
+def unreleased_body(src):
+    return ("\n" + src.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+
+def bullet_lines(src):
+    return [line for line in src.splitlines() if line.startswith("- `0146`")]
+
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0146`"):
+        found = heading
+        break
+bullets = bullet_lines(text)
+if len(bullets) != 1 or not found:
+    raise SystemExit(1)
+body = unreleased_body(text)
+in_unreleased = any(line.startswith("- `0146`") for line in body.splitlines())
+if found == "## Unreleased":
+    raise SystemExit(0 if in_unreleased else 1)
+if re.match(r"^## 7\.4-20 - [0-9]{4}-[0-9]{2}-[0-9]{2}$", found) and not in_unreleased:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0146` caches an ENOSYS reply to FUSE_IOCTL.
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0146 as a neighbor
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0146 only as a number here.
+
+## 7.4-20 - 2026-12-31
+
+- `0146` caches an ENOSYS reply to FUSE_IOCTL.
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0146 as a neighbor
+EOF
+cat >"$tmp/tight.md" << 'EOF'
+## Unreleased
+## 7.4-20 - 2026-12-31
+- `0146` caches an ENOSYS reply to FUSE_IOCTL.
+## 7.4-19 - 2026-12-30
+- a later bullet mentions 0146 as a neighbor
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+## Unreleased
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0146 as a neighbor
+EOF
+cat >"$tmp/old-only.md" << 'EOF'
+## Unreleased
+
+## 7.4-19 - 2026-12-30
+
+- `0146` caches an ENOSYS reply to FUSE_IOCTL.
+EOF
+placement_ok "$tmp/unreleased.md" || fail "an Unreleased bullet was rejected"
+placement_ok "$tmp/promoted.md" || fail "an empty Unreleased heading above 7.4-20 was rejected"
+placement_ok "$tmp/tight.md" || fail "a tight 7.4-20 heading was rejected"
+if placement_ok "$tmp/missing.md"; then
+	fail "a changelog without the 0146 bullet was accepted"
+fi
+if placement_ok "$tmp/old-only.md"; then
+	fail "a bullet left under 7.4-19 was accepted"
+fi
+placement_ok CHANGELOG.md || fail "CHANGELOG.md does not keep 0146 under Unreleased"
+
+records_0146() {
+	local file=$1
+	grep -q '0146' "$file" || return 1
+	grep -q '3ad2a1439bb8' "$file" || return 1
+	grep -q 'ENOSYS' "$file" || return 1
+	grep -q 'ENOTTY' "$file" || return 1
+	grep -q 'FUSE_IOCTL' "$file" || return 1
+	grep -q '0036' "$file" || return 1
+	grep -q '0073' "$file" || return 1
+	grep -q '0115' "$file" || return 1
+	grep -q '0119' "$file" || return 1
+	grep -q 'fs/fuse/file.c' "$file" || return 1
+	grep -q 'generic KASAN' "$file" || return 1
+	grep -q 'fuse_ioctl_out.result' "$file" || return 1
+	grep -q 'debug_locks' "$file" || return 1
+	grep -q 'cmd=62721' "$file" || return 1
+	grep -q 'cmd=62722' "$file" || return 1
+	grep -q 'ioctls=2' "$file" || return 1
+	grep -q 'ioctls=1' "$file" || return 1
+	grep -q 'second_errno=25' "$file" || return 1
+	if grep '0146' "$file" | grep -q 'PENDING'; then
+		return 1
+	fi
+	return 0
+}
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	records_0146 "$doc" || fail "$doc does not record 0146"
+done
+grep -q '0146-fuse-ioctl-enotsys.patch' docs/patches.org ||
+	fail "docs/patches.org has no 0146 row"
+grep -q 'fuse-ioctl-enotsys.yml' README.md || fail "README.md does not list the workflow"
+grep -q 'ioctl.o' README.md || fail "README.md does not name ioctl.o"
+grep -q 'ioctl.o' CHANGELOG.md || fail "CHANGELOG.md does not name ioctl.o"
+grep -q 'ioctl.o' docs/patches.org || fail "docs/patches.org does not name ioctl.o"
+grep -q 'ioctl.o' docs/literature.org || fail "docs/literature.org does not name ioctl.o"
+
+ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
+	"$patch" "$dir/fuse-ioctl.c" "$dir/init" "$dir/run.sh" "$dir/w1.sh" \
+	"$dir/guest.config" "$dir/harness-selftest" "$wf" \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org || true)
+[[ -z $ascii ]] || fail "non-ascii byte: $ascii"
+
+bash "$dir/run.sh" --selftest
+bash "$dir/w1.sh" --selftest
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'fuse-ioctl-enotsys harness selftest: passed'
