@@ -10,8 +10,8 @@ Before and after for the shipped series are in
 which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
 and =0131=, which shipped in 7.4-18, for =0132= through =0138=,
-which shipped in 7.4-19. =0139=, =0142=, =0143=, =0144=, =0145=, and =0146=
-are not in a release tag yet. Those before and after are under
+which shipped in 7.4-19. =0139=, =0140=, =0142=, =0143=, =0144=, =0145=,
+and =0146= are not in a release tag yet. Those before and after are under
 Unreleased in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
@@ -929,6 +929,50 @@ off. The measured boots used TCG, not KVM.
 
 For this package: =ci/tcp-bind-odd-port= runs that guest. Drop =0139=
 when the base kernel has c7d11f97e8a2.
+
+* Brauner, 2026, PSI trigger write
+
+Reference: Christian Brauner, commit 62be324b54e440a055dc08b3ca6bdc11c9353aba
+("sched/psi: don't drop the last byte of a trigger write"), 4 Nov 2026.
+Linux 7.4 does not contain it. This package carries it as =0140=, which
+is unreleased.
+
+Recorded: =psi_write()= copied at most 32 bytes and stored a NUL in the
+last copied byte. A trigger written without a trailing newline lost its
+last digit. =Fixes: 0e94682b73bf ("psi: introduce psi monitor")=.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. =CONFIG_PSI=y= and PSI is not
+default-disabled. The command line sets
+=sysctl.kernel.hung_task_timeout_secs=600=. The guest writes
+=some 5000000 10000000= (21 bytes, no newline) to =/proc/pressure/cpu=,
+then writes those bytes plus a newline on a second open. That second
+write is 22 bytes. Only =kernel/sched/psi.c= changes. The hunk is 7
+lines later than upstream and applies with no edit. =0088= edits
+=kernel/sched/psi.c= and does not edit =psi_write()=. This patch does
+not edit =include/linux/psi_types.h=. The unpatched =uname -rv= was
+=7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=. Without
+the patch the result was =psi-trigger: result kernel=old bare_len=21 bare=-1 bare_errno=22 nl_len=22 nl=22 nl_errno=0=.
+The bare write returned =-EINVAL=. The last byte had become NUL, so the
+window parsed as 1000000 and the threshold 5000000 was larger than that
+window. The patched =uname -rv= was =7.4.0 #2 SMP PREEMPT_DYNAMIC Sun,
+28 Dec 2025 00:00:00 +0000=. With the patch the result was
+=psi-trigger: result kernel=new bare_len=21 bare=21 bare_errno=0 nl_len=22 nl=22 nl_errno=0=.
+The bare write returned 21. The newline write returned 22 on both
+kernels. Neither guest reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1. The init check count was 0. The log prints
+=BORE CPU Scheduler modification 7.0.6=. =kernel/sched/psi.o= has no
+warning with =W=1= for GCC or Clang, with generic KASAN and lockdep.
+=psi.c= is included by =build_utility.c=, so that command sets
+=KASAN_SANITIZE_psi.o=y=. The booted image instruments the same file
+through =build_utility.o=. The guest does not measure a window above
+10000000, a zero threshold, or a second trigger on the same file
+descriptor. It is not a timing test. The shipping config leaves KASAN
+and lockdep off. The measured boots used TCG, not KVM.
+
+For this package: =ci/psi-trigger-last-byte= runs that guest. Drop
+=0140= when the base kernel has 62be324b54e4.
 
 * Maluka, 2026, max_vcpu_ids bounds
 

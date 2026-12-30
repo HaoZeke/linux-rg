@@ -44,7 +44,44 @@ reason for each patch.
     MPTCP is not measured. The shipping config leaves KASAN and lockdep
     off. The measured boots used TCG, not KVM. Drop the patch when the
     base kernel has c7d11f97e8a2.
-
+- `0140` keeps the last byte of a PSI trigger write. It is Christian
+  Brauner's `62be324b54e4` ("sched/psi: don't drop the last byte of a
+  trigger write"), which Linux 7.4 does not contain. Only
+  `kernel/sched/psi.c` changes. The hunk is 7 lines later than upstream
+  and applies with no edit. `0088` edits `kernel/sched/psi.c`, adding a
+  tracepoint include and a trace in `psi_avgs_work`. It does not edit
+  `psi_write()`. This patch does not edit `include/linux/psi_types.h`.
+  `psi_write()` copied at most 32 bytes and stored a NUL in the last
+  copied byte. A write of `some 5000000 10000000` is 21 bytes and has
+  no newline. The last byte became NUL, so the window parsed as
+  1000000. The threshold 5000000 is larger than that window, and the
+  write returned `-EINVAL`. The parser now copies at most 31 bytes and
+  stores the NUL after them. A write returns the caller's byte count.
+  The newline form is those 21 bytes plus a newline, 22 bytes, on a
+  second open.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. `CONFIG_PSI=y` and PSI is not default-disabled. The
+    command line sets `sysctl.kernel.hung_task_timeout_secs=600`. This
+    machine has no `/dev/kvm`. `uname` prints 7.4.0. The log prints
+    `BORE CPU Scheduler modification 7.0.6`.
+  - The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28
+    Dec 2025 00:00:00 +0000`. Without this patch the result was
+    `psi-trigger: result kernel=old bare_len=21 bare=-1 bare_errno=22 nl_len=22 nl=22 nl_errno=0`.
+  - The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28
+    Dec 2025 00:00:00 +0000`. With this patch the result was
+    `psi-trigger: result kernel=new bare_len=21 bare=21 bare_errno=0 nl_len=22 nl=22 nl_errno=0`.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0.
+    `kernel/sched/psi.o` has no warning with `W=1` for GCC or Clang,
+    with generic KASAN and lockdep. `psi.c` is included by
+    `build_utility.c`, so that `W=1` command sets
+    `KASAN_SANITIZE_psi.o=y`. The booted image instruments the same file
+    through `build_utility.o`.
+  - The guest does not measure a window above 10000000, a zero
+    threshold, or a second trigger on the same file descriptor. It is
+    not a timing test. The shipping config leaves KASAN and lockdep
+    off. Drop the patch when the base kernel has 62be324b54e4.
 - `0142` rejects `KVM_SET_BOOT_CPU_ID` when the id is `max_vcpu_ids`.
   It is Dmytro Maluka's `c36d436e7335` ("KVM: x86: Fix off-by-one in
   max_vcpu_ids bounds checks"), which Linux 7.4 does not contain. Only
@@ -102,7 +139,6 @@ reason for each patch.
   - `arch/x86/kvm/x86.o` has no warning with `W=1` for GCC or Clang,
     with generic KASAN and lockdep. Drop the patch when the base kernel
     has `c36d436e7335`.
-
 - `0143` stops `tcp_zerocopy_receive()` from copying a leftover out of the
   next page after a full mapping. It is Octavian Purdila's `0c4c1066d3ed`
   ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"), which
@@ -155,7 +191,6 @@ reason for each patch.
     remain. That is below a page and above the 64-byte buffer, so the
     second call returns length 0 without writing the copy buffer.
     Drop the patch when the base kernel has 0c4c1066d3ed.
-
 - `0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request would change
   the policy or the class. It is Mathieu Desnoyers's `9e86bd0f478d`
   ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the
@@ -189,7 +224,6 @@ reason for each patch.
     while keeping `SCHED_OTHER`, and it does not read `total_bw`. The
     measured boots used TCG, not KVM. `ci/sched-keep-params` runs the
     guest. Drop this patch when the base kernel has 9e86bd0f478d.
-
 - `0145` reads a volume argument only for the control ioctls that use
   one. It is Filipe Manana's `9420a407be0c` ("btrfs: fix incorrect
   memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES"), which Linux 7.4
@@ -233,7 +267,6 @@ reason for each patch.
     The shipping config leaves KASAN and lockdep off. The measured
     boots used TCG, not KVM. Drop this patch when the base kernel
     has 9420a407be0c.
-
 - `0146` caches an `ENOSYS` reply to `FUSE_IOCTL`. It is Stanislav
   Kinsburskii's `3ad2a1439bb8` ("fuse: cache unsupported ioctl requests"),
   which Linux 7.4 does not contain. `fs/fuse/fuse_i.h` and `fs/fuse/ioctl.c`

@@ -1,0 +1,75 @@
+#!/bin/sh
+# First process of the guest. psi.kernel on the command line is old or
+# new. old is the series without 0140. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+echo '=== the guest'
+
+uname -rv
+
+hung=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || echo missing)
+echo "psi-trigger: hung_task_timeout_secs=$hung"
+if [ "$hung" != 600 ]; then
+	echo 'FAIL  hung_task_timeout_secs is not 600'
+	failed=$((failed + 1))
+fi
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'psi-trigger: kasan on'
+else
+	echo 'FAIL  kasan is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'psi-trigger: lockdep on'
+else
+	echo 'FAIL  lockdep is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/pressure/cpu ]; then
+	echo 'psi-trigger: pressure readable'
+else
+	echo 'FAIL  /proc/pressure/cpu is missing'
+	failed=$((failed + 1))
+fi
+
+if [ -x /bin/psi-trigger ]; then
+	psi-trigger || failed=$((failed + 1))
+else
+	echo 'FAIL  psi-trigger is missing'
+	failed=$((failed + 1))
+fi
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 7 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "psi-trigger: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL  debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "psi-trigger: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f

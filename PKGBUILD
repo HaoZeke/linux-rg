@@ -157,6 +157,7 @@ _patches=(
   0137-kvm-set-vcpu-events.patch
   0138-so-passcred-thread.patch
   0139-tcp-bind-odd-port.patch
+  0140-psi-trigger-last-byte.patch
   0142-kvm-max-vcpu-id.patch
   0143-tcp-zerocopy-leftover.patch
   0144-sched-keep-params.patch
