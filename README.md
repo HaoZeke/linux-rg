@@ -90,6 +90,7 @@ The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
 The before and after for `0139` through `0146`, which shipped in v7.4-20:
 `CHANGELOG.md`.
+`0147` is unreleased. Its before and after are in `CHANGELOG.md`.
 `0149` is not in a tagged release. `drivers/platform/x86/intel/pmc/core.o`
 was compiled with `make W=1` for GCC and Clang, and the 122-patch series
 replayed with `patch -Np1 -F0`. A suspend longer than 71.6 minutes is still
@@ -237,6 +238,7 @@ block does not match.
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
 | 0145 | btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES | Filipe Manana <fdmanana@suse.com>: In btrfs_control_ioctl() we always assume the argument from user space matches a 4096 bytes buffer, for a struct btrfs_ioctl_vol_args. commit 9420a407be0c |
 | 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
+| 0147 | tick/nohz: Reset got_idle_tick when entering dynticks idle | Marco Crivellari <marco.crivellari@suse.com>: A tick firing after the last tick_nohz_idle_got_tick() and before tick_nohz_idle_exit() leaves got_idle_tick set, and the next cpuidle_idle_call() then assumes that a later dynticks idle period was ended by the tick. commit beac82621024 |
 | 0149 | platform/x86/intel/pmc: Don't truncate HW sleep time and match an enabled LPM latch | HyeongJun An <sammiee5311@gmail.com>: Backport of a3418c3fe52e16f25953e63524bf63df3f98809e ("platform/x86/intel/pmc: Don't truncate HW sleep time to 32 bits") by HyeongJun An and 6af355b5a0125871f0ede905c303b80bfae34d7e ("platform/x86/intel/pmc: Fix mode check in pmc_core_lpm_latch_mode_write()") by Ian Rogers. commit a3418c3fe52e |
 | 0150 | r8169: hold runtime PM reference while link is up | Brian Norris <briannorris@chromium.org>: Backport of 4b1a661697a3 and b297340771f7, which mainline merged after Linux 7.4 and which Linux 7.4 does not contain. commit 4b1a661697a3 |
 | 0151 | platform/x86: thinkpad_acpi: Update charge_stop after it was applied and default it to 100 | Tom Hu <huxiaoying@kylinos.cn>: Backport of 9922b7609948781556189d6494508823de6b0fb2 ("platform/x86: thinkpad_acpi: Update charge_stop only after it was applied") and 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when unsupported"). commit 8ccaa116651b |
@@ -922,6 +924,46 @@ guest.
 | --- | --- | --- | --- |
 | `0146`, two ioctls after `FUSE_IOCTL` returns `ENOSYS` | `ioctls=2` `cmd=62722` `second_errno=25` | `ioctls=1` `second_errno=25` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the second request is forwarded without the patch |
 
+`0147` clears `got_idle_tick` when a CPU enters dynticks idle, so a tick
+from the previous period is not reported again. Only
+`kernel/time/tick-sched.c` changes. The hunk applies at line 1243 with
+no offset, on top of `0116`. `0116` is unchanged. Nothing else in `0000`
+through `0146` edits that file. `tick_nohz_idle_exit()` does not clear
+the flag. The clear is a plain store after the `TS_FLAG_INIDLE` early
+return. This tree does not use `WRITE_ONCE` for the flag.
+
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+lockdep. This machine has no `/dev/kvm`. CPU 0 stays in a busy loop so
+it remains the timekeeper. CPU 1 reads `/proc/nohz-reset-got-idle-tick`.
+That proc file is not part of the series. The probe calls
+`tick_nohz_idle_enter()`, then `tick_sched_do_timer()`, then
+`tick_nohz_idle_exit()`, then `tick_nohz_idle_enter()` again. It does
+not wait for the timer IRQ and does not take `jiffies_lock`. The
+unpatched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025
+00:00:00 +0000`. Without this patch the result was `nohz-reset-got-idle-tick: result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+The guest printed `FAIL stale got_idle_tick remains set` and
+`nohz-reset-got-idle-tick test: 1 checks failed`. The patched `uname -rv`
+was `7.4.0 #3 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. With
+this patch the result was `nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+The guest printed `ok stale got_idle_tick cleared` and
+`nohz-reset-got-idle-tick test: 0 checks failed`. The gate printed
+`ok: KERNEL=new cleared=1 reported=0`.
+
+Neither guest reported a KASAN fault, a lockdep warning, or a kernel
+panic, and `debug_locks` stayed 1. `kernel/time/tick-sched.o` has no
+warning with `W=1` for GCC or Clang, with generic KASAN and lockdep,
+and that object does not include the probe. The shipping config leaves
+KASAN and lockdep off. The measured boots used TCG, not KVM. The same
+build directory linked `#2` and then `#3`. The probe does not exercise
+the polling-broadcast path or a schedule-out race.
+`ci/nohz-reset-got-idle-tick` runs that guest. Drop it when the base
+kernel has beac82621024.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0147`, stale `got_idle_tick` on the next dynticks idle entry | `after=1` `reported=1` `cleared=0` | `after=0` `reported=0` `cleared=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; CPU 0 stays the timekeeper |
+
 `0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
 and stops `pmc_core_lpm_latch_mode_write()` from reading an uninitialized
 mode. It is HyeongJun An's `a3418c3fe52e16f25953e63524bf63df3f98809e` and
@@ -1286,7 +1328,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`,
 v7.4-18 shipped `0125` through `0131`,
 v7.4-19 shipped `0132` through `0138`, and
-v7.4-20 shipped `0139` through `0146`.
+v7.4-20 shipped `0139` through `0146`. `0147` is unreleased.
 `0149` has no row in the tables below. It is compile-verified and
 strict-replay verified. A suspend longer than 71.6 minutes needs the
 Intel PCH on `rgx1gen11`, `rglat5340`, or `rgSURFLat`.
@@ -1480,6 +1522,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/net-fq-vsock.yml` -- `fq` on an Ethernet device and `/dev/vhost-vsock`, in a virtual machine
 - `.github/workflows/net-secret.yml` -- ICMP Timestamp replies and the TCP secret of a network namespace, with `0061` and without it
 - `.github/workflows/nohz-poll-tick.yml` -- the local timer after polling idle on a `nohz_full` CPU, with `0116` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/nohz-reset-got-idle-tick.yml` -- `got_idle_tick` across two dynticks idle periods, with `0147` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine

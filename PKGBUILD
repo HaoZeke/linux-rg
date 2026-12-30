@@ -164,6 +164,7 @@ _patches=(
   0144-sched-keep-params.patch
   0145-btrfs-features-ioctl.patch
   0146-fuse-ioctl-enotsys.patch
+  0147-nohz-reset-got-idle-tick.patch
   0149-intel-pmc-s0ix-u64.patch
   0150-r8169-runtime-pm-link-up.patch
   0151-thinkpad-acpi-charge-stop.patch
