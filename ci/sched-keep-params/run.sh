@@ -41,7 +41,7 @@ export KBUILD_BUILD_TIMESTAMP
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 kernel_kind=${KERNEL:-new}
-fault='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|\] WARNING:|possible circular locking|suspicious RCU|Kernel panic'
+fault='KASAN:|UBSAN:|Oops:|BUG:|INFO: (task|rcu|possible|trying to register non-static key|lockdep is turned off)|(^WARNING:|\] WARNING:)|possible circular locking|suspicious RCU|Kernel panic'
 
 die() {
 	printf 'FAIL: %s\n' "$1" >&2
@@ -197,6 +197,16 @@ EOF
 	printf 'Kernel panic - not syncing: Fatal exception\n' >>"$bad"
 	out=$(check_log "$bad" new 0 2>&1 || true)
 	grep -q 'reported a fault' <<<"$out" || die "a kernel panic was not reported: $out"
+	bad=$tmp/warn.log
+	cp -- "$tmp/new.log" "$bad"
+	printf 'WARNING: CPU: 0 PID: 1 at kernel/sched/syscalls.c:1\n' >>"$bad"
+	out=$(check_log "$bad" new 0 2>&1 || true)
+	grep -q 'reported a fault' <<<"$out" || die "a warning was not reported: $out"
+	bad=$tmp/warn-stamp.log
+	cp -- "$tmp/new.log" "$bad"
+	printf '[    1.000000] WARNING: CPU: 0 PID: 1 at kernel/sched/syscalls.c:1\n' >>"$bad"
+	out=$(check_log "$bad" new 0 2>&1 || true)
+	grep -q 'reported a fault' <<<"$out" || die "a timestamped warning was not reported: $out"
 	bad=$tmp/switched.log
 	sed 's/batch_policy=0/batch_policy=3/' "$tmp/old.log" >"$bad"
 	out=$(check_log "$bad" old 0 2>&1 || true)
