@@ -5,6 +5,209 @@ reason for each patch.
 
 ## Unreleased
 
+- `0147` clears `got_idle_tick` when `tick_nohz_idle_enter()` starts a
+  dynticks idle period. It is Marco Crivellari's `beac82621024`
+  ("tick/nohz: Reset got_idle_tick when entering dynticks idle"), which
+  Linux 7.4 does not contain. Only `kernel/time/tick-sched.c` changes.
+  The hunk applies at line 1243 with no offset, on top of `0116`.
+  `0116` is unchanged. Nothing else in `0000` through `0146` edits
+  `tick-sched.c`. A tick after the last `tick_nohz_idle_got_tick()` and
+  before `tick_nohz_idle_exit()` leaves the flag set, so the next
+  dynticks period looks already ended. `tick_nohz_idle_exit()` does not
+  clear the flag. The clear now runs on entry, after the `TS_FLAG_INIDLE`
+  early return, and it is a plain store. This tree does not use
+  `WRITE_ONCE` for the flag.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. This machine has no `/dev/kvm`. The guest keeps CPU 0
+    in a busy loop so that CPU remains the timekeeper, and reads
+    `/proc/nohz-reset-got-idle-tick` on CPU 1. That file is added by
+    `ci/nohz-reset-got-idle-tick/probe.hook.patch` and is not part of
+    the series. The probe calls `tick_nohz_idle_enter()`, then
+    `tick_sched_do_timer()` so the idle tick sets the flag, then
+    `tick_nohz_idle_exit()`, then `tick_nohz_idle_enter()` again. It
+    does not wait for the timer IRQ, and it does not run on the
+    timekeeper, so the call does not take `jiffies_lock`. `why=0`,
+    `stopped=0`, `skipped=0`, `cpu=1`, and `timer_cpu=0`. The unpatched
+    `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - Without this patch the result was `nohz-reset-got-idle-tick: result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+    The guest printed `FAIL stale got_idle_tick remains set` and
+    `nohz-reset-got-idle-tick test: 1 checks failed`.
+  - With this patch the `uname -rv` was `7.4.0 #3 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The result was `nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+    The guest printed `ok stale got_idle_tick cleared` and
+    `nohz-reset-got-idle-tick test: 0 checks failed`.
+    The gate printed `ok: KERNEL=new cleared=1 reported=0`.
+  - Both guests printed `KernelAddressSanitizer initialized (generic)`
+    and `BORE CPU Scheduler modification 7.0.6 by Masahito Suzuki`.
+    Neither guest reported a KASAN fault, a lockdep warning, or a
+    kernel panic. `debug_locks` stayed 1. `kernel/time/tick-sched.o`
+    has no warning with `W=1` for GCC or Clang, with generic KASAN and
+    lockdep, and that object does not include the probe. The shipping
+    config leaves KASAN and lockdep off. The measured boots used TCG,
+    not KVM. The probe does not exercise the polling-broadcast path or
+    a schedule-out race. The same build directory linked the unpatched
+    image as `#2` and the patched image as `#3`. The command line was
+    `nohzreset.kernel=old` and `nohzreset.kernel=new`.
+
+- `0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
+  and stops `pmc_core_lpm_latch_mode_write()` from reading an
+  uninitialized mode. It is HyeongJun An's
+  `a3418c3fe52e16f25953e63524bf63df3f98809e` ("platform/x86/intel/pmc:
+  Don't truncate HW sleep time to 32 bits") and Ian Rogers's
+  `6af355b5a0125871f0ede905c303b80bfae34d7e` ("platform/x86/intel/pmc:
+  Fix mode check in pmc_core_lpm_latch_mode_write()"). Linux 7.4 does
+  not contain them. Only `drivers/platform/x86/intel/pmc/core.c`
+  changes. The hunks apply with fuzz 0. Nothing else in the series
+  edits that file. `pm_report_hw_sleep_time()` already takes a `u64`.
+  The caller cast the microsecond delta to `u32`, so a suspend longer
+  than 71.6 minutes was reported modulo 2^32 us. Upstream recorded a
+  Tiger Lake suspend of 22559 s whose `last_hw_sleep` read 1085 s.
+  The LPIT value modulo 2^32 us is 1084 s. The cast is gone. A wrapped
+  32-bit counter adds one scaled period. The latch write compared
+  `mode` with `m` after `pmc_for_each_mode()`, which leaves `m`
+  unassigned when every LPM substate is disabled. It now sets
+  `matched` only for an enabled substate. `CONFIG_INTEL_PMC_CORE` is
+  `m` on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
+  `linux-rg-s0ix-preflight` reads `slp_s0_residency_usec`. That file
+  is not `last_hw_sleep`.
+  - Compile check, not a residency check. `make W=1
+    drivers/platform/x86/intel/pmc/core.o` with
+    `CONFIG_INTEL_PMC_CORE=m`. GCC is `gcc (Ubuntu
+    13.3.0-6ubuntu2~24.04.1) 13.3.0`. Clang is `Ubuntu clang version
+    18.1.3 (1ubuntu1)`. The warning count is 0 for each compiler.
+  - Strict replay of 122 patches, `0000` through `0149`, with
+    `patch -Np1 -F0`. Each hunk's context is unique. No hunk was
+    rejected and no hunk applied with fuzz.
+  - A suspend longer than 71.6 minutes is not in this record. QEMU has
+    no Intel PCH PMC. Compare `last_hw_sleep` with the LPIT delta on
+    `rgx1gen11`, `rglat5340`, or `rgSURFLat`. The latch write with
+    every substate disabled was not run on hardware. Drop the patch
+    when the base kernel has a3418c3fe52e and 6af355b5a012.
+
+- `0150` holds a runtime PM reference while the link is up. It is Brian
+  Norris's `4b1a661697a3` ("r8169: hold runtime PM reference while link
+  is up") and `b297340771f7` ("r8169: convert to runtime PM autosuspend
+  and drop runtime_idle"), which Linux 7.4 does not contain. The commits
+  are `4b1a661697a3255123ab3ab4eea882131c8b1515` and
+  `b297340771f71d758b5106dddfdcf7e19a21e6a0`. Only
+  `drivers/net/ethernet/realtek/r8169_main.c` changes. That file matches
+  the parent of `4b1a661697a3`, so each hunk applies with no offset and
+  fuzz 0. Nothing else in the series edits that file. `9d71a9bfd9cb` is
+  already in v7.4 and is not in this patch.
+  Phylink calls `.mac_link_up()` before `netif_carrier_on()`.
+  `rtl8169_runtime_idle()` then saw the carrier down and scheduled a
+  suspend for 10 seconds later, which could suspend a live link.
+  Upstream found that race by inspection.
+  `rtl_mac_link_up()` now calls `pm_runtime_get()`, and
+  `rtl_mac_link_down()` calls `pm_runtime_put_autosuspend()`. Phylink
+  pairs those calls, including from `phylink_stop()` on close. The get
+  and the put are asynchronous, so `rtl8169_runtime_suspend()` does not
+  take `rtnl_lock()` on the link path.
+  `local_pci_probe()` takes a usage reference before `rtl_init_one()`.
+  While DASH is enabled that reference stays, so the device does not
+  runtime-suspend. When DASH is off and `pci_dev_run_wake()` is true,
+  probe sets a 10 second autosuspend delay and drops the reference with
+  `pm_runtime_put_autosuspend()`. `rtl_remove_one()` takes it back with
+  `pm_runtime_get_noresume()` and disables autosuspend.
+  `pci_device_remove()` drops the probe reference after `remove`.
+  Open and close each call `pm_runtime_get_sync()` and
+  `pm_runtime_put_autosuspend()`, including the open error paths that
+  jump to `out`. The four LED helpers still use
+  `pm_runtime_resume_and_get()`, which leaves the counter unchanged on
+  failure, and now drop the reference with `pm_runtime_put_autosuspend()`.
+  `rtl8169_get_stats64()` still pairs `pm_runtime_get_noresume()` with
+  `pm_runtime_put_noidle()`. `rtl8169_runtime_idle()` is removed.
+  - The upstream author compile-tested only. Verified here by
+    `make W=1 drivers/net/ethernet/realtek/r8169_main.o` with
+    `CONFIG_R8169=m`. GCC was `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`
+    and reported 0 warnings. Clang was `Ubuntu clang version 18.1.3 (1ubuntu1)`
+    and reported 0 warnings. The 125-patch series replays with
+    `patch -Np1 -F0` and `scripts/linux-rg-reject-audit.py --unique`.
+  - A live check, with the cable in, that `power/runtime_status` stays
+    active and the link does not drop after 10 seconds, and with the
+    cable out, that the device autosuspends, needs a physical RTL8125
+    and its PHY on `rgam5terra`, with `power/control` set to `auto`.
+    PCI leaves `power/control` at `on`. QEMU does not emulate that PHY.
+  - Drop the patch when the base kernel has 4b1a661697a3 and
+    b297340771f7.
+
+- `0151` updates the ThinkPad `charge_stop` cache only after the EC
+  accepts the write, and defaults that cache to 100 when `GET_STOP` is
+  missing. It is Tom Hu's `9922b7609948781556189d6494508823de6b0fb2`
+  ("platform/x86: thinkpad_acpi: Update charge_stop only after it was
+  applied") and `8ccaa116651bd33e0ec9a80cf41ad753e39dfa04`
+  ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when
+  unsupported"), which Linux 7.4 does not contain. Only
+  `drivers/platform/x86/lenovo/thinkpad_acpi.c` changes. The probe hunk
+  applies at line 9698 and the store hunk at line 9847, with fuzz 0.
+  Nothing else in the series edits that file. The procfs and hotkey-lock
+  rewrite is not included. The store used to set `charge_stop` before
+  `tpacpi_battery_set()` and return `-EINVAL` on failure, so a failed
+  EC write left the cache ahead of the hardware. A later `charge_start`
+  write was checked against a stop the EC had not accepted. The cache
+  is now written after a successful call, and failure returns `-ENODEV`.
+  A requested stop of 100 is still sent to the EC as 0. A missing
+  `GET_STOP` left the cached stop at 0 after the probe memset, which
+  rejects every `charge_start` above 0. The probe now sets the cached
+  stop to 100 first. A successful `GET_STOP` overwrites that default.
+  `GET_STOP` on the ThinkPad X1 Carbon Gen 11 (`rgx1gen11`) was not
+  read from that EC. When the firmware provides `GET_STOP`, the probe
+  overwrites the default, and the cache-after-success change is the
+  one that changes that machine.
+  `charge_control_end_threshold` is the sysfs name of the stop
+  threshold.
+  - On this branch the series is 124 patches, `0000` through `0152`,
+    including `0149` and `0151`. Each applies with `patch -Np1 -F0`.
+    On the tree after `0146`,
+    `scripts/linux-rg-reject-audit.py --unique` reports no ambiguous
+    hunk in this patch.
+  - `drivers/platform/x86/lenovo/thinkpad_acpi.o` was built with
+    `make W=1` and `CONFIG_THINKPAD_ACPI=m` on the patched Linux 7.4
+    tree. The base config is x86 defconfig, which sets
+    `CONFIG_WERROR=y`.
+    GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
+    Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`.
+    The GCC log has 0 warnings. The Clang log has 0 warnings.
+  - A live read and write of `charge_control_end_threshold` needs the
+    ThinkPad EC HKEY firmware (`rgx1gen11`). This record does not
+    include that read or write. Drop the patch when the base kernel
+    has 9922b7609948 and 8ccaa116651b.
+
+- `0152` restores Intel RAPL package power limits after hibernation. It is
+  Sebastien WALD's `a41dba949a2e` ("powercap: intel_rapl: Restore power
+  limits after hibernation"), which Linux 7.4 does not contain. The patch
+  file keeps that commit's message and its Fixes, Acked-by, Link, and
+  Signed-off-by trailers. Only `drivers/powercap/intel_rapl_common.c`
+  changes. The hunk applies at line 1878 with fuzz 0 and no offset.
+  Nothing else in the series edits that file. `rapl_pm_callback()` saves
+  the limits on `PM_SUSPEND_PREPARE` and restores them on
+  `PM_POST_SUSPEND`. Hibernation boots through firmware again, which puts
+  the default PL2 back. thermald does not rewrite a target it still
+  considers current. `PM_HIBERNATION_PREPARE` and `PM_POST_HIBERNATION`
+  now save and restore the same way. The saved values are in the
+  hibernation image. This patch does not include `3ffbc4daece4`.
+  - `drivers/powercap/intel_rapl_common.o` is compile-verified with
+    `make W=1` on the patched Linux 7.4 tree. `CONFIG_INTEL_RAPL=m`
+    selects `CONFIG_INTEL_RAPL_CORE=m`, and that symbol builds the
+    object. Linux 7.4 has no `CONFIG_INTEL_RAPL_COMMON` symbol, so that
+    name does not remain in `.config`. The measured lines were
+    `CONFIG_POWERCAP=y`, `CONFIG_INTEL_RAPL_CORE=m`, and
+    `CONFIG_INTEL_RAPL=m`. `CONFIG_WERROR=y` came from defconfig.
+  - GCC 13.3.0 (`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`) reported
+    0 warnings. Clang 18.1.3 (`Ubuntu clang version 18.1.3 (1ubuntu1)`)
+    reported 0 warnings. Both compiler commands defined
+    `KBUILD_EXTRA_WARN1`. Each `W=1` log was 18 lines and contained no
+    `warning:` line and no `error:` line. The build exited 0.
+  - The series is strict-replay verified. It is 123 patches, `0000`
+    through `0152`, including `0149`. Each patch applied with
+    `patch -Np1 -F0`, and `scripts/linux-rg-reject-audit.py --unique`
+    printed nothing. `scripts/linux-rg-reject-audit` also printed nothing.
+  - Live PL1/PL2 persistence across hibernation was not measured. It
+    needs physical Intel laptop hardware (`rgx1gen11`, `rglat5340`,
+    `rgSURFLat`). QEMU has no RAPL MSRs that firmware reprograms. Drop
+    the patch when the base kernel has a41dba949a2e.
+
 - `0153` ignores an empty ACPI `_CST` table and adds `prefer_cst`, which
   tries `_CST` before `_LPI`. It is Rafael J. Wysocki's `61f0ab20b98e`
   ("intel_idle: Disregard ACPI _CST evaluation returning no states") and

@@ -1,0 +1,78 @@
+From a3418c3fe52e16f25953e63524bf63df3f98809e Mon Sep 17 00:00:00 2001
+From: HyeongJun An <sammiee5311@gmail.com>
+Date: Tue, 17 Nov 2026 10:29:06 +0900
+Subject: [PATCH] platform/x86/intel/pmc: Don't truncate HW sleep time and match an enabled LPM latch
+
+Backport of a3418c3fe52e16f25953e63524bf63df3f98809e ("platform/x86/intel/pmc: Don't truncate HW sleep time to 32 bits") by HyeongJun An and 6af355b5a0125871f0ede905c303b80bfae34d7e ("platform/x86/intel/pmc: Fix mode check in pmc_core_lpm_latch_mode_write()") by Ian Rogers. Linux 7.4 does not contain them. Only drivers/platform/x86/intel/pmc/core.c changes. The hunks apply with no edit. Nothing else in the series edits that file.
+
+a3418c3fe52e16f25953e63524bf63df3f98809e. pmc_core_is_s0ix_failed() casts the S0ix residency delta to u32 before it calls pm_report_hw_sleep_time(). The delta is already in microseconds, so any suspend longer than 71.6 minutes is reported modulo 2^32 us. The limit set by pm_report_max_hw_sleep() is 2^32 counter ticks, which is 145.6 hours with the 122 us step. On a Tiger Lake laptop, one suspend raised the LPIT S0ix residency by 22559 s, but last_hw_sleep reads 1085 s. The LPIT value modulo 2^32 us is 1084 s. The cast also hid a wrap of the 32-bit counter during a suspend. Without it, the u64 difference of the scaled values becomes huge. Drop the cast and add one counter period when the counter wrapped.
+
+6af355b5a0125871f0ede905c303b80bfae34d7e. In pmc_core_lpm_latch_mode_write(), when pmc->num_lpm_modes is 0, pmc_for_each_mode() ends without assigning m. The check of mode against m then reads uninitialized stack memory. With the stack left at 0, a write of S0i2.0 latches a disabled substate. Record an explicit match against an enabled substate instead. Upstream found this with Clang -Wconditional-uninitialized and checked the object build, not a machine whose LPM substates are all disabled.
+
+Fixes: ddd66d634735 ("platform/x86/intel/pmc: core: Report duration of time in HW sleep state")
+Fixes: 8074a79fad2e ("platform/x86: intel_pmc_core: Add option to set/clear LPM mode")
+Fixes: e35ee8ee498d ("platform/x86: intel/pmc: Remove unused param idx from pmc_for_each_mode()")
+Signed-off-by: HyeongJun An <sammiee5311@gmail.com>
+Signed-off-by: Ian Rogers <irogers@google.com>
+Link: https://patch.msgid.link/20261117012906.1637402-1-sammiee5311@gmail.com
+Link: https://patch.msgid.link/20261119171033.1535923-1-irogers@google.com
+Reviewed-by: Ilpo Jarvinen <ilpo.jarvinen@linux.intel.com>
+Signed-off-by: Ilpo Jarvinen <ilpo.jarvinen@linux.intel.com>
+---
+diff --git a/drivers/platform/x86/intel/pmc/core.c b/drivers/platform/x86/intel/pmc/core.c
+index 47759b2..a2e42cd 100644
+--- a/drivers/platform/x86/intel/pmc/core.c
++++ b/drivers/platform/x86/intel/pmc/core.c
+@@ -1147,6 +1147,7 @@ static ssize_t pmc_core_lpm_latch_mode_write(struct file *file,
+ 	struct pmc_dev *pmcdev = s->private;
+ 	struct pmc *pmc = pmcdev->pmcs[PMC_IDX_MAIN];
+ 	bool clear = false, c10 = false;
++	bool matched = false;
+ 	unsigned char buf[8];
+ 	int mode;
+ 	u32 reg;
+@@ -1165,13 +1166,17 @@ static ssize_t pmc_core_lpm_latch_mode_write(struct file *file,
+ 	 *	'clear'
+ 	 */
+ 	mode = sysfs_match_string(pmc_lpm_modes, buf);
++	if (mode >= 0) {
++		/* Check string matches enabled mode */
++		pmc_for_each_mode(m, pmc) {
++			if (mode == m) {
++				matched = true;
++				break;
++			}
++		}
++	}
+ 
+-	/* Check string matches enabled mode */
+-	pmc_for_each_mode(m, pmc)
+-		if (mode == m)
+-			break;
+-
+-	if (mode != m || mode < 0) {
++	if (!matched) {
+ 		if (sysfs_streq(buf, "clear"))
+ 			clear = true;
+ 		else if (sysfs_streq(buf, "c10"))
+@@ -2051,12 +2056,17 @@ static inline bool pmc_core_is_deepest_pkgc_failed(struct pmc_dev *pmcdev)
+ 
+ static inline bool pmc_core_is_s0ix_failed(struct pmc_dev *pmcdev)
+ {
+-	u64 s0ix_counter;
++	struct pmc *pmc = pmcdev->pmcs[PMC_IDX_MAIN];
++	u64 s0ix_counter, hw_sleep;
+ 
+-	if (pmc_core_dev_state_get(pmcdev->pmcs[PMC_IDX_MAIN], &s0ix_counter))
++	if (pmc_core_dev_state_get(pmc, &s0ix_counter))
+ 		return false;
+ 
+-	pm_report_hw_sleep_time((u32)(s0ix_counter - pmcdev->s0ix_counter));
++	/* The 32-bit residency counter can wrap during a long suspend */
++	hw_sleep = s0ix_counter - pmcdev->s0ix_counter;
++	if (s0ix_counter < pmcdev->s0ix_counter)
++		hw_sleep += pmc_core_adjust_slp_s0_step(pmc, 1) << 32;
++	pm_report_hw_sleep_time(hw_sleep);
+ 
+ 	if (s0ix_counter == pmcdev->s0ix_counter)
+ 		return true;

@@ -1,0 +1,168 @@
+From 4b1a661697a3255123ab3ab4eea882131c8b1515 Mon Sep 17 00:00:00 2001
+From: Brian Norris <briannorris@chromium.org>
+Date: Tue, 1 Dec 2026 11:59:19 -0800
+Subject: [PATCH] r8169: hold runtime PM reference while link is up
+
+Backport of 4b1a661697a3 and b297340771f7, which mainline merged after
+Linux 7.4 and which Linux 7.4 does not contain. Only
+drivers/net/ethernet/realtek/r8169_main.c changes. That file matches
+the parent of 4b1a661697a3, so each hunk applies with fuzz 0. Nothing
+else in the series edits that file.
+
+4b1a661697a3255123ab3ab4eea882131c8b1515 ("r8169: hold runtime PM
+reference while link is up"). Phylink calls mac_link_up() before
+netif_carrier_on(). rtl8169_runtime_idle() then saw the carrier down
+and scheduled a suspend for 10 seconds later. rtl_mac_link_up() now
+takes a runtime PM reference with pm_runtime_get(), and
+rtl_mac_link_down() drops it. Phylink pairs those two calls, including
+from phylink_stop() on close. The get and the put are asynchronous, so
+rtl8169_runtime_suspend() does not take rtnl_lock on the link path.
+
+b297340771f71d758b5106dddfdcf7e19a21e6a0 ("r8169: convert to runtime PM
+autosuspend and drop runtime_idle"). The link reference replaces the
+carrier check in rtl8169_runtime_idle(). local_pci_probe() holds a
+usage reference across rtl_init_one(). While DASH is enabled that
+reference stays, which keeps the device active. Otherwise, when
+pci_dev_run_wake() is true, probe arms a 10 second autosuspend and
+drops the reference with pm_runtime_put_autosuspend().
+rtl_remove_one() takes it back with pm_runtime_get_noresume() and
+turns autosuspend off. pci_device_remove() drops the probe reference
+after remove returns. Open, close, and the LED helpers balance their
+own references. rtl8169_get_stats64() still pairs
+pm_runtime_get_noresume() with pm_runtime_put_noidle().
+rtl8169_runtime_idle() is removed. 9d71a9bfd9cb is already in v7.4 and
+is not part of this patch.
+
+The upstream author compile-tested only. Drop the patch when the base
+kernel has 4b1a661697a3 and b297340771f7.
+
+Signed-off-by: Brian Norris <briannorris@chromium.org>
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+---
+diff --git a/drivers/net/ethernet/realtek/r8169_main.c b/drivers/net/ethernet/realtek/r8169_main.c
+index 1da64c6e39e268..0d51ac91237a1c 100644
+--- a/drivers/net/ethernet/realtek/r8169_main.c
++++ b/drivers/net/ethernet/realtek/r8169_main.c
+@@ -1075,7 +1075,7 @@ int rtl8168_led_mod_ctrl(struct rtl8169_private *tp, u16 mask, u16 val)
+ 	RTL_W16(tp, LED_CTRL, (RTL_R16(tp, LED_CTRL) & ~mask) | val);
+ 	mutex_unlock(&tp->led_lock);
+ 
+-	pm_runtime_put_sync(dev);
++	pm_runtime_put_autosuspend(dev);
+ 
+ 	return 0;
+ }
+@@ -1091,7 +1091,7 @@ int rtl8168_get_led_mode(struct rtl8169_private *tp)
+ 
+ 	ret = RTL_R16(tp, LED_CTRL);
+ 
+-	pm_runtime_put_sync(dev);
++	pm_runtime_put_autosuspend(dev);
+ 
+ 	return ret;
+ }
+@@ -1119,7 +1119,7 @@ int rtl8125_set_led_mode(struct rtl8169_private *tp, int index, u16 mode)
+ 	RTL_W16(tp, reg, val | mode);
+ 	mutex_unlock(&tp->led_lock);
+ 
+-	pm_runtime_put_sync(dev);
++	pm_runtime_put_autosuspend(dev);
+ 
+ 	return 0;
+ }
+@@ -1136,7 +1136,7 @@ int rtl8125_get_led_mode(struct rtl8169_private *tp, int index)
+ 
+ 	ret = RTL_R16(tp, reg);
+ 
+-	pm_runtime_put_sync(dev);
++	pm_runtime_put_autosuspend(dev);
+ 
+ 	return ret;
+ }
+@@ -5789,7 +5789,7 @@ static int rtl8169_close(struct net_device *dev)
+ 	tp->TxDescArray = NULL;
+ 	rtl8169_free_rx_desc(tp);
+ 
+-	pm_runtime_put_sync(&pdev->dev);
++	pm_runtime_put_autosuspend(&pdev->dev);
+ 
+ 	return 0;
+ }
+@@ -5849,7 +5849,7 @@ static int rtl_open(struct net_device *dev)
+ 	rtl8169_init_counter_offsets(tp);
+ 	netif_start_queue(dev);
+ out:
+-	pm_runtime_put_sync(&pdev->dev);
++	pm_runtime_put_autosuspend(&pdev->dev);
+ 
+ 	return retval;
+ 
+@@ -5992,23 +5992,9 @@ static int rtl8169_runtime_suspend(struct device *device)
+ 	return 0;
+ }
+ 
+-static int rtl8169_runtime_idle(struct device *device)
+-{
+-	struct rtl8169_private *tp = dev_get_drvdata(device);
+-
+-	if (tp->dash_enabled)
+-		return -EBUSY;
+-
+-	if (!netif_running(tp->dev) || !netif_carrier_ok(tp->dev))
+-		pm_schedule_suspend(device, 10000);
+-
+-	return -EBUSY;
+-}
+-
+ static const struct dev_pm_ops rtl8169_pm_ops = {
+ 	SYSTEM_SLEEP_PM_OPS(rtl8169_suspend, rtl8169_resume)
+-	RUNTIME_PM_OPS(rtl8169_runtime_suspend, rtl8169_runtime_resume,
+-		       rtl8169_runtime_idle)
++	RUNTIME_PM_OPS(rtl8169_runtime_suspend, rtl8169_runtime_resume, NULL)
+ };
+ 
+ static void rtl_shutdown(struct pci_dev *pdev)
+@@ -6043,8 +6029,10 @@ static void rtl_remove_one(struct pci_dev *pdev)
+ {
+ 	struct rtl8169_private *tp = pci_get_drvdata(pdev);
+ 
+-	if (pci_dev_run_wake(pdev))
++	if (pci_dev_run_wake(pdev) && !tp->dash_enabled) {
+ 		pm_runtime_get_noresume(&pdev->dev);
++		pm_runtime_dont_use_autosuspend(&pdev->dev);
++	}
+ 
+ 	disable_work_sync(&tp->wk.work);
+ 
+@@ -6420,7 +6408,7 @@ static void rtl_mac_link_down(struct phylink_config *config, unsigned int mode,
+ 						  phylink_config);
+ 
+ 	tp->speed = SPEED_UNKNOWN;
+-	pm_runtime_idle(tp_to_dev(tp));
++	pm_runtime_put_autosuspend(tp_to_dev(tp));
+ }
+ 
+ static void rtl_mac_link_up(struct phylink_config *config,
+@@ -6446,7 +6434,7 @@ static void rtl_mac_link_up(struct phylink_config *config,
+ 	 * handles it automatically based on PHY result; if autoneg is OFF,
+ 	 * hardware forces pause to be disabled. No software override exists.
+ 	 */
+-	pm_request_resume(d);
++	pm_runtime_get(d);
+ }
+ 
+ static struct phylink_pcs *rtl_mac_select_pcs(struct phylink_config *config,
+@@ -7063,8 +7051,11 @@ static int rtl_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
+ 	if (rtl_is_8116af(tp))
+ 		rtl_lowpower_hidden_functions(tp->pci_dev);
+ 
+-	if (pci_dev_run_wake(pdev))
+-		pm_runtime_put_sync(&pdev->dev);
++	if (pci_dev_run_wake(pdev) && !tp->dash_enabled) {
++		pm_runtime_set_autosuspend_delay(&pdev->dev, 10000);
++		pm_runtime_use_autosuspend(&pdev->dev);
++		pm_runtime_put_autosuspend(&pdev->dev);
++	}
+ 
+ 	return 0;
+ 

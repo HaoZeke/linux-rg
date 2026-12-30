@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0149. No root, no kernel, no guest.
+# The changelog bullet is accepted under ## Unreleased and, after a later
+# release moves it, under ## 7.4-<n> - YYYY-MM-DD.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0149-intel-pmc-s0ix-u64.patch
+dir=ci/intel-pmc-s0ix-u64
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+awk '
+	$0 == "  0146-fuse-ioctl-enotsys.patch" { seen = 1 }
+	$0 == "  0149-intel-pmc-s0ix-u64.patch" { if (!seen) exit 1; found = 1 }
+	END { exit !found }
+' PKGBUILD || fail "0149 is not after 0146 in _patches"
+
+grep -q '^From a3418c3fe52e16f25953e63524bf63df3f98809e ' "$patch" ||
+	fail "patch dropped a3418c3fe52e16f25953e63524bf63df3f98809e"
+grep -q '6af355b5a0125871f0ede905c303b80bfae34d7e' "$patch" ||
+	fail "patch dropped 6af355b5a0125871f0ede905c303b80bfae34d7e"
+grep -q '^From: HyeongJun An <sammiee5311@gmail.com>$' "$patch" ||
+	fail "patch dropped the sleep-time author"
+grep -q '^Signed-off-by: HyeongJun An <sammiee5311@gmail.com>$' "$patch" ||
+	fail "patch dropped An's Signed-off-by"
+grep -q '^Signed-off-by: Ian Rogers <irogers@google.com>$' "$patch" ||
+	fail "patch dropped Rogers's Signed-off-by"
+grep -q 'https://patch.msgid.link/20261117012906.1637402-1-sammiee5311@gmail.com' "$patch" ||
+	fail "patch dropped the sleep-time link"
+grep -q 'https://patch.msgid.link/20261119171033.1535923-1-irogers@google.com' "$patch" ||
+	fail "patch dropped the latch link"
+grep -q 'Fixes: ddd66d634735 ' "$patch" || fail "patch dropped the sleep-time Fixes"
+grep -q 'Fixes: 8074a79fad2e ' "$patch" || fail "patch dropped the latch Fixes"
+grep -q 'Fixes: e35ee8ee498d ' "$patch" || fail "patch dropped the mode-macro Fixes"
+grep -q 'pm_report_hw_sleep_time(hw_sleep)' "$patch" ||
+	fail "patch does not pass the full sleep time"
+grep -q 'pmc_core_adjust_slp_s0_step(pmc, 1) << 32' "$patch" ||
+	fail "patch does not add one counter period on wrap"
+grep -q 'bool matched = false' "$patch" || fail "patch does not record a match"
+grep -q 'if (!matched)' "$patch" || fail "patch does not reject an unmatched mode"
+! grep -q '^+.*pm_report_hw_sleep_time((u32)' "$patch" ||
+	fail "patch still casts the sleep time to u32"
+! grep -q '^Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/drivers/platform/x86/intel/pmc/core.c b/drivers/platform/x86/intel/pmc/core.c' ]] ||
+	fail "patch does not edit drivers/platform/x86/intel/pmc/core.c alone"
+
+[[ -x $dir/harness-selftest ]] || fail "harness-selftest must be executable"
+bash -n "$dir/harness-selftest"
+
+# A line that starts with "- `0149`" is the changelog bullet. It may sit
+# under ## Unreleased, or under a dated ## 7.4-* heading once that text
+# has left Unreleased. A later bullet that only mentions 0149 does not count.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(1)
+body = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+heading = ""
+found = ""
+bullets = []
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0149`"):
+        bullets.append(line)
+        if not found:
+            found = heading
+if len(bullets) != 1 or not found:
+    raise SystemExit(1)
+in_unreleased = any(line.startswith("- `0149`") for line in body.splitlines())
+if found == "## Unreleased":
+    raise SystemExit(0 if in_unreleased else 1)
+if re.fullmatch(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}", found) and not in_unreleased:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0149` keeps the S0ix residency.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0149 as a neighbor
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0149 only as a number here.
+
+## 7.4-21 - 2026-12-31
+
+- `0149` keeps the S0ix residency.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0149 as a neighbor
+EOF
+cat >"$tmp/tight.md" << 'EOF'
+## Unreleased
+## 7.4-22 - 2027-01-15
+- `0149` keeps the S0ix residency.
+## 7.4-20 - 2026-12-30
+- a later bullet mentions 0149 as a neighbor
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0149 as a neighbor
+EOF
+cat >"$tmp/old-series.md" << 'EOF'
+## Unreleased
+
+## 7.3-9 - 2026-12-30
+
+- `0149` keeps the S0ix residency.
+EOF
+cat >"$tmp/promoted-20.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-30
+
+- `0149` keeps the S0ix residency.
+EOF
+placement_ok "$tmp/unreleased.md" || fail "an Unreleased bullet was rejected"
+placement_ok "$tmp/promoted.md" || fail "an empty Unreleased heading above 7.4-21 was rejected"
+placement_ok "$tmp/promoted-20.md" || fail "a 7.4-20 heading was rejected"
+placement_ok "$tmp/tight.md" || fail "a tight 7.4-22 heading was rejected"
+if placement_ok "$tmp/missing.md"; then
+	fail "a changelog without the 0149 bullet was accepted"
+fi
+if placement_ok "$tmp/old-series.md"; then
+	fail "a bullet left under 7.3-9 was accepted"
+fi
+placement_ok CHANGELOG.md || fail "CHANGELOG.md does not keep 0149 under Unreleased"
+
+python3 - CHANGELOG.md << 'PY' || fail "CHANGELOG.md has no blank line around the 0149 entry"
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="ascii").splitlines()
+idx = next(i for i, line in enumerate(lines) if line.startswith("- `0149`"))
+if lines[idx - 1] != "":
+    raise SystemExit("no blank line before the bullet")
+end = idx + 1
+while end < len(lines) and not (
+    lines[end].startswith("- `") or lines[end].startswith("## ")
+):
+    end += 1
+if end >= len(lines) or lines[end - 1] != "":
+    raise SystemExit("no blank line after the entry")
+PY
+
+python3 - docs/literature.org << 'PY' || fail "literature heading has no blank line before it"
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="ascii").splitlines()
+idx = next(i for i, line in enumerate(lines) if line == "* An and Rogers, 2026, S0ix sleep time")
+if lines[idx - 1] != "":
+    raise SystemExit("heading is not preceded by a blank line")
+PY
+
+needles=(
+	0149
+	a3418c3fe52e16f25953e63524bf63df3f98809e
+	6af355b5a0125871f0ede905c303b80bfae34d7e
+	'W=1'
+	13.3.0
+	18.1.3
+	'warning count is 0'
+	71.6
+	rgx1gen11
+	rglat5340
+	rgSURFLat
+	last_hw_sleep
+	slp_s0_residency_usec
+	core.o
+	CONFIG_INTEL_PMC_CORE
+	'patch -Np1 -F0'
+	122
+	'no Intel PCH PMC'
+)
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	for needle in "${needles[@]}"; do
+		grep -q -F -- "$needle" "$doc" || fail "$doc does not record: $needle"
+	done
+done
+grep -q '0149-intel-pmc-s0ix-u64.patch' docs/patches.org ||
+	fail "docs/patches.org has no 0149 row"
+grep -q 'ci/intel-pmc-s0ix-u64/harness-selftest' README.md ||
+	fail "README.md does not name the harness"
+grep -q 'ci/intel-pmc-s0ix-u64/harness-selftest' docs/literature.org ||
+	fail "docs/literature.org does not name the harness"
+
+python3 - "$patch" "$dir/harness-selftest" CHANGELOG.md README.md \
+	docs/patches.org docs/literature.org << 'PY' || fail "forbidden literal or non-ascii byte"
+import pathlib, sys
+needles = [
+    "Kit" + "line-" + "Change:",
+    "kit" + "line",
+    "/cursor/" + "stores/",
+    "lj" + "os",
+    "vi" + "ssue",
+    "CW" + "OT-",
+]
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print("non-ascii " + name, file=sys.stderr)
+        bad = True
+        continue
+    text = raw.decode("ascii").lower()
+    for needle in needles:
+        if needle.lower() in text:
+            print(name, file=sys.stderr)
+            bad = True
+            break
+raise SystemExit(1 if bad else 0)
+PY
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/harness-selftest"
+fi
+
+echo 'intel-pmc-s0ix-u64 harness selftest: passed'
