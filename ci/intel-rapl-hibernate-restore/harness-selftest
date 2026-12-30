@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0152. No root, no kernel build.
+# The changelog bullet is accepted under ## Unreleased and, after a
+# later release moves that same text, under a ## 7.4-* heading.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0152-intel-rapl-hibernate-restore.patch
+dir=ci/intel-rapl-hibernate-restore
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q '^From a41dba949a2e604bcc2d035bc07600a674b19830 ' "$patch" ||
+	fail "patch dropped the upstream commit id"
+grep -q '^From: Sebastien WALD <contact@sebastien-wald.fr>$' "$patch" ||
+	fail "patch dropped the author"
+grep -q '^Signed-off-by: Sebastien WALD <contact@sebastien-wald.fr>$' "$patch" ||
+	fail "patch dropped the author Signed-off-by"
+grep -q '^Acked-by: Srinivas Pandruvada <srinivas.pandruvada@linux.intel.com>$' "$patch" ||
+	fail "patch dropped the Acked-by"
+grep -q '^Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>$' "$patch" ||
+	fail "patch dropped the maintainer Signed-off-by"
+grep -qx -F $'+\tcase PM_HIBERNATION_PREPARE:' "$patch" ||
+	fail "patch does not save limits before hibernation"
+grep -qx -F $'+\tcase PM_POST_HIBERNATION:' "$patch" ||
+	fail "patch does not restore limits after hibernation"
+! grep -q '^Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+! grep -q '3ffbc4daece4' "$patch" || fail "patch includes the die-scope commit"
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/drivers/powercap/intel_rapl_common.c b/drivers/powercap/intel_rapl_common.c' ]] ||
+	fail "patch does not edit drivers/powercap/intel_rapl_common.c alone"
+
+# A forbidden trailer is built here so this file does not store it whole.
+forbidden=$(printf '%s-%s' 'Kitline' 'Change:')
+for scanned in "$patch" "$dir/harness-selftest" CHANGELOG.md README.md \
+	docs/patches.org docs/literature.org; do
+	if grep -q -F "$forbidden" "$scanned"; then
+		fail "$scanned has a forbidden trailer"
+	fi
+done
+
+bytes=$(wc -c <"$patch")
+[[ $bytes -lt $((500 * 1024)) ]] || fail "patch is 500 KB or larger"
+
+python3 - "$patch" "$dir/harness-selftest" CHANGELOG.md README.md \
+	docs/patches.org docs/literature.org << 'PY' || fail "non-ascii byte"
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+
+python3 - docs/literature.org << 'PY' || fail "a literature heading has no blank line before it"
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="ascii").splitlines()
+for index, line in enumerate(lines):
+    if line.startswith("* ") and (index == 0 or lines[index - 1].strip() != ""):
+        raise SystemExit("line %s" % (index + 1))
+PY
+
+# A line that starts with "- `0152`" is the changelog bullet. It may sit
+# under ## Unreleased or under a later ## 7.4-* release heading.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+
+def unreleased_body(src):
+    return ("\n" + src.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0152`"):
+        found = heading
+        break
+bullets = [line for line in text.splitlines() if line.startswith("- `0152`")]
+if len(bullets) != 1 or not found:
+    raise SystemExit(1)
+body = unreleased_body(text)
+in_unreleased = any(line.startswith("- `0152`") for line in body.splitlines())
+if found == "## Unreleased":
+    raise SystemExit(0 if in_unreleased else 1)
+if re.match(r"^## 7\.4-\S", found) and not in_unreleased:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0152` restores Intel RAPL package power limits after hibernation.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0152 as a neighbor
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0152 only as a number here.
+
+## 7.4-21 - 2026-12-31
+
+- `0152` restores Intel RAPL package power limits after hibernation.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0152 as a neighbor
+EOF
+cat >"$tmp/tight.md" << 'EOF'
+## Unreleased
+## 7.4-21 - 2026-12-31
+- `0152` restores Intel RAPL package power limits after hibernation.
+## 7.4-20 - 2026-12-30
+- a later bullet mentions 0152 as a neighbor
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+## Unreleased
+
+## 7.4-21 - 2026-12-31
+
+- a later bullet mentions 0152 as a neighbor
+EOF
+cat >"$tmp/other.md" << 'EOF'
+## Unreleased
+
+## Notes
+
+- `0152` restores Intel RAPL package power limits after hibernation.
+EOF
+placement_ok "$tmp/unreleased.md" || fail "an Unreleased bullet was rejected"
+placement_ok "$tmp/promoted.md" || fail "a promoted 7.4-* heading was rejected"
+placement_ok "$tmp/tight.md" || fail "a tight 7.4-* heading was rejected"
+if placement_ok "$tmp/missing.md"; then
+	fail "a changelog without the 0152 bullet was accepted"
+fi
+if placement_ok "$tmp/other.md"; then
+	fail "a bullet under a heading other than Unreleased or 7.4-* was accepted"
+fi
+placement_ok CHANGELOG.md || fail "CHANGELOG.md does not keep 0152 under Unreleased or 7.4-*"
+
+records_0152() {
+	local file=$1
+	grep -q '0152' "$file" || return 1
+	grep -q 'a41dba949a2e' "$file" || return 1
+	grep -q 'intel_rapl_common' "$file" || return 1
+	grep -q 'W=1' "$file" || return 1
+	grep -q 'GCC' "$file" || return 1
+	grep -q 'Clang' "$file" || return 1
+	grep -q 'rgx1gen11' "$file" || return 1
+	grep -q 'rglat5340' "$file" || return 1
+	grep -q 'rgSURFLat' "$file" || return 1
+	grep -q 'PL1' "$file" || return 1
+	grep -q 'PL2' "$file" || return 1
+	grep -q 'compile-verified' "$file" || return 1
+	grep -q 'strict-replay' "$file" || return 1
+	grep -q '0 warnings' "$file" || return 1
+	return 0
+}
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	records_0152 "$doc" || fail "$doc does not record 0152"
+done
+grep -q '0152-intel-rapl-hibernate-restore.patch' docs/patches.org ||
+	fail "docs/patches.org has no 0152 row"
+grep -q '0152-intel-rapl-hibernate-restore.patch' docs/literature.org ||
+	fail "docs/literature.org does not name the patch"
+grep -q 'intel_rapl_common.o' README.md || fail "README.md does not name the object"
+grep -q '13.3.0' CHANGELOG.md || fail "CHANGELOG.md does not record the GCC version"
+grep -q '18.1.3' CHANGELOG.md || fail "CHANGELOG.md does not record the Clang version"
+
+bash -n "$dir/harness-selftest"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/harness-selftest"
+fi
+
+echo 'intel-rapl-hibernate-restore harness selftest: passed'

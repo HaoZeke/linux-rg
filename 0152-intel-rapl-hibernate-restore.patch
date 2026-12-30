@@ -1,0 +1,52 @@
+From a41dba949a2e604bcc2d035bc07600a674b19830 Mon Sep 17 00:00:00 2001
+From: Sebastien WALD <contact@sebastien-wald.fr>
+Date: Fri, 20 Nov 2026 16:30:39 +0100
+Subject: powercap: intel_rapl: Restore power limits after hibernation
+
+rapl_pm_callback() saves the package power limits on PM_SUSPEND_PREPARE
+and restores them on PM_POST_SUSPEND, but does nothing for hibernation.
+
+When the system resumes from hibernation, the boot that loads the image
+goes through the firmware again, which reprograms its default power
+limits. The values set from user space before hibernating are lost.
+
+On an MSI GS76 Stealth 11UH (Core i9-11900H), thermald sets PL1/PL2 to
+45 W/64 W. After resume from hibernation, PL2 reads 120 W, the firmware
+default, and stays there; thermald does not re-apply an unchanged
+target. Suspend-to-RAM is not affected, because of the existing
+save/restore.
+
+Handle PM_HIBERNATION_PREPARE and PM_POST_HIBERNATION in the same way as
+their suspend counterparts. The saved values live in kernel memory, so
+they are part of the hibernation image and available when
+PM_POST_HIBERNATION is delivered after the image has been restored.
+
+The problem was analysed, and this change written, with the help of an
+AI coding assistant (Claude); the analysis was checked against the
+driver source and against the behaviour of the machine above.
+
+Fixes: 52b3672c1354 ("powercap: add suspend and resume mechanism for SOC power limit")
+Signed-off-by: Sebastien WALD <contact@sebastien-wald.fr>
+Acked-by: Srinivas Pandruvada <srinivas.pandruvada@linux.intel.com>
+Link: https://patch.msgid.link/20261120153039.33744-1-contact@sebastien-wald.fr
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+---
+ drivers/powercap/intel_rapl_common.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/powercap/intel_rapl_common.c b/drivers/powercap/intel_rapl_common.c
+index f58649ff4f53e6..eb8c02a09cc83f 100644
+--- a/drivers/powercap/intel_rapl_common.c
++++ b/drivers/powercap/intel_rapl_common.c
+@@ -1878,9 +1878,11 @@ static int rapl_pm_callback(struct notifier_block *nb,
+ {
+ 	switch (mode) {
+ 	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
+ 		power_limit_state_save();
+ 		break;
+ 	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
+ 		power_limit_state_restore();
+ 		break;
+ 	}

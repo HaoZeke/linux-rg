@@ -165,6 +165,7 @@ _patches=(
   0145-btrfs-features-ioctl.patch
   0146-fuse-ioctl-enotsys.patch
   0149-intel-pmc-s0ix-u64.patch
+  0152-intel-rapl-hibernate-restore.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

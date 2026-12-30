@@ -94,6 +94,10 @@ The before and after for `0139` through `0146`, which shipped in v7.4-20:
 was compiled with `make W=1` for GCC and Clang, and the 122-patch series
 replayed with `patch -Np1 -F0`. A suspend longer than 71.6 minutes is still
 unread on `rgx1gen11`, `rglat5340`, and `rgSURFLat`.
+`0152` is not in a tagged release. It is compile-verified with `make W=1`
+for GCC and Clang and strict-replay verified. Live PL1/PL2 persistence
+across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
+`rglat5340`, `rgSURFLat`). The notes are under Unreleased in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -227,6 +231,7 @@ block does not match.
 | 0145 | btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES | Filipe Manana <fdmanana@suse.com>: In btrfs_control_ioctl() we always assume the argument from user space matches a 4096 bytes buffer, for a struct btrfs_ioctl_vol_args. commit 9420a407be0c |
 | 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
 | 0149 | platform/x86/intel/pmc: Don't truncate HW sleep time and match an enabled LPM latch | HyeongJun An <sammiee5311@gmail.com>: Backport of a3418c3fe52e16f25953e63524bf63df3f98809e ("platform/x86/intel/pmc: Don't truncate HW sleep time to 32 bits") by HyeongJun An and 6af355b5a0125871f0ede905c303b80bfae34d7e ("platform/x86/intel/pmc: Fix mode check in pmc_core_lpm_latch_mode_write()") by Ian Rogers. commit a3418c3fe52e |
+| 0152 | powercap: intel_rapl: Restore power limits after hibernation | Sebastien WALD <contact@sebastien-wald.fr>: rapl_pm_callback() saves the package power limits on PM_SUSPEND_PREPARE and restores them on PM_POST_SUSPEND, but does nothing for hibernation. commit a41dba949a2e |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -933,6 +938,28 @@ compared with the LPIT delta on `rgx1gen11`, `rglat5340`, or `rgSURFLat`,
 is not in this record. `ci/intel-pmc-s0ix-u64/harness-selftest` checks the
 record and does not boot a guest. Drop it when the base kernel has
 a3418c3fe52e and 6af355b5a012.
+
+`0152` restores Intel RAPL package power limits after hibernation. It is
+Sebastien WALD's `a41dba949a2e`. Only `drivers/powercap/intel_rapl_common.c`
+changes. The hunk applies at line 1878 with fuzz 0 and no offset. Nothing
+else in the series edits that file. `rapl_pm_callback()` already saves the
+limits on suspend and restores them afterwards. Hibernation boots through
+firmware, which puts the default PL2 back, and thermald does not rewrite a
+target it still considers current. `PM_HIBERNATION_PREPARE` and
+`PM_POST_HIBERNATION` now take that same path. The saved values are in the
+hibernation image. This patch does not include `3ffbc4daece4`.
+
+`drivers/powercap/intel_rapl_common.o` is compile-verified with `make W=1`
+for GCC and Clang. GCC 13.3.0 (`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`)
+reported 0 warnings. Clang 18.1.3 (`Ubuntu clang version 18.1.3 (1ubuntu1)`)
+reported 0 warnings. `CONFIG_INTEL_RAPL=m` selects `CONFIG_INTEL_RAPL_CORE=m`,
+which builds that object. Linux 7.4 has no `CONFIG_INTEL_RAPL_COMMON` symbol.
+The series is strict-replay verified: 123 patches, `0000` through `0152`
+including `0149`, applied with `patch -Np1 -F0`, and the unique-context
+check printed nothing. Live PL1/PL2 persistence across hibernation needs
+physical Intel laptop hardware (`rgx1gen11`, `rglat5340`, `rgSURFLat`).
+`ci/intel-rapl-hibernate-restore` checks these notes. Drop the patch when
+the base kernel has a41dba949a2e.
 
 `0141` caps an `O_DIRECT` read at the last block of the file. It is
 Zizhi Wo's `7e51399bf330`. Only `fs/iomap/direct-io.c` changes. The hunk
