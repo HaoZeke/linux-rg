@@ -86,11 +86,8 @@ The before and after for `0119` through `0124`, which shipped in v7.4-17:
 `CHANGELOG.md`.
 The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
-`0132`, `0133`, and `0135` are unreleased. Their before and after are in `CHANGELOG.md`.
-`0134` is not in a tagged release. Its before and after are in `CHANGELOG.md`.
-`0136` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
-`0137` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
-`0138` is not in a release tag. Its before and after are under `## Unreleased` in `CHANGELOG.md`.
+The before and after for `0132` through `0138`, which shipped in v7.4-19:
+`CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -956,15 +953,14 @@ foreground read latency. `MemoryLow=256M` on `linux-rg-herdr.slice` is best
 effort above `MemoryMin=64M`, and `ManagedOOMPreference=omit` on a slice
 does not apply to a child scope.
 
-## What v7.4-13 through v7.4-18 measured
+## What v7.4-13 through v7.4-19 measured
 
 `docs/v74-15-evidence.org` is the full record of `0101` through `0112`.
 v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0107`, v7.4-15 shipped `0108` through `0112`, v7.4-16 shipped
-`0113` through `0118`, v7.4-17 shipped `0119` through `0124`, and
-v7.4-18 shipped `0125` through `0131`.
-`0132`, `0133`, and `0135` are unreleased. Their rows are below.
-`0134`, `0136`, and `0137` are measured below and are not in a release tag.
+`0113` through `0118`, v7.4-17 shipped `0119` through `0124`,
+v7.4-18 shipped `0125` through `0131`, and
+v7.4-19 shipped `0132` through `0138`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -1021,7 +1017,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0130`, guest completion | panic in interrupt after `drop-b` at tx 70 | `done pre=62 gap=6 final=80 tx=150`, `debug_locks=1`, 0 checks failed | the same boots |
 | `0131`, CHOKe ring after interior matches, `limit` 4 | `head=0 tail=0 qlen=4 mask=7 delivered=0 wrapped=1 steps=13` | `head=0 tail=4 qlen=4 mask=15 delivered=4 anchor=1 compress=1 steps=49` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0132`, buffered loop write of 8192 bytes whose FUSE backing file returns 4096 | `pwrite=8192 pread=8192 match=4096 tail0=4096 dio=0`, one write `offset=0 length=8192 reply=4096` | `pwrite=8192 pread=8192 match=8192 tail0=0 dio=0`, retry `offset=4096 length=4096 reply=4096` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `FOPEN_DIRECT_IO`, `dio=0` |
-| `0133` (unreleased), virtio-blk `cache_type` after a PCI function reset | `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0` | `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep; debug_locks stayed 1 |
+| `0133`, virtio-blk `cache_type` after a PCI function reset | `trigger=flr initial="write back" armed="write through" after="write back" queue_before="write through" queue_after="write through" reset_ret=0` | `trigger=flr initial="write back" armed="write through" after="write through" queue_before="write through" queue_after="write through" reset_ret=0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, virtio-blk-pci, generic KASAN and lockdep; debug_locks stayed 1 |
 | `0134`, `RWF_NOWAIT` `pwritev2` while a read holds the folio | `write_ms=1779 write_ret=4096 data=b2 read_ms=3140` | `write_ms=14 write_ret=-1 write_errno=11 data=a1 read_state=D read_ms=3166` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, crc32c, generic KASAN and lockdep, `dm-delay` read 3000 ms |
 | `0135`, inode32 XFS remounted by `/dev/vda` with noatime and neither inode width named | `before=inode32`, `after=inode64`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode64,logbufs=8,logbsize=32k,noquota 0 0` | `before=inode32`, `after=inode32`, `noatime=1`, `/dev/vda /mnt xfs rw,noatime,inode32,logbufs=8,logbsize=32k,noquota 0 0` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, no KVM, 2 vCPUs, 2 GiB, virtio-blk, 512 MiB, generic KASAN and lockdep; before the remount both read `/dev/vda /mnt xfs rw,relatime,inode32,logbufs=8,logbsize=32k,noquota 0 0`; `named=inode32` on both, and that named remount is not the gate |
 | `0136`, `FIONREAD` on a passive MPTCP Fast Open with 500 SYN bytes | `fionread=2147483647`, `read=500`, `token=4028039729` | `fionread=500`, `read=500`, `token=137040766` | one QEMU TCG boot of each kernel, `qemu64`, `thread=multi`, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and lockdep, `tcp_fastopen=3`, `TCP_FASTOPEN_NO_COOKIE` |

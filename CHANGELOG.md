@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-19 - 2026-12-30
+
 - `0132` retries a short write to a loop backing file. It is Ville Baillie's
   `59c18a860a42` ("loop: retry short writes"), which Linux 7.4 does not
   contain. Only `drivers/block/loop.c` changes. The hunk is 67 lines
@@ -181,7 +183,7 @@ reason for each patch.
   the skb is still queued, so `SIOCINQ`, `FIONREAD`, and `TCP_CM_INQ`
   returned 2147483647. The hint is now `mptcp_data_avail()`, which is
   `bytes_received` minus `bytes_consumed`. v7.4-18 shipped through
-  `0131`. This backport is `0136` and is not in a release tag.
+  `0131`. This backport is `0136`.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
     no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
     and lockdep. The guest printed `tcp_fastopen=3`. That sysctl still
