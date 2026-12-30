@@ -10,32 +10,29 @@ fail() {
 	exit 1
 }
 
-# The 0141 bullet is valid under ## Unreleased, and valid under the next
-# heading once a release promotes it (## 7.4-20 - YYYY-MM-DD) while
-# ## Unreleased is empty. A later bullet that only mentions 0141 does
-# not count, and does not hide the real bullet.
+# The 0141 bullet is the line that starts with "- `0141`". It is valid
+# under ## Unreleased, and valid under any later release heading
+# (## 7.4-20 - YYYY-MM-DD, ## 7.4-21 - YYYY-MM-DD, and so on). A later
+# bullet that only mentions 0141 does not count.
 names_0141() {
 	python3 - "$1" << 'PY'
-import sys
+import re, sys
 text = open(sys.argv[1], encoding="ascii").read()
 if "## Unreleased\n" not in text:
     raise SystemExit(1)
-
-def has_bullet(blob):
-    for line in blob.splitlines():
-        if line.startswith("- `0141`"):
-            return True
-    return False
-
-unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
-if has_bullet(unreleased):
+release = re.compile(r"## \d+\.\d+(?:\.\d+)?-\d+ - \d{4}-\d{2}-\d{2}\Z")
+below = "## Unreleased\n" + text.split("## Unreleased\n", 1)[1]
+heading = ""
+found = ""
+for line in below.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0141`"):
+        found = heading
+        break
+if found == "## Unreleased" or release.fullmatch(found or ""):
     raise SystemExit(0)
-rest = text.split("## Unreleased\n", 1)[1]
-parts = ("\n" + rest).split("\n## ", 1)
-if len(parts) < 2:
-    raise SystemExit(1)
-nxt = parts[1].split("\n## ", 1)[0]
-raise SystemExit(0 if has_bullet(nxt) else 1)
+raise SystemExit(1)
 PY
 }
 
@@ -322,6 +319,21 @@ cat >"$tmp/mention.md" << 'EOF'
 
 - `0141` caps a direct read at the last block.
 EOF
+cat >"$tmp/next.md" << 'EOF'
+## Unreleased
+
+## 7.4-21 - 2027-01-05
+
+- later work
+
+## 7.4-20 - 2026-12-31
+
+- `0141` caps a direct read at the last block.
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0141
+EOF
 cat >"$tmp/absent.md" << 'EOF'
 ## Unreleased
 
@@ -333,12 +345,39 @@ cat >"$tmp/absent.md" << 'EOF'
 EOF
 names_0141 "$tmp/unreleased.md" || fail "an Unreleased entry was rejected"
 names_0141 "$tmp/promoted.md" || fail "a promoted 7.4-20 entry was rejected"
-if names_0141 "$tmp/mention.md"; then
-	fail "a bullet two sections down was accepted"
-fi
+names_0141 "$tmp/mention.md" || fail "a 0141 bullet two sections down was rejected"
+names_0141 "$tmp/next.md" || fail "a 0141 bullet under 7.4-20, below 7.4-21, was rejected"
 if names_0141 "$tmp/absent.md"; then
 	fail "a changelog without the 0141 bullet was accepted"
 fi
+
+python3 - CHANGELOG.md "$tmp/live-720.md" "$tmp/live-721.md" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+marker = "## Unreleased\n"
+at = text.find(marker)
+if at < 0:
+    raise SystemExit("live changelog has no Unreleased heading")
+rest = text[at + len(marker):]
+promoted = (
+    text[:at]
+    + "## Unreleased\n\n"
+    + "## 7.4-20 - 2026-12-31\n"
+    + rest
+)
+later = (
+    text[:at]
+    + "## Unreleased\n\n"
+    + "## 7.4-21 - 2027-01-05\n\n"
+    + "- later work mentions 0141 without being the entry\n\n"
+    + "## 7.4-20 - 2026-12-31\n"
+    + rest
+)
+pathlib.Path(sys.argv[2]).write_text(promoted, encoding="ascii")
+pathlib.Path(sys.argv[3]).write_text(later, encoding="ascii")
+PY
+names_0141 "$tmp/live-720.md" || fail "the live changelog promoted to 7.4-20 was rejected"
+names_0141 "$tmp/live-721.md" || fail "the live changelog with 7.4-21 above 7.4-20 was rejected"
 
 for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
 	grep -q '7e51399bf330' "$doc" || fail "$doc does not name 7e51399bf330"
