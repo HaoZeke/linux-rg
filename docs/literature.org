@@ -10,8 +10,9 @@ Before and after for the shipped series are in
 which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
 and =0131=, which shipped in 7.4-18, for =0132= through =0138=,
-which shipped in 7.4-19, and for =0143=, =0144=, and =0146=, which are
-not in a release tag yet. Those before and after are under Unreleased in
+which shipped in 7.4-19. =0139= is unreleased, and its before and
+after are in =CHANGELOG.md=. =0143=, =0144=, and =0146= are not in a
+release tag yet. Those before and after are under Unreleased in
 =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
@@ -876,6 +877,60 @@ leaves KASAN and lockdep off.
 For this package: =ci/so-passcred-thread= runs that guest. Drop =0138=
 when the base kernel has d006eac7b099.
 
+* Badita-Nistor, 2026
+
+Reference: Florin Badita-Nistor, commit
+c7d11f97e8a2566836966ca9ec490cd29491bab4
+("tcp: avoid false bind exhaustion with odd-sized port ranges"),
+6 Nov 2026. Reviewed by Eric Dumazet. Linux 7.4 does not contain it.
+This package carries it as =0139=, which is unreleased.
+
+Recorded: =inet_csk_find_open_port()= rounded the range length down to
+an even number and kept the original exclusive upper bound for
+wrapping. An odd-sized range could then miss a free port.
+=bind()= to port 0 returned EADDRINUSE while an explicit bind to that
+port succeeded. The two scans now keep the full length. For an
+odd-sized range, wrapping by that length flips parity, so the first
+scan can also select the parity that =__inet_hash_connect()= prefers.
+=__inet_hash_connect()= still rounds a namespace-wide range.
+=51-linux-rg-net-rgam5terra.conf= sets =ip_local_port_step_width= to
+100. That sysctl is read by =__inet_hash_connect()= and covers
+connect(). =0139= fixes bind().
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. The guest sets =ip_local_port_range= to
+40000 40002, holds 40000 and 40001, checks that an explicit bind to
+40002 succeeds, then binds a third TCP socket to port 0. The same
+sequence runs for IPv4 and for an IPV6_V6ONLY IPv6 socket.
+=ip_autobind_reuse= stayed 0. The unpatched =uname -rv= was
+=7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+Without the patch the IPv4 result was
+=tcp-bind-odd-port: result kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0=.
+The IPv6 result was
+=tcp-bind-odd-port: result kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0=.
+bind() to port 0 returned EADDRINUSE (errno 98). The patched
+=uname -rv= was
+=7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+With the patch the IPv4 result was
+=tcp-bind-odd-port: result kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002=.
+The IPv6 result was
+=tcp-bind-odd-port: result kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002=.
+The port 0 bind took 40002 on both families. Both guests printed
+ip_local_port_range: prefer different parity for start/end values.
+40000 and 40002 are both even. That line is the sysctl note, not a
+KASAN report and not a lockdep warning. Neither guest reported a KASAN
+fault or a lockdep warning, and =debug_locks= stayed 1. The init check
+count was 0. Both logs printed KernelAddressSanitizer initialized
+(generic). =net/ipv4/inet_connection_sock.o= has no warning with =W=1=
+for GCC or Clang, with generic KASAN and lockdep. The guest is the
+initial network namespace and SOCK_STREAM only. CONFIG_MPTCP is off,
+so MPTCP is not measured. The shipping config leaves KASAN and lockdep
+off. The measured boots used TCG, not KVM.
+
+For this package: =ci/tcp-bind-odd-port= runs that guest. Drop =0139=
+when the base kernel has c7d11f97e8a2.
+
 * Purdila, 2026, TCP receive zerocopy leftover
 
 Reference: Octavian Purdila, commit 0c4c1066d3eddc0f0ebeaf975cb99c1501e4f956
@@ -922,6 +977,7 @@ sub-page tail.
 
 For this package: =ci/tcp-zerocopy-leftover= runs that guest. Drop
 =0143= when the base kernel has 0c4c1066d3ed.
+
 * Desnoyers, 2026, keep params
 
 Reference: Mathieu Desnoyers, commit 9e86bd0f478d60044390850e632ca45545e57a81

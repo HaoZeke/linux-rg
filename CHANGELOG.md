@@ -5,6 +5,46 @@ reason for each patch.
 
 ## Unreleased
 
+- `0139` stops `inet_csk_find_open_port()` from rounding an odd-sized
+  port range down to an even length. It is Florin Badita-Nistor's
+  `c7d11f97e8a2` ("tcp: avoid false bind exhaustion with odd-sized port
+  ranges"), which Linux 7.4 does not contain. Only
+  `net/ipv4/inet_connection_sock.c` changes. The hunk applies at line
+  343 with no edit. Nothing else in the series edits that file. A
+  `bind()` to port 0 used to miss a free port in a three-port
+  `ip_local_port_range` and return `EADDRINUSE`. The scan now keeps the
+  full length. `__inet_hash_connect()` still rounds a namespace-wide
+  range, so `connect()` can still miss a port.
+  `51-linux-rg-net-rgam5terra.conf` sets `ip_local_port_step_width` to
+  100. That sysctl covers `connect()`. This patch fixes `bind()`.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. The guest sets `ip_local_port_range` to 40000 40002,
+    holds 40000 and 40001, checks that an explicit bind to 40002
+    succeeds, then binds a third TCP socket to port 0. The same
+    sequence runs for IPv4 and for an `IPV6_V6ONLY` IPv6 socket.
+    `ip_autobind_reuse` stayed 0. The unpatched `uname -rv` was
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - Without this patch the IPv4 result was `tcp-bind-odd-port: result kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+    The IPv6 result was `tcp-bind-odd-port: result kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+    `bind()` to port 0 returned `EADDRINUSE` (errno 98). The explicit
+    bind to 40002 returned 0 on both families.
+  - With this patch the `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The IPv4 result was `tcp-bind-odd-port: result kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+    The IPv6 result was `tcp-bind-odd-port: result kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+    The port 0 bind took 40002 on both families.
+  - Both guests printed `ip_local_port_range: prefer different parity for start/end values.`
+    40000 and 40002 are both even, and that line is the sysctl note for
+    same-parity endpoints. Neither guest reported a KASAN fault or a
+    lockdep warning. `debug_locks` stayed 1, and the init check count
+    was 0. Both logs printed `KernelAddressSanitizer initialized (generic)`.
+  - `net/ipv4/inet_connection_sock.o` has no warning with `W=1` for GCC
+    or Clang, with generic KASAN and lockdep. The guest is the initial
+    network namespace and `SOCK_STREAM` only. `CONFIG_MPTCP` is off, so
+    MPTCP is not measured. The shipping config leaves KASAN and lockdep
+    off. The measured boots used TCG, not KVM. Drop the patch when the
+    base kernel has c7d11f97e8a2.
+
 - `0143` stops `tcp_zerocopy_receive()` from copying a leftover out of the
   next page after a full mapping. It is Octavian Purdila's `0c4c1066d3ed`
   ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"), which

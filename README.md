@@ -88,6 +88,7 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
 The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
+`0139` is unreleased. Its before and after are in `CHANGELOG.md`.
 The before and after for `0143`, which is not in a release tag yet:
 `CHANGELOG.md` under Unreleased.
 The before and after for `0144`, which is not in a tagged release yet:
@@ -218,6 +219,7 @@ block does not match.
 | 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
 | 0137 | KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating state | Daolong Zhang <dlzhangak@isoftstone.com>: In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is not enabled) are performed after mutating vCPU state. commit 6aadc7e0642e |
 | 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
+| 0139 | tcp: avoid false bind exhaustion with odd-sized port ranges | Florin Badita-Nistor <baditaflorin@gmail.com>: inet_csk_find_open_port() rounds the range length down to an even number but keeps the original exclusive upper bound for wrapping. commit c7d11f97e8a2 |
 | 0143 | tcp: avoid spurious leftover copy in tcp_zerocopy_receive() | Octavian Purdila <tavip@google.com>: Backport of 0c4c1066d3ed ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"). commit 0c4c1066d3ed |
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
 | 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
@@ -677,6 +679,38 @@ and `net/unix/af_unix.o` have no warning with `W=1` for GCC or Clang.
 The guest is `SOCK_DGRAM` only and does not call the option on a socket
 that is not `AF_UNIX`. `ci/so-passcred-thread` runs that guest.
 
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `setsockopt=-1 errno=92 tid=57 pid=56` | `setsockopt=0 thread_type=6 thread_ucred=58 tid=58 pid=57` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
+
+`0139` keeps the full length of an odd-sized ephemeral range in
+`inet_csk_find_open_port()`. `bind()` to port 0 in a three-port range
+used to return `EADDRINUSE` while port 40002 was free. One QEMU TCG
+boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs,
+2 GiB, generic KASAN with stack instrumentation and lockdep. The guest
+sets `ip_local_port_range` to 40000 40002, holds 40000 and 40001, and
+binds port 0 for IPv4 and for `IPV6_V6ONLY` IPv6. `ip_autobind_reuse`
+stayed 0. The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+Without this patch the IPv4 result was `tcp-bind-odd-port: result kernel=old family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+The IPv6 result was `tcp-bind-odd-port: result kernel=old family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=-1 bind0_errno=98 port=0`.
+The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+With this patch the IPv4 result was `tcp-bind-odd-port: result kernel=new family=4 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+The IPv6 result was `tcp-bind-odd-port: result kernel=new family=6 range_lo=40000 range_hi=40002 hold0=0 hold1=0 explicit=0 explicit_errno=0 bind0=0 bind0_errno=0 port=40002`.
+Both guests printed `ip_local_port_range: prefer different parity for start/end values.`
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. `net/ipv4/inet_connection_sock.o` has no warning
+with `W=1` for GCC or Clang, with generic KASAN and lockdep.
+`51-linux-rg-net-rgam5terra.conf` sets `ip_local_port_step_width` to
+100. That sysctl covers `connect()`. This patch fixes `bind()`.
+`__inet_hash_connect()` still rounds a namespace-wide range, so
+`connect()` can still miss a port. The guest does not exercise MPTCP.
+The measured boots used TCG, not KVM. `ci/tcp-bind-odd-port` runs the
+guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0139`, `bind()` to port 0 in a three-port `ip_local_port_range` | `bind0=-1 bind0_errno=98 port=0` for IPv4 and IPv6 | `bind0=0 bind0_errno=0 port=40002` for IPv4 and IPv6 | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EADDRINUSE` without the patch, port 40002 with it |
+
 `0143` stops `tcp_zerocopy_receive()` from copying out of the next page
 after the requested map is full. Only `net/ipv4/tcp.c` changes. The hunk
 applies 8 lines later than upstream, with fuzz 0. `0003` edits
@@ -707,7 +741,6 @@ and lockdep off. The guest does not measure a sub-page tail.
 
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
-| `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `setsockopt=-1 errno=92 tid=57 pid=56` | `setsockopt=0 thread_type=6 thread_ucred=58 tid=58 pid=57` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
 | `0143`, two `TCP_ZEROCOPY_RECEIVE` calls of 4096 bytes on one 8192-byte loopback skb | `c1=34 clen1=64 len2=0` | `c1=0 clen1=0 len2=4096 b2=34 n22=4096` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the unpatched call copies `0x22` and the next map is empty |
 
 `0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request names another
@@ -1060,6 +1093,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`,
 v7.4-18 shipped `0125` through `0131`, and
 v7.4-19 shipped `0132` through `0138`.
+`0139` is unreleased. Its before and after are in `CHANGELOG.md`.
 `0143`, `0144`, and `0146` are not in a release tag yet. Their before
 and after are under Unreleased in `CHANGELOG.md`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
@@ -1268,6 +1302,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/snapbpf.yml` -- same-uid `MADV_WILLNEED` and a recorded working set, in a virtual machine
 - `.github/workflows/so-passcred-thread.yml` -- `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` datagram socket, with `0138` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress fence, in a virtual machine
+- `.github/workflows/tcp-bind-odd-port.yml` -- `bind()` to port 0 in a three-port `ip_local_port_range`, with `0139` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/tcp-v6-reconnect.yml` -- an IPv6 socket reconnects from `::ffff:127.0.0.1` through `AF_UNSPEC` to `::1` and injects 24 segments, with `0124` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/tcp-zerocopy-leftover.yml` -- two `TCP_ZEROCOPY_RECEIVE` calls on one 8192-byte loopback skb, with `0143` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ufq.yml` -- `ufq` and `PFQ` (patch `0092`) saturated-disk regressions, multi-run benchmark against `none` and `mq-deadline`, and live attach/detach stress, in a virtual machine
