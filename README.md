@@ -89,6 +89,7 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
 `0139` is unreleased. Its before and after are in `CHANGELOG.md`.
+`0140` is unreleased. Its before and after are in `CHANGELOG.md`.
 `0142` is unreleased. Its before and after are in `CHANGELOG.md` under
 Unreleased.
 The before and after for `0143`, which is not in a release tag yet:
@@ -224,6 +225,7 @@ block does not match.
 | 0137 | KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating state | Daolong Zhang <dlzhangak@isoftstone.com>: In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is not enabled) are performed after mutating vCPU state. commit 6aadc7e0642e |
 | 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
 | 0139 | tcp: avoid false bind exhaustion with odd-sized port ranges | Florin Badita-Nistor <baditaflorin@gmail.com>: inet_csk_find_open_port() rounds the range length down to an even number but keeps the original exclusive upper bound for wrapping. commit c7d11f97e8a2 |
+| 0140 | sched/psi: don't drop the last byte of a trigger write | Christian Brauner <brauner@kernel.org>: Backport of 62be324b54e4 ("sched/psi: don't drop the last byte of a trigger write"). commit 62be324b54e4 |
 | 0142 | KVM: x86: Fix off-by-one in max_vcpu_ids bounds checks | Dmytro Maluka <dmaluka@chromium.org>: max_vcpu_ids and KVM_CAP_MAX_VCPU_ID are exclusive, i.e. the maximum allowed vcpu_id value is max_vcpu_ids minus one, not max_vcpu_ids. commit c36d436e7335 |
 | 0143 | tcp: avoid spurious leftover copy in tcp_zerocopy_receive() | Octavian Purdila <tavip@google.com>: Backport of 0c4c1066d3ed ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"). commit 0c4c1066d3ed |
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
@@ -717,6 +719,41 @@ guest.
 | --- | --- | --- | --- |
 | `0139`, `bind()` to port 0 in a three-port `ip_local_port_range` | `bind0=-1 bind0_errno=98 port=0` for IPv4 and IPv6 | `bind0=0 bind0_errno=0 port=40002` for IPv4 and IPv6 | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EADDRINUSE` without the patch, port 40002 with it |
 
+`0140` keeps the last byte of a PSI trigger write. `psi_write()` copied
+at most 32 bytes and stored a NUL in the last copied byte. A write of
+`some 5000000 10000000` is 21 bytes and has no newline. The last byte
+became NUL, so the window parsed as 1000000. The threshold 5000000 is
+larger than that window, and the write returned `-EINVAL`. The parser
+now copies at most 31 bytes and stores the NUL after them. A write
+returns the caller's byte count. The newline form is those 21 bytes
+plus a newline, 22 bytes, on a second open. Only `kernel/sched/psi.c`
+changes. The hunk is 7 lines later than upstream and applies with no
+edit. `0088` edits `kernel/sched/psi.c` and does not edit `psi_write()`.
+This patch does not edit `include/linux/psi_types.h`. One QEMU TCG boot
+of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2
+GiB, generic KASAN with stack instrumentation and lockdep.
+`CONFIG_PSI=y` and PSI is not default-disabled. The command line sets
+`sysctl.kernel.hung_task_timeout_secs=600`. This machine has no
+`/dev/kvm`. `uname` prints 7.4.0. The log prints `BORE CPU Scheduler
+modification 7.0.6`. The unpatched `uname -rv` was `7.4.0 #1 SMP
+PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the
+result was `psi-trigger: result kernel=old bare_len=21 bare=-1 bare_errno=22 nl_len=22 nl=22 nl_errno=0`.
+The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec
+2025 00:00:00 +0000`. With this patch the result was `psi-trigger: result kernel=new bare_len=21 bare=21 bare_errno=0 nl_len=22 nl=22 nl_errno=0`.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. `kernel/sched/psi.o` has no warning with `W=1`
+for GCC or Clang, with generic KASAN and lockdep. `psi.c` is included
+by `build_utility.c`, so that command sets `KASAN_SANITIZE_psi.o=y`.
+The booted image instruments the same file through `build_utility.o`.
+The guest does not measure a window above 10000000 or a second trigger
+on the same file descriptor. It is not a timing test. The shipping
+config leaves KASAN and lockdep off. `ci/psi-trigger-last-byte` runs
+that guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0140`, write `some 5000000 10000000` to `/proc/pressure/cpu` with no newline | `bare=-1 bare_errno=22` | `bare=21 bare_errno=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `EINVAL` without the patch, and the 21-byte count with it |
+
 `0142` rejects `KVM_SET_BOOT_CPU_ID` when the id equals `max_vcpu_ids`.
 `max_vcpu_ids` and `KVM_CAP_MAX_VCPU_ID` are exclusive, so the highest
 legal vCPU id is one less than that limit. `KVM_MAX_VCPU_IDS` is 4096
@@ -1163,6 +1200,7 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 v7.4-18 shipped `0125` through `0131`, and
 v7.4-19 shipped `0132` through `0138`.
 `0139` is unreleased. Its before and after are in `CHANGELOG.md`.
+`0140` is unreleased. Its before and after are in `CHANGELOG.md`.
 `0142`, `0143`, `0144`, `0145`, and `0146` are not in a release tag yet.
 Their before and after are under Unreleased in `CHANGELOG.md`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
@@ -1357,6 +1395,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/pagecache-oracle.yml` -- eviction and probes of the page cache of a file of root, in a virtual machine
 - `.github/workflows/privacy-proof.yml` -- the identifying-read boundary and a session plane, plain and with KASAN
 - `.github/workflows/process-madvise.yml` -- `process_madvise` on a child without `CAP_SYS_NICE`, in a virtual machine
+- `.github/workflows/psi-trigger-last-byte.yml` -- a 21-byte PSI trigger write with no newline, with `0140` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/qdisc-stab.yml` -- a rejected netem change that carries an empty size table, with `0108` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/qfq-slot-rotation.yml` -- TBF over QFQ, with `0130` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/rg-lease.yml` -- capability leases that end at a deadline or with the open file that minted them, in a virtual machine

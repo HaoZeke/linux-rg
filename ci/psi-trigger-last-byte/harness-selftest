@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0140 and ci/psi-trigger-last-byte. No root, no kernel.
+# The changelog entry is accepted under ## Unreleased and, after a later
+# release moves that same text, under ## 7.4-20 - YYYY-MM-DD. An empty
+# Unreleased section is fine. A later bullet that only mentions 0140 does
+# not count as the entry and does not hide the real one.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+fail() { printf 'FAIL: %s\n' "$1" >&2; exit 1; }
+
+patch=0140-psi-trigger-last-byte.patch
+grep -qx "  $patch" PKGBUILD || fail 'PKGBUILD does not list 0140'
+grep -q -F "buf[buf_size] = '\\0';" "$patch" || fail 'the patch does not terminate behind the copy'
+grep -q 'sizeof(buf) - 1' "$patch" || fail 'the patch does not keep a byte for NUL'
+grep -q 'Signed-off-by: Christian Brauner (Amutable) <brauner@kernel.org>' "$patch" ||
+	fail 'the patch dropped the author trailer'
+grep -q 'Fixes: 0e94682b73bf ("psi: introduce psi monitor")' "$patch" ||
+	fail 'the patch dropped the Fixes trailer'
+grep -q 'Link: https://patch.msgid.link/20261104-work-procfs-bugfixes-v2-13-021c84d852e0@kernel.org' "$patch" ||
+	fail 'the patch dropped the upstream link'
+grep -q '0088' "$patch" || fail 'the patch does not name 0088'
+! grep -q 'Co-authored-by:' "$patch" || fail 'patch has Co-authored-by'
+! grep -q 'Kitline-Change:' "$patch" || fail 'patch has Kitline-Change'
+files=$(grep '^diff --git ' "$patch")
+[[ $files == 'diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c' ]] ||
+	fail "the patch does not edit only kernel/sched/psi.c: $files"
+if grep -q '^diff --git a/include/linux/psi_types.h' "$patch"; then
+	fail 'the patch edits include/linux/psi_types.h'
+fi
+
+python3 - "$patch" ci/psi-trigger-last-byte/psi-trigger.c ci/psi-trigger-last-byte/init \
+	ci/psi-trigger-last-byte/run.sh ci/psi-trigger-last-byte/w1.sh \
+	ci/psi-trigger-last-byte/harness-selftest ci/psi-trigger-last-byte/guest.config \
+	ci/psi-trigger-last-byte/console-drain.c .github/workflows/psi-trigger-last-byte.yml \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org <<'PY'
+import pathlib, sys
+for name in sys.argv[1:]:
+    pathlib.Path(name).read_bytes().decode("ascii")
+PY
+
+bash -n ci/psi-trigger-last-byte/run.sh
+bash -n ci/psi-trigger-last-byte/init
+bash -n ci/psi-trigger-last-byte/w1.sh
+bash -n ci/psi-trigger-last-byte/harness-selftest
+
+dmesg_at=$(grep -n 'dmesg -n 1' ci/psi-trigger-last-byte/init | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' ci/psi-trigger-last-byte/init | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+grep -q 'console-drain' ci/psi-trigger-last-byte/init || fail 'guest does not drain the console'
+grep -q 'dmesg -n 7' ci/psi-trigger-last-byte/init || fail 'console is not restored'
+grep -q 'console-drain.c' ci/psi-trigger-last-byte/run.sh || fail 'initramfs has no console drain'
+if grep -q 'earlyprintk=serial,ttyS0,115200,keep' ci/psi-trigger-last-byte/run.sh; then
+	fail 'earlyprintk stays registered beside the serial console'
+fi
+grep -q 'earlyprintk=serial,ttyS0,115200 console=' ci/psi-trigger-last-byte/run.sh ||
+	fail 'early boot text is not captured'
+grep -q 'timeout --kill-after=' ci/psi-trigger-last-byte/run.sh || fail 'qemu has no timeout'
+grep -q 'qemu exited' ci/psi-trigger-last-byte/run.sh || fail 'a qemu exit is ignored'
+grep -q 'QEMU timed out' ci/psi-trigger-last-byte/run.sh || fail 'a qemu timeout is ignored'
+grep -q 'KASAN:' ci/psi-trigger-last-byte/run.sh || fail 'a KASAN report is ignored'
+grep -q 'possible circular locking' ci/psi-trigger-last-byte/run.sh ||
+	fail 'a lockdep report is ignored'
+grep -q 'Kernel panic' ci/psi-trigger-last-byte/run.sh || fail 'a Kernel panic is ignored'
+grep -q 'psi-trigger: kasan on' ci/psi-trigger-last-byte/run.sh ||
+	fail 'the run does not require kasan'
+grep -q 'if \[\[ -r /dev/kvm && -w /dev/kvm \]\]' ci/psi-trigger-last-byte/run.sh ||
+	fail 'run.sh does not use KVM when it is readable and writable'
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' ci/psi-trigger-last-byte/run.sh ||
+	fail 'the guest command line does not set hung_task_timeout_secs'
+grep -q 'tcg,thread=multi' ci/psi-trigger-last-byte/run.sh || fail 'TCG does not use thread=multi'
+grep -q 'bare -eq -1 && $bare_errno -eq 22' ci/psi-trigger-last-byte/run.sh ||
+	fail 'the run does not require EINVAL'
+grep -q 'bare -eq 21' ci/psi-trigger-last-byte/run.sh ||
+	fail 'the run does not require a 21-byte success'
+grep -q 'set -euo pipefail' ci/psi-trigger-last-byte/w1.sh || fail 'W=1 has no pipefail'
+grep -q 'warning:|error:' ci/psi-trigger-last-byte/w1.sh || fail 'W=1 ignores a diagnostic'
+grep -q '| tee ' ci/psi-trigger-last-byte/w1.sh || fail 'W=1 does not keep the compiler log'
+grep -q 'kernel/sched/psi.o' ci/psi-trigger-last-byte/w1.sh || fail 'W=1 does not build psi.o'
+grep -q 'KASAN_SANITIZE_psi.o=y' ci/psi-trigger-last-byte/w1.sh ||
+	fail 'W=1 does not instrument psi.o'
+grep -q 'CONFIG_PSI=y' ci/psi-trigger-last-byte/guest.config || fail 'PSI is not built in'
+grep -q 'CONFIG_KASAN_GENERIC=y' ci/psi-trigger-last-byte/guest.config ||
+	fail 'generic KASAN is not requested'
+grep -q 'CONFIG_KASAN_STACK=y' ci/psi-trigger-last-byte/guest.config ||
+	fail 'KASAN stack instrumentation is not requested'
+grep -q 'CONFIG_PROVE_LOCKING=y' ci/psi-trigger-last-byte/guest.config ||
+	fail 'lockdep is not requested'
+grep -q 'some 5000000 10000000' ci/psi-trigger-last-byte/psi-trigger.c ||
+	fail 'the guest does not write the trigger string'
+grep -q '_Static_assert(sizeof(bare) - 1 == 21' ci/psi-trigger-last-byte/psi-trigger.c ||
+	fail 'the guest does not check that the bare string is 21 bytes'
+
+wf=.github/workflows/psi-trigger-last-byte.yml
+grep -q 'ubuntu-24.04' "$wf" || fail 'the workflow runner is not ubuntu-24.04'
+grep -q -F "branches: ['**']" "$wf" || fail 'the workflow does not run on every branch'
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail 'the workflow does not cancel superseded runs'
+grep -q 'permissions:' "$wf" || fail 'the workflow does not set permissions'
+grep -q 'contents: read' "$wf" || fail 'the workflow is not read-only'
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail 'checkout is not pinned'
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail 'cache is not pinned'
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail 'upload-artifact is not pinned'
+grep -q 'KERNEL=new' "$wf" || fail 'the workflow does not boot the patched kernel'
+grep -q 'KERNEL=old' "$wf" || fail 'the workflow does not boot the kernel without the patch'
+grep -q 'SMP=2' "$wf" || fail 'the guest does not have 2 cpus'
+grep -q 'MEM=2G' "$wf" || fail 'the guest memory is not 2G'
+grep -q 'w1.sh' "$wf" || fail 'the workflow does not run the W=1 check'
+if grep -q 'contents: write' "$wf"; then
+	fail 'the workflow requests write permission'
+fi
+
+# 0140 is in the Unreleased body, or in a later ## 7.4-20 - YYYY-MM-DD
+# body when Unreleased is empty. A line counts only when it starts with
+# the patch marker. A later bullet that mentions 0140 does not.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(1)
+unreleased = ("\n" + text.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+if any(line.startswith("- `0140`") for line in unreleased.splitlines()):
+    raise SystemExit(0)
+match = re.search(r"(?m)^## 7\.4-20 - \d{4}-\d{2}-\d{2}\n", text)
+if not match:
+    raise SystemExit(1)
+promoted = ("\n" + text[match.end():]).split("\n## ", 1)[0]
+if any(line.startswith("- `0140`") for line in promoted.splitlines()):
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+tmp=$(mktemp -d)
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0140` keeps the last byte of a PSI trigger write.
+
+## 7.4-19 - 2026-12-30
+
+- older notes mention 0140 only as history
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-31
+
+- `0140` keeps the last byte of a PSI trigger write.
+
+## 7.4-19 - 2026-12-30
+
+- older notes mention 0140 only as history
+EOF
+cat >"$tmp/mention.md" << 'EOF'
+## Unreleased
+
+- a later style bullet can mention 0140 without being the entry
+
+## 7.4-19 - 2026-12-30
+
+- 0140 is named here too
+EOF
+cat >"$tmp/oldrelease.md" << 'EOF'
+## Unreleased
+
+## 7.4-19 - 2026-12-30
+
+- `0140` keeps the last byte of a PSI trigger write.
+EOF
+placement_ok "$tmp/unreleased.md" || fail 'Unreleased layout was rejected'
+placement_ok "$tmp/promoted.md" || fail 'a promoted 7.4-20 layout was rejected'
+if placement_ok "$tmp/mention.md"; then
+	fail 'a bare mention of 0140 was accepted'
+fi
+if placement_ok "$tmp/oldrelease.md"; then
+	fail 'an entry under 7.4-19 was accepted'
+fi
+placement_ok CHANGELOG.md || fail 'CHANGELOG.md does not place 0140'
+rm -rf -- "$tmp"
+
+records_0140() {
+	local f=$1
+	grep -q '0140' "$f" || return 1
+	grep -q 'some 5000000 10000000' "$f" || return 1
+	grep -q 'bare=-1 bare_errno=22' "$f" || return 1
+	grep -q 'bare=21 bare_errno=0' "$f" || return 1
+	grep -q 'nl=22' "$f" || return 1
+	grep -q '0088' "$f" || return 1
+	grep -q 'kernel/sched/psi.c' "$f" || return 1
+	grep -q 'psi_types.h' "$f" || return 1
+	grep -q 'generic KASAN' "$f" || return 1
+	grep -q 'EINVAL' "$f" || return 1
+	return 0
+}
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	records_0140 "$doc" || fail "$doc does not record 0140"
+done
+grep -q '0140-psi-trigger-last-byte.patch' docs/patches.org ||
+	fail 'docs/patches.org has no 0140 row'
+grep -q 'psi-trigger-last-byte.yml' README.md || fail 'README.md does not list the workflow'
+
+bash ci/psi-trigger-last-byte/run.sh --selftest
+bash ci/psi-trigger-last-byte/w1.sh --selftest
+echo 'psi-trigger harness selftest: passed'
