@@ -23,7 +23,7 @@ restores Intel RAPL package power limits in
 tagged release yet: it is compile-verified with =make W=1= for GCC and
 Clang and strict-replay verified, while live PL1/PL2 persistence across
 hibernation needs physical Intel laptop hardware (=rgx1gen11=,
-=rglat5340=, =rgSURFLat=). =0153= is not in a tagged release yet, and its before and after are in =CHANGELOG.md=.
+=rglat5340=, =rgSURFLat=). =0148= is unreleased, and its before and after are in =CHANGELOG.md=. =0153= is not in a tagged release yet, and its before and after are in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
 
@@ -1304,6 +1304,53 @@ polling-broadcast path or a schedule-out race.
 
 For this package: =ci/nohz-reset-got-idle-tick= runs that guest. Drop
 =0147= when the base kernel has beac82621024.
+
+* Wondertan, 2026, paused cpuidle
+
+Reference: Wondertan, commit e70bfb144a97be841d78d145b2a41b505a309c83
+("cpuidle: Do not reinstall the idle handler while paused"), 17 Nov 2026.
+Linux 7.4 does not contain it. This package carries it as =0148=, which
+is unreleased. Its before and after are in =CHANGELOG.md=.
+
+Recorded: during hibernation the PM core calls =cpuidle_pause()= before
+secondary CPUs come back online. =acpi_processor_hotplug()= then calls
+=cpuidle_pause_and_lock()= and =cpuidle_resume_and_unlock()=. The second
+call used to install the idle handler again while cpuidle was still
+paused. On a machine whose ACPI =_CST= exposes C2 and C3 with the
+SystemIO entry method, a CPU in =io_idle()= can miss an IPI. That hang
+is hardware-specific. The fix records =paused= under =cpuidle_lock= and
+leaves the handler uninstalled until =cpuidle_resume()=.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. This machine has no =/dev/kvm=.
+Hibernation stays off. Only =drivers/cpuidle/cpuidle.c= changes. The
+hunks apply with no offset and fuzz 0. =0016= and =0017= edit
+=drivers/cpuidle/governors/teo.c=. This patch leaves =teo.c= unchanged.
+This QEMU boot registered neither =intel_idle= nor =acpi_idle=, so the
+probe registered a one-state halt driver named =pause-probe=.
+=fallback=1= and =enabled=2=. The probe calls =cpuidle_pause()=, then
+=cpuidle_pause_and_lock()= and =cpuidle_resume_and_unlock()=, then
+=cpuidle_pause()= again. The guest offlines and onlines CPU 1, then
+calls =cpuidle_resume()=. Both kernels printed =uname -rv= as
+=7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+Without the patch the result was
+=cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2=.
+=after_nested=1= means =cpuidle_resume_and_unlock()= reinstalled the
+handler. With the patch the result was
+=cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2=.
+=after_nested=0= means the handler stayed uninstalled.
+=after_resume=1= on both. =after_hotplug=0= on both. This guest proves
+the handler-reinstall invariant. It does not enter SystemIO C2 or C3.
+
+Neither guest reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1. The init check count was 0.
+=drivers/cpuidle/cpuidle.o= has no warning with =W=1= for GCC 13.3.0
+or Clang 18.1.3, with generic KASAN and lockdep. The shipping config
+leaves KASAN and lockdep off. The measured boots used TCG, not KVM.
+
+For this package: =ci/cpuidle-keep-paused= runs that guest. Drop =0148=
+when the base kernel has e70bfb144a97.
 
 * An and Rogers, 2026, S0ix sleep time
 

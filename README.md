@@ -91,6 +91,7 @@ The before and after for `0132` through `0138`, which shipped in v7.4-19:
 The before and after for `0139` through `0146`, which shipped in v7.4-20:
 `CHANGELOG.md`.
 `0147` is unreleased. Its before and after are in `CHANGELOG.md`.
+`0148` is unreleased, and its before and after are in `CHANGELOG.md`.
 `0149` is not in a tagged release. `drivers/platform/x86/intel/pmc/core.o`
 was compiled with `make W=1` for GCC and Clang, and the 122-patch series
 replayed with `patch -Np1 -F0`. A suspend longer than 71.6 minutes is still
@@ -240,6 +241,7 @@ block does not match.
 | 0145 | btrfs: fix incorrect memory copying in BTRFS_IOC_GET_SUPPORTED_FEATURES | Filipe Manana <fdmanana@suse.com>: In btrfs_control_ioctl() we always assume the argument from user space matches a 4096 bytes buffer, for a struct btrfs_ioctl_vol_args. commit 9420a407be0c |
 | 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
 | 0147 | tick/nohz: Reset got_idle_tick when entering dynticks idle | Marco Crivellari <marco.crivellari@suse.com>: A tick firing after the last tick_nohz_idle_got_tick() and before tick_nohz_idle_exit() leaves got_idle_tick set, and the next cpuidle_idle_call() then assumes that a later dynticks idle period was ended by the tick. commit beac82621024 |
+| 0148 | cpuidle: Do not reinstall the idle handler while paused | Wondertan <hlibwondertan@gmail.com>: The PM core pauses cpuidle before taking secondary CPUs offline during system-wide transitions and resumes it after bringing them back online (pm_sleep_disable_secondary_cpus()/pm_sleep_enable_secondary_cpus()), so that CPUs do not enter cpuidle-managed idle states in that window. commit e70bfb144a97 |
 | 0149 | platform/x86/intel/pmc: Don't truncate HW sleep time and match an enabled LPM latch | HyeongJun An <sammiee5311@gmail.com>: Backport of a3418c3fe52e16f25953e63524bf63df3f98809e ("platform/x86/intel/pmc: Don't truncate HW sleep time to 32 bits") by HyeongJun An and 6af355b5a0125871f0ede905c303b80bfae34d7e ("platform/x86/intel/pmc: Fix mode check in pmc_core_lpm_latch_mode_write()") by Ian Rogers. commit a3418c3fe52e |
 | 0150 | r8169: hold runtime PM reference while link is up | Brian Norris <briannorris@chromium.org>: Backport of 4b1a661697a3 and b297340771f7, which mainline merged after Linux 7.4 and which Linux 7.4 does not contain. commit 4b1a661697a3 |
 | 0151 | platform/x86: thinkpad_acpi: Update charge_stop after it was applied and default it to 100 | Tom Hu <huxiaoying@kylinos.cn>: Backport of 9922b7609948781556189d6494508823de6b0fb2 ("platform/x86: thinkpad_acpi: Update charge_stop only after it was applied") and 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when unsupported"). commit 8ccaa116651b |
@@ -966,6 +968,38 @@ kernel has beac82621024.
 | --- | --- | --- | --- |
 | `0147`, stale `got_idle_tick` on the next dynticks idle entry | `after=1` `reported=1` `cleared=0` | `after=0` `reported=0` `cleared=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; CPU 0 stays the timekeeper |
 
+`0148` keeps the idle handler uninstalled while cpuidle is paused. It is
+Wondertan's `e70bfb144a97`. Only `drivers/cpuidle/cpuidle.c` changes. The
+hunks apply with no offset and fuzz 0. `0016` and `0017` edit
+`drivers/cpuidle/governors/teo.c`. This patch leaves `teo.c` unchanged.
+`cpuidle_pause()` sets `paused`, and `cpuidle_resume_and_unlock()` leaves
+the handler uninstalled until `cpuidle_resume()`.
+
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+lockdep. This machine has no `/dev/kvm`. Hibernation stays off. The
+registered driver was `pause-probe` (`fallback=1`, `enabled=2`), because
+this QEMU boot registered neither `intel_idle` nor `acpi_idle`. The
+SystemIO C2/C3 IPI hang is hardware-specific. This guest proves the
+handler-reinstall invariant. Both kernels printed `uname -rv` as
+`7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without
+this patch the result was `cpuidle-keep-paused: result kernel=old driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=1 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+With this patch the result was `cpuidle-keep-paused: result kernel=new driver=pause-probe fallback=1 enabled=2 after_pause=0 after_nested=0 after_repause=0 after_hotplug=0 after_resume=1 hotplug_down=0 hotplug_up=0 cpus=2`.
+`after_nested=1` before, `after_nested=0` after, and `after_resume=1`
+on both. CPU online left `after_hotplug=0` on both.
+
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. The init check count was 0.
+`drivers/cpuidle/cpuidle.o` has no warning with `W=1` for GCC or Clang,
+with generic KASAN and lockdep. The shipping config leaves KASAN and
+lockdep off. The measured boots used TCG, not KVM.
+`ci/cpuidle-keep-paused` runs that guest. Drop it when the base kernel
+has e70bfb144a97.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0148`, `cpuidle_resume_and_unlock` while cpuidle is paused | `after_nested=1` | `after_nested=0` `after_resume=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the handler is reinstalled without the patch |
+
 `0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
 and stops `pmc_core_lpm_latch_mode_write()` from reading an uninitialized
 mode. It is HyeongJun An's `a3418c3fe52e16f25953e63524bf63df3f98809e` and
@@ -1496,6 +1530,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/choke-ring-wrap.yml` -- interior CHOKe drops that wrap the packet ring, with `0131` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ci.yml` -- jobs `lint`, `selftests`, and `replay` on every push and every pull request
 - `.github/workflows/cpuidle.yml` -- menu, TEO, and TEO with the tick fix of `0017`, in a virtual machine
+- `.github/workflows/cpuidle-keep-paused.yml` -- `cpuidle_resume_and_unlock` while `cpuidle_pause()` is in effect, with `0148` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/ctl.yml` -- `linux-rg-ctl` in a virtual machine, against the v7.4-1 tree and this one
 - `.github/workflows/cve-stable-watch.yml` -- daily CVE triage for this series, a dry-run when a newer 7.4.y tarball is published, and a run when its scripts change
 - `.github/workflows/damon-reclaim.yml` -- DAMON reclaim off and on in a virtual machine
