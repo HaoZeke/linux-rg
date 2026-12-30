@@ -88,6 +88,8 @@ The before and after for `0125` through `0131`, which shipped in v7.4-18:
 `CHANGELOG.md`.
 The before and after for `0132` through `0138`, which shipped in v7.4-19:
 `CHANGELOG.md`.
+The before and after for `0144`, which is not in a tagged release yet:
+`CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -212,6 +214,7 @@ block does not match.
 | 0136 | mptcp: fix TFO SIOCINQ overflow in mptcp_inq_hint | Geliang Tang <tanggeliang@kylinos.cn>: On passive TFO, the map_seq of the skb carrying the data from the SYN is set to -skb->len, computed on 32 bits, then shifted by ack_seq at the 3rd ACK until commit f03afb3aeb9d ("mptcp: drop __mptcp_fastopen_gen_msk_ackseq()"). commit 4d7816260f9e |
 | 0137 | KVM: x86: Validate all KVM_SET_VCPU_EVENTS inputs before mutating state | Daolong Zhang <dlzhangak@isoftstone.com>: In kvm_vcpu_ioctl_x86_set_vcpu_events(), the validation checks for KVM_VCPUEVENT_VALID_SMM (when !CONFIG_KVM_SMM) and KVM_VCPUEVENT_VALID_TRIPLE_FAULT (when KVM_CAP_X86_TRIPLE_FAULT_EVENT is not enabled) are performed after mutating vCPU state. commit 6aadc7e0642e |
 | 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
+| 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -671,6 +674,32 @@ that is not `AF_UNIX`. `ci/so-passcred-thread` runs that guest.
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
 | `0138`, `setsockopt(SO_PASSCRED_THREAD)` on an `AF_UNIX` `SOCK_DGRAM` socket, then `recvmsg` from a non-leader thread | `setsockopt=-1 errno=92 tid=57 pid=56` | `setsockopt=0 thread_type=6 thread_ucred=58 tid=58 pid=57` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `ENOPROTOOPT` without the patch, sender tid in `SCM_CREDENTIALS_THREAD` with it |
+
+`0144` refuses `SCHED_FLAG_KEEP_PARAMS` when the request names another
+policy. Only `kernel/sched/syscalls.c` changes. Each hunk is 30 lines
+earlier than upstream and applies with no edit. `0089` deletes
+`idle_task()` earlier in that file and does not edit
+`__sched_setscheduler()`. `0111` edits `kernel/sched/deadline.c` and is
+the bandwidth repair this check complements. This patch does not edit
+`kernel/sched/deadline.c`, `kernel/sched/fair.c`, or `kernel/sched/core.c`.
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+lockdep. The caller is pinned to every online CPU and starts as
+`SCHED_OTHER`. The first `sched_setattr` asks for `SCHED_BATCH` with
+`SCHED_FLAG_KEEP_PARAMS`. The second asks for `SCHED_DEADLINE` with the
+same flag, runtime `10000000` ns and period `100000000` ns. Without this
+patch the result was `sched-keep-params: result kernel=old cpus=2 policy=0 batch=0 batch_errno=0 batch_policy=0 dl=0 dl_errno=0 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+With this patch the result was `sched-keep-params: result kernel=new cpus=2 policy=0 batch=-1 batch_errno=22 batch_policy=0 dl=-1 dl_errno=22 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000`.
+`policy` stayed 0, which is `SCHED_OTHER`. Errno 22 is `EINVAL`. Neither
+guest reported a KASAN fault or a lockdep warning, and `debug_locks`
+stayed 1. `kernel/sched/syscalls.o` has no warning with `W=1` for GCC or
+Clang. The guest does not change uclamp while keeping `SCHED_OTHER`, and
+it does not read `total_bw`. The measured boots used TCG, not KVM.
+`ci/sched-keep-params` runs that guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0144`, `sched_setattr` with `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE` at 10 ms / 100 ms | `batch=0 batch_errno=0 dl=0 dl_errno=0 policy=0` | `batch=-1 batch_errno=22 dl=-1 dl_errno=22 policy=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; success without the patch, `EINVAL` with it, policy stays `SCHED_OTHER` |
 
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
@@ -1158,6 +1187,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/rust-lsm.yml` -- `rg_rust_lsm` socket and memfd policy, in a virtual machine
 - `.github/workflows/sandbox.yml` -- the sensor fence, the io_uring sandbox, Landlock ABI 12, and `mseal`, in a virtual machine
 - `.github/workflows/sched-deadline.yml` -- a throttled `SCHED_DEADLINE` task switched out and back, and a second 3.1 s/4 s reservation, with `0111` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/sched-keep-params.yml` -- `sched_setattr` with `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE`, with `0144` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/scx-fair-wake-node.yml` -- fair load at the switch to `sched_ext`, the CPU-selected flag of queued wakeups, and idle searches past a node without CPUs, with `0103` and without it, with KASAN+lockdep, in a virtual machine
 - `.github/workflows/scx-idle-accounting.yml` -- `sched_ext` idle-throttled cgroup `cpu.stat` and `cpu.max` accounting with `0089` and without it, plain and with KASAN+lockdep, in a virtual machine
 - `.github/workflows/scx-rg-seat.yml` -- `cpu.weight`, `cpu.max`, and the longest stall of a task under `scx_rg_seat`, plain and with KASAN+lockdep, in a virtual machine

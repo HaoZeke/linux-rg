@@ -10,7 +10,8 @@ Before and after for the shipped series are in
 which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
 and =0131=, which shipped in 7.4-18, and for =0132= through =0138=,
-which shipped in 7.4-19.
+which shipped in 7.4-19. =0144= is carried on top of that tag, and its
+before and after are in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
 
@@ -873,3 +874,45 @@ leaves KASAN and lockdep off.
 
 For this package: =ci/so-passcred-thread= runs that guest. Drop =0138=
 when the base kernel has d006eac7b099.
+
+* Desnoyers, 2026, keep params
+
+Reference: Mathieu Desnoyers, commit 9e86bd0f478d60044390850e632ca45545e57a81
+("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy
+or the class"), 19 Nov 2026. Linux 7.4 does not contain it. This package
+carries it as =0144=.
+
+Recorded: a =sched_setattr()= request with =SCHED_FLAG_KEEP_PARAMS= can
+name another policy. =__sched_setscheduler()= then applies only half of
+the change and returns 0. =SCHED_OTHER= to =SCHED_BATCH= leaves the
+policy as it was. =SCHED_DEADLINE= on a task of another policy reserves
+bandwidth in =sched_dl_overflow()= and does not enter the class, so
+nothing releases that bandwidth. The author measured 0.4 CPU left in
+=total_bw= until the next root-domain rebuild.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. The caller is pinned to every online CPU.
+The thread starts as =SCHED_OTHER=. The first call asks for =SCHED_BATCH=
+with =SCHED_FLAG_KEEP_PARAMS=. The second asks for =SCHED_DEADLINE= with
+the same flag, a runtime of 10 ms (10000000 ns) and a period of 100 ms
+(100000000 ns). Without the patch the result was
+=sched-keep-params: result kernel=old cpus=2 policy=0 batch=0 batch_errno=0 batch_policy=0 dl=0 dl_errno=0 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000=.
+Both calls returned 0 and the policy stayed =SCHED_OTHER=. With the
+patch the result was
+=sched-keep-params: result kernel=new cpus=2 policy=0 batch=-1 batch_errno=22 batch_policy=0 dl=-1 dl_errno=22 dl_policy=0 runtime_ns=10000000 deadline_ns=100000000 period_ns=100000000=.
+Both calls returned -1 with errno 22, which is =EINVAL=, and the policy
+stayed =SCHED_OTHER=. Neither guest reported a KASAN fault or a lockdep
+warning, and =debug_locks= stayed 1. =kernel/sched/syscalls.o= has no
+warning with =W=1= for GCC or Clang, with generic KASAN and lockdep.
+=0089= deletes =idle_task()= earlier in =kernel/sched/syscalls.c= and
+does not edit =__sched_setscheduler()=. =0111= edits
+=kernel/sched/deadline.c= and is the bandwidth repair this check
+complements. This patch does not edit =kernel/sched/deadline.c=,
+=kernel/sched/fair.c=, or =kernel/sched/core.c=. The guest does not
+change uclamp while keeping =SCHED_OTHER=, and it does not read
+=total_bw=. The measured boots used TCG, not KVM. The shipping config
+leaves KASAN and lockdep off.
+
+For this package: =ci/sched-keep-params= runs that guest. Drop =0144=
+when the base kernel has 9e86bd0f478d.
