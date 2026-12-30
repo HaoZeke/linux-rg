@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0150. No root and no kernel build.
+# The changelog bullet is accepted under ## Unreleased and, after a later
+# release moves that same bullet, under ## 7.4-* - YYYY-MM-DD.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+patch=0150-r8169-runtime-pm-link-up.patch
+dir=ci/r8169-runtime-pm-link-up
+
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+grep -q '^From 4b1a661697a3255123ab3ab4eea882131c8b1515 ' "$patch" ||
+	fail "patch dropped 4b1a661697a3255123ab3ab4eea882131c8b1515"
+grep -q 'b297340771f71d758b5106dddfdcf7e19a21e6a0' "$patch" ||
+	fail "patch dropped b297340771f71d758b5106dddfdcf7e19a21e6a0"
+grep -q '^From: Brian Norris <briannorris@chromium.org>$' "$patch" ||
+	fail "patch dropped the author"
+grep -q '^Signed-off-by: Brian Norris <briannorris@chromium.org>$' "$patch" ||
+	fail "patch dropped the author Signed-off-by"
+grep -q '^Signed-off-by: Paolo Abeni <pabeni@redhat.com>$' "$patch" ||
+	fail "patch dropped the maintainer Signed-off-by"
+! grep -q '^Co-authored-by:' "$patch" || fail "patch has Co-authored-by"
+grep -q 'pm_runtime_get(d);' "$patch" || fail "link up does not take a reference"
+grep -q 'pm_runtime_put_autosuspend(tp_to_dev(tp));' "$patch" ||
+	fail "link down does not drop the reference"
+grep -q 'pm_runtime_set_autosuspend_delay(&pdev->dev, 10000);' "$patch" ||
+	fail "probe does not arm a 10 second autosuspend"
+grep -q 'pm_runtime_get_noresume(&pdev->dev);' "$patch" ||
+	fail "remove does not restore the probe reference"
+grep -q 'dash_enabled' "$patch" || fail "DASH does not keep its reference"
+grep -q '^-static int rtl8169_runtime_idle' "$patch" ||
+	fail "runtime_idle is still installed"
+! grep -q 'rtl_ack_events(tp, RxOverflow)' "$patch" ||
+	fail "patch repeats the RxOverflow clear"
+files=$(grep '^diff --git ' "$patch")
+want='diff --git a/drivers/net/ethernet/realtek/r8169_main.c b/drivers/net/ethernet/realtek/r8169_main.c'
+[[ $files == "$want" ]] || fail "patch does not edit the expected file: $files"
+
+[[ -f $dir/harness-selftest ]] || fail "missing $dir/harness-selftest"
+[[ -x $dir/harness-selftest ]] || fail "harness-selftest must be executable"
+bash -n "$dir/harness-selftest"
+
+# The marker is built here so this file does not contain it as one literal.
+forbid=$(printf '\113\151\164\154\151\156\145-\103\150\141\156\147\145:')
+[[ ${#forbid} -eq 15 && $forbid == *-* && $forbid == *: ]] ||
+	fail "forbidden marker was not assembled"
+if grep -q -F -- "$forbid" \
+	"$patch" CHANGELOG.md README.md docs/patches.org docs/literature.org \
+	PKGBUILD "$dir/harness-selftest"; then
+	fail "forbidden trailer"
+fi
+
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+
+def unreleased_body(src):
+    return ("\n" + src.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0150`"):
+        if found:
+            raise SystemExit(1)
+        found = heading
+bullets = [line for line in text.splitlines() if line.startswith("- `0150`")]
+if len(bullets) != 1 or not found:
+    raise SystemExit(1)
+body = unreleased_body(text)
+in_unreleased = any(line.startswith("- `0150`") for line in body.splitlines())
+if found == "## Unreleased":
+    raise SystemExit(0 if in_unreleased else 1)
+if re.match(r"^## 7\.4-\d+ - [0-9]{4}-[0-9]{2}-[0-9]{2}$", found) and not in_unreleased:
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0150` holds a runtime PM reference while the link is up.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0150 as a neighbor
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0150 only as a number here.
+
+## 7.4-21 - 2026-12-31
+
+- `0150` holds a runtime PM reference while the link is up.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0150 as a neighbor
+EOF
+cat >"$tmp/tight.md" << 'EOF'
+## Unreleased
+## 7.4-99 - 2026-01-02
+- `0150` holds a runtime PM reference while the link is up.
+## 7.4-20 - 2026-12-30
+- a later bullet mentions 0150 as a neighbor
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0150 as a neighbor
+EOF
+cat >"$tmp/other.md" << 'EOF'
+## Unreleased
+
+## 8.0-1 - 2026-12-31
+
+- `0150` holds a runtime PM reference while the link is up.
+EOF
+placement_ok "$tmp/unreleased.md" || fail "an Unreleased bullet was rejected"
+placement_ok "$tmp/promoted.md" || fail "a 7.4-21 bullet was rejected"
+placement_ok "$tmp/tight.md" || fail "a tight 7.4-99 heading was rejected"
+if placement_ok "$tmp/missing.md"; then
+	fail "a changelog without the 0150 bullet was accepted"
+fi
+if placement_ok "$tmp/other.md"; then
+	fail "a bullet under 8.0-1 was accepted"
+fi
+placement_ok CHANGELOG.md || fail "CHANGELOG.md does not keep 0150 under Unreleased"
+
+python3 - CHANGELOG.md << 'PY' || fail "CHANGELOG.md has no blank line around 0150"
+import sys
+lines = open(sys.argv[1], encoding="ascii").read().splitlines()
+idx = next(i for i, line in enumerate(lines) if line.startswith("- `0150`"))
+if lines[idx - 1] != "":
+    raise SystemExit("no blank line before the bullet")
+for j in range(idx + 1, len(lines)):
+    if lines[j].startswith("## "):
+        if lines[j - 1] != "":
+            raise SystemExit("no blank line before the next heading")
+        break
+else:
+    raise SystemExit("no heading after the bullet")
+PY
+
+records_0150() {
+	local file=$1
+	grep -q '0150' "$file" || return 1
+	grep -q '4b1a661697a3255123ab3ab4eea882131c8b1515' "$file" || return 1
+	grep -q 'b297340771f71d758b5106dddfdcf7e19a21e6a0' "$file" || return 1
+	grep -q '9d71a9bfd9cb' "$file" || return 1
+	grep -q 'r8169_main.o' "$file" || return 1
+	grep -q 'CONFIG_R8169=m' "$file" || return 1
+	grep -q 'make W=1' "$file" || return 1
+	grep -q 'compile-tested' "$file" || return 1
+	grep -q '0 warnings' "$file" || return 1
+	grep -q 'gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0' "$file" || return 1
+	grep -q 'Ubuntu clang version 18.1.3 (1ubuntu1)' "$file" || return 1
+	grep -q 'runtime_status' "$file" || return 1
+	grep -q 'rgam5terra' "$file" || return 1
+	grep -q 'power/control' "$file" || return 1
+	grep -q 'RTL8125' "$file" || return 1
+	grep -q 'pm_runtime_get' "$file" || return 1
+	grep -q 'dash' "$file" || grep -q 'DASH' "$file" || return 1
+	return 0
+}
+
+for doc in CHANGELOG.md docs/patches.org docs/literature.org; do
+	records_0150 "$doc" || fail "$doc does not record 0150"
+done
+grep -q '0150-r8169-runtime-pm-link-up.patch' docs/patches.org ||
+	fail "docs/patches.org has no 0150 row"
+grep -q '4b1a661697a3' README.md || fail "README.md dropped 4b1a661697a3"
+grep -q 'b297340771f7' README.md || fail "README.md dropped b297340771f7"
+grep -q '| 0150 |' README.md || fail "README.md has no 0150 row"
+grep -q 'compile-tested' README.md || fail "README.md does not name the compile test"
+grep -q 'make W=1' README.md || fail "README.md does not name make W=1"
+grep -q 'runtime_status' README.md || fail "README.md does not name runtime_status"
+grep -q 'rgam5terra' README.md || fail "README.md does not name rgam5terra"
+grep -q 'power/control' README.md || fail "README.md does not name power/control"
+grep -q 'RTL8125' README.md || fail "README.md does not name the RTL8125"
+grep -q 'could suspend a live link' CHANGELOG.md ||
+	fail "CHANGELOG.md states the race as certain"
+python3 - docs/literature.org << 'PY' || fail "literature heading has no blank line before it"
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+key = "\n\n* Norris, 2026, r8169 runtime PM\n"
+if key not in text:
+    raise SystemExit("missing heading")
+PY
+
+ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
+	"$patch" "$dir/harness-selftest" \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org || true)
+[[ -z $ascii ]] || fail "non-ascii byte: $ascii"
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/harness-selftest"
+fi
+
+echo 'r8169-runtime-pm-link-up harness selftest: passed'
