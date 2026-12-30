@@ -1,0 +1,109 @@
+#!/bin/sh
+# First process of the guest. cstguard.kernel on the command line is old
+# or new. old is the series without 0153. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+echo '=== the guest'
+
+if [ ! -w /proc/sys/kernel/hung_task_timeout_secs ]; then
+	echo 'FAIL  hung_task_timeout_secs is missing'
+	failed=$((failed + 1))
+elif ! echo 600 >/proc/sys/kernel/hung_task_timeout_secs; then
+	echo 'FAIL  could not set hung_task_timeout_secs'
+	failed=$((failed + 1))
+fi
+
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'intel-idle-cst: kasan on'
+else
+	echo 'FAIL  kasan is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'intel-idle-cst: lockdep on'
+else
+	echo 'FAIL  lockdep is off'
+	failed=$((failed + 1))
+fi
+
+kind=missing
+for arg in $(cat /proc/cmdline); do
+	case $arg in
+	cstguard.kernel=*) kind=${arg#cstguard.kernel=} ;;
+	esac
+done
+
+vendor=$(awk '/^vendor_id/ { print $3; exit }' /proc/cpuinfo)
+model=$(awk '/^model[[:space:]]*:/ { print $3; exit }' /proc/cpuinfo)
+echo "intel-idle-cst: cpu vendor=${vendor:-missing} model=${model:-missing}"
+
+drv=$(cat /sys/devices/system/cpu/cpuidle/current_driver 2>/dev/null || true)
+if [ -z "$drv" ]; then
+	drv=missing
+fi
+echo "intel-idle-cst: driver $drv"
+
+pref=/sys/module/intel_idle/parameters/prefer_cst
+if [ -f "$pref" ]; then
+	val=$(cat "$pref")
+	present=1
+	echo "intel-idle-cst: prefer_cst file $val"
+else
+	val=missing
+	present=0
+	echo 'intel-idle-cst: prefer_cst file missing'
+fi
+
+params=$(ls /sys/module/intel_idle/parameters 2>/dev/null | tr '\n' ' ' || true)
+echo "intel-idle-cst: parameters ${params:-missing}"
+
+states=$(
+	for name in /sys/devices/system/cpu/cpu0/cpuidle/state*/name; do
+		[ -f "$name" ] || continue
+		cat "$name"
+	done | tr '\n' ' '
+)
+echo "intel-idle-cst: states ${states:-missing}"
+
+if [ "$drv" != intel_idle ]; then
+	echo 'FAIL  current_driver is not intel_idle'
+	failed=$((failed + 1))
+fi
+
+echo "intel-idle-cst: result kernel=$kind driver=$drv model=${model:-missing} prefer_present=$present prefer_cst=$val"
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 7 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "intel-idle-cst: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL  debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "intel-idle-cst: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f

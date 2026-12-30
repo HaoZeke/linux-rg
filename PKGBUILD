@@ -164,6 +164,7 @@ _patches=(
   0144-sched-keep-params.patch
   0145-btrfs-features-ioctl.patch
   0146-fuse-ioctl-enotsys.patch
+  0153-intel-idle-cst-guard.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

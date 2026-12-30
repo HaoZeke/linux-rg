@@ -5,6 +5,40 @@ reason for each patch.
 
 ## Unreleased
 
+- `0153` ignores an empty ACPI `_CST` table and adds `prefer_cst`, which
+  tries `_CST` before `_LPI`. It is Rafael J. Wysocki's `61f0ab20b98e`
+  ("intel_idle: Disregard ACPI _CST evaluation returning no states") and
+  `1d7b1029b36f` ("intel_idle: Allow ACPI _CST to be preferred to ACPI
+  _LPI"). Linux 7.4 contains neither. Only `drivers/idle/intel_idle.c`
+  and `Documentation/admin-guide/pm/intel_idle.rst` change. The hunks
+  apply with no edit. Nothing else in the series edits those files.
+  `prefer_cst` is a static bool and defaults off.
+  `acpi_processor_evaluate_cst()` can return success with a count of 0.
+  That count is ignored. The boot order stays `_LPI` and then `_CST`
+  unless the parameter is set. One QEMU TCG boot of each kernel,
+  `Skylake-Client` with `monitor=on`, 2 vCPUs, 2 GiB, generic KASAN with
+  stack instrumentation and lockdep. This machine has no `/dev/kvm`.
+  Stock QEMU 8.2.2 reports CPUID leaf 5 EDX as 0, and `intel_idle` then
+  returns `-ENODEV`. The guest uses QEMU 8.2.2 with leaf 5 EDX set to
+  `0x10` when it was 0, one substate in the C1 nibble, and with MWAIT
+  ECX bit 0 accepted. Family 6 model 94. The cpuidle driver is
+  `intel_idle`. The idle states are `POLL`, `C1`, and `C1E`. The
+  unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec
+  2025 00:00:00 +0000`. Without this patch the result was
+  `intel-idle-cst: result kernel=old driver=intel_idle model=94 prefer_present=0 prefer_cst=missing`.
+  The `prefer_cst` file was absent. The patched `uname -rv` was
+  `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. With
+  this patch the result was
+  `intel-idle-cst: result kernel=new driver=intel_idle model=94 prefer_present=1 prefer_cst=N`.
+  The file read `N`. Neither guest reported a KASAN fault or a lockdep
+  warning, and `debug_locks` stayed 1. The init check count was 0.
+  `drivers/idle/intel_idle.o` has no warning with `W=1` for GCC 13.3.0
+  or Clang 18.1.3, with generic KASAN and lockdep. An empty ACPI `_CST`
+  table is not what this guest produces. Skylake uses the native table,
+  so the empty-count path is not called. The measured boots used TCG,
+  not KVM. Drop the patch when the base kernel has `61f0ab20b98e` and
+  `1d7b1029b36f`.
+
 ## 7.4-20 - 2026-12-30
 
 - `0139` stops `inet_csk_find_open_port()` from rounding an odd-sized

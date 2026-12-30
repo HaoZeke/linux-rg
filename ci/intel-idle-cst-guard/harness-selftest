@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0153 and ci/intel-idle-cst-guard. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# The 0153 bullet is the line that starts with "- `0153`". It is valid
+# under ## Unreleased, and valid under a promoted release heading
+# (## 7.4-20 - YYYY-MM-DD, ## 7.4-21 - YYYY-MM-DD, and so on). A later
+# bullet that only mentions 0153 does not count. A heading that is not
+# 7.4 does not count.
+names_0153() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+if "## Unreleased\n" not in text:
+    raise SystemExit(1)
+release = re.compile(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}\Z")
+below = "## Unreleased\n" + text.split("## Unreleased\n", 1)[1]
+heading = ""
+found = ""
+for line in below.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0153`"):
+        found = heading
+        break
+if found == "## Unreleased" or release.fullmatch(found or ""):
+    raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+# 0153 is in _patches. Other slots may sit between 0146 and 0153.
+# The check is an exact line, not "the next line after 0146".
+order_0153() {
+	python3 - "$1" << 'PY'
+import sys
+lines = open(sys.argv[1], encoding="ascii").read().splitlines()
+seen = False
+ok = False
+for line in lines:
+    if line == "  0146-fuse-ioctl-enotsys.patch":
+        seen = True
+        continue
+    if seen and line == "  0153-intel-idle-cst-guard.patch":
+        ok = True
+        break
+    if seen and line == ")":
+        break
+raise SystemExit(0 if ok else 1)
+PY
+}
+
+patch=0153-intel-idle-cst-guard.patch
+[[ -f $patch ]] || fail "missing $patch"
+grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
+order_0153 PKGBUILD || fail "0153 is not after 0146 in PKGBUILD"
+
+if ! python3 - "$patch" ci/intel-idle-cst-guard/init \
+	ci/intel-idle-cst-guard/run.sh ci/intel-idle-cst-guard/w1.sh \
+	ci/intel-idle-cst-guard/qemu.sh ci/intel-idle-cst-guard/guest.config \
+	ci/intel-idle-cst-guard/harness-selftest \
+	ci/intel-idle-cst-guard/console-drain.c \
+	ci/intel-idle-cst-guard/qemu-mwait-edx.patch \
+	.github/workflows/intel-idle-cst-guard.yml << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw):
+        print(name, file=sys.stderr)
+        bad = True
+    if len(raw) >= 500 * 1024:
+        print("too large", name, file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail "a harness file is not ASCII or is too large"
+fi
+
+grep -q 'From: Rafael J. Wysocki <rafael.j.wysocki@intel.com>' "$patch" ||
+	fail "patch dropped the upstream author"
+grep -q '61f0ab20b98e' "$patch" || fail "patch does not name 61f0ab20b98e"
+grep -q '1d7b1029b36f' "$patch" || fail "patch does not name 1d7b1029b36f"
+grep -q 'static bool prefer_cst __read_mostly;' "$patch" ||
+	fail "prefer_cst is not a default-off bool"
+grep -q 'module_param(prefer_cst, bool, 0444);' "$patch" ||
+	fail "prefer_cst is not a module parameter"
+grep -q '!acpi_state_table.count' "$patch" ||
+	fail "an empty _CST count is not ignored"
+grep -q 'Link: https://patch.msgid.link/6218340.MhkbZ0Pkbq@rafael.j.wysocki' "$patch" ||
+	fail "patch dropped the empty _CST link"
+grep -q 'Link: https://patch.msgid.link/2080993.usQuhbGJ8B@rafael.j.wysocki' "$patch" ||
+	fail "patch dropped the prefer_cst link"
+! grep -q 'prefer_cst = true' "$patch" || fail "prefer_cst defaults on"
+! grep -q 'rdmsrq' "$patch" || fail "patch touches an rdmsrq conversion"
+
+dir=ci/intel-idle-cst-guard
+wf=.github/workflows/intel-idle-cst-guard.yml
+for f in "$dir"/guest.config "$dir"/init "$dir"/run.sh "$dir"/w1.sh \
+	"$dir"/qemu.sh "$dir"/qemu-mwait-edx.patch "$dir"/console-drain.c "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh && -x $dir/qemu.sh ]] ||
+	fail "init, run.sh, w1.sh, and qemu.sh must be executable"
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/qemu.sh"
+bash -n "$dir/init"
+grep -q 'cpu->mwait.edx = 0x10' "$dir/qemu-mwait-edx.patch" ||
+	fail "the QEMU patch does not set the C1 nibble of leaf 5 EDX"
+grep -q 'env->regs\[R_ECX\] & ~1' "$dir/qemu-mwait-edx.patch" ||
+	fail "the QEMU patch does not allow the MWAIT break flag"
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'permissions:' "$wf" || fail "$wf has no permissions"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+grep -q 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' "$wf" ||
+	fail "checkout is not pinned"
+grep -q 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' "$wf" ||
+	fail "cache is not pinned"
+grep -q 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' "$wf" ||
+	fail "upload-artifact is not pinned"
+grep -q 'KERNEL=new' "$wf" || fail "$wf does not boot the patched kernel"
+grep -q 'KERNEL=old' "$wf" || fail "$wf does not boot the kernel without the patch"
+grep -q 'ACCEL=tcg' "$wf" || fail "$wf does not boot with TCG"
+! grep -q '/dev/kvm' "$wf" || fail "$wf requires /dev/kvm"
+grep -q 'Skylake-Client,monitor=on' "$wf" || fail "$wf does not select Skylake-Client"
+grep -q 'w1.sh' "$wf" || fail "$wf does not run the W=1 check"
+grep -q 'qemu.sh' "$wf" || fail "$wf does not build QEMU"
+grep -q 'CONFIG_KASAN_GENERIC=y' "$dir/guest.config" || fail "guest.config has no generic KASAN"
+grep -q 'CONFIG_PROVE_LOCKING=y' "$dir/guest.config" || fail "guest.config has no lockdep"
+grep -q 'CONFIG_INTEL_IDLE=y' "$dir/guest.config" || fail "guest.config has no intel_idle"
+grep -q 'CONFIG_ACPI_PROCESSOR=y' "$dir/guest.config" || fail "guest.config has no ACPI processor"
+grep -q 'SMP:-2' "$dir/run.sh" || fail "run.sh does not request 2 vCPUs"
+grep -q 'MEM:-2G' "$dir/run.sh" || fail "run.sh does not request 2G"
+grep -q 'sysctl.kernel.hung_task_timeout_secs=600' "$dir/run.sh" ||
+	fail "run.sh does not pass hung_task_timeout_secs"
+grep -q -- '-r /dev/kvm && -w /dev/kvm' "$dir/run.sh" ||
+	fail "run.sh does not check that /dev/kvm is readable and writable"
+grep -q 'ACCEL == kvm && ! ( -r /dev/kvm && -w /dev/kvm )' "$dir/run.sh" ||
+	fail "run.sh does not check /dev/kvm when ACCEL=kvm is set"
+grep -q 'Kernel panic' "$dir/run.sh" || fail "run.sh does not treat Kernel panic as a fault"
+grep -q 'qemu timed out' "$dir/run.sh" || fail "run.sh does not fail a QEMU timeout"
+grep -q 'qemu exited' "$dir/run.sh" || fail "run.sh does not fail a qemu exit"
+grep -q 'KASAN:' "$dir/run.sh" || fail "run.sh does not look for a KASAN report"
+grep -q 'Skylake-Client,monitor=on' "$dir/run.sh" ||
+	fail "run.sh does not default to Skylake-Client"
+grep -q 'prefer_cst=N' "$dir/run.sh" || fail "run.sh does not require prefer_cst N"
+grep -q 'set -o pipefail' "$dir/w1.sh" || fail "w1.sh does not set pipefail"
+grep -q '| tee ' "$dir/w1.sh" || fail "w1.sh does not keep the compiler log"
+grep -q 'warning:|error:' "$dir/w1.sh" || fail "w1.sh does not reject both warning and error"
+grep -q 'drivers/idle/intel_idle.o' "$dir/w1.sh" || fail "w1.sh does not build intel_idle.o"
+grep -q 'fsanitize=kernel-address' "$dir/w1.sh" || fail "w1.sh does not require KASAN"
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+keys = [
+    "dmesg -n 1",
+    "echo '=== the guest'",
+    "prefer_cst",
+    "echo '=== dmesg'",
+    "debug_locks",
+    'init $failed checks failed',
+    "console-drain",
+    "poweroff -f",
+]
+pos = []
+for key in keys:
+    at = text.find(key)
+    if at < 0:
+        raise SystemExit("missing " + key)
+    pos.append(at)
+if pos != sorted(pos):
+    raise SystemExit("console steps are out of order")
+if text.find("echo '=== the guest'") < text.find("dmesg -n 1"):
+    raise SystemExit("the guest marker is before dmesg -n 1")
+PY
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+cat >"$tmp/gap.pkg" << 'EOF'
+  0146-fuse-ioctl-enotsys.patch
+  0150-something-else.patch
+  0153-intel-idle-cst-guard.patch
+)
+EOF
+cat >"$tmp/adjacent.pkg" << 'EOF'
+  0146-fuse-ioctl-enotsys.patch
+  0153-intel-idle-cst-guard.patch
+)
+EOF
+cat >"$tmp/reversed.pkg" << 'EOF'
+  0153-intel-idle-cst-guard.patch
+  0146-fuse-ioctl-enotsys.patch
+)
+EOF
+order_0153 "$tmp/gap.pkg" || fail "a slot between 0146 and 0153 was rejected"
+order_0153 "$tmp/adjacent.pkg" || fail "0153 directly after 0146 was rejected"
+if order_0153 "$tmp/reversed.pkg"; then
+	fail "0153 before 0146 was accepted"
+fi
+grep -qx '  0153-intel-idle-cst-guard.patch' "$tmp/gap.pkg" ||
+	fail "grep -qx missed 0153 when another slot sits above it"
+
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+	set +e
+	out=$(ACCEL=kvm "$dir/run.sh" /tmp /tmp 2>&1)
+	rc=$?
+	set -e
+	[[ $rc -ne 0 ]] || fail "ACCEL=kvm exited 0 without /dev/kvm: $out"
+	grep -q 'this run needs /dev/kvm' <<<"$out" ||
+		fail "an explicit ACCEL=kvm did not check /dev/kvm: $out"
+fi
+
+"$dir/run.sh" --selftest
+"$dir/w1.sh" --selftest
+
+names_0153 CHANGELOG.md || fail "CHANGELOG.md does not place 0153 under Unreleased or a 7.4 release"
+
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0153` ignores an empty ACPI _CST and adds prefer_cst.
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0153 in the note
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+## 7.4-20 - 2026-12-31
+
+- `0153` ignores an empty ACPI _CST and adds prefer_cst.
+
+## 7.4-19 - 2026-12-30
+
+- a later bullet mentions 0153 after the promotion
+EOF
+cat >"$tmp/next.md" << 'EOF'
+## Unreleased
+
+## 7.4-21 - 2027-01-05
+
+- later work
+
+## 7.4-20 - 2026-12-31
+
+- `0153` ignores an empty ACPI _CST and adds prefer_cst.
+EOF
+cat >"$tmp/other.md" << 'EOF'
+## Unreleased
+
+## 7.5-1 - 2027-02-01
+
+- `0153` ignores an empty ACPI _CST and adds prefer_cst.
+EOF
+cat >"$tmp/notes.md" << 'EOF'
+## Unreleased
+
+## Notes
+
+- `0153` ignores an empty ACPI _CST and adds prefer_cst.
+EOF
+cat >"$tmp/absent.md" << 'EOF'
+## Unreleased
+
+- nothing here
+
+## 7.4-20 - 2026-12-30
+
+- a later bullet mentions 0153 but is not the entry
+EOF
+names_0153 "$tmp/unreleased.md" || fail "an Unreleased entry was rejected"
+names_0153 "$tmp/promoted.md" || fail "a promoted 7.4-20 entry was rejected"
+names_0153 "$tmp/next.md" || fail "a 0153 bullet under 7.4-20, below 7.4-21, was rejected"
+if names_0153 "$tmp/other.md"; then
+	fail "a 7.5 heading was accepted"
+fi
+if names_0153 "$tmp/notes.md"; then
+	fail "a Notes heading was accepted"
+fi
+if names_0153 "$tmp/absent.md"; then
+	fail "a changelog without the 0153 bullet was accepted"
+fi
+
+python3 - CHANGELOG.md "$tmp/live-720.md" "$tmp/live-721.md" << 'PY'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+marker = "## Unreleased\n"
+at = text.find(marker)
+if at < 0:
+    raise SystemExit("live changelog has no Unreleased heading")
+rest = text[at + len(marker):]
+promoted = (
+    text[:at]
+    + "## Unreleased\n\n"
+    + "## 7.4-20 - 2026-12-31\n"
+    + rest
+)
+later = (
+    text[:at]
+    + "## Unreleased\n\n"
+    + "## 7.4-21 - 2027-01-05\n\n"
+    + "- later work mentions 0153 without being the entry\n\n"
+    + "## 7.4-20 - 2026-12-31\n"
+    + rest
+)
+pathlib.Path(sys.argv[2]).write_text(promoted, encoding="ascii")
+pathlib.Path(sys.argv[3]).write_text(later, encoding="ascii")
+PY
+names_0153 "$tmp/live-720.md" || fail "the live changelog promoted to 7.4-20 was rejected"
+names_0153 "$tmp/live-721.md" || fail "the live changelog with 7.4-21 above 7.4-20 was rejected"
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	grep -q '61f0ab20b98e' "$doc" || fail "$doc does not name 61f0ab20b98e"
+	grep -q '1d7b1029b36f' "$doc" || fail "$doc does not name 1d7b1029b36f"
+	grep -q 'prefer_cst=N' "$doc" || fail "$doc is missing prefer_cst=N"
+	grep -q 'prefer_present=0' "$doc" || fail "$doc is missing prefer_present=0"
+	grep -q 'Skylake-Client' "$doc" || fail "$doc does not name Skylake-Client"
+	grep -q 'leaf 5' "$doc" || fail "$doc does not name leaf 5"
+	grep -q 'empty' "$doc" || fail "$doc does not say the empty table was not the guest"
+	grep -q 'debug_locks' "$doc" || fail "$doc does not record debug_locks"
+	grep -q 'generic KASAN' "$doc" || fail "$doc does not name generic KASAN"
+	grep -q 'drivers/idle/intel_idle' "$doc" || fail "$doc does not name intel_idle.c"
+done
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/qemu.sh" \
+		"$dir/harness-selftest"
+fi
+
+echo 'ok: patch 0153 metadata, console capture, prefer_cst, KASAN, lockdep, Kernel panic, and W=1'
