@@ -5,6 +5,51 @@ reason for each patch.
 
 ## Unreleased
 
+- `0147` clears `got_idle_tick` when `tick_nohz_idle_enter()` starts a
+  dynticks idle period. It is Marco Crivellari's `beac82621024`
+  ("tick/nohz: Reset got_idle_tick when entering dynticks idle"), which
+  Linux 7.4 does not contain. Only `kernel/time/tick-sched.c` changes.
+  The hunk applies at line 1243 with no offset, on top of `0116`.
+  `0116` is unchanged. Nothing else in `0000` through `0146` edits
+  `tick-sched.c`. A tick after the last `tick_nohz_idle_got_tick()` and
+  before `tick_nohz_idle_exit()` leaves the flag set, so the next
+  dynticks period looks already ended. `tick_nohz_idle_exit()` does not
+  clear the flag. The clear now runs on entry, after the `TS_FLAG_INIDLE`
+  early return, and it is a plain store. This tree does not use
+  `WRITE_ONCE` for the flag.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. This machine has no `/dev/kvm`. The guest keeps CPU 0
+    in a busy loop so that CPU remains the timekeeper, and reads
+    `/proc/nohz-reset-got-idle-tick` on CPU 1. That file is added by
+    `ci/nohz-reset-got-idle-tick/probe.hook.patch` and is not part of
+    the series. The probe calls `tick_nohz_idle_enter()`, then
+    `tick_sched_do_timer()` so the idle tick sets the flag, then
+    `tick_nohz_idle_exit()`, then `tick_nohz_idle_enter()` again. It
+    does not wait for the timer IRQ, and it does not run on the
+    timekeeper, so the call does not take `jiffies_lock`. `why=0`,
+    `stopped=0`, `skipped=0`, `cpu=1`, and `timer_cpu=0`. The unpatched
+    `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - Without this patch the result was `nohz-reset-got-idle-tick: result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+    The guest printed `FAIL stale got_idle_tick remains set` and
+    `nohz-reset-got-idle-tick test: 1 checks failed`.
+  - With this patch the `uname -rv` was `7.4.0 #3 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The result was `nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0`.
+    The guest printed `ok stale got_idle_tick cleared` and
+    `nohz-reset-got-idle-tick test: 0 checks failed`.
+    The gate printed `ok: KERNEL=new cleared=1 reported=0`.
+  - Both guests printed `KernelAddressSanitizer initialized (generic)`
+    and `BORE CPU Scheduler modification 7.0.6 by Masahito Suzuki`.
+    Neither guest reported a KASAN fault, a lockdep warning, or a
+    kernel panic. `debug_locks` stayed 1. `kernel/time/tick-sched.o`
+    has no warning with `W=1` for GCC or Clang, with generic KASAN and
+    lockdep, and that object does not include the probe. The shipping
+    config leaves KASAN and lockdep off. The measured boots used TCG,
+    not KVM. The probe does not exercise the polling-broadcast path or
+    a schedule-out race. The same build directory linked the unpatched
+    image as `#2` and the patched image as `#3`. The command line was
+    `nohzreset.kernel=old` and `nohzreset.kernel=new`.
+
 - `0149` keeps the S0ix residency passed to `pm_report_hw_sleep_time()`
   and stops `pmc_core_lpm_latch_mode_write()` from reading an
   uninitialized mode. It is HyeongJun An's

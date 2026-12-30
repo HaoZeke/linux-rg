@@ -1,0 +1,132 @@
+#!/bin/sh
+# First process. nohzreset.kernel is old without 0147 and new with it.
+#
+# The proc file enters dynticks idle, runs tick_sched_do_timer() so the
+# idle tick sets got_idle_tick, leaves idle without reading the flag, and
+# enters dynticks idle again. old keeps the flag. new clears it.
+export PATH=/bin
+failed=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+echo '=== the guest'
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'nohz-reset-got-idle-tick: kasan on'
+else
+	echo 'FAIL  kasan is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'nohz-reset-got-idle-tick: lockdep on'
+else
+	echo 'FAIL  lockdep is off'
+	failed=$((failed + 1))
+fi
+
+hung=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || true)
+echo "nohz-reset-got-idle-tick: hung_task_timeout_secs=${hung:-missing}"
+if [ "$hung" != 600 ]; then
+	echo 'FAIL  hung_task_timeout_secs is not 600'
+	failed=$((failed + 1))
+fi
+
+mode=$(sed -n 's/.*nohzreset\.kernel=\([^ ]*\).*/\1/p' /proc/cmdline | head -n 1)
+echo "nohz-reset-got-idle-tick: mode=${mode:-missing}"
+if [ "$mode" != old ] && [ "$mode" != new ]; then
+	echo 'FAIL  kernel mode is not old or new'
+	failed=$((failed + 1))
+	mode=missing
+fi
+
+field() {
+	printf '%s\n' "$2" | sed -n "s/.*${1}=\\(-*[0-9][0-9]*\\).*/\\1/p" | head -n 1
+}
+
+picked=''
+if [ -r /proc/nohz-reset-got-idle-tick ]; then
+	# The CPU that stays busy keeps the timekeeper duty. The probe runs
+	# on the other CPU, so tick_sched_do_timer() does not take jiffies_lock.
+	for holder in 0 1; do
+		probe=$((1 - holder))
+		taskset -c "$holder" sh -c 'while :; do :; done' >/dev/null 2>&1 &
+		holder_pid=$!
+		sleep 2
+		line=$(taskset -c "$probe" cat /proc/nohz-reset-got-idle-tick) || line=''
+		echo "nohz-reset-got-idle-tick: try cpu=$probe holder=$holder ${line}"
+		kill "$holder_pid" 2>/dev/null || true
+		wait "$holder_pid" 2>/dev/null || true
+		skip=$(field skipped "$line")
+		fired=$(field tick_fired "$line")
+		if [ "$skip" = 0 ] && [ "$fired" = 1 ]; then
+			picked=$line
+			break
+		fi
+	done
+else
+	echo 'FAIL  proc file is missing'
+	failed=$((failed + 1))
+fi
+
+if [ -n "$picked" ]; then
+	echo "nohz-reset-got-idle-tick: result kernel=${mode} ${picked}"
+	tick_fired=$(field tick_fired "$picked")
+	stale=$(field stale "$picked")
+	before=$(field before "$picked")
+	after=$(field after "$picked")
+	reported=$(field reported "$picked")
+	cleared=$(field cleared "$picked")
+	skipped=$(field skipped "$picked")
+	stopped=$(field stopped "$picked")
+	if [ "$mode" = new ]; then
+		want_clear=1
+		want_after=0
+	else
+		want_clear=0
+		want_after=1
+	fi
+	if [ "$tick_fired" = 1 ] && [ "$stale" = 1 ] && [ "$before" = 1 ] &&
+		[ "$skipped" = 0 ] && [ "$stopped" = 0 ] &&
+		[ "$after" = "$want_after" ] && [ "$reported" = "$want_after" ] &&
+		[ "$cleared" = "$want_clear" ]; then
+		if [ "$mode" = new ]; then
+			echo 'ok stale got_idle_tick cleared'
+		else
+			echo 'FAIL stale got_idle_tick remains set'
+			failed=$((failed + 1))
+		fi
+	else
+		echo 'FAIL stale got_idle_tick check did not match'
+		failed=$((failed + 1))
+	fi
+elif [ -r /proc/nohz-reset-got-idle-tick ]; then
+	echo 'FAIL idle tick did not leave a stale flag'
+	failed=$((failed + 1))
+fi
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 7 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "nohz-reset-got-idle-tick: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL  debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "nohz-reset-got-idle-tick test: $failed checks failed"
+sleep 1
+poweroff -f

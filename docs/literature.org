@@ -11,7 +11,8 @@ which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
 and =0131=, which shipped in 7.4-18, for =0132= through =0138=,
 which shipped in 7.4-19, and for =0139= through =0146=, which shipped
-in 7.4-20. =0149= is not tagged: its object was compiled with =make W=1=
+in 7.4-20. =0147= is unreleased, and its before and after are in
+=CHANGELOG.md=. =0149= is not tagged: its object was compiled with =make W=1=
 for GCC and Clang, the series replayed with =patch -Np1 -F0=, and a
 suspend longer than 71.6 minutes is still unread on =rgx1gen11=,
 =rglat5340=, and =rgSURFLat=. =0150= is unreleased, and its record is in =CHANGELOG.md=. =0151= is not in a tagged
@@ -1253,6 +1254,56 @@ and it does not exercise the file-attribute ioctl path in
 
 For this package: =ci/fuse-ioctl-enotsys= runs that guest. Drop =0146=
 when the base kernel has 3ad2a1439bb8.
+
+* Crivellari, 2026, stale idle tick
+
+Reference: Marco Crivellari, commit beac8262102498a431f44d463e5bb365db6fd345
+("tick/nohz: Reset got_idle_tick when entering dynticks idle"),
+12 Nov 2026. Linux 7.4 does not contain it. This package carries it as
+=0147=, which is unreleased. Its before and after are in =CHANGELOG.md=.
+
+Recorded: a tick after the last =tick_nohz_idle_got_tick()= and before
+=tick_nohz_idle_exit()= leaves =got_idle_tick= set. The next dynticks
+idle period then looks already ended. =0116= makes that window possible
+inside one idle trip, because the CPU leaves dynticks idle before
+polling. =tick_nohz_idle_exit()= does not clear the flag.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. This machine has no =/dev/kvm=. Only
+=kernel/time/tick-sched.c= changes. The hunk applies at line 1243 with
+no offset, on top of =0116=. =0116= is unchanged. The guest keeps CPU 0
+in a busy loop so that CPU remains the timekeeper, and reads the proc
+file on CPU 1. The proc file is not part of the series. The probe calls
+=tick_nohz_idle_enter()=, then =tick_sched_do_timer()=, then
+=tick_nohz_idle_exit()=, then =tick_nohz_idle_enter()= again. It does
+not wait for the timer IRQ and does not take =jiffies_lock=.
+=why=0=, =stopped=0=, =skipped=0=, =cpu=1=, and =timer_cpu=0=.
+The unpatched =uname -rv= was =7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+Without the patch the result was
+=nohz-reset-got-idle-tick: result kernel=old tick_fired=1 stale=1 before=1 after=1 reported=1 cleared=0 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0=.
+The guest printed =FAIL stale got_idle_tick remains set= and the init
+check count was 1. The patched =uname -rv= was =7.4.0 #3 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+With the patch the result was
+=nohz-reset-got-idle-tick: result kernel=new tick_fired=1 stale=1 before=1 after=0 reported=0 cleared=1 skipped=0 stopped=0 cpu=1 timer_cpu=0 why=0=.
+The guest printed =ok stale got_idle_tick cleared= and the init check
+count was 0. The gate printed =ok: KERNEL=new cleared=1 reported=0=.
+The same build directory linked the unpatched image as =#2= and the
+patched image as =#3=. The command line was =nohzreset.kernel=old= and
+=nohzreset.kernel=new=.
+
+Neither guest reported a KASAN fault, a lockdep warning, or a kernel
+panic, and =debug_locks= stayed 1. Both logs printed
+=KernelAddressSanitizer initialized (generic)= and
+=BORE CPU Scheduler modification 7.0.6 by Masahito Suzuki=.
+=kernel/time/tick-sched.o= has no warning with =W=1= for GCC or Clang,
+with generic KASAN and lockdep, and that object does not include the
+probe. The shipping config leaves KASAN and lockdep off. The measured
+boots used TCG, not KVM. The probe does not exercise the
+polling-broadcast path or a schedule-out race.
+
+For this package: =ci/nohz-reset-got-idle-tick= runs that guest. Drop
+=0147= when the base kernel has beac82621024.
 
 * An and Rogers, 2026, S0ix sleep time
 
