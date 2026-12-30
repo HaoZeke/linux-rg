@@ -92,6 +92,8 @@ The before and after for `0143`, which is not in a release tag yet:
 `CHANGELOG.md` under Unreleased.
 The before and after for `0144`, which is not in a tagged release yet:
 `CHANGELOG.md`.
+
+`0146` is unreleased. Its before and after are in `CHANGELOG.md`.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -218,6 +220,7 @@ block does not match.
 | 0138 | net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS | Andrew Halaney <andrew@amutable.com>: Backport of d006eac7b099 ("net: add SO_PASSCRED_THREAD to get a thread-specific SCM_CREDENTIALS"). commit d006eac7b099 |
 | 0143 | tcp: avoid spurious leftover copy in tcp_zerocopy_receive() | Octavian Purdila <tavip@google.com>: Backport of 0c4c1066d3ed ("tcp: avoid spurious leftover copy in tcp_zerocopy_receive()"). commit 0c4c1066d3ed |
 | 0144 | sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class | Mathieu Desnoyers <mathieu.desnoyers@efficios.com>: Backport of 9e86bd0f478d ("sched/core: Refuse SCHED_FLAG_KEEP_PARAMS that would change the policy or the class"). commit 9e86bd0f478d |
+| 0146 | fuse: cache unsupported ioctl requests | Stanislav Kinsburskii <skinsburskii@gmail.com>: A server that does not implement FUSE_IOCTL returns -ENOSYS for each request. commit 3ad2a1439bb8 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -733,6 +736,41 @@ it does not read `total_bw`. The measured boots used TCG, not KVM.
 | --- | --- | --- | --- |
 | `0144`, `sched_setattr` with `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE` at 10 ms / 100 ms | `batch=0 batch_errno=0 dl=0 dl_errno=0 policy=0` | `batch=-1 batch_errno=22 dl=-1 dl_errno=22 policy=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; success without the patch, `EINVAL` with it, policy stays `SCHED_OTHER` |
 
+`0146` caches an `ENOSYS` reply to `FUSE_IOCTL` and returns `ENOTTY` for a
+later ioctl without a second request. `fs/fuse/fuse_i.h` and
+`fs/fuse/ioctl.c` change. The `fuse_i.h` hunk applies at an offset of 20
+lines, with fuzz 0. `ioctl.c` applies with no offset. This patch does not
+edit `fs/fuse/file.c`. `0036` and `0073` touch `fs/fuse/fuse_i.h`. `0115`
+and `0119` touch `fs/fuse/file.c`. A per-command `fuse_ioctl_out.result`
+of `-ENOSYS` does not set the flag. A server that answers `-ENOSYS`
+instead of `-ENOTTY` for one unrecognized command disables ioctl for the
+connection.
+
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+lockdep. This machine has no `/dev/kvm`. The daemon returns `-ENOSYS` in
+the reply header for `FUSE_IOCTL`. The client issues `cmd=62721` and then
+`cmd=62722`. The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC
+Sun, 28 Dec 2025 00:00:00 +0000`. Without this patch the daemon logged
+`fuse-ioctl-enotsys: IOCTL n=1 cmd=62721` and
+`fuse-ioctl-enotsys: IOCTL n=2 cmd=62722`, and `ioctls=2`. The result was `fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
+The patched `uname -rv` was `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025
+00:00:00 +0000`. With this patch the daemon logged only
+`fuse-ioctl-enotsys: IOCTL n=1 cmd=62721`, and `ioctls=1`. The result was
+`fuse-ioctl-enotsys: result kernel=new first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
+The gate printed `ok: KERNEL=new ioctls=1 second_errno=25`.
+
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. `fs/fuse/ioctl.o` has no warning with `W=1` for
+GCC or Clang, with generic KASAN and lockdep. The shipping config leaves
+KASAN and lockdep off. The guest does not exercise a per-command
+`fuse_ioctl_out.result` of `-ENOSYS`. `ci/fuse-ioctl-enotsys` runs that
+guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0146`, two ioctls after `FUSE_IOCTL` returns `ENOSYS` | `ioctls=2` `cmd=62722` `second_errno=25` | `ioctls=1` `second_errno=25` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; the second request is forwarded without the patch |
+
 `0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package. It
 waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the reason and
 the commands.
@@ -1022,8 +1060,8 @@ v7.4-13 shipped `0101` through `0104`, v7.4-14 shipped `0105` through
 `0113` through `0118`, v7.4-17 shipped `0119` through `0124`,
 v7.4-18 shipped `0125` through `0131`, and
 v7.4-19 shipped `0132` through `0138`.
-`0143` is not in a release tag yet. Its before and after are under
-Unreleased in `CHANGELOG.md`.
+`0143`, `0144`, and `0146` are not in a release tag yet. Their before
+and after are under Unreleased in `CHANGELOG.md`.
 The `0121` rows are one boot of v7.4-16 without that patch and one boot
 with it. `CHANGELOG.md` has the same before and after.
 A TCG time is software emulation and is not a time on the machines above.
@@ -1174,6 +1212,7 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/evdev-partscan.yml` -- `evdev` close and partition scans with `block.no_part_scan`, in a virtual machine
 - `.github/workflows/fq-deficit.yml` -- the deficit refill of `fq`, `fq_codel`, `fq_pie`, `drr` and `sfq`, in a virtual machine
 - `.github/workflows/fuse-async-ra.yml` -- a congested FUSE read across a split readahead window, with `0115` and without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/fuse-ioctl-enotsys.yml` -- a FUSE daemon that returns `ENOSYS` for `FUSE_IOCTL`, with `0146` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/fuse-writeback.yml` -- a short writeback `FUSE_WRITE` and a store into a bad inode, with `0119` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/guest-memfd.yml` -- create, map, punch, and bind a `guest_memfd`, and convert one page on a software-protected VM
 - `.github/workflows/gup-fast-batch.yml` -- `O_DIRECT` writes and `vmsplice` from 64 KiB folios, with `0102` and without it, in a virtual machine

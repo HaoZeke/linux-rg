@@ -10,8 +10,8 @@ Before and after for the shipped series are in
 which shipped in 7.4-16, for =0119= through =0124=, which shipped
 in 7.4-17, for =0125=, =0126=, =0127=, =0128=, =0129=, =0130=,
 and =0131=, which shipped in 7.4-18, for =0132= through =0138=,
-which shipped in 7.4-19, and for =0143= and =0144=, which are not in
-a release tag yet. Those before and after are under Unreleased in
+which shipped in 7.4-19, and for =0143=, =0144=, and =0146=, which are
+not in a release tag yet. Those before and after are under Unreleased in
 =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
@@ -963,3 +963,48 @@ leaves KASAN and lockdep off.
 
 For this package: =ci/sched-keep-params= runs that guest. Drop =0144=
 when the base kernel has 9e86bd0f478d.
+
+* Kinsburskii, 2026, unsupported ioctl
+
+Reference: Stanislav Kinsburskii, commit 3ad2a1439bb8a3ff3f95ae47b80e7f0f2286b442
+("fuse: cache unsupported ioctl requests"), 14 Sep 2026. Linux 7.4 does
+not contain it. This package carries it as =0146=, which is unreleased.
+Its before and after are in =CHANGELOG.md=.
+
+Recorded: a server that does not implement =FUSE_IOCTL= returns =-ENOSYS=
+for each request. Caching that reply returns =-ENOTTY= for a later ioctl
+without contacting the server. A per-command =fuse_ioctl_out.result= of
+=-ENOSYS= applies to one command and must not disable ioctl for the
+connection. A server that does implement ioctl, but answers =-ENOSYS=
+instead of the conventional =-ENOTTY= for a command it does not
+recognize, has ioctl disabled connection wide after the first such reply.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation, and lockdep. This machine has no =/dev/kvm=.
+=CONFIG_FUSE_FS=y=. =fs/fuse/fuse_i.h= and =fs/fuse/ioctl.c= change. The
+=fuse_i.h= hunk applies at an offset of 20 lines, with fuzz 0. =ioctl.c=
+applies with no offset. This patch does not edit =fs/fuse/file.c=.
+=0036= and =0073= touch =fs/fuse/fuse_i.h=. =0115= and =0119= touch
+=fs/fuse/file.c=. The daemon replies with =fuse_out_header.error= set to
+=-ENOSYS= and does not put =-ENOSYS= in =fuse_ioctl_out.result=. The
+client issues =cmd=62721= and then =cmd=62722=. The unpatched =uname -rv=
+was =7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000=.
+Without the patch the daemon logged =fuse-ioctl-enotsys: IOCTL n=1 cmd=62721=
+and =fuse-ioctl-enotsys: IOCTL n=2 cmd=62722=, and =ioctls=2=. The result
+was =fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25=.
+The patched =uname -rv= was =7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec
+2025 00:00:00 +0000=. With the patch the daemon logged only
+=fuse-ioctl-enotsys: IOCTL n=1 cmd=62721=, and =ioctls=1=. The result was
+=fuse-ioctl-enotsys: result kernel=new first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25=.
+The second ioctl returned =ENOTTY= (errno 25) and the daemon did not see
+=cmd=62722=. The gate printed =ok: KERNEL=new ioctls=1 second_errno=25=.
+
+Neither guest reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1. The init check count was 0. =fs/fuse/ioctl.o=
+has no warning with =W=1= for GCC or Clang, with generic KASAN and
+lockdep. The shipping config leaves KASAN and lockdep off. The guest
+does not exercise a per-command =fuse_ioctl_out.result= of =-ENOSYS=.
+
+For this package: =ci/fuse-ioctl-enotsys= runs that guest. Drop =0146=
+when the base kernel has 3ad2a1439bb8.

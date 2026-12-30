@@ -92,6 +92,50 @@ reason for each patch.
     measured boots used TCG, not KVM. `ci/sched-keep-params` runs the
     guest. Drop this patch when the base kernel has 9e86bd0f478d.
 
+- `0146` caches an `ENOSYS` reply to `FUSE_IOCTL`. It is Stanislav
+  Kinsburskii's `3ad2a1439bb8` ("fuse: cache unsupported ioctl requests"),
+  which Linux 7.4 does not contain. `fs/fuse/fuse_i.h` and `fs/fuse/ioctl.c`
+  change. The `fuse_i.h` hunk applies at an offset of 20 lines, at line
+  788, with fuzz 0. `ioctl.c` applies with no offset. This patch does not
+  edit `fs/fuse/file.c`. `0036` and `0073` touch `fs/fuse/fuse_i.h`. `0115`
+  and `0119` touch `fs/fuse/file.c`. A header error of `-ENOSYS` on
+  `FUSE_IOCTL` sets `no_ioctl` and is returned to userspace as `-ENOTTY`.
+  Later ioctls return `-ENOTTY` and never reach the daemon. A per-command
+  `fuse_ioctl_out.result` of `-ENOSYS` is still translated to `ENOTTY` and
+  does not set the flag. A server that answers `-ENOSYS` instead of the
+  conventional `-ENOTTY` for one unrecognized command disables ioctl for
+  the connection.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+    KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation, and
+    lockdep. This machine has no `/dev/kvm`. `CONFIG_FUSE_FS=y`. The
+    daemon replies with `fuse_out_header.error` set to `-ENOSYS` and does
+    not put `-ENOSYS` in `fuse_ioctl_out.result`. The client issues
+    `_IO(0xF5, 1)` (`cmd=62721`) and then `_IO(0xF5, 2)` (`cmd=62722`).
+    The unpatched `uname -rv` was `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28
+    Dec 2025 00:00:00 +0000`. The patched `uname -rv` was `7.4.0 #2 SMP
+    PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Both logs printed
+    `BORE CPU Scheduler modification 7.0.6` and `KernelAddressSanitizer
+    initialized (generic)`.
+  - Without this patch the daemon logged
+    `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721` and
+    `fuse-ioctl-enotsys: IOCTL n=2 cmd=62722`, and `ioctls=2`. The result
+    was `fuse-ioctl-enotsys: result kernel=old first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
+    The gate printed `ok: KERNEL=old ioctls=2 second_errno=25`.
+  - With this patch the daemon logged only
+    `fuse-ioctl-enotsys: IOCTL n=1 cmd=62721`, and `ioctls=1`. The result
+    was `fuse-ioctl-enotsys: result kernel=new first_cmd=62721 first_ret=-1 first_errno=25 second_cmd=62722 second_ret=-1 second_errno=25`.
+    The second ioctl returned `ENOTTY` (errno 25) and the daemon did not
+    see `cmd=62722`. The gate printed `ok: KERNEL=new ioctls=1 second_errno=25`.
+  - Neither guest reported a KASAN fault or a lockdep warning.
+    `debug_locks` stayed 1, and the init check count was 0.
+    `hung_task_timeout_secs` was 600. `fs/fuse/ioctl.o` has no warning
+    with `W=1` for GCC or Clang, with generic KASAN and lockdep.
+    `ci/fuse-ioctl-enotsys` runs the guest. The shipping `config.x86_64`
+    leaves `CONFIG_KASAN` and `CONFIG_PROVE_LOCKING` unset; this guest
+    turns both on. The guest does not exercise a per-command
+    `fuse_ioctl_out.result` of `-ENOSYS`. Drop it when the base kernel
+    has 3ad2a1439bb8.
+
 ## 7.4-19 - 2026-12-30
 
 - `0132` retries a short write to a loop backing file. It is Ville Baillie's
