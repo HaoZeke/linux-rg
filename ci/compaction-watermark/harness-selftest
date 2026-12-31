@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0157 and ci/compaction-watermark. No root, no
+# kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# Trailer names are assembled so this file does not store them whole.
+forbid_sign() { printf '%s-%s' 'Signed' 'off-by'; }
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+forbid_codev() { printf '%s-%s' 'Co' 'developed-by'; }
+forbid_kit() { printf '%s%s' 'Kit' 'line-Change'; }
+
+patch=0157-mm-compaction-watermark-nofragment.patch
+dir=ci/compaction-watermark
+wf=.github/workflows/compaction-watermark.yml
+files=("$dir"/guest.config "$dir"/init "$dir"/run.sh "$dir"/w1.sh
+	"$dir"/wmark-load.c "$dir"/console-drain.c "$dir"/harness-selftest "$wf")
+
+[[ -f $patch ]] || fail "missing $patch"
+for f in "${files[@]}"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail "init, run.sh, and w1.sh must be executable"
+
+python3 - "$patch" "${files[@]}" << 'PY' || fail "a harness file is not ASCII or is too large"
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw) or len(raw) >= 500 * 1024:
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(bad)
+PY
+
+# 0157 uses the helper of 0156, so it comes directly after it.
+after_0156() {
+	grep -A1 -x '  0156-mm-defrag-mode-bulk-capture.patch' "$1" |
+		grep -qx "  $patch"
+}
+after_0156 PKGBUILD || fail "0157 is not directly after 0156 in PKGBUILD"
+
+grep -q '^From: Kiryl Shutsemau (Meta) <kas@kernel.org>$' "$patch" ||
+	fail "patch dropped the upstream author"
+for sha in bfbc73f7588a5605c028c0f132e4b800a10839c4 \
+	c0b1c272333dafa5a947b1762f326f0871136ffa; do
+	grep -q "$sha" "$patch" || fail "patch does not name $sha"
+done
+grep -q '^\[ linux-rg: rebased onto Linux 7.4 with 0156' "$patch" ||
+	fail "patch does not record the rebase"
+if grep -q -E -- "$(forbid_sign):|$(forbid_codev):|$(forbid_coauth):|$(forbid_kit):" "$patch"; then
+	fail 'the patch carries a trailer'
+fi
+grep -q '^+bool __zone_watermark_ok_mt(' "$patch" || fail "the migratetype-aware check is missing"
+grep -q '^+		if (no_partial_pageblock_steal(cc->alloc_flags, order))$' "$patch" ||
+	fail "__compact_finished() does not use the helper"
+grep -q '^+			    no_partial_pageblock_steal(alloc_flags, o))$' "$patch" ||
+	fail "the watermark check does not use the helper"
+grep -q '^+				alloc_flags & ~ALLOC_NOFRAGMENT, available);$' "$patch" ||
+	fail "should_reclaim_retry() keeps ALLOC_NOFRAGMENT"
+grep -q '^+	VM_WARN_ON_ONCE(order && no_partial_pageblock_steal(alloc_flags, order));$' "$patch" ||
+	fail "__zone_watermark_ok() does not warn about ALLOC_NOFRAGMENT"
+# compact_zone() passes the migratetype of the request, kcompactd MOVABLE.
+[[ $(grep -c '^+				MIGRATE_MOVABLE, false, true);$' "$patch") == 2 ]] ||
+	fail "kcompactd does not pass MIGRATE_MOVABLE twice"
+grep -q '^+						       cc->migratetype,$' "$patch" ||
+	fail "compact_zone() does not pass the migratetype"
+if grep -q '^+.*defrag_mode = 1' "$patch"; then
+	fail "the patch turns defrag_mode on"
+fi
+
+for f in "$dir"/init "$dir"/run.sh "$dir"/w1.sh; do
+	bash -n "$f"
+done
+"$dir/run.sh" --selftest
+"$dir/w1.sh" --selftest
+
+for want in CONFIG_KASAN_GENERIC=y CONFIG_PROVE_LOCKING=y CONFIG_COMPACTION=y \
+	CONFIG_DEBUG_VM=y CONFIG_EVENT_TRACING=y CONFIG_TRANSPARENT_HUGEPAGE=y \
+	'# CONFIG_PAGE_OWNER is not set'; do
+	grep -qx "$want" "$dir/guest.config" || fail "guest.config has no $want"
+done
+
+python3 - "$dir/init" << 'PY' || fail "console capture is out of order"
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+at = -1
+for key in ("dmesg -n 1", "echo '=== the guest'", "/proc/sys/vm/defrag_mode",
+            "for mode in 0 1", "echo '=== dmesg'", "debug_locks",
+            "init $failed checks failed", "console-drain", "poweroff -f"):
+    found = text.find(key, at + 1)
+    if found < 0:
+        raise SystemExit("missing or out of order: " + key)
+    at = found
+PY
+
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+	if out=$(ACCEL=kvm "$dir/run.sh" /tmp /tmp 2>&1); then
+		fail "ACCEL=kvm exited 0 without /dev/kvm: $out"
+	fi
+	grep -q 'this run needs /dev/kvm' <<<"$out" ||
+		fail "an explicit ACCEL=kvm did not check /dev/kvm: $out"
+fi
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+if grep -E 'uses: ' "$wf" | grep -v -q -E '@[0-9a-f]{40} '; then
+	fail "$wf has an action that is not pinned"
+fi
+for want in 'KERNEL=new' 'KERNEL=old' 'ACCEL=tcg' 'CPU=qemu64' 'w1.sh'; do
+	grep -q "$want" "$wf" || fail "$wf has no $want"
+done
+if grep -q '/dev/kvm' "$wf"; then
+	fail "$wf requires /dev/kvm"
+fi
+# The 0156 comparison takes 0156 off, which 0157 builds on.
+python3 - << 'PY' || fail "defrag-mode.yml does not take 0157 off before 0156"
+text = open(".github/workflows/defrag-mode.yml", encoding="ascii").read()
+first = text.find('-R -d "$tree" < 0157-mm-compaction-watermark-nofragment.patch')
+then = text.find('-R -d "$tree" < "$PATCH"')
+raise SystemExit(not 0 <= first < then)
+PY
+
+names_0157() {
+	python3 - "$1" << 'PY'
+import re, sys
+where = None
+for line in open(sys.argv[1], encoding="ascii"):
+    if line.startswith("## "):
+        where = line[3:].strip()
+    if line.startswith("- `0157`"):
+        ok = where == "Unreleased" or re.match(r"7\.4-\d+ - ", where or "")
+        raise SystemExit(not ok)
+raise SystemExit(1)
+PY
+}
+names_0157 CHANGELOG.md || fail "CHANGELOG.md does not place 0157 under Unreleased or a 7.4 release"
+
+old='compaction-watermark: result kernel=old mode=1 faults=256 alloc=10 '
+new='compaction-watermark: result kernel=new mode=1 faults=256 alloc=171 '
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	flat=$(tr -s '[:space:]' ' ' <"$doc")
+	for want in bfbc73f7588a5605c028c0f132e4b800a10839c4 \
+		c0b1c272333dafa5a947b1762f326f0871136ffa __zone_watermark_ok_mt \
+		"$old" "$new" 'begins=0 ' 'scanned=0 ' 'begins=98 ' \
+		'scanned=129024 ' 'no_suitable=408 ' 'thread=multi' '1 GiB' \
+		'is not judged' 'TCG, not KVM' 'on hardware, are unmeasured'; do
+		grep -q -F -- "$want" <<<"$flat" || fail "$doc omits: $want"
+	done
+done
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'ok: patch 0157 metadata, guest, workflow, and W=1'

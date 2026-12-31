@@ -174,6 +174,7 @@ _patches=(
   0154-blk-cgroup-fast-path.patch
   0155-mglru-reparent-no-aging.patch
   0156-mm-defrag-mode-bulk-capture.patch
+  0157-mm-compaction-watermark-nofragment.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

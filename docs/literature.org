@@ -37,6 +37,11 @@ preferred zone is =ZONE_NORMAL= gets =ALLOC_NOFRAGMENT=, capture refuses
 a HIGHATOMIC page, and capture converts a whole block it takes. The
 recorded guest has 2 GiB, so it has no RAM above 4 GiB and does not
 show that bulk flag. Its before and after are in =CHANGELOG.md=.
+=0157= is not in a tagged version yet. It makes the high-order watermark
+check and =__compact_finished()= honour =ALLOC_NOFRAGMENT=, so direct
+compaction with =vm.defrag_mode=1= no longer reports success on free
+blocks the request may not take. The sysctl still comes up 0. Its before
+and after are in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
 
@@ -1726,6 +1731,95 @@ boots used TCG, not KVM, and 2 GiB of RAM.
 For this package: =ci/defrag-mode= runs that guest. Drop =0156= when
 the base kernel has 5ae57815ad6b, b8513191ac65, b26df3e3a1ee,
 bc809e1ce98c, and 8bfa2f344e0b.
+
+* Shutsemau, 2026, watermark checks under defrag_mode
+
+Reference: Kiryl Shutsemau, =bfbc73f7588a5605c028c0f132e4b800a10839c4=
+("mm: page_alloc: add a watermark check that knows the migratetype"),
+https://patch.msgid.link/20261116125103.2894162-2-kas@kernel.org, and
+=c0b1c272333dafa5a947b1762f326f0871136ffa= ("mm: page_alloc: make the
+high-order watermark check honour ALLOC_NOFRAGMENT"),
+https://patch.msgid.link/20261116125103.2894162-3-kas@kernel.org. Linux
+7.4 contains neither. This package carries both as =0157=
+(=0157-mm-compaction-watermark-nofragment.patch=), on top of =0156=.
+
+Recorded: With =vm.defrag_mode=1= the slow path sets =ALLOC_NOFRAGMENT=,
+so a request below =pageblock_order= may take a free page of its own
+migratetype or claim a whole pageblock, and nothing else. The high-order
+watermark check counted the free blocks of every migratetype. When only
+unmovable and reclaimable pageblocks had a block of the order, direct
+compaction returned success before it scanned a page, and the allocation
+still failed. =__zone_watermark_ok_mt()= takes the migratetype of the
+request and skips the blocks it may not take. =__compact_finished()=
+skips them too, so compaction goes on until there is a block the request
+can take. =should_reclaim_retry()= drops the flag for its check, because
+compaction can free a whole pageblock.
+
+Both commits are one patch, and every hunk applies with fuzz 0, some
+with an offset. =0156= left out the hunks of =5ae57815ad6b= for the code
+added here, so this patch calls =no_partial_pageblock_steal()= in those
+three places. =mm/compaction.c= and =mm/page_alloc.h= are then the same
+files as in =5ae57815ad6b=. =0083= edits =mm/page_alloc.c= only in
+=__free_pages_prepare()=, and no hunk is near it. =0083= and =0156= are
+unchanged.
+
+Measured here: The recorded pair is the first of five QEMU TCG boots of
+each kernel, =qemu64= with =thread=multi= and no KVM, 2 vCPUs, 1 GiB,
+generic KASAN with stack instrumentation, lockdep and =CONFIG_DEBUG_VM=.
+QEMU is 8.2.2. The kernel without the patch is the series =0000= through
+=0156=. No kernel hook is added. =wmark-load= pins unmovable pageblocks
+with 192 pipes, fills the movable free lists with 4 KiB pages, drops
+every second page of 96 MiB, and faults 256 folios of 64 KiB with
+=MADV_HUGEPAGE=. When the faults of the recorded pair start, 48 pages
+without the patch and 32 with it are free in movable blocks of order 4
+to 8, and no whole pageblock is free. The counts are those of these
+faults, from the mTHP counters, =/proc/vmstat=, and the compaction trace
+events of the process. The program runs as =SCHED_FIFO= on CPU 0, where
+=kswapd0= and =kcompactd0= are pinned, so background compaction does not
+make the folios. Without the patch the result at 1 was
+=compaction-watermark: result kernel=old mode=1 faults=256 alloc=10 fallback=246 stall=493 fail=493 success=0 scanned=0 tries=493 begins=0 finished=0 no_suitable=0 fin_success=0 foreign=45872 whole=0 bad=0=.
+=begins=0= and =scanned=0=. None of the 493 calls into direct compaction
+went past the watermark check, and 10 of 256 folios were allocated,
+while 45872 pages were free in unmovable and reclaimable blocks of order
+4 to 8. With the patch the result at 1 was
+=compaction-watermark: result kernel=new mode=1 faults=256 alloc=171 fallback=85 stall=98 fail=16 success=82 scanned=129024 tries=256 begins=98 finished=510 no_suitable=408 fin_success=0 foreign=46176 whole=0 bad=0=.
+98 compactions began and scanned 129024 pages, 82 of them gave a folio,
+and 171 of 256 folios were allocated. =no_suitable=408= counts the times
+=__compact_finished()= found no block the request may take and went on,
+while the blocks of other migratetypes were free.
+
+All five boots of each kernel gave the same verdict. Without the patch
+=begins= and =scanned= were 0 in all five and 9 to 14 folios were
+allocated. With it =begins= was 40 to 99, =scanned= 66631 to 144943,
+=no_suitable= 202 to 428, and 63 to 193 folios were allocated. The folio
+count moves from boot to boot and is not judged. With =vm.defrag_mode=0=
+both kernels allocated 256 of 256 in each boot and did not compact. A
+one-off kernel with the watermark change and without the one in
+=__compact_finished()= had =begins=487=, =fin_success=487=, =scanned=0=,
+and 13 folios, so both are needed. The harness fails that kernel, and it
+fails the kernel without the patch when that is booted as the patched
+one. No boot reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1.
+
+=mm/page_alloc.o=, =mm/compaction.o=, and =mm/vmscan.o= have no warning
+with =W=1= for GCC 13.3.0 or Clang 18.1.3, with generic KASAN and
+lockdep. The series is 132 patches, =0000= through =0157=, and replays
+with =patch -Np1 -F0=, with no fuzz and no ambiguous context.
+
+Limits: The sysctl still comes up 0, and nothing in the patch assigns
+it. At 0 the slow path does not set =ALLOC_NOFRAGMENT=. The first pass
+over the freelists sets it for a =ZONE_NORMAL= request when DMA32 is
+populated below it, which is RAM above 4 GiB, so the high-order check
+can refuse there, and the allocator then tries again without the flag.
+That is read from the code. The guest has 1 GiB and an empty
+=ZONE_NORMAL=, so it is not measured. The load is built to reach this
+state and is not a workload. Allocation latency, and any effect on
+hardware, are unmeasured. The numbers in the upstream messages are not
+repeated here. The shipping config leaves KASAN and lockdep off. The
+measured boots used TCG, not KVM.
+
+For this package: =ci/compaction-watermark= runs both guests. Drop
+=0157= when the base kernel has bfbc73f7588a and c0b1c272333d.
 
 * Mason, 2026, MGLRU reparenting
 

@@ -1,0 +1,118 @@
+#!/bin/sh
+# First process of the guest. wmark.kernel on the command line is old or
+# new. old is the series without 0157. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tracefs tracefs /sys/kernel/tracing
+
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+echo '=== the guest'
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'compaction-watermark: kasan on'
+else
+	echo 'FAIL  kasan is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'compaction-watermark: lockdep on'
+else
+	echo 'FAIL  lockdep is off'
+	failed=$((failed + 1))
+fi
+
+kind=missing
+for arg in $(cat /proc/cmdline); do
+	case $arg in
+	wmark.kernel=*) kind=${arg#wmark.kernel=} ;;
+	esac
+done
+
+sys=/proc/sys/vm/defrag_mode
+if [ -r "$sys" ]; then
+	echo "compaction-watermark: defrag_mode default $(cat "$sys")"
+else
+	echo 'FAIL  defrag_mode sysctl is missing'
+	failed=$((failed + 1))
+fi
+
+# Only 64 KiB folios, only where the program asks for them. madvise also
+# lets those faults compact directly.
+thp=/sys/kernel/mm/transparent_hugepage
+for size in "$thp"/hugepages-*kB; do
+	echo never >"$size/enabled"
+done
+echo madvise >"$thp/hugepages-64kB/enabled"
+echo madvise >"$thp/defrag"
+# No background pass that is not caused by an allocation.
+echo 0 >/proc/sys/vm/compaction_proactiveness
+# Short per-CPU lists. Free pages parked there are not in pagetypeinfo.
+echo 100000 >/proc/sys/vm/percpu_pagelist_high_fraction || {
+	echo 'FAIL  could not shorten the per-CPU page lists'
+	failed=$((failed + 1))
+}
+# kswapd and kcompactd share CPU 0 with the program, which runs there as
+# SCHED_FIFO. They wait until it is done, so the folios it gets come from
+# the free lists or from its own direct compaction. The fair server would
+# hand them a slice of each second.
+echo -1 >/proc/sys/kernel/sched_rt_runtime_us
+mount -t debugfs debugfs /sys/kernel/debug
+for server in /sys/kernel/debug/sched/*_server/cpu0/runtime; do
+	[ -w "$server" ] && echo 0 >"$server"
+done
+pinned=0
+for task in /proc/[0-9]*; do
+	case $(cat "$task/comm" 2>/dev/null) in
+	kswapd0 | kcompactd0)
+		taskset -p 1 "${task#/proc/}" >/dev/null &&
+			pinned=$((pinned + 1))
+		;;
+	esac
+done
+echo "compaction-watermark: pinned $pinned"
+if [ "$pinned" != 2 ]; then
+	echo 'FAIL  kswapd0 and kcompactd0 were not pinned'
+	failed=$((failed + 1))
+fi
+
+for mode in 0 1; do
+	out=$(wmark-load "$mode" 192 256) || {
+		echo "FAIL  wmark-load $mode exited $?"
+		failed=$((failed + 1))
+	}
+	echo "$out" | sed "s/^wmark-load: /compaction-watermark: /; s/ result / result kernel=$kind /"
+done
+echo 0 >"$sys"
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 7 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "compaction-watermark: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL  debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "compaction-watermark: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f
