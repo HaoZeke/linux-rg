@@ -130,6 +130,11 @@ across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
 The before and after for `0154`, `0155`, and `0156`, which shipped in
 v7.4-22, and for the `rgx1gen11` LZ4 hibernation image, are in
 `CHANGELOG.md`.
+`0158` is unreleased. It prefetches the previous folio in `scan_folios()`.
+It is Ridong Chen's `95f73c733d6c`. `ea7406582bed` is not included. The
+i7-13700HX figures are from commit `95f73c733d6c`, including 24-thread
+throughput +15.5%. This tree did not run that hardware. The record is
+in `CHANGELOG.md`.
 One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
 KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM
 above 4 GiB, so `ZONE_NORMAL` is empty and those boots do not show a
@@ -384,6 +389,7 @@ block does not match.
 | 0155 | mm/mglru: reparent without aging the parent memcg | Chris Mason <mason@kernel.org>: With MGLRU, steady reclaim from a parent memcg can livelock the offlining of a child and stall other cgroup operations behind cgroup_mutex. commit 9104a488e4d1 |
 | 0156 | mm: page_alloc: honour defrag_mode in bulk alloc and capture | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 ("mm: page_alloc: add no_partial_pageblock_steal()"), Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation"), Kiryl Shutsemau's b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2 ("mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's bc809e1ce98cfd7c7f6108118d5e5c515d3fd406 ("mm: page_alloc: do not capture HIGHATOMIC pages"), or Kiryl Shutsemau's 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a ("mm: page_alloc: convert a whole block taken by compaction_capture()"). commit 8bfa2f344e0b |
 | 0157 | mm: page_alloc: make watermark and compaction checks honour ALLOC_NOFRAGMENT | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's bfbc73f7588a5605c028c0f132e4b800a10839c4 ("mm: page_alloc: add a watermark check that knows the migratetype") or c0b1c272333dafa5a947b1762f326f0871136ffa ("mm: page_alloc: make the high-order watermark check honour ALLOC_NOFRAGMENT"). commit c0b1c272333d |
+| 0158 | mm/mglru: prefetch the previous folio in scan_folios() | Ridong Chen <chenridong@xiaomi.com>: isolate_lru_folios() and inc_min_seq() prefetch the next folio on the list while walking it, but scan_folios() does not. scan_folios() runs under the lruvec lock, so the cache miss on each folio's flags and lru fields is paid while the lock is held. commit 95f73c733d6c |
 | 0159 | ASoC: SOF: Intel: hda: Fix NULL deref in hw_params and hw_free | Chen Yuxi <chenyuxi19@huawei.com>: When the topology and the machine driver DAI links do not match, the DAI widget may be missing and hda_dai_get_ops() returns NULL. commit 4c30a6661e53 |
 <!-- linux-rg-patch-table:end -->
 
@@ -2005,6 +2011,8 @@ runs on Mondays. The second list runs only when started by hand.
   virtual machine
 - `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup
   rotation, with `0097` and without it, in a virtual machine
+- `.github/workflows/mglru-prefetch.yml` -- multi-threaded MGLRU reclaim,
+  with `0158` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/mglru-reparent.yml` -- cgroups removed under reclaim from
   their parent, with `0155` and without it, with KASAN and lockdep, in a virtual
   machine

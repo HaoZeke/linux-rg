@@ -90,6 +90,24 @@ reason for each patch.
     KASAN and lockdep off. The measured boots used TCG, not KVM.
     `ci/compaction-watermark` runs both guests. Drop the patch when the
     base kernel has bfbc73f7588a and c0b1c272333d.
+- `0158` prefetches the previous folio in `scan_folios()`. It is Ridong
+  Chen's `95f73c733d6c` ("mm/mglru: prefetch the previous folio in
+  scan_folios()"), which Linux 7.4 does not contain. The hunk adds
+  `prefetchw_prev_lru_folio(folio, head);` and a blank line. `0047`,
+  `0048`, `0097`, and `0155` do not edit `scan_folios()`. In Linux 7.4
+  the context starts at line 4929. After that series it starts at line
+  5127, 19 lines earlier than the upstream hunk at 5146.
+  `prefetchw_prev_lru_folio()` is already in 7.4, including the empty
+  stub compiled without `ARCH_HAS_PREFETCHW`. `0156` does not edit
+  `mm/vmscan.c`. `ea7406582bed` is not included. It changes drained
+  aging in `try_to_shrink_lruvec()`.
+  The i7-13700HX figures are from commit `95f73c733d6c`. On that CPU
+  the commit reports 24-thread throughput +15.5% and average
+  lruvec-lock wait 116.4 us to 87.9 us. The arm64 tablet in that
+  commit reports 8-thread reads per second per thread +6.1%.
+  This tree did not run that hardware. `ci/mglru-prefetch` boots a QEMU
+  guest with generic KASAN and lockdep. A pass does not require the
+  patched kernel to be faster.
 - `0159` returns `-EINVAL` from `hda_dai_hw_params_data()` and
   `hda_dai_hw_free()` when the DAI widget is missing, instead of
   dereferencing it while reading `sdev`. It is Chen Yuxi's

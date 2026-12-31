@@ -1,0 +1,102 @@
+#!/bin/sh
+# First process of the guest. mglru_prefetch.kernel on the command line is
+# old or new. old is the series without 0158. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+tracing=/sys/kernel/tracing
+
+fail() {
+	echo "FAIL  $1"
+	failed=$((failed + 1))
+}
+
+# option NAME DEFAULT reads mglru_prefetch.NAME from the command line.
+option() {
+	value=$(tr ' ' '\n' </proc/cmdline | sed -n "s/^mglru_prefetch\.$1=//p")
+	echo "${value:-$2}"
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail 'cgroup2 is missing'
+mount -t tracefs tracefs "$tracing" || fail 'tracefs is missing'
+
+uname -rv
+kernel=$(option kernel new)
+echo "mglru-prefetch: kernel=$kernel"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'mglru-prefetch: kasan on'
+else
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'mglru-prefetch: lockdep on'
+else
+	fail 'lockdep is off'
+fi
+case $(cat /sys/kernel/mm/lru_gen/enabled) in
+0x0000 | '') fail 'the multi-gen LRU is off' ;;
+*) echo 'mglru-prefetch: multi-gen LRU on' ;;
+esac
+
+if [ -r /proc/sys/kernel/lock_stat ]; then
+	echo 1 >/proc/sys/kernel/lock_stat || fail 'could not enable lock_stat'
+	echo 'mglru-prefetch: lock_stat on'
+else
+	fail 'lock_stat is off'
+fi
+
+echo 512M >/sys/block/zram0/disksize && mkswap /dev/zram0 >/dev/null &&
+	swapon /dev/zram0 || fail 'no zram swap'
+
+sym=$(awk '$3=="scan_folios" { print $3; exit }' /proc/kallsyms)
+if [ -z "$sym" ]; then
+	sym=$(awk 'index($3, "scan_folios.")==1 { print $3; exit }' /proc/kallsyms)
+fi
+if [ -n "$sym" ]; then
+	echo "mglru-prefetch: scan_folios=$sym"
+	echo "p:scan_hit $sym" >>"$tracing/kprobe_events" || fail 'no probe on scan_folios'
+	echo 1 >"$tracing/events/kprobes/scan_hit/enable" || fail 'could not enable scan_hit'
+else
+	fail 'scan_folios is not in kallsyms'
+fi
+
+if [ "$failed" -eq 0 ]; then
+	reclaim-load "$(option threads 4)" "$(option passes 2)" \
+		"$(option each_mb 16)" "$(option max_mb 48)" >/tmp/load.out
+	load_rc=$?
+	cat /tmp/load.out
+	if [ "$load_rc" -ne 0 ]; then
+		fail 'the load did not finish'
+	fi
+	hits=$(awk '$1=="scan_hit" { print $2; exit }' "$tracing/kprobe_profile")
+	reclaim=$(grep '^mglru-prefetch: reclaim ' /tmp/load.out | head -n 1)
+	if [ -z "$reclaim" ]; then
+		fail 'the load printed no reclaim line'
+		reclaim='mglru-prefetch: reclaim threads=0 passes=0 reclaim_ms=0 pgscan=0 hold_us=absent wait_us=absent contentions=absent'
+	fi
+	echo "mglru-prefetch: scan_hits=${hits:-0}"
+	echo "mglru-prefetch: result kernel=$kernel ${reclaim#mglru-prefetch: reclaim } scan_hits=${hits:-0}"
+fi
+
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+dmesg -n 7 || fail 'could not restore the console log level'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "mglru-prefetch: debug_locks=${locks:-missing}"
+[ "$locks" = 1 ] || fail 'debug_locks is not 1'
+echo "mglru-prefetch: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f

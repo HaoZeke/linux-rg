@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0158 and ci/mglru-prefetch. No root, no kernel.
+# The changelog bullet is accepted under ## Unreleased and, after a later
+# release moves that same text, under any ## 7.4-* - YYYY-MM-DD heading.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+has() { grep -qF -- "$2" "$1" || fail "$3"; }
+has_not() { ! grep -qF -- "$2" "$1" || fail "$3"; }
+line() { grep -qxF -- "$2" "$1" || fail "$3"; }
+
+# Trailer names are assembled so this file does not store them whole.
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+forbid_kit() { printf '%s%s' 'Kit' 'line-Change'; }
+forbid_sign() { printf '%s-%s' 'Signed' 'off-by'; }
+
+patch=0158-mglru-scan-folios-prefetch.patch
+dir=ci/mglru-prefetch
+wf=.github/workflows/mglru-prefetch.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+line PKGBUILD "  $patch" "$patch missing from PKGBUILD _patches"
+awk '
+	$1 == "0097-mm-mglru-frequency-guided-promotion-memcg-rotation.patch" { base = NR }
+	$1 == "0155-mglru-reparent-no-aging.patch" { mid = NR }
+	$1 == "0156-mm-defrag-mode-bulk-capture.patch" { last = NR }
+	$1 == "0158-mglru-scan-folios-prefetch.patch" { at = NR }
+	END { exit !(base && mid && last && at && base < mid && mid < last && last < at) }
+' PKGBUILD || fail '0158 is not after 0097, 0155, and 0156'
+
+grep -q '^From 95f73c733d6ce7cde0020a6374b141f04543afc4 ' "$patch" ||
+	fail 'the patch dropped the upstream commit id'
+sign=$(forbid_sign)
+for text in \
+	'From: Ridong Chen <chenridong@xiaomi.com>' \
+	'Subject: [PATCH] mm/mglru: prefetch the previous folio in scan_folios()' \
+	'Link: https://patch.msgid.link/20261207071321.3788560-1-ridong.chen@linux.dev' \
+	"$sign: Ridong Chen <chenridong@xiaomi.com>" \
+	"$sign: Andrew Morton <akpm@linux-foundation.org>" \
+	'Reviewed-by: Baoquan He <baoquan.he@linux.dev>' \
+	'Reviewed-by: Barry Song <baohua@kernel.org>' \
+	'Reviewed-by: Baolin Wang <baolin.wang@linux.alibaba.com>'; do
+	line "$patch" "$text" "the patch dropped: $text"
+done
+has_not "$patch" "$(forbid_coauth):" 'the patch has a forbidden co-author trailer'
+has_not "$patch" "$(forbid_kit):" 'the patch has a forbidden change trailer'
+has "$patch" 'ea7406582bed is not included.' \
+	'the patch does not say ea7406582bed is left out'
+has "$patch" 'they start at line 5127, 19 lines earlier' \
+	'the patch does not record the rebase line'
+python3 - "$patch" << 'PY' || fail 'the diff is not the two-line prefetch'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+body = text.split("diff --git ", 1)[1]
+if "ea7406582bed" in body or "try_to_shrink_lruvec" in body:
+    raise SystemExit("the diff carries another change")
+added = [
+    line for line in body.splitlines()
+    if line.startswith("+") and not line.startswith("+++")
+]
+want = ["+\t\t\tprefetchw_prev_lru_folio(folio, head);", "+"]
+if added != want:
+    raise SystemExit("added lines differ")
+if body.splitlines()[0] != "a/mm/vmscan.c b/mm/vmscan.c":
+    raise SystemExit("other files")
+PY
+has "$patch" '@@ -5127,6 +5127,8 @@ static int scan_folios(' \
+	'the hunk is not scan_folios at 5127'
+
+for f in "$dir"/guest.config "$dir"/init "$dir"/reclaim-load.c "$dir"/run.sh \
+	"$dir"/w1.sh "$dir"/harness-selftest "$dir"/console-drain.c "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+for f in init run.sh w1.sh harness-selftest; do
+	[[ -x $dir/$f ]] || fail "$dir/$f is not executable"
+done
+bash -n "$dir/run.sh"
+bash -n "$dir/w1.sh"
+bash -n "$dir/harness-selftest"
+sh -n "$dir/init"
+
+has "$wf" 'runs-on: ubuntu-24.04' "$wf must use ubuntu-24.04"
+has "$wf" "branches: ['**']" "$wf must trigger on branches: ['**']"
+has "$wf" "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" \
+	"$wf missing concurrency auto-cancel"
+has "$wf" 'contents: read' "$wf is not read-only"
+has_not "$wf" 'contents: write' "$wf requests write permission"
+has "$wf" 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' \
+	'checkout is not pinned'
+has "$wf" 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' \
+	'cache is not pinned'
+has "$wf" 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' \
+	'upload-artifact is not pinned'
+if grep -q 'uses: actions/[^@]*@v' "$wf"; then
+	fail 'an action is pinned by tag rather than by sha'
+fi
+has "$wf" "- $patch" "$wf does not run when the patch changes"
+has "$wf" 'KERNEL=new' "$wf does not boot the patched kernel"
+has "$wf" 'KERNEL=old' "$wf does not boot the kernel without the patch"
+has "$wf" 'ACCEL=tcg' 'the guest is not forced onto tcg'
+has "$wf" 'SMP=4 MEM=2G' 'the guest does not have 4 cpus and 2G'
+has "$wf" 'w1.sh' 'the workflow does not run the W=1 check'
+has_not "$wf" '/dev/kvm' 'the workflow requires kvm'
+has "$wf" 'A pass does not require the patched kernel to be faster.' \
+	'the workflow treats a missing speedup as a failure'
+
+for option in CGROUPS MEMCG LRU_GEN LRU_GEN_ENABLED SWAP ZRAM KASAN \
+	KASAN_GENERIC KASAN_STACK PROVE_LOCKING LOCK_STAT KALLSYMS_ALL \
+	KPROBE_EVENTS; do
+	line "$dir/guest.config" "CONFIG_$option=y" "CONFIG_$option is not requested"
+done
+
+dmesg_at=$(grep -n 'dmesg -n 1' "$dir/init" | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' "$dir/init" | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+has "$dir/init" 'console-drain' 'guest does not drain the console'
+has "$dir/init" 'dmesg -n 7' 'console is not restored'
+has "$dir/init" 'p:scan_hit' 'guest does not probe scan_folios'
+has "$dir/init" 'reclaim-load' 'guest does not run the load'
+has "$dir/init" 'mglru-prefetch: result kernel=' 'guest does not print a result'
+has "$dir/init" 'debug_locks' 'guest does not read debug_locks'
+
+has "$dir/reclaim-load.c" 'MADV_NOHUGEPAGE' 'the load does not ask for 4K folios'
+has "$dir/reclaim-load.c" 'memory.max' 'the load does not set memory.max'
+has "$dir/reclaim-load.c" 'lru_lock' 'the load does not read the lruvec lock'
+has "$dir/reclaim-load.c" 'prefetchw' 'the load does not time prefetchw'
+
+has_not "$dir/run.sh" 'earlyprintk=serial,ttyS0,115200,keep' \
+	'earlyprintk stays registered beside the serial console'
+has "$dir/run.sh" 'earlyprintk=serial,ttyS0,115200 console=' \
+	'early boot text is not captured'
+has "$dir/run.sh" 'if [[ -r /dev/kvm && -w /dev/kvm ]]' \
+	'kvm is selected without a read and write check'
+has "$dir/run.sh" 'ACCEL == kvm && ( ! -r /dev/kvm || ! -w /dev/kvm )' \
+	'an explicit ACCEL=kvm does not check read and write access'
+has "$dir/run.sh" 'CPU=qemu64,+3dnowprefetch,-hypervisor' \
+	'the guest would not select prefetchw'
+has "$dir/run.sh" 'tcg,thread=multi' 'TCG does not use thread=multi'
+has "$dir/run.sh" 'They are not a pass gate' 'a missing speedup fails the guest'
+has "$dir/run.sh" 'a slower patched log was rejected' \
+	'the selftest does not accept a slower patched kernel'
+has "$dir/run.sh" 'boot_int3 "$log"' 'an int3 oops of TCG at boot would fail the run'
+has "$dir/run.sh" 'timeout --kill-after=' 'qemu has no timeout'
+has "$dir/run.sh" 'hung_task_timeout_secs=600' 'a slow reclaim would be a hung task'
+has "$dir/w1.sh" 'set -euo pipefail' 'W=1 has no pipefail'
+has "$dir/w1.sh" 'warning:|error:' 'W=1 ignores a diagnostic'
+has "$dir/w1.sh" '| tee ' 'W=1 does not keep the compiler log'
+has "$dir/w1.sh" 'for cc in gcc llvm; do' 'W=1 does not build with both compilers'
+has "$dir/w1.sh" 'one "$cc" "$cc" - mm/vmscan.o' \
+	'W=1 does not build the default config'
+has "$dir/w1.sh" 'one "$cc-no-lru-gen" "$cc" LRU_GEN mm/vmscan.o' \
+	'W=1 does not build without the multi-gen LRU'
+has "$dir/w1.sh" 'one "$cc-no-memcg" "$cc" MEMCG mm/vmscan.o' \
+	'W=1 does not build without CONFIG_MEMCG'
+has_not "$dir/w1.sh" 'mm/memcontrol.o' 'W=1 builds a file 0158 does not edit'
+
+has README.md '- `.github/workflows/mglru-prefetch.yml`' \
+	'README does not list the workflow'
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	has "$doc" '95f73c733d6c' "$doc does not name the upstream commit"
+	has "$doc" 'i7-13700HX' "$doc does not name the upstream CPU"
+	has "$doc" '+15.5%' "$doc does not keep the upstream throughput figure"
+	has "$doc" 'This tree did not run that hardware.' \
+		"$doc attributes the hardware figures to this tree"
+	has "$doc" '128 patches' "$doc dropped the 0149 series count"
+	has "$doc" 'ea7406582bed' "$doc does not say that commit was left out"
+done
+if ! python3 - CHANGELOG.md README.md docs/patches.org docs/literature.org << 'PY'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    for line in pathlib.Path(name).read_text(encoding="ascii").splitlines():
+        if "+15.5%" in line and any(
+            word in line for word in ("QEMU", "TCG", "this guest")
+        ):
+            print(name, file=sys.stderr)
+            bad = True
+            break
+raise SystemExit(1 if bad else 0)
+PY
+then
+	fail 'a hardware figure is written as a QEMU result'
+fi
+
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+
+def unreleased_body(src):
+    if "## Unreleased\n" not in src:
+        return ""
+    return ("\n" + src.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0158`"):
+        found = heading
+        break
+bullets = [line for line in text.splitlines() if line.startswith("- `0158`")]
+if len(bullets) != 1 or not found:
+    raise SystemExit(2)
+body = unreleased_body(text)
+in_unreleased = any(line.startswith("- `0158`") for line in body.splitlines())
+promoted = re.fullmatch(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}", found) is not None
+if found == "## Unreleased":
+    ok = in_unreleased
+elif promoted:
+    ok = not in_unreleased
+else:
+    ok = False
+raise SystemExit(0 if ok else 2)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0158` prefetches the previous folio.
+
+## 7.4-22 - 2026-12-31
+
+- a later bullet mentions 0158 as a neighbor
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0158 only as a number here.
+
+## 7.4-23 - 2026-12-31
+
+- `0158` prefetches the previous folio.
+EOF
+cat >"$tmp/notes.md" << 'EOF'
+## Unreleased
+
+## Notes
+
+- `0158` prefetches the previous folio.
+EOF
+placement_ok "$tmp/unreleased.md" || fail 'Unreleased lost 0158'
+placement_ok "$tmp/promoted.md" || fail 'a 7.4 release lost 0158'
+if placement_ok "$tmp/notes.md"; then
+	fail 'a Notes heading was accepted for 0158'
+fi
+placement_ok CHANGELOG.md || fail 'CHANGELOG.md does not place the 0158 bullet'
+
+python3 - "$patch" "$dir" "$wf" CHANGELOG.md README.md docs/patches.org \
+	docs/literature.org << 'PY' || fail 'forbidden literal or non-ascii byte'
+import pathlib, sys
+needles = [
+    "Co" + "-authored-by",
+    "Kit" + "line-" + "Change",
+    "/cursor/" + "stores/",
+    "rg." + "terra",
+]
+sign = "Signed" + "-off-by:"
+roots = []
+for name in sys.argv[1:]:
+    path = pathlib.Path(name)
+    if path.is_dir():
+        roots.extend(p for p in path.rglob("*") if p.is_file())
+    else:
+        roots.append(path)
+bad = False
+for path in roots:
+    raw = path.read_bytes()
+    if any(b > 127 for b in raw):
+        print("non-ascii " + str(path), file=sys.stderr)
+        bad = True
+        continue
+    text = raw.decode("ascii")
+    # The patch keeps the upstream sign-off lines. Nothing else may.
+    scan = text.replace(sign, "") if path.name.startswith("0158-") else text
+    low = scan.lower()
+    for needle in needles:
+        if needle.lower() in low:
+            print(path, needle, file=sys.stderr)
+            bad = True
+            break
+    if sign in scan:
+        print(path, "sign-off", file=sys.stderr)
+        bad = True
+raise SystemExit(1 if bad else 0)
+PY
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/harness-selftest" "$dir/run.sh" "$dir/w1.sh"
+	shellcheck -S error -s sh "$dir/init"
+fi
+"$dir/run.sh" --selftest
+"$dir/w1.sh" --selftest
+
+echo 'mglru-prefetch harness selftest: passed'
