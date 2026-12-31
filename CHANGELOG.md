@@ -97,8 +97,44 @@ reason for each patch.
   and hw_free"), which Linux 7.4 does not contain. Only
   `sound/soc/sof/intel/hda-dai.c` changes. The error path in
   `hda_dai_hw_params_data()` uses `dai->dev`. `fb79f7e11a77` is not
-  included. The SOF driver on `rgx1gen11`, `rglat5340`, and `rgSURFLat`
-  is the one this change guards.
+  included. There is no `0157` or `0158`. The series is 132 patches,
+  `0000` through `0159`. The SOF driver on `rgx1gen11`, `rglat5340`,
+  and `rgSURFLat` is the one this change guards.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. QEMU is `QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)`.
+    This machine has no `/dev/kvm`. `uname -rv` prints
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The guest is built by `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`.
+    The command line sets `panic=0` and
+    `sysctl.kernel.hung_task_timeout_secs=600`. A proc write in a child
+    calls the real functions with a NULL playback widget, so
+    `hda_dai_get_ops()` returns NULL. The probe is not part of the
+    series. The shipping configs leave KASAN and lockdep off, and this
+    guest has no SOF PCI device. Both boots printed `No soundcards found.`
+    `make W=1` of `sound/soc/sof/intel/hda-dai.o`, without the probe,
+    reported 0 warnings from GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`
+    and from Clang `Ubuntu clang version 18.1.3 (1ubuntu1)`.
+    The series of 132 patches replays with `patch -Np1 -F0` and unique
+    context, with 0 rejects and 0 fuzz.
+  - Without the patch each child is killed. The log has
+    `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`
+    and `BUG: kernel NULL pointer dereference, address: 00000000000000d0`,
+    then `RIP: 0010:hda_dai_hw_free+0x4c/0xf0` at the same address.
+    Generic KASAN reports once, so the second fault has no second
+    `BUG: KASAN:` line. The result is
+    `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`
+    and `sof-hda-null-ops: debug_locks_after=0`.
+  - With the patch both calls return. The log has
+    `sof-hda-null-ops: params ret=-22` and
+    `sof-hda-null-ops: free ret=-22`, each after
+    `DAI widget ops not set`. The result is
+    `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`
+    and `sof-hda-null-ops: debug_locks_after=1`. That log has no
+    `KASAN:`, `Oops:`, or `BUG:` line. Both kernels print
+    `widget is NULL` from `hda_dai_get_ops()` before the ops check.
+    A live HDA link mismatch on the three laptops is not what this
+    guest measures.
 
 ## 7.4-22 - 2026-12-31
 
