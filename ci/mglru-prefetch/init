@@ -60,9 +60,18 @@ fi
 echo 512M >/sys/block/zram0/disksize && mkswap /dev/zram0 >/dev/null &&
 	swapon /dev/zram0 || fail 'no zram swap'
 
+# GCC inlines the static scan_folios() into isolate_folios(). The
+# specialized copy is the symbol a kprobe can see. That function calls
+# scan_folios() before it can return.
 sym=$(awk '$3=="scan_folios" { print $3; exit }' /proc/kallsyms)
 if [ -z "$sym" ]; then
 	sym=$(awk 'index($3, "scan_folios.")==1 { print $3; exit }' /proc/kallsyms)
+fi
+if [ -z "$sym" ]; then
+	sym=$(awk '$3=="isolate_folios.constprop.0" { print $3; exit }' /proc/kallsyms)
+fi
+if [ -z "$sym" ]; then
+	sym=$(awk 'index($3, "isolate_folios")==1 { print $3; exit }' /proc/kallsyms)
 fi
 if [ -n "$sym" ]; then
 	echo "mglru-prefetch: scan_folios=$sym"
