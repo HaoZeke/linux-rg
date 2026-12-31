@@ -5,6 +5,105 @@ reason for each patch.
 
 ## Unreleased
 
+- `0156` makes bulk allocation and compaction capture honour
+  `vm.defrag_mode`. It is Kiryl Shutsemau's
+  `5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97` ("mm: page_alloc: add
+  no_partial_pageblock_steal()"), Vlastimil Babka's
+  `b8513191ac65f05a2057e225d8752b462a131a4e` ("mm, page_alloc: honour
+  defrag_mode in the bulk allocation"), Kiryl Shutsemau's
+  `b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2` ("mm: page_alloc: make
+  compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's
+  `bc809e1ce98cfd7c7f6108118d5e5c515d3fd406` ("mm: page_alloc: do not
+  capture HIGHATOMIC pages"), and Kiryl Shutsemau's
+  `8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a` ("mm: page_alloc: convert
+  a whole block taken by compaction_capture()"). Linux 7.4 contains
+  none of them. `mm/internal.h`, `mm/page_alloc.c`, and
+  `mm/page_alloc.h` change. `mm/compaction.c` does not.
+  `int defrag_mode` stays uninitialized, so the sysctl still comes up
+  0, and nothing in the patch assigns it. At 0 the patch still changes
+  four things. `alloc_pages_bulk_noprof()` calls
+  `alloc_flags_nofragment()`. A bulk request whose preferred zone is
+  `ZONE_NORMAL` gets `ALLOC_NOFRAGMENT` when DMA32 is populated below
+  it. On one node DMA32 is assumed populated, so a `GFP_KERNEL` bulk
+  allocation gets the flag once RAM is above 4 GiB. A bulk request
+  that may wake kswapd gets `ALLOC_KSWAPD`. `compaction_capture()`
+  refuses `MIGRATE_HIGHATOMIC` and converts a whole block it takes
+  from another migratetype. Those two are not gated on the sysctl. It
+  also refuses a partial foreign pageblock when
+  `no_partial_pageblock_steal()` is true, and that refusal is gated:
+  the slow path sets `ALLOC_NOFRAGMENT` under `defrag_mode`. A DMA32
+  request does not get `ALLOC_NOFRAGMENT` from the Normal-zone
+  heuristic while the sysctl is 0. `__rmqueue_claim()` uses the same
+  helper. Two hunks of `5ae57815ad6b` do not apply:
+  `__zone_watermark_ok_mt()` and the `ALLOC_NOFRAGMENT` continue in
+  `__compact_finished()` are not in 7.4. 7.4 also lacks `bfbc73f7588a`
+  and `c0b1c272333d`, the migratetype-aware watermark work behind
+  those hunks, so `__compact_finished()` can still report success on
+  a partial foreign block that capture and the freelists refuse. The
+  mismatch predates this patch and is an efficiency matter.
+  `change_pageblock_range()` is static and defined below
+  `compaction_capture()`, so the patch forward-declares it. `0083`
+  edits `__free_pages_prepare()` only in `mm/page_alloc.c` and is left
+  as it is.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, generic KASAN with stack instrumentation
+    and lockdep. QEMU is 8.2.2. This machine has no `/dev/kvm`. The
+    guest has no memory above 4 GiB, so the populated zone is DMA32
+    and `ZONE_NORMAL` is empty. `pageblock_order` was 9.
+    `/proc/defrag-mode-probe` is added by
+    `ci/defrag-mode/probe.hook.patch` and is not part of the series.
+    The probe asks `alloc_pages_bulk_noprof()` for 4 pages with
+    `GFP_KERNEL|__GFP_DMA32`, once with the sysctl at 0 and once at 1.
+    It then calls `compaction_capture()` for an order-0 reclaimable
+    page, an order-0 HIGHATOMIC page, and a whole pageblock that it
+    first marks unmovable and asks to capture as movable. On the
+    patched kernel the probe passes `ALLOC_NOFRAGMENT` into
+    `capture_control`. The unpatched `uname -rv` was
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+  - Without this patch the result was
+    `defrag-mode: result kernel=old sysctl_default=0 sysctl_on=1 sysctl_off=0 sysctl_reject=1 restored=0 initial=0 seen_off=1 flags_off=0x1 bulk_off=0 seen_on=1 flags_on=0x1 bulk_on=0 partial=1 highatomic=1 block_alloc=1 block_capture=1 converted=0 block_order=9 grouped=1 nof_mask=0x100 enabled=1`.
+    The bulk path never called `alloc_flags_nofragment()`, so the
+    flags stayed `0x1` with the sysctl at 0 and at 1. `bulk_on=0`.
+    Capture took the partial foreign page (`partial=1`), took the
+    HIGHATOMIC page (`highatomic=1`), and did not convert the block
+    (`converted=0`).
+  - With this patch the `uname -rv` was
+    `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    The result was
+    `defrag-mode: result kernel=new sysctl_default=0 sysctl_on=1 sysctl_off=0 sysctl_reject=1 restored=0 initial=0 seen_off=1 flags_off=0x801 bulk_off=0 seen_on=1 flags_on=0x901 bulk_on=1 partial=0 highatomic=0 block_alloc=1 block_capture=1 converted=1 block_order=9 grouped=1 nof_mask=0x100 enabled=1`.
+    `0x800` is `ALLOC_KSWAPD`, which the helper copies from
+    `GFP_KERNEL` even while the sysctl is 0, so `flags_off` is
+    `0x801` instead of `0x1`. This guest has 2 GiB and an empty
+    `ZONE_NORMAL`, so `bulk_off=0` and `ALLOC_NOFRAGMENT` stays clear
+    on the DMA32 request. With the sysctl at 1 the flags are `0x901`
+    and `bulk_on=1`. Above 4 GiB a `GFP_KERNEL` bulk allocation gets
+    `ALLOC_NOFRAGMENT` while the sysctl is still 0. An audit of this
+    harness on a 6 GiB guest, with the probe asking for `GFP_KERNEL`
+    instead of `GFP_KERNEL|__GFP_DMA32`, measured `flags_off=0x901`
+    and `bulk_off=1` with the patch, and `flags_off=0x1` and
+    `bulk_off=0` without it. That audit measured `flags_on=0x901` and
+    `bulk_on=1` with the patch, and `flags_on=0x1` and `bulk_on=0`
+    without it. Capture refused the partial page (`partial=0`),
+    refused HIGHATOMIC (`highatomic=0`), and converted the whole
+    block (`converted=1`). `grouped=1`, so mobility grouping was on.
+  - Both guests booted with the sysctl at 0, accepted a write of 1
+    and a write of 0, rejected a write of 2 and left the value at 0,
+    and restored 0 after the probe. Neither guest reported a KASAN
+    fault or a lockdep warning. `debug_locks` stayed 1, and the init
+    check count was 0. Both logs printed
+    `KernelAddressSanitizer initialized (generic)`.
+    `mm/page_alloc.o` and `mm/compaction.o` have no warning with
+    `W=1` for GCC 13.3.0 (`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`)
+    or Clang 18.1.3 (`Ubuntu clang version 18.1.3 (1ubuntu1)`), with
+    generic KASAN and lockdep. The series is 129 patches and replays
+    with `patch -Np1 -F0`, with no fuzz and no ambiguous context.
+    The shipping config leaves KASAN and lockdep off. The measured
+    boots used TCG, not KVM, and 2 GiB of RAM, so they do not show the
+    Normal-zone flag. The guest did not exhaust the per-cpu lists, and
+    did not call `compaction_capture()` while the sysctl stayed 0. The
+    HIGHATOMIC refusal and the whole-block conversion do not read the
+    sysctl. Drop the patch when the base kernel has all five commits.
+
 ## 7.4-21 - 2026-12-30
 
 - `0147` clears `got_idle_tick` when `tick_nohz_idle_enter()` starts a

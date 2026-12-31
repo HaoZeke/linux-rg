@@ -1,0 +1,101 @@
+name: defrag mode
+
+# vm.defrag_mode left at 0, then enabled in the guest. Bulk allocation
+# and compaction capture with 0156 and without it. QEMU TCG, 2 vCPUs,
+# 2 GiB, generic KASAN with stack instrumentation, and lockdep. The
+# kernel without 0156 does not set ALLOC_NOFRAGMENT in the bulk path and
+# compaction_capture takes a partial foreign page and a HIGHATOMIC page.
+# The kernel with 0156 sets the flag, refuses both, and converts a whole
+# captured block. W=1 of mm/page_alloc.c and mm/compaction.c.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0156-mm-defrag-mode-bulk-capture.patch
+      - 'ci/defrag-mode/**'
+      - .github/workflows/defrag-mode.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0156-mm-defrag-mode-bulk-capture.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: defrag-mode-${{ hashFiles('0156-mm-defrag-mode-bulk-capture.patch', 'ci/defrag-mode/guest.config', 'ci/defrag-mode/probe.hook.patch') }}
+          restore-keys: defrag-mode-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0156 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/defrag-mode/run.sh "$tree" ~/work/new
+          patch -Np1 -F0 -R -d "$tree" < ci/defrag-mode/probe.hook.patch
+          patch -Np1 -F0 -R -d "$tree" < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/defrag-mode/run.sh "$tree" ~/work/old
+          patch -Np1 -F0 -d "$tree" < "$PATCH"
+      - name: Both kernels, TCG, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 ACCEL=tcg TIMEOUT=900 SMP=2 MEM=2G CPU=qemu64
+          KERNEL=new ci/defrag-mode/run.sh "$tree" ~/work/new
+          KERNEL=old ci/defrag-mode/run.sh "$tree" ~/work/old
+          grep -H -E '^(defrag-mode: result|defrag-mode guest:)' \
+            ~/work/new/serial.log ~/work/old/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: defrag-mode
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch python3
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/defrag-mode/w1.sh ~/replay/linux-* ~/defrag-mode-w1

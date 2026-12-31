@@ -109,6 +109,29 @@ for GCC and Clang and strict-replay verified. Live PL1/PL2 persistence
 across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
 `rglat5340`, `rgSURFLat`). The notes are in `CHANGELOG.md`.
 `0153` shipped in 7.4-21. Its before and after are in `CHANGELOG.md`.
+`0156` is unreleased. Its before and after are in `CHANGELOG.md`.
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM
+above 4 GiB, so `ZONE_NORMAL` is empty and those boots do not show a
+Normal-zone bulk allocation. The sysctl still comes up 0. At 0, capture
+refuses a HIGHATOMIC page and converts a whole block it takes, and a
+`GFP_KERNEL` bulk allocation whose preferred zone is `ZONE_NORMAL`
+gets `ALLOC_NOFRAGMENT` when DMA32 is populated below it. An audit of
+this harness on a 6 GiB guest, with the probe asking for `GFP_KERNEL`,
+measured `flags_off=0x901` and `bulk_off=1` with the patch, and
+`flags_off=0x1` and `bulk_off=0` without it.
+`no_partial_pageblock_steal()` is the shared test. `0083` edits
+`__free_pages_prepare()` only in `mm/page_alloc.c`. 7.4 also lacks
+`bfbc73f7588a` and `c0b1c272333d`, so `__compact_finished()` can still
+accept a partial foreign block that capture and the freelists refuse.
+That is an efficiency gap.
+Without the patch the result was
+`defrag-mode: result kernel=old sysctl_default=0 sysctl_on=1 sysctl_off=0 sysctl_reject=1 restored=0 initial=0 seen_off=1 flags_off=0x1 bulk_off=0 seen_on=1 flags_on=0x1 bulk_on=0 partial=1 highatomic=1 block_alloc=1 block_capture=1 converted=0 block_order=9 grouped=1 nof_mask=0x100 enabled=1`.
+With the patch the result was
+`defrag-mode: result kernel=new sysctl_default=0 sysctl_on=1 sysctl_off=0 sysctl_reject=1 restored=0 initial=0 seen_off=1 flags_off=0x801 bulk_off=0 seen_on=1 flags_on=0x901 bulk_on=1 partial=0 highatomic=0 block_alloc=1 block_capture=1 converted=1 block_order=9 grouped=1 nof_mask=0x100 enabled=1`.
+`debug_locks` stayed 1. `bulk_on=0` without the patch and `bulk_on=1`
+with it. `partial=1` and `highatomic=1` and `converted=0` without it.
+`partial=0` and `highatomic=0` and `converted=1` with it.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -248,6 +271,7 @@ block does not match.
 | 0151 | platform/x86: thinkpad_acpi: Update charge_stop after it was applied and default it to 100 | Tom Hu <huxiaoying@kylinos.cn>: Backport of 9922b7609948781556189d6494508823de6b0fb2 ("platform/x86: thinkpad_acpi: Update charge_stop only after it was applied") and 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when unsupported"). commit 8ccaa116651b |
 | 0152 | powercap: intel_rapl: Restore power limits after hibernation | Sebastien WALD <contact@sebastien-wald.fr>: rapl_pm_callback() saves the package power limits on PM_SUSPEND_PREPARE and restores them on PM_POST_SUSPEND, but does nothing for hibernation. commit a41dba949a2e |
 | 0153 | intel_idle: disregard an empty ACPI _CST and allow _CST to be preferred | Rafael J. Wysocki <rafael.j.wysocki@intel.com>: Linux 7.4 does not contain 61f0ab20b98e ("intel_idle: Disregard ACPI _CST evaluation returning no states") or 1d7b1029b36f ("intel_idle: Allow ACPI _CST to be preferred to ACPI _LPI"). commit 61f0ab20b98e |
+| 0156 | mm: page_alloc: honour defrag_mode in bulk alloc and capture | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 ("mm: page_alloc: add no_partial_pageblock_steal()"), Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation"), Kiryl Shutsemau's b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2 ("mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's bc809e1ce98cfd7c7f6108118d5e5c515d3fd406 ("mm: page_alloc: do not capture HIGHATOMIC pages"), or Kiryl Shutsemau's 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a ("mm: page_alloc: convert a whole block taken by compaction_capture()"). commit 8bfa2f344e0b |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a

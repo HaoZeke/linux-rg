@@ -1,0 +1,149 @@
+From 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a Mon Sep 17 00:00:00 2001
+From: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Date: Mon, 7 Dec 2026 10:24:39 -0800
+Subject: [PATCH] mm: page_alloc: honour defrag_mode in bulk alloc and capture
+
+Linux 7.4 does not contain Kiryl Shutsemau's 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 ("mm: page_alloc: add no_partial_pageblock_steal()"), Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation"), Kiryl Shutsemau's b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2 ("mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's bc809e1ce98cfd7c7f6108118d5e5c515d3fd406 ("mm: page_alloc: do not capture HIGHATOMIC pages"), or Kiryl Shutsemau's 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a ("mm: page_alloc: convert a whole block taken by compaction_capture()").
+
+Nothing here assigns vm.defrag_mode, so the sysctl still comes up 0. At 0 the patch still changes four things. A bulk request whose preferred zone is ZONE_NORMAL gets ALLOC_NOFRAGMENT when DMA32 is populated below it. On one node DMA32 is assumed populated, so that is a GFP_KERNEL bulk allocation once RAM is above 4 GiB. An audit of this series on a 6 GiB guest, asking for GFP_KERNEL, measured flags_off=0x901 and bulk_off=1 with the patch, and flags_off=0x1 and bulk_off=0 without it. A bulk request that may wake kswapd gets ALLOC_KSWAPD. compaction_capture() refuses MIGRATE_HIGHATOMIC, and it converts a whole block it takes from another migratetype. Those two do not read the sysctl. Only the partial-block refusal does: the slow path sets ALLOC_NOFRAGMENT under defrag_mode. A DMA32 request does not get ALLOC_NOFRAGMENT from the Normal-zone heuristic while the sysctl is 0.
+
+alloc_pages_bulk_noprof() calls alloc_flags_nofragment(), which is what the non-bulk path already does. That is Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation").
+
+compaction_capture() refuses MIGRATE_HIGHATOMIC (Qi Wu, bc809e1ce98cfd7c7f6108118d5e5c515d3fd406), refuses a partial pageblock of another migratetype when ALLOC_NOFRAGMENT is set below pageblock_order (Kiryl Shutsemau, b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2, "mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), and converts a whole block it takes from another migratetype (Kiryl Shutsemau, 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a). __alloc_pages_direct_compact() stores alloc_flags on capture_control so the slow path reaches that check. 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 names the partial-steal rule no_partial_pageblock_steal() and uses it in __rmqueue_claim() and compaction_capture().
+
+Two hunks of 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 do not apply. __zone_watermark_ok_mt() and the ALLOC_NOFRAGMENT continue in __compact_finished() are not in 7.4, so there is no open-coded test there to rename. 7.4 also lacks bfbc73f7588a and c0b1c272333d, the migratetype-aware watermark work behind those hunks. __compact_finished() can still report success on a partial foreign block that capture and the freelists refuse. The mismatch predates this patch and is an efficiency matter, not a safety one. compaction.c is unchanged. change_pageblock_range() is static and defined below compaction_capture(), so this tree adds a forward declaration. 0083 edits __free_pages_prepare() only in mm/page_alloc.c, and is left as it is.
+
+Link: https://patch.msgid.link/20261208222127.3297234-1-kas@kernel.org
+Link: https://patch.msgid.link/20261208-page_alloc-sashiko-fixes-v1-2-ee7f3bb197d4@kernel.org
+Link: https://patch.msgid.link/20261207182441.2810512-2-kas@kernel.org
+Link: https://patch.msgid.link/20261207182441.2810512-3-kas@kernel.org
+Link: https://patch.msgid.link/20261207182441.2810512-5-kas@kernel.org
+---
+diff --git a/mm/internal.h b/mm/internal.h
+index 78661f4..2157470 100644
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -958,6 +958,7 @@ struct capture_control {
+ 	 * original allocation order so prep_new_page() is consistent.
+ 	 */
+ 	int order;
++	unsigned int alloc_flags;
+ 	struct page *page;
+ };
+ 
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 000a0ed..8006df2 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -713,6 +713,9 @@ static inline void set_buddy_order(struct page *page, unsigned int order)
+ }
+ 
+ #ifdef CONFIG_COMPACTION
++static void change_pageblock_range(struct page *pageblock_page,
++				   int start_order, int migratetype);
++
+ static inline struct capture_control *task_capc(struct zone *zone)
+ {
+ 	struct capture_control *capc = current->capture_control;
+@@ -735,6 +738,19 @@ compaction_capture(struct capture_control *capc, struct page *page,
+ 	    is_migrate_isolate(migratetype))
+ 		return false;
+ 
++	/* HIGHATOMIC pages are reserved for atomic allocations. */
++	if (migratetype == MIGRATE_HIGHATOMIC)
++		return false;
++
++	/*
++	 * Under ALLOC_NOFRAGMENT the freelists give a request below
++	 * pageblock_order only its own migratetype, or a whole block to
++	 * claim. Do not hand out what they would refuse.
++	 */
++	if (migratetype != capc->migratetype &&
++	    no_partial_pageblock_steal(capc->alloc_flags, order))
++		return false;
++
+ 	/*
+ 	 * Do not let lower order allocations pollute a movable pageblock
+ 	 * unless compaction is also requesting movable pages.
+@@ -746,9 +762,18 @@ compaction_capture(struct capture_control *capc, struct page *page,
+ 	    capc->migratetype != MIGRATE_MOVABLE)
+ 		return false;
+ 
+-	if (migratetype != capc->migratetype)
++	if (migratetype != capc->migratetype) {
++		/*
++		 * The freelists convert a whole block they hand to another
++		 * migratetype, see try_to_claim_block(). Do the same, so that
++		 * pages freed from it later go to the right freelist.
++		 */
++		if (order >= pageblock_order)
++			change_pageblock_range(page, order, capc->migratetype);
++
+ 		trace_mm_page_alloc_extfrag(page, capc->order, order,
+ 					    capc->migratetype, migratetype);
++	}
+ 
+ 	capc->page = page;
+ 	return true;
+@@ -2400,7 +2425,7 @@ __rmqueue_claim(struct zone *zone, int order, int start_migratetype,
+ 	 * i.e. orders < pageblock_order. If there are no local zones free,
+ 	 * the zonelists will be reiterated without ALLOC_NOFRAGMENT.
+ 	 */
+-	if (order < pageblock_order && alloc_flags & ALLOC_NOFRAGMENT)
++	if (no_partial_pageblock_steal(alloc_flags, order))
+ 		min_order = pageblock_order;
+ 
+ 	/*
+@@ -4180,6 +4205,7 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
+ 		.zone = NULL,
+ 		.migratetype = ac->migratetype,
+ 		.order = order,
++		.alloc_flags = alloc_flags,
+ 		.page = NULL,
+ 	};
+ 	int compact_order = ac->reclaim_compact_order;
+@@ -5266,18 +5292,19 @@ unsigned long alloc_pages_bulk_noprof(gfp_t gfp, int preferred_nid,
+ 		goto failed;
+ #endif
+ 
+-	/* May set ALLOC_NOFRAGMENT, fragmentation will return 1 page. */
+ 	gfp &= gfp_allowed_mask;
+ 	gfp = current_gfp_context(gfp);
+ 	zonelist_iter_cookie = zonelist_iter_sample();
+ 	if (!prepare_alloc_pages(gfp, 0, preferred_nid, nodemask, &ac, &gfp, &alloc_flags))
+ 		goto out;
+ 
++	/* May set ALLOC_NOFRAGMENT, fragmentation will return 1 page. */
++	alloc_flags |= alloc_flags_nofragment(zonelist_zone(ac.preferred_zoneref), gfp);
++
+ 	/* Read once; see get_page_from_freelist(). */
+ 	preferred_zone = zonelist_zone(ac.preferred_zoneref);
+ 	if (!preferred_zone)
+ 		goto failed;
+-
+ 	/* Find an allowed local zone that meets the low watermark. */
+ 	z = ac.preferred_zoneref;
+ 	for_next_zone_zonelist_nodemask(zone, z, ac.highest_zoneidx, ac.nodemask) {
+diff --git a/mm/page_alloc.h b/mm/page_alloc.h
+index 917653a..c885daa 100644
+--- a/mm/page_alloc.h
++++ b/mm/page_alloc.h
+@@ -63,6 +63,18 @@
+ /* Flags that mean GFP_ATOMIC */
+ #define ALLOC_MASK_ATOMIC (ALLOC_NON_BLOCK|ALLOC_MIN_RESERVE)
+ 
++/*
++ * Under ALLOC_NOFRAGMENT, a request may not take part of another
++ * migratetype's pageblock: that would mix types in the block.  It may
++ * take another migratetype's free page only by claiming a whole free
++ * block, i.e. at pageblock_order or above.
++ */
++static inline bool no_partial_pageblock_steal(unsigned int alloc_flags,
++					      unsigned int order)
++{
++	return (alloc_flags & ALLOC_NOFRAGMENT) && order < pageblock_order;
++}
++
+ /*
+  * Structure for holding the mostly immutable allocation parameters passed
+  * between functions involved in allocations, including the alloc_pages*
