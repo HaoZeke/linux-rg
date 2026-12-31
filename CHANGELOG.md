@@ -140,15 +140,12 @@ reason for each patch.
     the time on hardware. The shipping config leaves KASAN and lockdep
     off. The guest hides the hypervisor bit, because x86 otherwise
     replaces its queued spinlocks with unfair ones. How often the
-    unpatched kernel stalls depends on timing. An earlier boot of the
-    series without `0154` and `0156` gave `stalled=5` without this patch
-    and `stalled=0` with it. With `highres=off` the unpatched kernel did
-    not stall in one boot (`stalled=0`, `max_offline_ms=6203`), so the
-    load does not stall every configuration. Under `thread=multi`, 2 of 30
-    boots without this patch and 1 boot with it ended before `/init` in
-    `Oops: int3` in `set_next_task_fair()`, where the kernel patches a
-    jump label. `run.sh` boots again after that oops only, at most twice,
-    and prints that it did. Neither recorded boot needed that.
+    unpatched kernel stalls depends on timing and may not reproduce
+    with `highres=off`, so the load does not stall every configuration.
+    Under `thread=multi`, TCG can hit an early-boot `Oops: int3` in
+    `set_next_task_fair()` before `/init`, where the kernel patches a
+    jump label. `run.sh` boots again after that oops only, at most
+    twice, and prints that it did. Neither recorded boot needed that.
   - `mm/vmscan.o` and `mm/memcontrol.o` have no warning with `W=1` for GCC
     13.3.0 or Clang 18.1.3, with the multi-gen LRU and without it.
     `mm/vmscan.o` has none without `CONFIG_MEMCG` either. The series of

@@ -175,6 +175,17 @@ EOF
 	if verdict "$bad" lzo 0 >/dev/null 2>&1; then
 		die 'an Oops was accepted'
 	fi
+	# A resume printk that shares the result line is not state_rc=0.
+	# The guest drains the UART and prints that line on its own.
+	bad=$tmp/joined.log
+	sed 's/^hibernate-comp: state_rc=0$/hibernate-comp: state_rc=0[    9.000000] PM: hibernation: leftover/' \
+		"$tmp/lzo.log" >"$bad"
+	out=$(verdict "$bad" lzo 0 2>&1 || true)
+	grep -q 'test_resume did not return success' <<<"$out" ||
+		die "a printk on the state_rc line was accepted: $out"
+	gcc -O2 -Wall -Wextra -Werror -Wunused -static -o "$tmp/console-drain" \
+		"$here/console-drain.c"
+	"$tmp/console-drain"
 	rm -rf -- "$tmp"
 	echo 'hibernate-comp harness selftest: passed'
 }
@@ -195,7 +206,7 @@ lzo | lz4) ;;
 *) die "COMP is lzo or lz4" ;;
 esac
 
-for tool in busybox qemu-system-x86_64 cpio timeout; do
+for tool in busybox qemu-system-x86_64 cpio timeout gcc; do
 	command -v "$tool" >/dev/null || die "$tool is missing"
 done
 
@@ -267,6 +278,8 @@ pack() {
 		ln -s busybox "$stage/bin/$name"
 	done
 	install "$(command -v busybox)" "$stage/bin/busybox"
+	gcc -O2 -Wall -Wextra -Werror -Wunused -static -o "$stage/bin/console-drain" \
+		"$here/console-drain.c"
 	install "$here/init" "$stage/init"
 	chmod 755 "$stage/init"
 	(cd "$stage" && find . | cpio -o -H newc -R 0:0 --quiet | gzip -1) >"$work/initramfs.gz"

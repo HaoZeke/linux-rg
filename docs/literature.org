@@ -1770,14 +1770,11 @@ are from TCG with KASAN and lockdep and say nothing about the time on
 hardware. The shipping config leaves KASAN and lockdep off. The guest
 hides the hypervisor bit, because x86 otherwise replaces its queued
 spinlocks with unfair ones. How often the unpatched kernel stalls
-depends on timing. An earlier boot of the series without =0154= and
-=0156= gave =stalled=5= without this patch and =stalled=0= with it. With
-=highres=off= the unpatched kernel did not stall in one boot
-(=stalled=0=, =max_offline_ms=6203=), so the load does not stall every
-configuration. Under =thread=multi=, 2 of 30 boots without this patch
-and 1 boot with it ended before =/init= in =Oops: int3= in
-=set_next_task_fair()=, where the kernel patches a jump label. =run.sh=
-boots again after that oops only, at most twice, and prints that it did.
+depends on timing and may not reproduce with =highres=off=, so the
+load does not stall every configuration. Under =thread=multi=, TCG can
+hit an early-boot =Oops: int3= in =set_next_task_fair()= before =/init=,
+where the kernel patches a jump label. =run.sh= boots again after
+that oops only, at most twice, and prints that it did.
 Neither recorded boot needed that. =mm/vmscan.o= and =mm/memcontrol.o=
 have no warning with =W=1= for GCC 13.3.0 or Clang 18.1.3, with the
 multi-gen LRU and without it. =mm/vmscan.o= has none without
@@ -1826,13 +1823,15 @@ generic KASAN and lockdep. Without the patch, =stalled=4=,
 patch, =stalled=0=, =max_offline_ms=997=, and
 =max_other_cgroup_ms=404=. =debug_locks= stayed 1. The times are from
 TCG with KASAN and lockdep and say nothing about the time on hardware.
-The rebase onto =0097= uses =get_lruvec()= and does not reset
-=mm_state->head= or =mm_state->tail=.
+The lines this patch removes, after the rebase onto =0097=, use
+=get_lruvec()= and do not reset =mm_state->head= or =mm_state->tail=.
 
 =0156= honours =vm.defrag_mode= in bulk allocation and compaction
 capture. The sysctl still comes up 0. At 0 the patch still gives a
-bulk request that may wake kswapd =ALLOC_KSWAPD=, refuses a HIGHATOMIC
-page, and converts a whole block it takes. The recorded check is one
+bulk request that may wake kswapd =ALLOC_KSWAPD=, gives
+=ALLOC_NOFRAGMENT= to a =GFP_KERNEL= bulk allocation whose preferred
+zone is =ZONE_NORMAL= when DMA32 is populated below it, refuses a
+HIGHATOMIC page, and converts a whole block it takes. The recorded check is one
 QEMU TCG boot of each kernel, =qemu64= with =thread=multi= and no KVM,
 2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM above
 4 GiB, so =ZONE_NORMAL= is empty and =bulk_off=0= on both kernels.

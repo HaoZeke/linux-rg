@@ -83,6 +83,21 @@ grep -q 'CONFIG_HIBERNATION_COMP_LZO=y' ci/hibernate-comp-lz4/run.sh ||
 	fail 'run.sh does not request LZO'
 grep -q 'echo test_resume' ci/hibernate-comp-lz4/init ||
 	fail 'the guest does not select test_resume'
+grep -q 'console-drain' ci/hibernate-comp-lz4/init ||
+	fail 'the guest does not drain the console'
+grep -q 'console-drain.c' ci/hibernate-comp-lz4/run.sh ||
+	fail 'the initramfs has no console drain'
+# state_rc is printed only after the UART drain. A resume printk that
+# shares that line used to fail the exact-line match on the runner.
+python3 - ci/hibernate-comp-lz4/init <<'PY' || fail 'state_rc is printed before the console drain'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+state = text.find("echo disk >/sys/power/state")
+drain = text.find("console-drain", state)
+result = text.find("hibernate-comp: state_rc=", drain)
+if state < 0 or drain < 0 or result < 0 or not (state < drain < result):
+    raise SystemExit(1)
+PY
 grep -q 'parameters/compressor' ci/hibernate-comp-lz4/init ||
 	fail 'the guest does not read the kernel compressor'
 # The guest must not assign the compressor. A write would hide the default.

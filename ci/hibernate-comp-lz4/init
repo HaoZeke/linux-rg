@@ -18,6 +18,7 @@ dmesg -n 1 || {
 	echo 'FAIL  could not lower the console log level'
 	failed=$((failed + 1))
 }
+console-drain || sleep 1
 
 echo '=== the guest'
 uname -rv
@@ -73,16 +74,32 @@ if [ "$failed" -eq 0 ]; then
 	}
 fi
 
+# test_resume prints while the console is live. Quiet it and drain the
+# UART before the result line. A resume printk otherwise lands on
+# hibernate-comp: state_rc=0, and the host match is the whole line.
+state_rc=skipped
 if [ "$failed" -eq 0 ]; then
 	if echo disk >/sys/power/state; then
-		echo 'hibernate-comp: state_rc=0'
+		state_rc=0
 	else
-		echo 'hibernate-comp: state_rc=1'
-		echo 'FAIL  test_resume returned an error'
-		failed=$((failed + 1))
+		state_rc=1
 	fi
+fi
+quiet=0
+dmesg -n 1 || quiet=1
+console-drain || sleep 1
+if [ "$quiet" -ne 0 ]; then
+	echo 'FAIL  could not quiet the console after resume'
+	failed=$((failed + 1))
+fi
+if [ "$state_rc" = 0 ]; then
+	printf 'hibernate-comp: state_rc=0\n'
+elif [ "$state_rc" = 1 ]; then
+	printf 'hibernate-comp: state_rc=1\n'
+	echo 'FAIL  test_resume returned an error'
+	failed=$((failed + 1))
 else
-	echo 'hibernate-comp: state_rc=skipped'
+	printf 'hibernate-comp: state_rc=skipped\n'
 	echo 'FAIL  test_resume was not started'
 	failed=$((failed + 1))
 fi
@@ -93,6 +110,7 @@ dmesg || {
 	failed=$((failed + 1))
 }
 
-echo "hibernate-comp: init $failed checks failed"
+printf 'hibernate-comp: init %s checks failed\n' "$failed"
+console-drain || sleep 1
 sync
 poweroff -f

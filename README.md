@@ -130,18 +130,15 @@ across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
 The before and after for `0154`, `0155`, and `0156`, which shipped in
 v7.4-22, and for the `rgx1gen11` LZ4 hibernation image, are in
 `CHANGELOG.md`.
-`0154` shipped in 7.4-22. Its before and after are in `CHANGELOG.md`.
-`0155` shipped in 7.4-22. Its before and after are in `CHANGELOG.md`.
-`0156` shipped in 7.4-22. Its before and after are in `CHANGELOG.md`.
 One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
 KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM
 above 4 GiB, so `ZONE_NORMAL` is empty and those boots do not show a
-Normal-zone bulk allocation. The sysctl still comes up 0. At 0, a bulk request that may wake kswapd
-gets `ALLOC_KSWAPD`, capture refuses a HIGHATOMIC page and converts a
-whole block it takes, and a `GFP_KERNEL` bulk allocation whose preferred
-zone is `ZONE_NORMAL` gets `ALLOC_NOFRAGMENT` when DMA32 is populated
-below it. An audit of
-this harness on a 6 GiB guest, with the probe asking for `GFP_KERNEL`,
+Normal-zone bulk allocation. The sysctl still comes up 0. At 0, a bulk
+request that may wake kswapd gets `ALLOC_KSWAPD`, capture refuses a
+HIGHATOMIC page and converts a whole block it takes, and a `GFP_KERNEL`
+bulk allocation whose preferred zone is `ZONE_NORMAL` gets
+`ALLOC_NOFRAGMENT` when DMA32 is populated below it. An audit of this
+harness on a 6 GiB guest, with the probe asking for `GFP_KERNEL`,
 measured `flags_off=0x901` and `bulk_off=1` with the patch, and
 `flags_off=0x1` and `bulk_off=0` without it.
 `no_partial_pageblock_steal()` is the shared test. `0083` edits
@@ -156,14 +153,6 @@ With the patch the result was
 `debug_locks` stayed 1. `bulk_on=0` without the patch and `bulk_on=1`
 with it. `partial=1` and `highatomic=1` and `converted=0` without it.
 `partial=0` and `highatomic=0` and `converted=1` with it.
-
-| Change | Before | After | Guest |
-| --- | --- | --- | --- |
-| `0156`, bulk allocation and capture with the sysctl at 1 | `bulk_on=0` `partial=1` `highatomic=1` `converted=0` `flags_off=0x1` | `bulk_on=1` `partial=0` `highatomic=0` `converted=1` `flags_off=0x801` `flags_on=0x901` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `bulk_off=0` on both. A 6 GiB audit with `GFP_KERNEL` measured `flags_off=0x901` and `bulk_off=1` with the patch, and `flags_off=0x1` and `bulk_off=0` without it |
-
-| Change | Before | After | Guest |
-| --- | --- | --- | --- |
-| `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
@@ -1264,14 +1253,11 @@ The times are from TCG with KASAN and lockdep and say nothing about the
 time on hardware. The shipping config leaves KASAN and lockdep off. The
 guest hides the hypervisor bit, because x86 otherwise replaces its queued
 spinlocks with unfair ones. How often the unpatched kernel stalls depends
-on timing. An earlier boot of the series without `0154` and `0156` gave
-`stalled=5` without this patch and `stalled=0` with it. With `highres=off`
-the unpatched kernel did not stall in one boot (`stalled=0`,
-`max_offline_ms=6203`), so the load does not stall every configuration.
-Under `thread=multi`, 2 of 30 boots without this patch and 1 boot with it
-ended before `/init` in `Oops: int3` in `set_next_task_fair()`, where the
-kernel patches a jump label. `run.sh` boots again after that oops only, at
-most twice, and prints that it did. Neither recorded boot needed that.
+on timing and may not reproduce with `highres=off`, so the load does not
+stall every configuration. Under `thread=multi`, TCG can hit an early-boot
+`Oops: int3` in `set_next_task_fair()` before `/init`, where the kernel
+patches a jump label. `run.sh` boots again after that oops only, at most
+twice, and prints that it did. Neither recorded boot needed that.
 
 `mm/vmscan.o` and `mm/memcontrol.o` have no warning with `W=1` for GCC
 13.3.0 or Clang 18.1.3, with the multi-gen LRU and without it.
@@ -1691,7 +1677,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0153`, `prefer_cst` while `intel_idle` is bound on Skylake | `prefer_present=0` `prefer_cst=missing` | `prefer_cst=N` | one QEMU TCG boot of each kernel, `Skylake-Client` with `monitor=on`, leaf 5 EDX `0x10`, 2 vCPUs, 2 GiB, generic KASAN and lockdep. An empty ACPI `_CST` table is not what this guest produces. An empty `_CST` and switching with `prefer_cst=1` were verified in audit boots that supplied a custom ACPI table. The shipping config leaves KASAN and lockdep off |
 | `0154`, non-root cgroup read of virtio-blk | `fast=0` `hint_match=0` `active=absent` | `fast=1` `hint_match=1` `active=1` `hint_jiffies=4294709768` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. `blkcg-fast-path: result` is in `CHANGELOG.md`. `debug_locks` stayed 1. The IOPS change is hardware-only. `rios=32` on both kernels. `tries=1` is one `dd` of 32 reads and does not prove the `trylock` never retried |
 | `0155`, five cgroups removed under reclaim from the parent, 60 s limit | `stalled=4`, `max_offline_ms=60024`, `max_other_cgroup_ms=59398` | `stalled=0`, `max_offline_ms=997`, `max_other_cgroup_ms=404` | one QEMU TCG boot of each kernel, `qemu64,-hypervisor`, 16 vCPUs, 2 GiB, generic KASAN and lockdep |
-| `0156`, bulk allocation and capture with the sysctl at 1 | `bulk_on=0` `partial=1` `highatomic=1` `converted=0` `flags_off=0x1` | `bulk_on=1` `partial=0` `highatomic=0` `converted=1` `flags_off=0x801` `flags_on=0x901` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `bulk_off=0` on both. A 6 GiB audit with `GFP_KERNEL` measured `flags_off=0x901` and `bulk_off=1` with the patch, and `flags_off=0x1` and `bulk_off=0` without it. `debug_locks` stayed 1 |
+| `0156`, bulk allocation and capture with the sysctl at 0 and at 1 | `bulk_on=0` `partial=1` `highatomic=1` `converted=0` `flags_off=0x1` | `bulk_on=1` `partial=0` `highatomic=0` `converted=1` `flags_off=0x801` `flags_on=0x901` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `bulk_off=0` on both. A 6 GiB audit with `GFP_KERNEL` measured `flags_off=0x901` and `bulk_off=1` with the patch, and `flags_off=0x1` and `bulk_off=0` without it. `debug_locks` stayed 1 |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest
