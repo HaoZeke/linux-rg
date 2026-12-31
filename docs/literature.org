@@ -1,5 +1,5 @@
 #+TITLE: Literature
-#+DATE: [2026-12-30 Wed]
+#+DATE: [2026-12-31 Thu]
 
 Each entry is a reference, what it measured or recorded, and what this
 package does because of that. Papers are not re-run here. The local rows
@@ -26,14 +26,15 @@ in 7.4-21. It is compile-verified with =make W=1= for GCC and Clang
 and strict-replay verified. Live PL1/PL2 persistence across
 hibernation needs physical Intel laptop hardware (=rgx1gen11=,
 =rglat5340=, =rgSURFLat=). =0153= shipped in 7.4-21, and its before
-and after are in =CHANGELOG.md=. =0154= is unreleased. It is Fengnan
+and after are in =CHANGELOG.md=. =0154= shipped in 7.4-22. It is Fengnan
 Chang's =f35d17334448=, =a1d4406472c2=, and =f3fa588da2a2=, and its
-before and after are below and in =CHANGELOG.md=. =0155= is unreleased,
-and its before and after are in =CHANGELOG.md=. =0156= is unreleased. It honours
-=vm.defrag_mode= in bulk allocation and compaction capture. The sysctl
-still comes up 0. At 0, a =GFP_KERNEL= bulk allocation whose preferred
-zone is =ZONE_NORMAL= gets =ALLOC_NOFRAGMENT=, capture refuses a
-HIGHATOMIC page, and capture converts a whole block it takes. The
+before and after are below and in =CHANGELOG.md=. =0155= shipped in 7.4-22,
+and its before and after are in =CHANGELOG.md=. =0156= shipped in
+7.4-22. It honours =vm.defrag_mode= in bulk allocation and compaction
+capture. The sysctl still comes up 0. At 0, a bulk request that may
+wake kswapd gets =ALLOC_KSWAPD=, a =GFP_KERNEL= bulk allocation whose
+preferred zone is =ZONE_NORMAL= gets =ALLOC_NOFRAGMENT=, capture refuses
+a HIGHATOMIC page, and capture converts a whole block it takes. The
 recorded guest has 2 GiB, so it has no RAM above 4 GiB and does not
 show that bulk flag. Its before and after are in =CHANGELOG.md=.
 
@@ -1616,13 +1617,23 @@ lines were =7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00
 Without the patch the result was =blkcg-fast-path: result kernel=old fast=0 root_active=absent nonroot_root=0 hint_set=0 hint_match=0 blkg=1 online=1 active=absent hint_jiffies=absent dev=254:0 rios=32 rbytes=131072 removed=1 after_active=absent after_root=1 tries=1=.
 The hint stayed clear. With the patch the result was =blkcg-fast-path: result kernel=new fast=1 root_active=0 nonroot_root=0 hint_set=1 hint_match=1 blkg=1 online=1 active=1 hint_jiffies=4294709768 dev=254:0 rios=32 rbytes=131072 removed=1 after_active=1 after_root=1 tries=1=.
 The key was off on the root read before the child cgroup existed and
-stayed on after the cgroup was removed. =tries=1=. =io.stat= charged
-=rios=32= and =rbytes=131072= on both kernels. Neither guest reported
+stayed on after the cgroup was removed. =tries=1= is one =dd= of 32
+reads. A failed =trylock= inside that =dd= can be followed by a later
+success, so the count does not prove that the =trylock= never retried.
+=io.stat= charged =rios=32= and =rbytes=131072= on both kernels. This
+guest leaves BFQ, blk-throttle, and UFQ unexercised. An independent
+stress guest, 4 vCPUs under TCG with generic KASAN and lockdep,
+exercised BFQ, UFQ, =io.max=, controller switching, and cgroup removal
+under I/O. The patched boots reported no KASAN fault, no lockdep
+warning, and no RCU warning, and =debug_locks= stayed 1. After that
+stress, some io cgroup states were still dying 43 s later: 6 without
+=0154= and 2 with it. Another boot with =0154= still had 6 after 3 s.
+Plain 7.4 was not tested. Neither guest in the recorded pair reported
 a KASAN fault, a lockdep warning, or a kernel panic. Both logs have
 the QEMU ACPI method abort. Removing the empty cgroup does not show
 the dying-css fallback. The five block objects have no warning with
 =W=1= for GCC 13.3.0 or Clang 18.1.3, with generic KASAN and lockdep.
-The series is 130 patches, =0000= through =0156=, including =0154=. Each applied with
+The series is 131 patches, =0000= through =0156=, including =0154=. Each applied with
 =patch -Np1 -F0=, and the unique-context check printed nothing.
 =rios=32= is the =dd= count, not a rate. The shipping config leaves
 KASAN and lockdep off. The measured boots used TCG, not KVM.
@@ -1702,7 +1713,7 @@ KASAN fault or a lockdep warning. Both printed
 =KernelAddressSanitizer initialized (generic)=.
 =mm/page_alloc.o= and =mm/compaction.o= have no warning with =W=1=
 for GCC 13.3.0 or Clang 18.1.3, with generic KASAN and lockdep. The
-series is 130 patches, =0000= through =0156=, including =0154=, and it replays with
+series is 131 patches, =0000= through =0156=, including =0154=, and it replays with
 =patch -Np1 -F0=. The unique-context check printed nothing.
 
 The 2 GiB boots did not allocate from =ZONE_NORMAL=, did not exhaust
@@ -1722,7 +1733,7 @@ Reference: Chris Mason, =9104a488e4d1= ("mm/mglru: reparent without
 aging the parent memcg"),
 https://patch.msgid.link/20261213223658.36553-1-baohua@kernel.org. Linux
 7.4 does not contain it. This package carries it as =0155=
-(=0155-mglru-reparent-no-aging.patch=), which is unreleased. Only
+(=0155-mglru-reparent-no-aging.patch=), which shipped in 7.4-22. Only
 =include/linux/mmzone.h=, =mm/memcontrol.c=, and =mm/vmscan.c= change.
 
 Recorded: =memcg_reparent_objcgs()= runs under =cgroup_mutex=. It called
@@ -1776,6 +1787,77 @@ replays with =patch -Np1 -F0= and unique context.
 For this package: upstream's hunk for =lru_gen_imbalanced()= is left
 out. That function came with =495ddffaf940=, which neither Linux 7.4 nor
 this series has. A backport of =495ddffaf940= needs that hunk. The
-removed lines differ from upstream in how they find the lruvec, and the
-Cc list of the commit message is left out. =ci/mglru-reparent= runs that
+removed lines differ from upstream. The rebase onto =0097= uses
+=get_lruvec()=, and =try_to_inc_max_seq_nowalk()= does not reset
+=mm_state->head= or =mm_state->tail=. The Cc list of the commit
+message is left out. =ci/mglru-reparent= runs that
 guest. Drop =0155= when the base kernel has 9104a488e4d1.
+
+* v7.4-22 checks
+
+=0154=, =0155=, and =0156= shipped in 7.4-22. =rgx1gen11.config=
+selects LZ4 for the hibernation image. The other overlays stay on LZO.
+There is no new patch for the compressor. =CHANGELOG.md= has the before
+and after.
+
+=0154= takes one RCU lookup for a non-root blkcg and stores the blkg
+hint. The recorded check is one QEMU TCG boot of each kernel, =qemu64=
+with =thread=multi= and no KVM, 2 vCPUs, 2 GiB, virtio-blk, generic
+KASAN and lockdep. Without the patch, =fast=0=, =hint_match=0=, and
+=active=absent=. With the patch, =fast=1=, =hint_match=1=, =active=1=,
+and =hint_jiffies=4294709768=. Both logs printed =rios=32= and
+=rbytes=131072=. =tries=1= is that one =dd= of 32 reads. It does not
+prove that the =trylock= never retried. =debug_locks= stayed 1. The
+IOPS change is hardware-only. This guest leaves BFQ, blk-throttle, and
+UFQ unexercised. An independent stress guest, 4 vCPUs under TCG with
+generic KASAN and lockdep, exercised BFQ, UFQ, =io.max=, controller
+switching, and cgroup removal under I/O. The patched boots reported no
+KASAN fault, no lockdep warning, and no RCU warning, and =debug_locks=
+stayed 1. After that stress, some io cgroup states were still dying
+43 s later: 6 without =0154= and 2 with it. Another boot with =0154=
+still had 6 after 3 s. Plain 7.4 was not tested. The carried commit
+message shortens the three upstream commit messages into one.
+
+=0155= takes a memory cgroup offline without aging its parent. The
+recorded check is one QEMU TCG boot of each kernel,
+=qemu64,-hypervisor= with =thread=multi= and no KVM, 16 vCPUs, 2 GiB,
+generic KASAN and lockdep. Without the patch, =stalled=4=,
+=max_offline_ms=60024=, and =max_other_cgroup_ms=59398=. With the
+patch, =stalled=0=, =max_offline_ms=997=, and
+=max_other_cgroup_ms=404=. =debug_locks= stayed 1. The times are from
+TCG with KASAN and lockdep and say nothing about the time on hardware.
+The rebase onto =0097= uses =get_lruvec()= and does not reset
+=mm_state->head= or =mm_state->tail=.
+
+=0156= honours =vm.defrag_mode= in bulk allocation and compaction
+capture. The sysctl still comes up 0. At 0 the patch still gives a
+bulk request that may wake kswapd =ALLOC_KSWAPD=, refuses a HIGHATOMIC
+page, and converts a whole block it takes. The recorded check is one
+QEMU TCG boot of each kernel, =qemu64= with =thread=multi= and no KVM,
+2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM above
+4 GiB, so =ZONE_NORMAL= is empty and =bulk_off=0= on both kernels.
+Without the patch, =flags_off=0x1=, =bulk_on=0=, =partial=1=,
+=highatomic=1=, and =converted=0=. With the patch, =flags_off=0x801=,
+=flags_on=0x901=, =bulk_on=1=, =partial=0=, =highatomic=0=, and
+=converted=1=. =debug_locks= stayed 1. A separate audit of this harness
+on a 6 GiB guest, with the probe asking for =GFP_KERNEL=, measured
+=flags_off=0x901= and =bulk_off=1= with the patch, and =flags_off=0x1=
+and =bulk_off=0= without it. The shipping config leaves KASAN and
+lockdep off. The measured boots used TCG, not KVM.
+
+The hibernation check is one QEMU TCG =test_resume= of each kernel,
+=qemu64= with =thread=multi=, 2 vCPUs, 1 GiB, and a 2 GiB virtio swap.
+The guest is =x86_64_defconfig= plus the resolved compressor lines.
+With LZO the image was 13502 pages, =PM: Image size after compression:
+19753 kbytes=, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), and
+read 54008 kbytes in 0.66 seconds (81.83 MB/s). With LZ4 the image was
+13473 pages, =PM: Image size after compression: 20866 kbytes=, wrote
+53892 kbytes in 0.56 seconds (96.23 MB/s), and read 53892 kbytes in
+0.67 seconds (80.43 MB/s). Both printed =hibernate-comp: state_rc=0=.
+The page counts differ, so these times stay with this pair. Repeated
+boots did not keep the write or read direction. Speed on the X1 disk
+is unmeasured.
+
+These guests are not =rgx1gen11=, =rglat5340=, =rgSURFLat=, or
+=rgam5terra=. Hardware speed is unmeasured. =rgx1gen11.config= is the
+overlay that selects LZ4. The others stay on LZO.

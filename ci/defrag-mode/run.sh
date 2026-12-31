@@ -34,9 +34,11 @@
 # page and a HIGHATOMIC page, and it converts a whole block it captures.
 # The HIGHATOMIC refusal and the whole-block conversion do not read the
 # sysctl. The sysctl still defaults to 0. Above 4 GiB a GFP_KERNEL bulk
-# allocation gets ALLOC_NOFRAGMENT at that default, so bulk_off=1 is
-# accepted. This probe asks for DMA32 pages, so a 2 GiB guest keeps
-# bulk_off at 0. Neither kernel may report KASAN, lockdep, or a panic.
+# allocation on the patched kernel gets ALLOC_NOFRAGMENT at that
+# default, so bulk_off may be 1. The unpatched bulk path never sets
+# that flag, so bulk_off stays 0 above 4 GiB as well. This probe asks
+# for DMA32 pages, so a 2 GiB guest keeps bulk_off at 0. Neither kernel
+# may report KASAN, lockdep, or a panic.
 set -euo pipefail
 
 export KBUILD_BUILD_USER=linux-rg
@@ -92,7 +94,7 @@ bit01() {
 
 check_log() {
 	local log=$1 kind=$2 status=$3
-	local result tag reason='' count
+	local result tag reason='' count above=0
 	local def0 on off rej restored
 	local initial seen_off bulk_off seen_on bulk_on partial highatomic
 	local block_alloc block_capture converted grouped enabled nof
@@ -165,15 +167,23 @@ check_log() {
 	}
 	bit01 seen_off "$seen_off" || return
 	bit01 seen_on "$seen_on" || return
-	# A 2 GiB DMA32 probe leaves bulk_off at 0. Above 4 GiB a GFP_KERNEL
-	# bulk allocation sets ALLOC_NOFRAGMENT while the sysctl is still 0.
+	# A 2 GiB DMA32 probe leaves bulk_off at 0. Above 4 GiB the patched
+	# GFP_KERNEL path may set ALLOC_NOFRAGMENT while the sysctl is still
+	# 0. The unpatched bulk path never sets that flag.
 	if [[ $(mem_mib) -gt 4096 ]]; then
+		above=1
+	fi
+	if [[ $above == 1 && $kind == new ]]; then
 		bit01 bulk_off "$bulk_off" || return
 		[[ $seen_off == 1 && $seen_on == 1 && $block_alloc == 1 &&
 			$block_capture == 1 ]] || {
 			printf 'FAIL: the bulk path was not observed: %s\n' "$result" >&2
 			return 1
 		}
+	elif [[ $kind == old && $above == 1 && $bulk_off != 0 ]]; then
+		printf 'FAIL: unpatched bulk_off is %s above 4 GiB: %s\n' \
+			"$bulk_off" "$result" >&2
+		return 1
 	elif [[ $seen_off == 1 && $seen_on == 1 && $bulk_off == 0 &&
 		$block_alloc == 1 && $block_capture == 1 ]]; then
 		:
@@ -290,8 +300,11 @@ EOF
 		die "bulk_off=0 was rejected above 4 GiB: $out"
 	sed 's/bulk_off=0/bulk_off=1/' "$tmp/old.log" >"$tmp/old-above4.log"
 	out=$(MEM=6G check_log "$tmp/old-above4.log" old 0 2>&1 || true)
+	grep -q 'unpatched bulk_off is 1 above 4 GiB' <<<"$out" ||
+		die "bulk_off=1 was accepted for an unpatched guest above 4 GiB: $out"
+	out=$(MEM=6G check_log "$tmp/old.log" old 0 2>&1 || true)
 	grep -q 'defrag-mode guest: passed' <<<"$out" ||
-		die "bulk_off=1 was rejected for an unpatched guest above 4 GiB: $out"
+		die "bulk_off=0 was rejected for an unpatched guest above 4 GiB: $out"
 	bad=$tmp/badbulk.log
 	sed 's/bulk_off=0/bulk_off=2/' "$tmp/new.log" >"$bad"
 	out=$(MEM=6G check_log "$bad" new 0 2>&1 || true)

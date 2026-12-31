@@ -1,5 +1,5 @@
 #+TITLE: rgam5terra
-#+DATE: [2026-12-30 Wed]
+#+DATE: [2026-12-31 Thu]
 
 Fractal Terra build host. Build with =LINUX_RG_PROFILE=rgam5terra=. The overlay
 is =rgam5terra.config=. There is no =rgam5terra.lsmod= in the tree, so
@@ -193,6 +193,78 @@ and =spd5118= when those hwmon devices are present. A DIMM hotter than
 | gaming | =balance_performance= | 220 W | 105 W |
 | quiet | =power= | 175 W, the card's minimum | 80 W |
 | stress | =performance= | unchanged | 120 W |
+
+* v7.4-22 checks
+
+=0154=, =0155=, and =0156= shipped in 7.4-22. =rgx1gen11.config=
+selects LZ4 for the hibernation image. The other overlays stay on LZO.
+There is no new patch for the compressor. =CHANGELOG.md= has the before
+and after.
+
+=0154= takes one RCU lookup for a non-root blkcg and stores the blkg
+hint. The recorded check is one QEMU TCG boot of each kernel, =qemu64=
+with =thread=multi= and no KVM, 2 vCPUs, 2 GiB, virtio-blk, generic
+KASAN and lockdep. Without the patch, =fast=0=, =hint_match=0=, and
+=active=absent=. With the patch, =fast=1=, =hint_match=1=, =active=1=,
+and =hint_jiffies=4294709768=. Both logs printed =rios=32= and
+=rbytes=131072=. =tries=1= is that one =dd= of 32 reads. It does not
+prove that the =trylock= never retried. =debug_locks= stayed 1. The
+IOPS change is hardware-only. This guest leaves BFQ, blk-throttle, and
+UFQ unexercised. An independent stress guest, 4 vCPUs under TCG with
+generic KASAN and lockdep, exercised BFQ, UFQ, =io.max=, controller
+switching, and cgroup removal under I/O. The patched boots reported no
+KASAN fault, no lockdep warning, and no RCU warning, and =debug_locks=
+stayed 1. After that stress, some io cgroup states were still dying
+43 s later: 6 without =0154= and 2 with it. Another boot with =0154=
+still had 6 after 3 s. Plain 7.4 was not tested. The carried commit
+message shortens the three upstream commit messages into one.
+
+=0155= takes a memory cgroup offline without aging its parent. The
+recorded check is one QEMU TCG boot of each kernel,
+=qemu64,-hypervisor= with =thread=multi= and no KVM, 16 vCPUs, 2 GiB,
+generic KASAN and lockdep. Without the patch, =stalled=4=,
+=max_offline_ms=60024=, and =max_other_cgroup_ms=59398=. With the
+patch, =stalled=0=, =max_offline_ms=997=, and
+=max_other_cgroup_ms=404=. =debug_locks= stayed 1. The times are from
+TCG with KASAN and lockdep and say nothing about the time on hardware.
+The rebase onto =0097= uses =get_lruvec()= and does not reset
+=mm_state->head= or =mm_state->tail=.
+
+=0156= honours =vm.defrag_mode= in bulk allocation and compaction
+capture. The sysctl still comes up 0. At 0 the patch still gives a
+bulk request that may wake kswapd =ALLOC_KSWAPD=, refuses a HIGHATOMIC
+page, and converts a whole block it takes. The recorded check is one
+QEMU TCG boot of each kernel, =qemu64= with =thread=multi= and no KVM,
+2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM above
+4 GiB, so =ZONE_NORMAL= is empty and =bulk_off=0= on both kernels.
+Without the patch, =flags_off=0x1=, =bulk_on=0=, =partial=1=,
+=highatomic=1=, and =converted=0=. With the patch, =flags_off=0x801=,
+=flags_on=0x901=, =bulk_on=1=, =partial=0=, =highatomic=0=, and
+=converted=1=. =debug_locks= stayed 1. A separate audit of this harness
+on a 6 GiB guest, with the probe asking for =GFP_KERNEL=, measured
+=flags_off=0x901= and =bulk_off=1= with the patch, and =flags_off=0x1=
+and =bulk_off=0= without it. The shipping config leaves KASAN and
+lockdep off. The measured boots used TCG, not KVM.
+
+The hibernation check is one QEMU TCG =test_resume= of each kernel,
+=qemu64= with =thread=multi=, 2 vCPUs, 1 GiB, and a 2 GiB virtio swap.
+The guest is =x86_64_defconfig= plus the resolved compressor lines.
+With LZO the image was 13502 pages, =PM: Image size after compression:
+19753 kbytes=, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), and
+read 54008 kbytes in 0.66 seconds (81.83 MB/s). With LZ4 the image was
+13473 pages, =PM: Image size after compression: 20866 kbytes=, wrote
+53892 kbytes in 0.56 seconds (96.23 MB/s), and read 53892 kbytes in
+0.67 seconds (80.43 MB/s). Both printed =hibernate-comp: state_rc=0=.
+The page counts differ, so these times stay with this pair. Repeated
+boots did not keep the write or read direction. Speed on the X1 disk
+is unmeasured.
+
+This overlay does not set the hibernation compressor, so the image
+stays on LZO. The =test_resume= pair is not a boot of this machine.
+The NVMe queue uses =none=, and BFQ stays built in. The recorded
+=0154= guest did not exercise BFQ. The stress guest did, under TCG,
+and that guest is not this Ryzen 9 9950X. The 2 GiB =0156= guest and
+the 6 GiB audit are not boots of this machine.
 
 * v7.4-21 checks
 
