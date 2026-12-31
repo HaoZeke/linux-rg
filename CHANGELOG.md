@@ -90,6 +90,55 @@ reason for each patch.
     KASAN and lockdep off. The measured boots used TCG, not KVM.
     `ci/compaction-watermark` runs both guests. Drop the patch when the
     base kernel has bfbc73f7588a and c0b1c272333d.
+- `0158` prefetches the previous folio in `scan_folios()`. It is Ridong
+  Chen's `95f73c733d6c` ("mm/mglru: prefetch the previous folio in
+  scan_folios()"), which Linux 7.4 does not contain. The hunk adds
+  `prefetchw_prev_lru_folio(folio, head);` and a blank line. `0047`,
+  `0048`, `0097`, and `0155` do not edit `scan_folios()`. In Linux 7.4
+  the context starts at line 4929. After that series it starts at line
+  5127, 19 lines earlier than the upstream hunk at 5146.
+  `prefetchw_prev_lru_folio()` is already in 7.4, including the empty
+  stub compiled without `ARCH_HAS_PREFETCHW`. `0156` does not edit
+  `mm/vmscan.c`. `ea7406582bed` is not included. It changes drained
+  aging in `try_to_shrink_lruvec()`.
+  The i7-13700HX figures are from commit `95f73c733d6c`. On that CPU
+  the commit reports 24-thread throughput +15.5% and average
+  lruvec-lock wait 116.4 us to 87.9 us. The arm64 tablet in that
+  commit reports 8-thread reads per second per thread +6.1%.
+  This tree did not run that hardware. `ci/mglru-prefetch` boots a QEMU
+  guest with generic KASAN and lockdep. A pass does not require the
+  patched kernel to be faster.
+  Five alternating boots of each kernel, `qemu64,+3dnowprefetch,-hypervisor`
+  with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN with
+  stack instrumentation and lockdep. This machine has no `/dev/kvm`.
+  QEMU is 8.2.2. The unpatched `uname -rv` was `7.4.0 #1 SMP
+  PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The patched one was
+  `7.4.0 #2` with the same timestamp. GCC inlined `scan_folios()` into
+  `isolate_folios.constprop.0`. The guest kprobe is on that symbol.
+  That function calls `scan_folios()` on every entry. `prefetchw` did
+  not raise SIGILL. `hold_us` is the summed `lock_stat` hold time of
+  every `lru_lock` line, in microseconds, with the kprobe and
+  `lock_stat` on for both kernels. It is not the average wait from
+  commit `95f73c733d6c`.
+  The `reclaim_ms` median was 19439 without the patch (17647 to 23334)
+  and 20603 with it (18290 to 23969). The summed hold median was
+  783439.40 us without the patch (741362.55 to 861538.49) and
+  825687.97 us with it (781874.22 to 877490.31). Each of those
+  differences is smaller than either range.
+  This guest does not show a faster reclaim or a shorter lock hold.
+  `pgscan` median was 24814 without the patch (24226 to 26807) and
+  26073 with it (23617 to 26462). `scan_hits` median was 1950 (1764
+  to 2253) and 1958 (1837 to 2301). Every boot printed `debug_locks=1`
+  and `init 0 checks failed`. Neither kernel reported a KASAN fault
+  or a lockdep warning. Both printed `KernelAddressSanitizer
+  initialized (generic)`.
+  `mm/vmscan.o` has no warning with `W=1` for GCC
+  `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` or Clang
+  `Ubuntu clang version 18.1.3 (1ubuntu1)`, with the multi-gen LRU,
+  without it, and without `CONFIG_MEMCG`. The series of 134 patches,
+  `0000` through `0159`, replays with `patch -Np1 -F0`
+  and unique context. The shipping config leaves KASAN and lockdep
+  off. The measured boots used TCG, not KVM.
 - `0159` returns `-EINVAL` from `hda_dai_hw_params_data()` and
   `hda_dai_hw_free()` when the DAI widget is missing, instead of
   dereferencing it while reading `sdev`. It is Chen Yuxi's
@@ -97,7 +146,7 @@ reason for each patch.
   and hw_free"), which Linux 7.4 does not contain. Only
   `sound/soc/sof/intel/hda-dai.c` changes. The error path in
   `hda_dai_hw_params_data()` uses `dai->dev`. `fb79f7e11a77` is not
-  included. There is no `0158`. The series is 133 patches,
+  included. The series is 134 patches,
   `0000` through `0159`. The SOF driver on `rgx1gen11`, `rglat5340`,
   and `rgSURFLat` is the one this change guards.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
@@ -115,7 +164,7 @@ reason for each patch.
     `make W=1` of `sound/soc/sof/intel/hda-dai.o`, without the probe,
     reported 0 warnings from GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`
     and from Clang `Ubuntu clang version 18.1.3 (1ubuntu1)`.
-    The series of 133 patches replays with `patch -Np1 -F0` and unique
+    The series of 134 patches replays with `patch -Np1 -F0` and unique
     context, with 0 rejects and 0 fuzz.
   - Without the patch each child is killed. The log has
     `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`

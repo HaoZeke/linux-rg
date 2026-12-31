@@ -211,11 +211,17 @@ unmeasured. The numbers in the upstream messages are not repeated here.
 The shipping config leaves KASAN and lockdep off. The measured boots
 used TCG, not KVM.
 
+`0158` is unreleased. It prefetches the previous folio in `scan_folios()`.
+It is Ridong Chen's `95f73c733d6c`. `ea7406582bed` is not included. The
+i7-13700HX figures are from commit `95f73c733d6c`, including 24-thread
+throughput +15.5%. This tree did not run that hardware. The record is
+in `CHANGELOG.md`.
+
 `0159` returns `-EINVAL` from `hda_dai_hw_params_data()` and
 `hda_dai_hw_free()` when the DAI widget is missing. It is Chen Yuxi's
 `4c30a6661e53`. Only `sound/soc/sof/intel/hda-dai.c` changes. The
 hw_params error path uses `dai->dev`. `fb79f7e11a77` is not included.
-There is no `0158`. The series is 133 patches, `0000` through
+The series is 134 patches, `0000` through
 `0159`. The SOF driver on `rgx1gen11`, `rglat5340`, and `rgSURFLat` is
 the one this change guards.
 One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
@@ -237,7 +243,7 @@ With the patch the log has `sof-hda-null-ops: params ret=-22` and
 with `sof-hda-null-ops: debug_locks_after=1`.
 `make W=1` of `sound/soc/sof/intel/hda-dai.o` reported 0 warnings from
 GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and from Clang
-`Ubuntu clang version 18.1.3 (1ubuntu1)`. The 133 patches
+`Ubuntu clang version 18.1.3 (1ubuntu1)`. The 134 patches
 replay with `patch -Np1 -F0` and unique context. A live HDA link
 mismatch on the three laptops is not what this guest measures.
 
@@ -384,6 +390,7 @@ block does not match.
 | 0155 | mm/mglru: reparent without aging the parent memcg | Chris Mason <mason@kernel.org>: With MGLRU, steady reclaim from a parent memcg can livelock the offlining of a child and stall other cgroup operations behind cgroup_mutex. commit 9104a488e4d1 |
 | 0156 | mm: page_alloc: honour defrag_mode in bulk alloc and capture | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 ("mm: page_alloc: add no_partial_pageblock_steal()"), Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation"), Kiryl Shutsemau's b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2 ("mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's bc809e1ce98cfd7c7f6108118d5e5c515d3fd406 ("mm: page_alloc: do not capture HIGHATOMIC pages"), or Kiryl Shutsemau's 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a ("mm: page_alloc: convert a whole block taken by compaction_capture()"). commit 8bfa2f344e0b |
 | 0157 | mm: page_alloc: make watermark and compaction checks honour ALLOC_NOFRAGMENT | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's bfbc73f7588a5605c028c0f132e4b800a10839c4 ("mm: page_alloc: add a watermark check that knows the migratetype") or c0b1c272333dafa5a947b1762f326f0871136ffa ("mm: page_alloc: make the high-order watermark check honour ALLOC_NOFRAGMENT"). commit c0b1c272333d |
+| 0158 | mm/mglru: prefetch the previous folio in scan_folios() | Ridong Chen <chenridong@xiaomi.com>: isolate_lru_folios() and inc_min_seq() prefetch the next folio on the list while walking it, but scan_folios() does not. scan_folios() runs under the lruvec lock, so the cache miss on each folio's flags and lru fields is paid while the lock is held. commit 95f73c733d6c |
 | 0159 | ASoC: SOF: Intel: hda: Fix NULL deref in hw_params and hw_free | Chen Yuxi <chenyuxi19@huawei.com>: When the topology and the machine driver DAI links do not match, the DAI widget may be missing and hda_dai_get_ops() returns NULL. commit 4c30a6661e53 |
 <!-- linux-rg-patch-table:end -->
 
@@ -1768,7 +1775,8 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0155`, five cgroups removed under reclaim from the parent, 60 s limit | `stalled=4`, `max_offline_ms=60024`, `max_other_cgroup_ms=59398` | `stalled=0`, `max_offline_ms=997`, `max_other_cgroup_ms=404` | one QEMU TCG boot of each kernel, `qemu64,-hypervisor`, 16 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0156`, bulk allocation and capture with the sysctl at 0 and at 1 | `bulk_on=0` `partial=1` `highatomic=1` `converted=0` `flags_off=0x1` | `bulk_on=1` `partial=0` `highatomic=0` `converted=1` `flags_off=0x801` `flags_on=0x901` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `bulk_off=0` on both. A 6 GiB audit with `GFP_KERNEL` measured `flags_off=0x901` and `bulk_off=1` with the patch, and `flags_off=0x1` and `bulk_off=0` without it. `debug_locks` stayed 1 |
 | `0157`, 256 faults of 64 KiB with `vm.defrag_mode=1` and nearly every free block of order 4 to 8 in other migratetypes | `begins=0` `scanned=0` `no_suitable=0` `success=0` `stall=493` `alloc=10` | `begins=98` `scanned=129024` `no_suitable=408` `success=82` `stall=98` `alloc=171` | the first of five QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 1 GiB, generic KASAN and lockdep. Over the five `alloc` was 9 to 14 without the patch and 63 to 193 with it, and it is not judged. `alloc=256` on both with the sysctl at 0. `debug_locks` stayed 1 |
-| `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 133 patches, `0000` through `0159` |
+| `0158`, four threads reclaiming anonymous pages, five alternating boots | `reclaim_ms` median 19439 (17647 to 23334), hold median 783439.40 us (741362.55 to 861538.49) | `reclaim_ms` median 20603 (18290 to 23969), hold median 825687.97 us (781874.22 to 877490.31) | five alternating boots of each kernel, `qemu64,+3dnowprefetch,-hypervisor` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Each difference is smaller than either range. This guest does not show a faster reclaim or a shorter lock hold. `debug_locks` stayed 1 |
+| `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 134 patches, `0000` through `0159` |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest
@@ -2005,6 +2013,8 @@ runs on Mondays. The second list runs only when started by hand.
   virtual machine
 - `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup
   rotation, with `0097` and without it, in a virtual machine
+- `.github/workflows/mglru-prefetch.yml` -- multi-threaded MGLRU reclaim,
+  with `0158` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/mglru-reparent.yml` -- cgroups removed under reclaim from
   their parent, with `0155` and without it, with KASAN and lockdep, in a virtual
   machine
