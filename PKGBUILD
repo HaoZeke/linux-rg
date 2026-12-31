@@ -171,6 +171,7 @@ _patches=(
   0151-thinkpad-acpi-charge-stop.patch
   0152-intel-rapl-hibernate-restore.patch
   0153-intel-idle-cst-guard.patch
+  0156-mm-defrag-mode-bulk-capture.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

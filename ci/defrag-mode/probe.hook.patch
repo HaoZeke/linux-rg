@@ -1,0 +1,133 @@
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -61,6 +61,9 @@
+ #include "page_alloc.h"
+ #include "shuffle.h"
+ #include "page_reporting.h"
++#include <linux/init.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
+ 
+ /* Free Page Internal flags: for internal, non-pcp variants of free_pages(). */
+ typedef int __bitwise fpi_t;
+@@ -279,6 +282,11 @@
+ static int watermark_scale_factor = 10;
+ int defrag_mode;
+ 
++/* Guest probe. Not part of the series. Cleared unless a read is in progress. */
++static int defrag_probe_arm;
++static int defrag_probe_seen;
++static unsigned int defrag_probe_bulk_flags;
++
+ /* movable_zone is the "real" zone pages in ZONE_MOVABLE are taken from */
+ int movable_zone;
+ EXPORT_SYMBOL(movable_zone);
+@@ -5323,6 +5331,11 @@
+ 	if (unlikely(check_retry_zonelist(zonelist_iter_cookie)))
+ 		goto failed;
+ 
++	if (READ_ONCE(defrag_probe_arm)) {
++		WRITE_ONCE(defrag_probe_bulk_flags, alloc_flags);
++		WRITE_ONCE(defrag_probe_seen, 1);
++	}
++
+ 	/* spin_trylock may fail due to a parallel drain or IRQ reentrancy. */
+ 	pcp = pcp_spin_trylock(zone->per_cpu_pageset);
+ 	if (!pcp)
+@@ -8156,3 +8169,95 @@
+ 	return page;
+ }
+ EXPORT_SYMBOL_GPL(alloc_pages_nolock_noprof);
++
++static unsigned int defrag_probe_bulk(int mode, int *seen)
++{
++	struct page *pages[4] = { };
++	unsigned int flags;
++	int i;
++
++	WRITE_ONCE(defrag_mode, mode);
++	WRITE_ONCE(defrag_probe_bulk_flags, 0);
++	WRITE_ONCE(defrag_probe_seen, 0);
++	WRITE_ONCE(defrag_probe_arm, 1);
++	alloc_pages_bulk_noprof(GFP_KERNEL | __GFP_DMA32, numa_node_id(),
++				NULL, 4, pages);
++	WRITE_ONCE(defrag_probe_arm, 0);
++	flags = READ_ONCE(defrag_probe_bulk_flags);
++	*seen = READ_ONCE(defrag_probe_seen);
++	for (i = 0; i < 4; i++) {
++		if (pages[i])
++			__free_page(pages[i]);
++	}
++	return flags;
++}
++
++static int defrag_probe_capture(struct page *page, int order, int from, int to)
++{
++	struct capture_control capc = {
++		.migratetype = to,
++		.order = order,
++	};
++
++#ifdef DEFRAG_PROBE_HAS_CAPC_FLAGS
++	capc.alloc_flags = ALLOC_NOFRAGMENT;
++#endif
++	return compaction_capture(&capc, page, order, from) ? 1 : 0;
++}
++
++static int defrag_mode_probe_show(struct seq_file *m, void *v)
++{
++	struct page *page = NULL, *block = NULL;
++	unsigned int flags_off, flags_on, order;
++	int saved, initial, seen_off = 0, seen_on = 0;
++	int partial = -1, highatomic = -1, block_alloc = 0;
++	int block_capture = 0, converted = 0, enabled;
++
++	saved = READ_ONCE(defrag_mode);
++	initial = saved;
++	flags_off = defrag_probe_bulk(0, &seen_off);
++	flags_on = defrag_probe_bulk(1, &seen_on);
++	enabled = READ_ONCE(defrag_mode);
++
++	page = alloc_page(GFP_KERNEL);
++	if (page) {
++		partial = defrag_probe_capture(page, 0, MIGRATE_RECLAIMABLE,
++					       MIGRATE_UNMOVABLE);
++		highatomic = defrag_probe_capture(page, 0, MIGRATE_HIGHATOMIC,
++						  MIGRATE_UNMOVABLE);
++		__free_page(page);
++	}
++
++	order = pageblock_order;
++	block = alloc_pages(GFP_KERNEL, order);
++	if (block) {
++		block_alloc = 1;
++		set_pageblock_migratetype(block, MIGRATE_UNMOVABLE);
++		block_capture = defrag_probe_capture(block, order,
++						     MIGRATE_UNMOVABLE,
++						     MIGRATE_MOVABLE);
++		converted = get_pageblock_migratetype(block) == MIGRATE_MOVABLE;
++		__free_pages(block, order);
++	}
++
++	WRITE_ONCE(defrag_mode, saved);
++	seq_printf(m,
++		   "initial=%d seen_off=%d flags_off=0x%x bulk_off=%d seen_on=%d flags_on=0x%x bulk_on=%d partial=%d highatomic=%d block_alloc=%d block_capture=%d converted=%d block_order=%u grouped=%d nof_mask=0x%x enabled=%d\n",
++		   initial, seen_off, flags_off,
++		   (flags_off & ALLOC_NOFRAGMENT) ? 1 : 0,
++		   seen_on, flags_on,
++		   (flags_on & ALLOC_NOFRAGMENT) ? 1 : 0,
++		   partial, highatomic, block_alloc, block_capture, converted,
++		   order, page_group_by_mobility_disabled ? 0 : 1,
++		   (unsigned int)ALLOC_NOFRAGMENT, enabled);
++	return 0;
++}
++
++static int __init defrag_mode_probe_init(void)
++{
++	if (!proc_create_single("defrag-mode-probe", 0444, NULL,
++				defrag_mode_probe_show))
++		pr_err("defrag-mode: proc create failed\n");
++	return 0;
++}
++device_initcall(defrag_mode_probe_init);

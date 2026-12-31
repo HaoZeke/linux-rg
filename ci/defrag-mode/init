@@ -1,0 +1,122 @@
+#!/bin/sh
+# First process of the guest. defragmode.kernel on the command line is
+# old or new. old is the series without 0156. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+sys=/proc/sys/vm/defrag_mode
+probe=/proc/defrag-mode-probe
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+echo '=== the guest'
+
+if [ ! -w /proc/sys/kernel/hung_task_timeout_secs ]; then
+	echo 'FAIL  hung_task_timeout_secs is missing'
+	failed=$((failed + 1))
+elif ! echo 600 >/proc/sys/kernel/hung_task_timeout_secs; then
+	echo 'FAIL  could not set hung_task_timeout_secs'
+	failed=$((failed + 1))
+fi
+
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'defrag-mode: kasan on'
+else
+	echo 'FAIL  kasan is off'
+	failed=$((failed + 1))
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'defrag-mode: lockdep on'
+else
+	echo 'FAIL  lockdep is off'
+	failed=$((failed + 1))
+fi
+
+kind=missing
+for arg in $(cat /proc/cmdline); do
+	case $arg in
+	defragmode.kernel=*) kind=${arg#defragmode.kernel=} ;;
+	esac
+done
+
+def0=missing
+on=missing
+off=missing
+rej=0
+if [ ! -r "$sys" ] || [ ! -w "$sys" ]; then
+	echo 'FAIL  defrag_mode sysctl is missing'
+	failed=$((failed + 1))
+else
+	def0=$(cat "$sys")
+	echo "defrag-mode: sysctl default $def0"
+	if echo 1 >"$sys" 2>/dev/null; then
+		on=$(cat "$sys")
+	else
+		on=writefail
+	fi
+	echo "defrag-mode: sysctl wrote 1 read $on"
+	if echo 0 >"$sys" 2>/dev/null; then
+		off=$(cat "$sys")
+	else
+		off=writefail
+	fi
+	echo "defrag-mode: sysctl wrote 0 read $off"
+	if echo 2 >"$sys" 2>/dev/null; then
+		rej=0
+		echo 0 >"$sys" 2>/dev/null || true
+	else
+		now=$(cat "$sys")
+		if [ "$now" = 0 ]; then
+			rej=1
+		fi
+	fi
+	echo "defrag-mode: sysctl reject2=$rej value=$(cat "$sys")"
+fi
+
+if [ ! -r "$probe" ]; then
+	echo 'FAIL  defrag-mode-probe is missing'
+	failed=$((failed + 1))
+	probe_line=missing
+else
+	probe_line=$(cat "$probe" | tr -d '\n')
+	echo "defrag-mode: probe $probe_line"
+fi
+
+restored=missing
+if [ -r "$sys" ]; then
+	restored=$(cat "$sys")
+fi
+echo "defrag-mode: restored $restored"
+echo "defrag-mode: result kernel=$kind sysctl_default=$def0 sysctl_on=$on sysctl_off=$off sysctl_reject=$rej restored=$restored $probe_line"
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+dmesg -n 7 || {
+	echo 'FAIL  could not restore the console log level'
+	failed=$((failed + 1))
+}
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "defrag-mode: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	echo 'FAIL  debug_locks is not 1'
+	failed=$((failed + 1))
+fi
+echo "defrag-mode: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f
