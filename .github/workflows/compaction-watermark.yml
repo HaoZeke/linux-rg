@@ -1,0 +1,100 @@
+name: compaction watermark
+
+# vm.defrag_mode=1 with free blocks of order 4 only in unmovable
+# pageblocks, and 64 KiB faults that compact directly. The series with
+# 0157 and without it. QEMU TCG, 2 vCPUs, 1 GiB, generic KASAN with stack
+# instrumentation, lockdep and DEBUG_VM. The kernel without 0157 ends
+# each direct compaction before it scans a page. The kernel with 0157
+# compacts, and __compact_finished() goes on while only those blocks are
+# free. W=1 of mm/page_alloc.c, mm/compaction.c and mm/vmscan.c.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0157-mm-compaction-watermark-nofragment.patch
+      - 'ci/compaction-watermark/**'
+      - .github/workflows/compaction-watermark.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0157-mm-compaction-watermark-nofragment.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: compaction-watermark-${{ hashFiles('0157-mm-compaction-watermark-nofragment.patch', 'ci/compaction-watermark/guest.config') }}
+          restore-keys: compaction-watermark-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0157 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/compaction-watermark/run.sh "$tree" ~/work/new
+          patch -Np1 -F0 -R -d "$tree" < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/compaction-watermark/run.sh "$tree" ~/work/old
+          patch -Np1 -F0 -d "$tree" < "$PATCH"
+      - name: Both kernels, TCG, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 ACCEL=tcg TIMEOUT=900 SMP=2 MEM=1G CPU=qemu64
+          KERNEL=new ci/compaction-watermark/run.sh "$tree" ~/work/new
+          KERNEL=old ci/compaction-watermark/run.sh "$tree" ~/work/old
+          grep -H -E '^(compaction-watermark: result|compaction-watermark guest:)' \
+            ~/work/new/serial.log ~/work/old/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: compaction-watermark
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch python3
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/compaction-watermark/w1.sh ~/replay/linux-* ~/compaction-watermark-w1

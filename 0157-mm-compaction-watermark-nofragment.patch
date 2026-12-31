@@ -1,0 +1,262 @@
+From c0b1c272333dafa5a947b1762f326f0871136ffa Mon Sep 17 00:00:00 2001
+From: Kiryl Shutsemau (Meta) <kas@kernel.org>
+Date: Mon, 16 Nov 2026 12:51:00 +0000
+Subject: [PATCH] mm: page_alloc: make watermark and compaction checks honour ALLOC_NOFRAGMENT
+
+Linux 7.4 does not contain Kiryl Shutsemau's bfbc73f7588a5605c028c0f132e4b800a10839c4 ("mm: page_alloc: add a watermark check that knows the migratetype") or c0b1c272333dafa5a947b1762f326f0871136ffa ("mm: page_alloc: make the high-order watermark check honour ALLOC_NOFRAGMENT").
+
+For a high-order request, __zone_watermark_ok() accepts a free page of
+any migratetype. An ALLOC_NOFRAGMENT request below pageblock_order can
+take a page of its own migratetype or claim a whole free pageblock, but
+not take part of another migratetype's pageblock. With vm.defrag_mode
+every slow path allocation carries that flag. When the free pages of the
+order sit in unmovable and reclaimable pageblocks, direct compaction's
+up-front check counts them and returns COMPACT_SUCCESS without
+compacting. The allocation then fails, and because compaction
+"succeeded" it is not deferred, so the next one stalls in it again.
+
+bfbc73f7588a adds __zone_watermark_ok_mt(), which takes the migratetype
+of the request, and uses it where the caller asks whether this
+allocation can succeed: zone_watermark_fast(), the recheck after node
+reclaim in get_page_from_freelist(), and
+compaction_suit_allocation_order(). Other callers keep
+__zone_watermark_ok(), which counts every migratetype.
+
+c0b1c272333d makes __zone_watermark_ok_mt() skip the free lists of other
+migratetypes below pageblock_order for an ALLOC_NOFRAGMENT request, and
+gives __compact_finished() the same rule for its fallback test, so that
+compaction, once it runs, stops on a page the request can take.
+should_reclaim_retry() drops the flag for its check, because compaction
+can free a whole pageblock for the allocation to claim.
+
+The measurements in the upstream message come from the author's machines
+and are not repeated here.
+
+[ linux-rg: rebased onto Linux 7.4 with 0156, both commits as one patch.
+  Every hunk of the two commits applies with fuzz 0, some with an offset.
+  0156 already carries no_partial_pageblock_steal() from 5ae57815ad6b
+  ("mm: page_alloc: add no_partial_pageblock_steal()"), and it left out
+  the hunks of that commit for the code that is added here. This patch
+  uses the helper in those three places: __compact_finished(),
+  __zone_watermark_ok_mt(), and the VM_WARN_ON_ONCE() of
+  __zone_watermark_ok(). mm/compaction.c and mm/page_alloc.h are then
+  the same files as in 5ae57815ad6b.
+  0083 edits mm/page_alloc.c only in __free_pages_prepare(), and no hunk
+  here is near it. 0156 and 0083 are unchanged.
+  The review, test and sign-off lines are left out. ]
+
+Fixes: e3aa7df331bc ("mm: page_alloc: defrag_mode")
+Link: https://patch.msgid.link/20261116125103.2894162-2-kas@kernel.org
+Link: https://patch.msgid.link/20261116125103.2894162-3-kas@kernel.org
+---
+ include/linux/mmzone.h |  3 ---
+ mm/compaction.c        | 15 ++++++++----
+ mm/page_alloc.c        | 55 +++++++++++++++++++++++++++++++++---------
+ mm/page_alloc.h        |  8 ++++++
+ 4 files changed, 62 insertions(+), 19 deletions(-)
+
+diff --git a/include/linux/mmzone.h b/include/linux/mmzone.h
+index f41b220..de180da 100644
+--- a/include/linux/mmzone.h
++++ b/include/linux/mmzone.h
+@@ -1675,9 +1675,6 @@ static inline unsigned long pgdat_end_pfn(pg_data_t *pgdat)
+ #include <linux/memory_hotplug.h>
+ 
+ void build_all_zonelists(pg_data_t *pgdat);
+-bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+-			 int highest_zoneidx, unsigned int alloc_flags,
+-			 long free_pages);
+ bool zone_watermark_ok(struct zone *z, unsigned int order,
+ 		unsigned long mark, int highest_zoneidx,
+ 		unsigned int alloc_flags);
+diff --git a/mm/compaction.c b/mm/compaction.c
+index f1b2060..aba9f27 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2365,6 +2365,10 @@ static enum compact_result __compact_finished(struct compact_control *cc)
+ 			!free_area_empty(area, MIGRATE_CMA))
+ 			return COMPACT_SUCCESS;
+ #endif
++		/* An ALLOC_NOFRAGMENT request may only claim a whole block */
++		if (no_partial_pageblock_steal(cc->alloc_flags, order))
++			continue;
++
+ 		/*
+ 		 * Job done if allocation would steal freepages from
+ 		 * other migratetype buddy lists.
+@@ -2520,7 +2524,7 @@ bool compaction_zonelist_suitable(struct alloc_context *ac, int order,
+ static enum compact_result
+ compaction_suit_allocation_order(struct zone *zone, unsigned int order,
+ 				 int highest_zoneidx, unsigned int alloc_flags,
+-				 bool async, bool kcompactd)
++				 int migratetype, bool async, bool kcompactd)
+ {
+ 	unsigned long free_pages;
+ 	unsigned long watermark;
+@@ -2531,8 +2535,8 @@ compaction_suit_allocation_order(struct zone *zone, unsigned int order,
+ 		free_pages = zone_page_state(zone, NR_FREE_PAGES);
+ 
+ 	watermark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
+-	if (__zone_watermark_ok(zone, order, watermark, highest_zoneidx,
+-				alloc_flags, free_pages))
++	if (__zone_watermark_ok_mt(zone, order, watermark, highest_zoneidx,
++				   alloc_flags, free_pages, migratetype))
+ 		return COMPACT_SUCCESS;
+ 
+ 	/*
+@@ -2588,6 +2592,7 @@ compact_zone(struct compact_control *cc, struct capture_control *capc)
+ 		ret = compaction_suit_allocation_order(cc->zone, cc->order,
+ 						       cc->highest_zoneidx,
+ 						       cc->alloc_flags,
++						       cc->migratetype,
+ 						       cc->mode == MIGRATE_ASYNC,
+ 						       !cc->direct_compaction);
+ 		if (ret != COMPACT_CONTINUE)
+@@ -3073,7 +3078,7 @@ static bool kcompactd_node_suitable(pg_data_t *pgdat)
+ 		ret = compaction_suit_allocation_order(zone,
+ 				pgdat->kcompactd_max_order,
+ 				highest_zoneidx, alloc_flags,
+-				false, true);
++				MIGRATE_MOVABLE, false, true);
+ 		if (ret == COMPACT_CONTINUE)
+ 			return true;
+ 	}
+@@ -3116,7 +3121,7 @@ static void kcompactd_do_work(pg_data_t *pgdat)
+ 
+ 		ret = compaction_suit_allocation_order(zone,
+ 				cc.order, zoneid, cc.alloc_flags,
+-				false, true);
++				MIGRATE_MOVABLE, false, true);
+ 		if (ret != COMPACT_CONTINUE)
+ 			continue;
+ 
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 8006df2..ed9d49e 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -3637,10 +3637,16 @@ static inline long __zone_watermark_unusable_free(struct zone *z,
+  * will return true of the order-0 watermark is reached and there is at least
+  * one free page of a suitable size. Checking now avoids taking the zone lock
+  * to check in the allocation paths if no pages are free.
++ *
++ * Under ALLOC_NOFRAGMENT, a request below pageblock_order can take another
++ * migratetype's page only by claiming the whole block, so only free pages of
++ * @migratetype count below pageblock_order.  Without ALLOC_NOFRAGMENT,
++ * @migratetype is not used.
+  */
+-bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+-			 int highest_zoneidx, unsigned int alloc_flags,
+-			 long free_pages)
++bool __zone_watermark_ok_mt(struct zone *z, unsigned int order,
++			    unsigned long mark, int highest_zoneidx,
++			    unsigned int alloc_flags, long free_pages,
++			    int migratetype)
+ {
+ 	long min = mark;
+ 	int o;
+@@ -3698,6 +3704,9 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+ 			continue;
+ 
+ 		for (mt = 0; mt < MIGRATE_PCPTYPES; mt++) {
++			if (mt != migratetype &&
++			    no_partial_pageblock_steal(alloc_flags, o))
++				continue;
+ 			if (!free_area_empty(area, mt))
+ 				return true;
+ 		}
+@@ -3716,6 +3725,24 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+ 	return false;
+ }
+ 
++/*
++ * Return true if free base pages in the zone are above 'mark' regardless
++ * of migratetype. Use it to check whether the zone as a whole has enough
++ * free memory. Use __zone_watermark_ok_mt() instead to check whether a
++ * particular allocation can be served.
++ */
++bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
++			 int highest_zoneidx, unsigned int alloc_flags,
++			 long free_pages)
++{
++	/* Serving an ALLOC_NOFRAGMENT request needs __zone_watermark_ok_mt() */
++	VM_WARN_ON_ONCE(order && no_partial_pageblock_steal(alloc_flags, order));
++
++	return __zone_watermark_ok_mt(z, order, mark, highest_zoneidx,
++				      alloc_flags & ~ALLOC_NOFRAGMENT,
++				      free_pages, MIGRATE_MOVABLE);
++}
++
+ bool zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+ 		      int highest_zoneidx, unsigned int alloc_flags)
+ {
+@@ -3748,8 +3775,8 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
+ 			return true;
+ 	}
+ 
+-	if (__zone_watermark_ok(z, order, mark, highest_zoneidx, alloc_flags,
+-					free_pages))
++	if (__zone_watermark_ok_mt(z, order, mark, highest_zoneidx, alloc_flags,
++				   free_pages, gfp_migratetype(gfp_mask)))
+ 		return true;
+ 
+ 	/*
+@@ -3761,8 +3788,9 @@ static inline bool zone_watermark_fast(struct zone *z, unsigned int order,
+ 	if (unlikely(!order && (alloc_flags & ALLOC_MIN_RESERVE) && z->watermark_boost
+ 		&& ((alloc_flags & ALLOC_WMARK_MASK) == WMARK_MIN))) {
+ 		mark = z->_watermark[WMARK_MIN];
+-		return __zone_watermark_ok(z, order, mark, highest_zoneidx,
+-					alloc_flags, free_pages);
++		return __zone_watermark_ok_mt(z, order, mark, highest_zoneidx,
++					      alloc_flags, free_pages,
++					      gfp_migratetype(gfp_mask));
+ 	}
+ 
+ 	return false;
+@@ -3983,8 +4011,10 @@ get_page_from_freelist(gfp_t gfp_mask, unsigned int order, int alloc_flags,
+ 				continue;
+ 
+ 			/* did we reclaim enough */
+-			if (!zone_watermark_ok(zone, order, mark,
+-					       ac->highest_zoneidx, alloc_flags))
++			if (!__zone_watermark_ok_mt(zone, order, mark,
++					ac->highest_zoneidx, alloc_flags,
++					zone_page_state(zone, NR_FREE_PAGES),
++					gfp_migratetype(gfp_mask)))
+ 				continue;
+ 		}
+ 
+@@ -4724,10 +4754,13 @@ should_reclaim_retry(gfp_t gfp_mask, unsigned order,
+ 
+ 		/*
+ 		 * Would the allocation succeed if we reclaimed all
+-		 * reclaimable pages?
++		 * reclaimable pages?  Count free pages of all migratetypes.
++		 * Compaction can then free a whole pageblock for the
++		 * allocation to claim.
+ 		 */
+ 		wmark = __zone_watermark_ok(zone, order, min_wmark,
+-				ac->highest_zoneidx, alloc_flags, available);
++				ac->highest_zoneidx,
++				alloc_flags & ~ALLOC_NOFRAGMENT, available);
+ 		trace_reclaim_retry_zone(zone, order, reclaimable,
+ 				available, min_wmark, *no_progress_loops, wmark);
+ 		if (wmark) {
+diff --git a/mm/page_alloc.h b/mm/page_alloc.h
+index c885daa..3ea75a1 100644
+--- a/mm/page_alloc.h
++++ b/mm/page_alloc.h
+@@ -246,6 +246,14 @@ extern bool free_pages_prepare(struct page *page, unsigned int order);
+ 
+ extern int user_min_free_kbytes;
+ 
++bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
++			 int highest_zoneidx, unsigned int alloc_flags,
++			 long free_pages);
++bool __zone_watermark_ok_mt(struct zone *z, unsigned int order,
++			    unsigned long mark, int highest_zoneidx,
++			    unsigned int alloc_flags, long free_pages,
++			    int migratetype);
++
+ struct page *__alloc_frozen_pages_noprof(gfp_t gfp, unsigned int order, int nid,
+ 		nodemask_t *nodemask, unsigned int alloc_flags);
+ #define __alloc_frozen_pages(...) \
