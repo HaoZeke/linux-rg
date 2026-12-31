@@ -90,6 +90,15 @@ reason for each patch.
     KASAN and lockdep off. The measured boots used TCG, not KVM.
     `ci/compaction-watermark` runs both guests. Drop the patch when the
     base kernel has bfbc73f7588a and c0b1c272333d.
+- `0159` returns `-EINVAL` from `hda_dai_hw_params_data()` and
+  `hda_dai_hw_free()` when the DAI widget is missing, instead of
+  dereferencing it while reading `sdev`. It is Chen Yuxi's
+  `4c30a6661e53` ("ASoC: SOF: Intel: hda: Fix NULL deref in hw_params
+  and hw_free"), which Linux 7.4 does not contain. Only
+  `sound/soc/sof/intel/hda-dai.c` changes. The error path in
+  `hda_dai_hw_params_data()` uses `dai->dev`. `fb79f7e11a77` is not
+  included. The SOF driver on `rgx1gen11`, `rglat5340`, and `rgSURFLat`
+  is the one this change guards.
 
 ## 7.4-22 - 2026-12-31
 

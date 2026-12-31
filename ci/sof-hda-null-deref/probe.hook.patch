@@ -1,0 +1,111 @@
+diff --git a/sound/soc/sof/intel/hda-dai.c b/sound/soc/sof/intel/hda-dai.c
+--- a/sound/soc/sof/intel/hda-dai.c
++++ b/sound/soc/sof/intel/hda-dai.c
+@@ -734,6 +734,107 @@
+ 		}
+ 	}
+ }
++#include <linux/device.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/proc_fs.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++/* Guest probe. Not part of the series. Calls the real functions. */
++static struct device sof_hda_null_dev;
++static int sof_hda_null_params_ret = 1;
++static int sof_hda_null_free_ret = 1;
++
++static int sof_hda_null_call(const char *which)
++{
++	struct snd_soc_dai *dai;
++	struct snd_pcm_substream *substream;
++	struct snd_pcm_hw_params *params;
++	struct snd_sof_dai_config_data data = { };
++	int ret = -ENOMEM;
++
++	dai = kzalloc(sizeof(*dai), GFP_KERNEL);
++	substream = kzalloc(sizeof(*substream), GFP_KERNEL);
++	params = kzalloc(sizeof(*params), GFP_KERNEL);
++	if (!dai || !substream || !params)
++		goto out;
++
++	dai->dev = &sof_hda_null_dev;
++	dai->name = "sof-hda-null-ops";
++	substream->stream = SNDRV_PCM_STREAM_PLAYBACK;
++
++	pr_info("sof-hda-null-ops: call %s widget=NULL ops=NULL\n", which);
++	if (!strcmp(which, "params")) {
++		ret = hda_dai_hw_params_data(substream, params, dai, &data, 0);
++		sof_hda_null_params_ret = ret;
++	} else {
++		ret = hda_dai_hw_free(substream, dai);
++		sof_hda_null_free_ret = ret;
++	}
++	pr_info("sof-hda-null-ops: %s ret=%d\n", which, ret);
++out:
++	kfree(params);
++	kfree(substream);
++	kfree(dai);
++	return ret;
++}
++
++static ssize_t sof_hda_null_write(struct file *file, const char __user *buf,
++				  size_t count, loff_t *ppos)
++{
++	char cmd[16];
++	size_t n = count;
++
++	if (!n || n >= sizeof(cmd))
++		return -EINVAL;
++	if (copy_from_user(cmd, buf, n))
++		return -EFAULT;
++	if (cmd[n - 1] == '\n')
++		n--;
++	cmd[n] = '\0';
++	if (!strcmp(cmd, "params") || !strcmp(cmd, "free"))
++		sof_hda_null_call(cmd);
++	else
++		return -EINVAL;
++	return count;
++}
++
++static ssize_t sof_hda_null_read(struct file *file, char __user *buf,
++				 size_t count, loff_t *ppos)
++{
++	char text[64];
++	int len;
++
++	len = scnprintf(text, sizeof(text), "params_ret=%d free_ret=%d\n",
++			sof_hda_null_params_ret, sof_hda_null_free_ret);
++	return simple_read_from_buffer(buf, count, ppos, text, len);
++}
++
++static const struct proc_ops sof_hda_null_proc_ops = {
++	.proc_read = sof_hda_null_read,
++	.proc_write = sof_hda_null_write,
++	.proc_lseek = default_llseek,
++};
++
++static int __init sof_hda_null_ops_init(void)
++{
++	int err;
++
++	device_initialize(&sof_hda_null_dev);
++	err = dev_set_name(&sof_hda_null_dev, "sof-hda-null-ops");
++	if (err)
++		return err;
++	sof_hda_null_dev.init_name = "sof-hda-null-ops";
++	if (!proc_create("sof-hda-null-ops", 0600, NULL, &sof_hda_null_proc_ops))
++		return -ENOMEM;
++	pr_info("sof-hda-null-ops: proc ready\n");
++	return 0;
++}
++late_initcall(sof_hda_null_ops_init);
++
+ 
+ #else
+ 

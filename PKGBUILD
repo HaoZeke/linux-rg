@@ -175,6 +175,7 @@ _patches=(
   0155-mglru-reparent-no-aging.patch
   0156-mm-defrag-mode-bulk-capture.patch
   0157-mm-compaction-watermark-nofragment.patch
+  0159-sof-hda-dai-null-ops-guard.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

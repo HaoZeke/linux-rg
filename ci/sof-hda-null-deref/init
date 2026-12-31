@@ -1,0 +1,107 @@
+#!/bin/sh
+# First process. sofhda.kernel is old without 0159 and new with it.
+#
+# Each call runs in a child, not in pid 1. A missing DAI widget makes
+# hda_dai_get_ops() return NULL. Without 0159 the child is killed by the
+# NULL dereference. With 0159 the write returns and the proc file stores
+# -EINVAL.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev || fail 'devtmpfs did not mount'
+
+echo 0 >/proc/sys/kernel/panic_on_oops || fail 'could not clear panic_on_oops'
+echo 0 >/proc/sys/kernel/panic_on_warn || fail 'could not clear panic_on_warn'
+echo 0 >/proc/sys/kernel/panic || fail 'could not clear panic'
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'sof-hda-null-ops: kasan on'
+else
+	echo 'sof-hda-null-ops: kasan off'
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'sof-hda-null-ops: lockdep on'
+else
+	echo 'sof-hda-null-ops: lockdep off'
+	fail 'lockdep is off'
+fi
+hung=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || true)
+echo "sof-hda-null-ops: hung_task_timeout_secs=${hung:-missing}"
+if [ "$hung" != 600 ]; then
+	fail 'hung_task_timeout_secs is not 600'
+fi
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats 2>/dev/null || true)
+echo "sof-hda-null-ops: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1 before the calls'
+fi
+
+mode=$(sed -n 's/.*sofhda\.kernel=\([^ ]*\).*/\1/p' /proc/cmdline | head -n 1)
+echo "sof-hda-null-ops: mode=${mode:-missing}"
+if [ "$mode" != old ] && [ "$mode" != new ]; then
+	fail 'kernel mode is not old or new'
+	mode=missing
+fi
+
+if [ ! -r /proc/sof-hda-null-ops ]; then
+	fail 'proc file is missing'
+fi
+
+dmesg -n 7 || fail 'could not raise the console log level'
+
+params_child=0
+free_child=0
+if [ -r /proc/sof-hda-null-ops ]; then
+	( printf '%s' params >/proc/sof-hda-null-ops ) || params_child=$?
+	echo "sof-hda-null-ops: params_child=${params_child}"
+	( printf '%s' free >/proc/sof-hda-null-ops ) || free_child=$?
+	echo "sof-hda-null-ops: free_child=${free_child}"
+fi
+
+pline=$(cat /proc/sof-hda-null-ops 2>/dev/null || true)
+echo "sof-hda-null-ops: proc ${pline:-missing}"
+pret=$(printf '%s\n' "$pline" | sed -n 's/^params_ret=\([^ ]*\) free_ret=.*/\1/p' | head -n 1)
+fret=$(printf '%s\n' "$pline" | sed -n 's/^params_ret=[^ ]* free_ret=\([^ ]*\).*/\1/p' | head -n 1)
+
+locks_after=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats 2>/dev/null || true)
+echo "sof-hda-null-ops: result kernel=${mode} params_child=${params_child} free_child=${free_child} params_ret=${pret:-missing} free_ret=${fret:-missing}"
+echo "sof-hda-null-ops: debug_locks_after=${locks_after:-missing}"
+
+if [ "$mode" = new ]; then
+	if [ "$params_child" != 0 ] || [ "$free_child" != 0 ]; then
+		fail 'a call did not return'
+	fi
+	if [ "$pret" != -22 ] || [ "$fret" != -22 ]; then
+		fail 'a call did not return -EINVAL'
+	fi
+	if [ "$locks_after" != 1 ]; then
+		fail 'debug_locks is not 1'
+	fi
+elif [ "$mode" = old ]; then
+	if [ "$params_child" = 0 ] || [ "$free_child" = 0 ]; then
+		fail 'a call returned on the unpatched kernel'
+	fi
+	if [ "$pret" != 1 ] || [ "$fret" != 1 ]; then
+		fail 'the unpatched kernel stored a return value'
+	fi
+fi
+
+echo "sof-hda-null-ops: init ${failed} checks failed"
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+sync
+sleep 1
+poweroff -f

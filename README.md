@@ -211,6 +211,13 @@ unmeasured. The numbers in the upstream messages are not repeated here.
 The shipping config leaves KASAN and lockdep off. The measured boots
 used TCG, not KVM.
 
+`0159` returns `-EINVAL` from `hda_dai_hw_params_data()` and
+`hda_dai_hw_free()` when the DAI widget is missing. It is Chen Yuxi's
+`4c30a6661e53`. Only `sound/soc/sof/intel/hda-dai.c` changes. The
+hw_params error path uses `dai->dev`. `fb79f7e11a77` is not included.
+The SOF driver on `rgx1gen11`, `rglat5340`, and `rgSURFLat` is the one
+this change guards. Its record is in `CHANGELOG.md`.
+
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -354,6 +361,7 @@ block does not match.
 | 0155 | mm/mglru: reparent without aging the parent memcg | Chris Mason <mason@kernel.org>: With MGLRU, steady reclaim from a parent memcg can livelock the offlining of a child and stall other cgroup operations behind cgroup_mutex. commit 9104a488e4d1 |
 | 0156 | mm: page_alloc: honour defrag_mode in bulk alloc and capture | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 ("mm: page_alloc: add no_partial_pageblock_steal()"), Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation"), Kiryl Shutsemau's b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2 ("mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's bc809e1ce98cfd7c7f6108118d5e5c515d3fd406 ("mm: page_alloc: do not capture HIGHATOMIC pages"), or Kiryl Shutsemau's 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a ("mm: page_alloc: convert a whole block taken by compaction_capture()"). commit 8bfa2f344e0b |
 | 0157 | mm: page_alloc: make watermark and compaction checks honour ALLOC_NOFRAGMENT | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's bfbc73f7588a5605c028c0f132e4b800a10839c4 ("mm: page_alloc: add a watermark check that knows the migratetype") or c0b1c272333dafa5a947b1762f326f0871136ffa ("mm: page_alloc: make the high-order watermark check honour ALLOC_NOFRAGMENT"). commit c0b1c272333d |
+| 0159 | ASoC: SOF: Intel: hda: Fix NULL deref in hw_params and hw_free | Chen Yuxi <chenyuxi19@huawei.com>: When the topology and the machine driver DAI links do not match, the DAI widget may be missing and hda_dai_get_ops() returns NULL. commit 4c30a6661e53 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
