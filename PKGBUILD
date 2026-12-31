@@ -171,6 +171,7 @@ _patches=(
   0151-thinkpad-acpi-charge-stop.patch
   0152-intel-rapl-hibernate-restore.patch
   0153-intel-idle-cst-guard.patch
+  0154-blk-cgroup-fast-path.patch
   0156-mm-defrag-mode-bulk-capture.patch
 )
 

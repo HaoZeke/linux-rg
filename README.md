@@ -109,6 +109,7 @@ for GCC and Clang and strict-replay verified. Live PL1/PL2 persistence
 across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
 `rglat5340`, `rgSURFLat`). The notes are in `CHANGELOG.md`.
 `0153` shipped in 7.4-21. Its before and after are in `CHANGELOG.md`.
+`0154` is unreleased. Its before and after are in `CHANGELOG.md`.
 `0156` is unreleased. Its before and after are in `CHANGELOG.md`.
 One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
 KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM
@@ -271,6 +272,7 @@ block does not match.
 | 0151 | platform/x86: thinkpad_acpi: Update charge_stop after it was applied and default it to 100 | Tom Hu <huxiaoying@kylinos.cn>: Backport of 9922b7609948781556189d6494508823de6b0fb2 ("platform/x86: thinkpad_acpi: Update charge_stop only after it was applied") and 8ccaa116651bd33e0ec9a80cf41ad753e39dfa04 ("platform/x86: thinkpad_acpi: Default charge_stop to 100 when unsupported"). commit 8ccaa116651b |
 | 0152 | powercap: intel_rapl: Restore power limits after hibernation | Sebastien WALD <contact@sebastien-wald.fr>: rapl_pm_callback() saves the package power limits on PM_SUSPEND_PREPARE and restores them on PM_POST_SUSPEND, but does nothing for hibernation. commit a41dba949a2e |
 | 0153 | intel_idle: disregard an empty ACPI _CST and allow _CST to be preferred | Rafael J. Wysocki <rafael.j.wysocki@intel.com>: Linux 7.4 does not contain 61f0ab20b98e ("intel_idle: Disregard ACPI _CST evaluation returning no states") or 1d7b1029b36f ("intel_idle: Allow ACPI _CST to be preferred to ACPI _LPI"). commit 61f0ab20b98e |
+| 0154 | blk-cgroup: take one RCU lookup and refresh the blkg hint | Fengnan Chang <changfengnan@bytedance.com>: Linux 7.4 does not contain f35d17334448 ("blk-cgroup: skip bio association until a non-root blkcg is created"), a1d4406472c2 ("blk-cgroup: unify bio blkg lookup into a single RCU path"), or f3fa588da2a2 ("blk-cgroup: update the blkg lookup hint from the I/O path"). commit f35d17334448 |
 | 0156 | mm: page_alloc: honour defrag_mode in bulk alloc and capture | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 ("mm: page_alloc: add no_partial_pageblock_steal()"), Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation"), Kiryl Shutsemau's b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2 ("mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's bc809e1ce98cfd7c7f6108118d5e5c515d3fd406 ("mm: page_alloc: do not capture HIGHATOMIC pages"), or Kiryl Shutsemau's 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a ("mm: page_alloc: convert a whole block taken by compaction_capture()"). commit 8bfa2f344e0b |
 <!-- linux-rg-patch-table:end -->
 
@@ -1148,6 +1150,34 @@ and rewrites the two upstream commit messages, `61f0ab20b98e` and
 | --- | --- | --- | --- |
 | `0153`, `prefer_cst` while `intel_idle` is bound on Skylake | `prefer_present=0` `prefer_cst=missing` | `prefer_cst=N` | one QEMU TCG boot of each kernel, `Skylake-Client` with `monitor=on`, leaf 5 EDX `0x10`, 2 vCPUs, 2 GiB, generic KASAN and lockdep |
 
+`0154` takes one RCU lookup for a non-root blkcg and stores the blkg
+hint from that I/O. It is Fengnan Chang's `f35d17334448`,
+`a1d4406472c2`, and `f3fa588da2a2`. Linux 7.4 does not contain them.
+`block/bfq-cgroup.c`, `block/blk-cgroup-fc-appid.c`,
+`block/blk-cgroup.c`, `block/blk-cgroup.h`, `block/blk-ioprio.c`,
+`block/blk-throttle.c`, and `block/blk-throttle.h` change. Each hunk
+applies with `patch -Np1 -F0` and no offset. `blkcg_active_key` stays
+off until the first non-root blkcg, then one `rcu_read_lock()` looks
+up the blkg and the I/O path stores the hint. One QEMU TCG boot of
+each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB,
+virtio-blk, generic KASAN with stack instrumentation and lockdep.
+This machine has no `/dev/kvm`. Both `uname -rv` lines were `7.4.0 #1
+SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. Without this
+patch the result was
+`blkcg-fast-path: result kernel=old fast=0 root_active=absent nonroot_root=0 hint_set=0 hint_match=0 blkg=1 online=1 active=absent hint_jiffies=absent dev=254:0 rios=32 rbytes=131072 removed=1 after_active=absent after_root=1 tries=1`.
+With this patch the result was
+`blkcg-fast-path: result kernel=new fast=1 root_active=0 nonroot_root=0 hint_set=1 hint_match=1 blkg=1 online=1 active=1 hint_jiffies=4294709768 dev=254:0 rios=32 rbytes=131072 removed=1 after_active=1 after_root=1 tries=1`.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1. The five block objects have no warning with
+`W=1` for GCC 13.3.0 or Clang 18.1.3. The IOPS change is
+hardware-only. `rios=32` is the `dd` count, not a rate. The shipping
+config leaves KASAN and lockdep off. The measured boots used TCG, not
+KVM. `ci/blk-cgroup-fast-path` runs that guest.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0154`, non-root cgroup read of virtio-blk | `fast=0` `hint_match=0` `active=absent` | `fast=1` `hint_match=1` `active=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The IOPS change is hardware-only |
+
 `0141` caps an `O_DIRECT` read at the last block of the file. It is
 Zizhi Wo's `7e51399bf330`. Only `fs/iomap/direct-io.c` changes. The hunk
 applies at line 749, offset 9, fuzz 0. Nothing else in the series edits
@@ -1553,6 +1583,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0151`, read and write of `charge_control_end_threshold` | This record does not include that read or write | This record does not include that read or write | `GET_STOP` on the ThinkPad X1 Carbon Gen 11 (`rgx1gen11`) was not read from that EC. `thinkpad_acpi.o` with `make W=1` and `CONFIG_THINKPAD_ACPI=m`: the GCC log has 0 warnings and the Clang log has 0 warnings. GCC is `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`. Clang is `Ubuntu clang version 18.1.3 (1ubuntu1)`. The series is 128 patches, `0000` through `0153`, applied with `patch -Np1 -F0` |
 | `0152`, PL1/PL2 across hibernation | Live PL1/PL2 persistence across hibernation was not measured | Live PL1/PL2 persistence across hibernation was not measured | GCC 13.3.0 reported 0 warnings. Clang 18.1.3 reported 0 warnings. `make W=1` on `drivers/powercap/intel_rapl_common.o`. Strict replay of 128 patches, `0000` through `0153`, with `patch -Np1 -F0`. Needs physical Intel laptop hardware (`rgx1gen11`, `rglat5340`, `rgSURFLat`). QEMU has no RAPL MSRs that firmware reprograms |
 | `0153`, `prefer_cst` while `intel_idle` is bound on Skylake | `prefer_present=0` `prefer_cst=missing` | `prefer_cst=N` | one QEMU TCG boot of each kernel, `Skylake-Client` with `monitor=on`, leaf 5 EDX `0x10`, 2 vCPUs, 2 GiB, generic KASAN and lockdep. An empty ACPI `_CST` table is not what this guest produces. An empty `_CST` and switching with `prefer_cst=1` were verified in audit boots that supplied a custom ACPI table. The shipping config leaves KASAN and lockdep off |
+| `0154`, non-root cgroup read of virtio-blk | `fast=0` `hint_match=0` `active=absent` | `fast=1` `hint_match=1` `active=1` `hint_jiffies=4294709768` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. `blkcg-fast-path: result` is in `CHANGELOG.md`. `debug_locks` stayed 1. The IOPS change is hardware-only. `rios=32` on both kernels |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that

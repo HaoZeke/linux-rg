@@ -1,0 +1,86 @@
+diff --git a/block/blk-cgroup.c b/block/blk-cgroup.c
+--- a/block/blk-cgroup.c	2026-12-31 01:01:11.977740567 +0000
++++ b/block/blk-cgroup.c	2026-12-31 01:01:11.977740567 +0000
+@@ -34,6 +34,10 @@
+ #include "blk-cgroup.h"
+ #include "blk-ioprio.h"
+ #include "blk-throttle.h"
++#include <linux/file.h>
++#include <linux/init.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
+ 
+ static void __blkcg_rstat_flush(struct blkcg *blkcg, int cpu);
+ 
+@@ -2318,3 +2322,71 @@
+ 
+ module_param(blkcg_debug_stats, bool, 0644);
+ MODULE_PARM_DESC(blkcg_debug_stats, "True if you want debug stats, false if not");
++
++/*
++ * Guest probe for the fast path. Not part of the series. The shell
++ * reads the disk from a non-root cgroup, then this file. The file does
++ * not submit a bio. active is the one-way key. hint_jiffies moves when
++ * the I/O path stores the lookup hint.
++ */
++static int blkcg_fast_path_show(struct seq_file *m, void *v)
++{
++	struct file *file;
++	struct block_device *bdev;
++	struct request_queue *q;
++	struct cgroup_subsys_state *css;
++	struct blkcg *blkcg;
++	struct blkcg_gq *blkg = NULL;
++	struct blkcg_gq *hint = NULL;
++	unsigned int root = 0, hint_set = 0, hint_match = 0;
++	unsigned int have_blkg = 0, online = 0, active;
++	unsigned long hint_jiffies = 0;
++	dev_t dev = 0;
++
++	file = bdev_file_open_by_path("/dev/vda", BLK_OPEN_READ, NULL, NULL);
++	if (IS_ERR(file)) {
++		seq_printf(m, "open_err=%ld\n", PTR_ERR(file));
++		return 0;
++	}
++	bdev = file_bdev(file);
++	q = bdev_get_queue(bdev);
++	dev = bdev->bd_dev;
++
++	rcu_read_lock();
++	css = blkcg_css();
++	blkcg = css_to_blkcg(css);
++	if (css && !css->parent)
++		root = 1;
++	if (blkcg && blkcg != &blkcg_root) {
++		hint = rcu_access_pointer(blkcg->blkg_hint);
++		hint_jiffies = READ_ONCE(blkcg->blkg_hint_jiffies);
++		blkg = radix_tree_lookup(&blkcg->blkg_tree, q->id);
++		if (hint)
++			hint_set = 1;
++		if (blkg) {
++			have_blkg = 1;
++			if (blkg->online)
++				online = 1;
++		}
++		if (hint && blkg && hint == blkg && hint->q == q)
++			hint_match = 1;
++	}
++	rcu_read_unlock();
++	active = static_key_enabled(&blkcg_active_key) ? 1 : 0;
++
++	seq_printf(m,
++		   "root=%u hint_set=%u hint_match=%u blkg=%u online=%u active=%u hint_jiffies=%lu dev=%u:%u\n",
++		   root, hint_set, hint_match, have_blkg, online, active,
++		   hint_jiffies, MAJOR(dev), MINOR(dev));
++	fput(file);
++	return 0;
++}
++
++static int __init blkcg_fast_path_init(void)
++{
++	if (!proc_create_single("blkcg-fast-path", 0444, NULL,
++				blkcg_fast_path_show))
++		return -ENOMEM;
++	return 0;
++}
++device_initcall(blkcg_fast_path_init);
