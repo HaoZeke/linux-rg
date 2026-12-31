@@ -50,7 +50,12 @@ is forwarded out the physical device, and an underlay device cannot move
 to another network namespace.
 
 The machine overlays share PSI, MGLRU (`min_ttl_ms` 1000 at boot), zswap
-(zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. `0086` gives zram
+(zstd, on), DAMON, BORE, sched_ext, ASA, BFQ, and fq. `rgx1gen11.config`
+is the one overlay that compresses the hibernation image with LZ4
+(`CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_HIBERNATION_DEF_COMP="lz4"`).
+`config.x86_64` and the other machine overlays keep LZO.
+`CONFIG_CRYPTO_LZ4=y` is already set in the base. The QEMU `test_resume`
+record is in `CHANGELOG.md` and `docs/rgx1gen11.org`. `0086` gives zram
 separate compression and decompression streams. A read then does not
 wait for a preempted write on the same CPU, and there is no switch.
 `0096` (`CONFIG_BPF_FAULT`, on in `config.x86_64`) lets a `fault_ops`

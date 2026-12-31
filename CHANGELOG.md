@@ -5,6 +5,23 @@ reason for each patch.
 
 ## Unreleased
 
+- `rgx1gen11.config` selects LZ4 for the hibernation image. The base
+  `config.x86_64` keeps `CONFIG_HIBERNATION_COMP_LZO=y`,
+  `# CONFIG_HIBERNATION_COMP_LZ4 is not set`, and
+  `CONFIG_HIBERNATION_DEF_COMP="lzo"`. The X1 overlay sets
+  `CONFIG_HIBERNATION_COMP_LZ4=y`, clears the LZO choice, and sets
+  `CONFIG_HIBERNATION_DEF_COMP="lz4"`. `CONFIG_CRYPTO_LZ4=y` is already
+  set in the base, and `CONFIG_CRYPTO_LZO=y` stays set because
+  hibernation selects it. The compressor string has no Kconfig prompt,
+  so `olddefconfig` follows the choice and rewrites a stale `lzo`
+  string. `rglat5340`, `rgSURFLat`, `rgam5terra`, `generic`, and
+  `warp-guest` do not mention the choice, so they stay on LZO.
+  There is no new patch. Nothing in the series edits `kernel/power`.
+  LZ4 compresses and decompresses the image faster, and the image is
+  larger. An image that does not fit fails hibernation instead of
+  resuming slowly. `rgx1gen11-hibernate-image-size` still writes 8 GiB.
+  `ci/hibernate-comp-lz4` checks the resolved choice and boots
+  `test_resume`.
 - `0154` takes one RCU lookup for a non-root blkcg and stores the blkg
   hint from the I/O path. It is Fengnan Chang's `f35d17334448`
   ("blk-cgroup: skip bio association until a non-root blkcg is created"),

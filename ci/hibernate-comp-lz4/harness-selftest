@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# The X1 overlay selects LZ4. The base config and the other machine
+# overlays stay on LZO. olddefconfig on Linux 7.4 keeps that choice.
+# No root. The kernel tarball is the one PKGBUILD pins.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+has() {
+	grep -qxF -- "$1" "$2"
+}
+
+lzo_lines=(
+	'CONFIG_HIBERNATION_COMP_LZO=y'
+	'# CONFIG_HIBERNATION_COMP_LZ4 is not set'
+	'CONFIG_HIBERNATION_DEF_COMP="lzo"'
+)
+lz4_lines=(
+	'CONFIG_HIBERNATION_COMP_LZ4=y'
+	'# CONFIG_HIBERNATION_COMP_LZO is not set'
+	'CONFIG_HIBERNATION_DEF_COMP="lz4"'
+)
+
+for line in "${lzo_lines[@]}"; do
+	has "$line" config.x86_64 || fail "base config lost $line"
+	if has "$line" rgx1gen11.config; then
+		fail "rgx1gen11.config still has $line"
+	fi
+done
+for line in "${lz4_lines[@]}"; do
+	has "$line" rgx1gen11.config || fail "rgx1gen11.config lost $line"
+	if has "$line" config.x86_64; then
+		fail "base config has $line"
+	fi
+done
+
+shopt -s nullglob
+for file in "$repo"/*.config "$repo"/config.seat; do
+	name=$(basename -- "$file")
+	[[ $name == rgx1gen11.config ]] && continue
+	if grep -E 'HIBERNATION_COMP_|HIBERNATION_DEF_COMP' "$file"; then
+		fail "$name changes the hibernation compressor"
+	fi
+done
+shopt -u nullglob
+
+printed=$("$repo/scripts/linux-rg-configure" --print rgx1gen11)
+for line in "${lz4_lines[@]}"; do
+	grep -qxF -- "$line" <<<"$printed" || fail "merged rgx1gen11 lost $line"
+done
+for line in "${lzo_lines[@]}"; do
+	if grep -qxF -- "$line" <<<"$printed"; then
+		fail "merged rgx1gen11 kept $line"
+	fi
+done
+for name in generic rglat5340 rgSURFLat rgam5terra warp-guest; do
+	[[ -f $repo/$name.config ]] || fail "missing $name.config"
+	text=$("$repo/scripts/linux-rg-configure" --print "$name")
+	if grep -E 'HIBERNATION_COMP_|HIBERNATION_DEF_COMP' <<<"$text"; then
+		fail "$name mentions the hibernation compressor"
+	fi
+done
+
+if grep -E 'HIBERNATION_COMP_|HIBERNATION_DEF_COMP' ci/hibernate-comp-lz4/guest.config; then
+	fail 'guest.config pins a compressor'
+fi
+grep -q 'CONFIG_HIBERNATION_COMP_LZ4=y' ci/hibernate-comp-lz4/run.sh ||
+	fail 'run.sh does not request LZ4'
+grep -q 'CONFIG_HIBERNATION_COMP_LZO=y' ci/hibernate-comp-lz4/run.sh ||
+	fail 'run.sh does not request LZO'
+grep -q 'echo test_resume' ci/hibernate-comp-lz4/init ||
+	fail 'the guest does not select test_resume'
+grep -q 'parameters/compressor' ci/hibernate-comp-lz4/init ||
+	fail 'the guest does not read the kernel compressor'
+# The guest must not assign the compressor. A write would hide the default.
+if grep -E 'parameters/compressor' ci/hibernate-comp-lz4/init | grep -q '>'; then
+	fail 'the guest writes the compressor parameter'
+fi
+
+bash -n ci/hibernate-comp-lz4/run.sh
+bash -n ci/hibernate-comp-lz4/init
+bash -n ci/hibernate-comp-lz4/harness-selftest
+bash ci/hibernate-comp-lz4/run.sh --selftest
+
+# Real Linux 7.4 Kconfig. No patch in this package edits kernel/power.
+pkgver=$(sed -n 's/^pkgver=//p' PKGBUILD | head -n 1)
+kver=${pkgver%.arch*}
+sum=$(sed -n "s/^sha256sums=('\\([^']*\\).*/\\1/p" PKGBUILD | head -n 1)
+[[ -n $sum && $sum != SKIP ]] || fail 'PKGBUILD has no tarball checksum'
+tarball=
+for candidate in "${LINUX_RG_KERNEL_TARBALL:-}" /tmp/linux-rg-linux-"$kver".tar.xz \
+	/tmp/ksrc/linux-"$kver".tar.xz; do
+	[[ -n $candidate && -f $candidate ]] || continue
+	if echo "$sum  $candidate" | sha256sum -c --quiet -; then
+		tarball=$candidate
+		break
+	fi
+done
+if [[ -z $tarball ]]; then
+	tarball=/tmp/linux-rg-linux-"$kver".tar.xz
+	curl -fsSL --retry 3 -o "$tarball.part" \
+		"https://cdn.kernel.org/pub/linux/kernel/v${kver%%.*}.x/linux-${kver}.tar.xz"
+	mv -- "$tarball.part" "$tarball"
+	echo "$sum  $tarball" | sha256sum -c --quiet - || fail 'downloaded tarball checksum'
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+src=$work/linux-"$kver"
+tar -xJf "$tarball" -C "$work"
+[[ -f $src/Makefile ]] || fail 'tarball has no Makefile'
+
+resolve() {
+	local label=$1
+	local odir=$work/out-$label
+	mkdir -p "$odir"
+	cp -- "$work/base.config" "$odir/.config"
+	if [[ $label == lz4 ]]; then
+		printf '%s\n' "${lz4_lines[@]}" >>"$odir/.config"
+	fi
+	if ! make -C "$src" O="$odir" ARCH=x86 olddefconfig >"$odir/olddefconfig.log" 2>&1; then
+		tail -n 40 "$odir/olddefconfig.log" >&2 || true
+		fail "olddefconfig failed for $label"
+	fi
+	local line
+	if [[ $label == lz4 ]]; then
+		for line in "${lz4_lines[@]}"; do
+			has "$line" "$odir/.config" || fail "rgx1gen11 olddefconfig lost $line"
+		done
+		for line in "${lzo_lines[@]}"; do
+			if has "$line" "$odir/.config"; then
+				fail "rgx1gen11 olddefconfig kept $line"
+			fi
+		done
+	else
+		for line in "${lzo_lines[@]}"; do
+			has "$line" "$odir/.config" || fail "base olddefconfig lost $line"
+		done
+		for line in "${lz4_lines[@]}"; do
+			if has "$line" "$odir/.config"; then
+				fail "base olddefconfig grew $line"
+			fi
+		done
+	fi
+	has 'CONFIG_CRYPTO_LZ4=y' "$odir/.config" || fail "$label dropped CONFIG_CRYPTO_LZ4"
+	has 'CONFIG_CRYPTO_LZO=y' "$odir/.config" || fail "$label dropped CONFIG_CRYPTO_LZO"
+}
+
+# The shipping base file, then the same file with the X1 lines appended.
+# A choice with a stale compressor string is rewritten to the choice.
+cp -- "$repo/config.x86_64" "$work/base.config"
+resolve lzo
+resolve lz4
+
+# defconfig plus the same pins, which is what the guest boots.
+make -C "$src" O="$work/def" ARCH=x86 defconfig >"$work/def.log" 2>&1
+cp -- "$work/def/.config" "$work/def-lzo.config"
+cp -- "$work/def/.config" "$work/def-lz4.config"
+cat -- ci/hibernate-comp-lz4/guest.config >>"$work/def-lzo.config"
+cat -- ci/hibernate-comp-lz4/guest.config >>"$work/def-lz4.config"
+printf '%s\n' "${lzo_lines[@]}" >>"$work/def-lzo.config"
+printf '%s\n' "${lz4_lines[@]}" >>"$work/def-lz4.config"
+cp -- "$work/def-lzo.config" "$work/def/.config"
+make -C "$src" O="$work/def" ARCH=x86 olddefconfig >"$work/def-lzo.log" 2>&1
+for line in "${lzo_lines[@]}"; do
+	has "$line" "$work/def/.config" || fail "guest LZO olddefconfig lost $line"
+done
+cp -- "$work/def-lz4.config" "$work/def/.config"
+make -C "$src" O="$work/def" ARCH=x86 olddefconfig >"$work/def-lz4.log" 2>&1
+for line in "${lz4_lines[@]}"; do
+	has "$line" "$work/def/.config" || fail "guest LZ4 olddefconfig lost $line"
+done
+if has 'CONFIG_HIBERNATION_DEF_COMP="lzo"' "$work/def/.config"; then
+	fail 'guest LZ4 olddefconfig kept the LZO string'
+fi
+
+echo 'hibernate-comp harness selftest: passed'
