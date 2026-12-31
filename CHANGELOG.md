@@ -5,6 +5,66 @@ reason for each patch.
 
 ## Unreleased
 
+- `0155` takes a memory cgroup offline without aging its parent. It is
+  Chris Mason's `9104a488e4d1` ("mm/mglru: reparent without aging the
+  parent memcg"), which Linux 7.4 does not contain. Only
+  `include/linux/mmzone.h`, `mm/memcontrol.c`, and `mm/vmscan.c` change,
+  and the patch only removes code. The hunks apply on top of `0097` with
+  no offset and fuzz 0, and `0097` is unchanged. Nothing between `0097`
+  and `0155` edits the functions it removes. `memcg_reparent_objcgs()`
+  runs under `cgroup_mutex`. It called `max_lru_gen_memcg()` to age the
+  parent until it had every generation, took the LRU locks, and started
+  over when reclaim had dropped an empty old generation in between.
+  Nothing bounded that, so steady reclaim from the parent kept the
+  offlining and every other cgroup operation waiting. The aging is not
+  needed, because all generations are spliced, and the evictable size
+  counts all of them.
+  - Upstream's hunk for `lru_gen_imbalanced()` is left out. That function
+    came with `495ddffaf940`, which neither Linux 7.4 nor this series has.
+    A backport of `495ddffaf940` needs that hunk. The removed lines differ
+    from upstream in how they find the lruvec, and the Cc list of the
+    commit message is left out.
+  - One QEMU TCG boot of each kernel, `qemu64,-hypervisor` with
+    `thread=multi` and no KVM, 16 vCPUs, 2 GiB, generic KASAN with stack
+    instrumentation and lockdep. This machine has no `/dev/kvm`. 24 tasks
+    write to `memory.reclaim` of the parent without a pause while a writer
+    keeps the page cache of the parent dirty on a `null_blk` disk that
+    takes 500 ms for each request. Five children are removed one after the
+    other, and an offlining that takes 60 seconds counts as stalled. Both
+    kernels print `uname -rv` as `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec
+    2025 00:00:00 +0000`.
+  - Without this patch the result was
+    `mglru-reparent: result rounds=5 stalled=4 limit_ms=60000 max_offline_ms=60024 max_age_calls=752 age_calls=3165 max_other_cgroup_ms=59398 max_after_reclaim_stopped_ms=452 scanned_pages=4388353 other_cgroup_calls=556 file_left=0`.
+    Four of the five offlinings did not end before the reclaim was
+    stopped, and each ended within 452 ms after that. The other one took
+    18864 ms. Another cgroup operation waited up to 59398 ms. The kernel
+    printed 13 reports of a task blocked for more than 30 seconds.
+  - With this patch the result was
+    `mglru-reparent: result rounds=5 stalled=0 limit_ms=60000 max_offline_ms=997 max_age_calls=0 age_calls=0 max_other_cgroup_ms=404 max_after_reclaim_stopped_ms=0 scanned_pages=245151 other_cgroup_calls=408 file_left=0`.
+    Each offlining ended in 780 to 997 ms under the same reclaim, and no
+    hung task was reported. Neither guest reported a KASAN fault or a
+    lockdep warning, and `debug_locks` stayed 1. `file_left=0` says that
+    reclaim reached the file pages of the removed cgroups in both.
+  - The times are from TCG with KASAN and lockdep and say nothing about
+    the time on hardware. The shipping config leaves KASAN and lockdep
+    off. The guest hides the hypervisor bit, because x86 otherwise
+    replaces its queued spinlocks with unfair ones. How often the
+    unpatched kernel stalls depends on timing. An earlier boot of the
+    series without `0154` and `0156` gave `stalled=5` without this patch
+    and `stalled=0` with it. With `highres=off` the unpatched kernel did
+    not stall in one boot (`stalled=0`, `max_offline_ms=6203`), so the
+    load does not stall every configuration. Under `thread=multi`, 2 of 30
+    boots without this patch and 1 boot with it ended before `/init` in
+    `Oops: int3` in `set_next_task_fair()`, where the kernel patches a
+    jump label. `run.sh` boots again after that oops only, at most twice,
+    and prints that it did. Neither recorded boot needed that.
+  - `mm/vmscan.o` and `mm/memcontrol.o` have no warning with `W=1` for GCC
+    13.3.0 or Clang 18.1.3, with the multi-gen LRU and without it.
+    `mm/vmscan.o` has none without `CONFIG_MEMCG` either. The series of
+    131 patches, `0000` through `0156`, replays with `patch -Np1 -F0` and
+    unique context. `ci/mglru-reparent` runs that guest. Drop the patch
+    when the base kernel has 9104a488e4d1.
+
 - `rgx1gen11.config` selects LZ4 for the hibernation image. The base
   `config.x86_64` keeps `CONFIG_HIBERNATION_COMP_LZO=y`,
   `# CONFIG_HIBERNATION_COMP_LZ4 is not set`, and

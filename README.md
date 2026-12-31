@@ -128,6 +128,7 @@ across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
 `rglat5340`, `rgSURFLat`). The notes are in `CHANGELOG.md`.
 `0153` shipped in 7.4-21. Its before and after are in `CHANGELOG.md`.
 `0154` is unreleased. Its before and after are in `CHANGELOG.md`.
+`0155` is unreleased. Its before and after are in `CHANGELOG.md`.
 `0156` is unreleased. Its before and after are in `CHANGELOG.md`.
 One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
 KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM
@@ -291,6 +292,7 @@ block does not match.
 | 0152 | powercap: intel_rapl: Restore power limits after hibernation | Sebastien WALD <contact@sebastien-wald.fr>: rapl_pm_callback() saves the package power limits on PM_SUSPEND_PREPARE and restores them on PM_POST_SUSPEND, but does nothing for hibernation. commit a41dba949a2e |
 | 0153 | intel_idle: disregard an empty ACPI _CST and allow _CST to be preferred | Rafael J. Wysocki <rafael.j.wysocki@intel.com>: Linux 7.4 does not contain 61f0ab20b98e ("intel_idle: Disregard ACPI _CST evaluation returning no states") or 1d7b1029b36f ("intel_idle: Allow ACPI _CST to be preferred to ACPI _LPI"). commit 61f0ab20b98e |
 | 0154 | blk-cgroup: take one RCU lookup and refresh the blkg hint | Fengnan Chang <changfengnan@bytedance.com>: Linux 7.4 does not contain f35d17334448 ("blk-cgroup: skip bio association until a non-root blkcg is created"), a1d4406472c2 ("blk-cgroup: unify bio blkg lookup into a single RCU path"), or f3fa588da2a2 ("blk-cgroup: update the blkg lookup hint from the I/O path"). commit f35d17334448 |
+| 0155 | mm/mglru: reparent without aging the parent memcg | Chris Mason <mason@kernel.org>: With MGLRU, steady reclaim from a parent memcg can livelock the offlining of a child and stall other cgroup operations behind cgroup_mutex. commit 9104a488e4d1 |
 | 0156 | mm: page_alloc: honour defrag_mode in bulk alloc and capture | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's 5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97 ("mm: page_alloc: add no_partial_pageblock_steal()"), Vlastimil Babka's b8513191ac65f05a2057e225d8752b462a131a4e ("mm, page_alloc: honour defrag_mode in the bulk allocation"), Kiryl Shutsemau's b26df3e3a1eef1d5309e4eaa0fcc67e5e3ba4ec2 ("mm: page_alloc: make compaction_capture() honour ALLOC_NOFRAGMENT"), Qi Wu's bc809e1ce98cfd7c7f6108118d5e5c515d3fd406 ("mm: page_alloc: do not capture HIGHATOMIC pages"), or Kiryl Shutsemau's 8bfa2f344e0bb4567eab4d5fe0496d5f10f73d6a ("mm: page_alloc: convert a whole block taken by compaction_capture()"). commit 8bfa2f344e0b |
 <!-- linux-rg-patch-table:end -->
 
@@ -1196,6 +1198,71 @@ KVM. `ci/blk-cgroup-fast-path` runs that guest.
 | --- | --- | --- | --- |
 | `0154`, non-root cgroup read of virtio-blk | `fast=0` `hint_match=0` `active=absent` | `fast=1` `hint_match=1` `active=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The IOPS change is hardware-only |
 
+`0155` takes a memory cgroup offline without aging its parent. It is Chris
+Mason's `9104a488e4d1` ("mm/mglru: reparent without aging the parent
+memcg"), which Linux 7.4 does not contain. Only `include/linux/mmzone.h`,
+`mm/memcontrol.c`, and `mm/vmscan.c` change, and the patch only removes
+code. The hunks apply on top of `0097` with no offset and fuzz 0, and
+`0097` is unchanged. Nothing between `0097` and `0155` edits the functions
+it removes. `memcg_reparent_objcgs()` runs under `cgroup_mutex`. It called
+`max_lru_gen_memcg()` to age the parent until it had every generation,
+took the LRU locks, and started over when reclaim had dropped an empty old
+generation in between. Nothing bounded that, so steady reclaim from the
+parent kept the offlining and every other cgroup operation waiting. The
+aging is not needed, because all generations are spliced, and the
+evictable size counts all of them.
+
+Upstream's hunk for `lru_gen_imbalanced()` is left out. That function came
+with `495ddffaf940`, which neither Linux 7.4 nor this series has. A
+backport of `495ddffaf940` needs that hunk. The removed lines differ from
+upstream in how they find the lruvec, and the Cc list of the commit
+message is left out.
+
+One QEMU TCG boot of each kernel, `qemu64,-hypervisor` with `thread=multi`
+and no KVM, 16 vCPUs, 2 GiB, generic KASAN with stack instrumentation and
+lockdep. This machine has no `/dev/kvm`. 24 tasks write to
+`memory.reclaim` of the parent without a pause while a writer keeps the
+page cache of the parent dirty on a `null_blk` disk that takes 500 ms for
+each request. Five children are removed one after the other, and an
+offlining that takes 60 seconds counts as stalled. Both kernels print
+`uname -rv` as `7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00
++0000`. Without this patch the result was
+`mglru-reparent: result rounds=5 stalled=4 limit_ms=60000 max_offline_ms=60024 max_age_calls=752 age_calls=3165 max_other_cgroup_ms=59398 max_after_reclaim_stopped_ms=452 scanned_pages=4388353 other_cgroup_calls=556 file_left=0`.
+Four of the five offlinings did not end before the reclaim was stopped,
+and each ended within 452 ms after that. The other one took 18864 ms.
+Another cgroup operation waited up to 59398 ms. The kernel printed 13
+reports of a task blocked for more than 30 seconds. With this patch the
+result was
+`mglru-reparent: result rounds=5 stalled=0 limit_ms=60000 max_offline_ms=997 max_age_calls=0 age_calls=0 max_other_cgroup_ms=404 max_after_reclaim_stopped_ms=0 scanned_pages=245151 other_cgroup_calls=408 file_left=0`.
+Each offlining ended in 780 to 997 ms under the same reclaim, and no hung
+task was reported. Neither guest reported a KASAN fault or a lockdep
+warning, and `debug_locks` stayed 1. `file_left=0` says that reclaim
+reached the file pages of the removed cgroups in both.
+
+The times are from TCG with KASAN and lockdep and say nothing about the
+time on hardware. The shipping config leaves KASAN and lockdep off. The
+guest hides the hypervisor bit, because x86 otherwise replaces its queued
+spinlocks with unfair ones. How often the unpatched kernel stalls depends
+on timing. An earlier boot of the series without `0154` and `0156` gave
+`stalled=5` without this patch and `stalled=0` with it. With `highres=off`
+the unpatched kernel did not stall in one boot (`stalled=0`,
+`max_offline_ms=6203`), so the load does not stall every configuration.
+Under `thread=multi`, 2 of 30 boots without this patch and 1 boot with it
+ended before `/init` in `Oops: int3` in `set_next_task_fair()`, where the
+kernel patches a jump label. `run.sh` boots again after that oops only, at
+most twice, and prints that it did. Neither recorded boot needed that.
+
+`mm/vmscan.o` and `mm/memcontrol.o` have no warning with `W=1` for GCC
+13.3.0 or Clang 18.1.3, with the multi-gen LRU and without it.
+`mm/vmscan.o` has none without `CONFIG_MEMCG` either. The series of 131
+patches, `0000` through `0156`, replays with `patch -Np1 -F0` and unique
+context. `ci/mglru-reparent` runs that guest. Drop the patch when the base
+kernel has 9104a488e4d1.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0155`, five cgroups removed under reclaim from the parent, 60 s limit | `stalled=4`, `max_offline_ms=60024`, `max_other_cgroup_ms=59398` | `stalled=0`, `max_offline_ms=997`, `max_other_cgroup_ms=404` | one QEMU TCG boot of each kernel, `qemu64,-hypervisor`, 16 vCPUs, 2 GiB, generic KASAN and lockdep |
+
 `0141` caps an `O_DIRECT` read at the last block of the file. It is
 Zizhi Wo's `7e51399bf330`. Only `fs/iomap/direct-io.c` changes. The hunk
 applies at line 749, offset 9, fuzz 0. Nothing else in the series edits
@@ -1602,6 +1669,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0152`, PL1/PL2 across hibernation | Live PL1/PL2 persistence across hibernation was not measured | Live PL1/PL2 persistence across hibernation was not measured | GCC 13.3.0 reported 0 warnings. Clang 18.1.3 reported 0 warnings. `make W=1` on `drivers/powercap/intel_rapl_common.o`. Strict replay of 128 patches, `0000` through `0153`, with `patch -Np1 -F0`. Needs physical Intel laptop hardware (`rgx1gen11`, `rglat5340`, `rgSURFLat`). QEMU has no RAPL MSRs that firmware reprograms |
 | `0153`, `prefer_cst` while `intel_idle` is bound on Skylake | `prefer_present=0` `prefer_cst=missing` | `prefer_cst=N` | one QEMU TCG boot of each kernel, `Skylake-Client` with `monitor=on`, leaf 5 EDX `0x10`, 2 vCPUs, 2 GiB, generic KASAN and lockdep. An empty ACPI `_CST` table is not what this guest produces. An empty `_CST` and switching with `prefer_cst=1` were verified in audit boots that supplied a custom ACPI table. The shipping config leaves KASAN and lockdep off |
 | `0154`, non-root cgroup read of virtio-blk | `fast=0` `hint_match=0` `active=absent` | `fast=1` `hint_match=1` `active=1` `hint_jiffies=4294709768` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN and lockdep. `blkcg-fast-path: result` is in `CHANGELOG.md`. `debug_locks` stayed 1. The IOPS change is hardware-only. `rios=32` on both kernels |
+| `0155`, five cgroups removed under reclaim from the parent, 60 s limit | `stalled=4`, `max_offline_ms=60024`, `max_other_cgroup_ms=59398` | `stalled=0`, `max_offline_ms=997`, `max_other_cgroup_ms=404` | one QEMU TCG boot of each kernel, `qemu64,-hypervisor`, 16 vCPUs, 2 GiB, generic KASAN and lockdep |
 
 `0108` parses a qdisc size table before it commits a change. The guest
 above added `netem` on `lo` at 20 ms, then sent one `RTM_NEWQDISC` that
@@ -1837,6 +1905,9 @@ runs on Mondays. The second list runs only when started by hand.
   virtual machine
 - `.github/workflows/mglru-fg.yml` -- multi-gen LRU promotion and cgroup
   rotation, with `0097` and without it, in a virtual machine
+- `.github/workflows/mglru-reparent.yml` -- cgroups removed under reclaim from
+  their parent, with `0155` and without it, with KASAN and lockdep, in a virtual
+  machine
 - `.github/workflows/mglru-ttl.yml` -- `min_ttl_ms` after boot, then file-cache
   reads in a 512 MiB guest
 - `.github/workflows/mthp-madvise.yml` -- 16K, 32K, and 64K transparent
