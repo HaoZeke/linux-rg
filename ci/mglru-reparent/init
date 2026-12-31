@@ -1,0 +1,86 @@
+#!/bin/sh
+# First process of the guest. mglru_reparent.kernel on the command line is
+# old or new. old is the series without 0155. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+tracing=/sys/kernel/tracing
+
+fail() {
+	echo "FAIL  $1"
+	failed=$((failed + 1))
+}
+
+# option NAME DEFAULT reads mglru_reparent.NAME from the command line.
+option() {
+	value=$(tr ' ' '\n' </proc/cmdline | sed -n "s/^mglru_reparent\.$1=//p")
+	echo "${value:-$2}"
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail 'cgroup2 is missing'
+mount -t tracefs tracefs $tracing || fail 'tracefs is missing'
+
+uname -rv
+echo "mglru-reparent: kernel=$(option kernel new) hung_task_timeout=$(cat /proc/sys/kernel/hung_task_timeout_secs)s"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'mglru-reparent: kasan on'
+else
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'mglru-reparent: lockdep on'
+else
+	fail 'lockdep is off'
+fi
+case $(cat /sys/kernel/mm/lru_gen/enabled) in
+0x0000 | '') fail 'the multi-gen LRU is off' ;;
+*) echo 'mglru-reparent: multi-gen LRU on' ;;
+esac
+
+echo 512M >/sys/block/zram0/disksize && mkswap /dev/zram0 >/dev/null &&
+	swapon /dev/zram0 || fail 'no zram swap'
+
+# The second probe is on the function that 0155 removes.
+echo 'r:offline_ret mem_cgroup_css_offline' >>$tracing/kprobe_events ||
+	fail 'no probe on mem_cgroup_css_offline'
+events=offline_ret
+if grep -q ' max_lru_gen_memcg$' /proc/kallsyms; then
+	echo 'mglru-reparent: reparenting ages the parent'
+	echo 'p:age_parent max_lru_gen_memcg' >>$tracing/kprobe_events ||
+		fail 'no probe on max_lru_gen_memcg'
+	events="$events age_parent"
+else
+	echo 'mglru-reparent: reparenting does not age the parent'
+fi
+for event in $events; do
+	echo 1 >$tracing/events/kprobes/$event/enable ||
+		fail "could not enable the probe $event"
+done
+
+if [ "$failed" -eq 0 ]; then
+	reparent-load "$(option rounds 5)" "$(option limit 60)" \
+		"$(option reclaimers 24)" || fail 'the load did not finish'
+fi
+
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+dmesg -n 7 || fail 'could not restore the console log level'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "mglru-reparent: debug_locks=${locks:-missing}"
+[ "$locks" = 1 ] || fail 'debug_locks is not 1'
+echo "mglru-reparent: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f

@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0155 and ci/mglru-reparent. No root, no kernel.
+# The changelog bullet is accepted under ## Unreleased and, after a later
+# release moves that same text, under any ## 7.4-* - YYYY-MM-DD heading.
+# An empty Unreleased section and a later bullet that only mentions 0155
+# do not hide the entry or invent one.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# has FILE TEXT MESSAGE looks for fixed text.
+has() { grep -qF -- "$2" "$1" || fail "$3"; }
+has_not() { ! grep -qF -- "$2" "$1" || fail "$3"; }
+line() { grep -qxF -- "$2" "$1" || fail "$3"; }
+
+# Trailer names are assembled so this file does not store them whole.
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+
+patch=0155-mglru-reparent-no-aging.patch
+dir=ci/mglru-reparent
+wf=.github/workflows/mglru-reparent.yml
+
+[[ -f $patch ]] || fail "missing $patch"
+line PKGBUILD "  $patch" "$patch missing from PKGBUILD _patches"
+# 0155 needs the evictable size of 0097. A later slot may sit between them.
+awk '
+	$1 == "0097-mm-mglru-frequency-guided-promotion-memcg-rotation.patch" { base = NR }
+	$1 == "0153-intel-idle-cst-guard.patch" { last = NR }
+	$1 == "0155-mglru-reparent-no-aging.patch" { at = NR }
+	END { exit !(base && last && base < last && last < at) }
+' PKGBUILD || fail '0155 is not after 0097 and 0153'
+
+grep -q '^From 9104a488e4d169ac43298b971fdf30443106e7bc ' "$patch" ||
+	fail 'the patch dropped the upstream commit id'
+for text in \
+	'From: Chris Mason <mason@kernel.org>' \
+	'Subject: [PATCH] mm/mglru: reparent without aging the parent memcg' \
+	'Link: https://patch.msgid.link/20261213223658.36553-1-baohua@kernel.org' \
+	'Fixes: f1cf8d2f36dc ("mm: memcontrol: eliminate the problem of dying memory cgroup for LRU folios")' \
+	'Signed-off-by: Chris Mason <mason@kernel.org>' \
+	'Signed-off-by: Barry Song (Xiaomi) <baohua@kernel.org>' \
+	'Signed-off-by: David Hildenbrand (Arm) <david@kernel.org>' \
+	'Signed-off-by: Andrew Morton <akpm@linux-foundation.org>' \
+	'Acked-by: Qi Zheng <qi.zheng@linux.dev>'; do
+	line "$patch" "$text" "the patch dropped: $text"
+done
+has_not "$patch" "$(forbid_coauth):" 'the patch has a forbidden co-author trailer'
+has "$patch" 'The hunk for lru_gen_imbalanced() is left out.' \
+	'the patch does not say which upstream hunk is missing'
+files=$(sed -n 's/^diff --git //p' "$patch")
+want='a/include/linux/mmzone.h b/include/linux/mmzone.h
+a/mm/memcontrol.c b/mm/memcontrol.c
+a/mm/vmscan.c b/mm/vmscan.c'
+[[ $files == "$want" ]] || fail "the patch edits other files: $files"
+for text in \
+	'-void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid);' \
+	'-bool recheck_lru_gen_max_memcg(struct mem_cgroup *memcg, int nid);' \
+	'-static inline void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)' \
+	'-static inline bool recheck_lru_gen_max_memcg(struct mem_cgroup *memcg, int nid)' \
+	'-			max_lru_gen_memcg(parent, nid);' \
+	'-				goto retry;' \
+	'-retry:' \
+	'-static void try_to_inc_max_seq_nowalk(struct mem_cgroup *memcg,' \
+	'-void max_lru_gen_memcg(struct mem_cgroup *memcg, int nid)' \
+	'-bool recheck_lru_gen_max_memcg(struct mem_cgroup *memcg, int nid)' \
+	' 			lru_gen_reparent_memcg(memcg, parent, nid);'; do
+	line "$patch" "$text" "the patch has no line: $text"
+done
+added=$(sed '1,/^diff --git/d' "$patch" | grep '^+' | grep -v '^+++ ' | grep -v '^+ \* ' || true)
+[[ -z $added ]] || fail "the patch adds code: $added"
+
+for f in "$dir"/guest.config "$dir"/init "$dir"/reparent-load.c "$dir"/run.sh \
+	"$dir"/w1.sh "$dir"/harness-selftest "$dir"/console-drain.c "$wf"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+for f in init run.sh w1.sh harness-selftest; do
+	[[ -x $dir/$f ]] || fail "$dir/$f is not executable"
+	bash -n "$dir/$f"
+done
+
+has "$wf" 'runs-on: ubuntu-24.04' "$wf must use ubuntu-24.04"
+has "$wf" "branches: ['**']" "$wf must trigger on branches: ['**']"
+has "$wf" "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" \
+	"$wf missing concurrency auto-cancel"
+has "$wf" 'contents: read' "$wf is not read-only"
+has_not "$wf" 'contents: write' "$wf requests write permission"
+has "$wf" 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262' 'checkout is not pinned'
+has "$wf" 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830' 'cache is not pinned'
+has "$wf" 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' \
+	'upload-artifact is not pinned'
+if grep -q 'uses: actions/[^@]*@v' "$wf"; then
+	fail 'an action is pinned by tag rather than by sha'
+fi
+has "$wf" "- $patch" "$wf does not run when the patch changes"
+has "$wf" 'KERNEL=new' "$wf does not boot the patched kernel"
+has "$wf" 'KERNEL=old' "$wf does not boot the kernel without the patch"
+has "$wf" 'ACCEL=tcg' 'the guest is not forced onto tcg'
+has "$wf" 'SMP=16 MEM=2G' 'the guest does not have 16 cpus and 2G'
+has "$wf" 'w1.sh' 'the workflow does not run the W=1 check'
+has_not "$wf" '/dev/kvm' 'the workflow requires kvm'
+
+for option in MEMCG LRU_GEN LRU_GEN_ENABLED ZRAM BLK_DEV_NULL_BLK KPROBE_EVENTS \
+	KASAN_GENERIC KASAN_STACK PROVE_LOCKING DEBUG_VM DETECT_HUNG_TASK; do
+	line "$dir/guest.config" "CONFIG_$option=y" "CONFIG_$option is not requested"
+done
+
+dmesg_at=$(grep -n 'dmesg -n 1' "$dir/init" | head -n 1 | cut -d: -f1)
+mark_at=$(grep -n '=== the guest' "$dir/init" | head -n 1 | cut -d: -f1)
+[[ -n $dmesg_at && -n $mark_at && $dmesg_at -lt $mark_at ]] ||
+	fail 'dmesg -n 1 is not before the guest marker'
+has "$dir/init" 'console-drain' 'guest does not drain the console'
+has "$dir/init" 'dmesg -n 7' 'console is not restored'
+has "$dir/init" 'r:offline_ret mem_cgroup_css_offline' 'guest does not time the offlining'
+has "$dir/init" 'p:age_parent max_lru_gen_memcg' 'guest does not count the retries'
+has "$dir/init" 'reparent-load' 'guest does not run the load'
+
+has "$dir/reparent-load.c" '"/memory.reclaim"' 'the load does not reclaim from the parent'
+has "$dir/reparent-load.c" 'rmdir(JOB)' 'the load does not remove a cgroup'
+has "$dir/reparent-load.c" 'rmdir(PROBE)' 'the load does not time another cgroup'
+
+has_not "$dir/run.sh" 'earlyprintk=serial,ttyS0,115200,keep' \
+	'earlyprintk stays registered beside the serial console'
+has "$dir/run.sh" 'earlyprintk=serial,ttyS0,115200 console=' 'early boot text is not captured'
+has "$dir/run.sh" 'if [[ -r /dev/kvm && -w /dev/kvm ]]' \
+	'kvm is selected without a read and write check'
+has "$dir/run.sh" 'ACCEL == kvm && ( ! -r /dev/kvm || ! -w /dev/kvm )' \
+	'an explicit ACCEL=kvm does not check read and write access'
+has "$dir/run.sh" 'CPU=qemu64,-hypervisor' 'the guest would use unfair spinlocks'
+has "$dir/run.sh" 'tcg,thread=multi' 'TCG does not use thread=multi'
+has "$dir/run.sh" 'sysctl.kernel.hung_task_timeout_secs=30' 'the hung task timeout is not 30 s'
+has_not "$dir/run.sh" 'append+=" highres' 'the unpatched kernel does not stall with highres=off'
+has "$dir/run.sh" 'boot_int3 "$log"' 'an int3 oops of TCG at boot would fail the run'
+has "$dir/run.sh" 'timeout --kill-after=' 'qemu has no timeout'
+has "$dir/w1.sh" 'set -euo pipefail' 'W=1 has no pipefail'
+has "$dir/w1.sh" 'warning:|error:' 'W=1 ignores a diagnostic'
+has "$dir/w1.sh" '| tee ' 'W=1 does not keep the compiler log'
+has "$dir/w1.sh" 'mm/vmscan.o mm/memcontrol.o' 'W=1 does not build both files'
+has "$dir/w1.sh" 'LRU_GEN mm/vmscan.o' 'W=1 does not build without the multi-gen LRU'
+
+# A line that starts with "- `0155`" is the changelog bullet. It is in
+# the right section under ## Unreleased or under any ## 7.4-* release
+# heading. The Unreleased body is the split below. A later bullet that
+# merely mentions 0155 does not start that way.
+placement_ok() {
+	python3 - "$1" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="ascii").read()
+
+def unreleased_body(src):
+    if "## Unreleased\n" not in src:
+        return ""
+    return ("\n" + src.split("## Unreleased\n", 1)[1]).split("\n## ", 1)[0]
+
+heading = ""
+found = ""
+for line in text.splitlines():
+    if line.startswith("## "):
+        heading = line
+    if line.startswith("- `0155`"):
+        found = heading
+        break
+bullets = [line for line in text.splitlines() if line.startswith("- `0155`")]
+if len(bullets) != 1 or not found:
+    raise SystemExit(2)
+body = unreleased_body(text)
+in_unreleased = any(line.startswith("- `0155`") for line in body.splitlines())
+promoted = re.fullmatch(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}", found) is not None
+if found == "## Unreleased":
+    ok = in_unreleased
+elif promoted:
+    ok = not in_unreleased
+else:
+    ok = False
+if not ok:
+    raise SystemExit(2)
+print(found)
+PY
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cat >"$tmp/unreleased.md" << 'EOF'
+## Unreleased
+
+- `0155` reparents a memory cgroup without aging its parent.
+
+## 7.4-22 - 2026-12-30
+
+- a later bullet mentions 0155 as a neighbor
+EOF
+cat >"$tmp/promoted.md" << 'EOF'
+## Unreleased
+
+The series mentions 0155 only as a number here.
+
+## 7.4-23 - 2026-12-31
+
+- `0155` reparents a memory cgroup without aging its parent.
+
+## 7.4-22 - 2026-12-30
+
+- a later bullet mentions 0155 as a neighbor
+EOF
+cat >"$tmp/direct.md" << 'EOF'
+## Unreleased
+
+## 7.4-22 - 2026-12-31
+
+- `0155` reparents a memory cgroup without aging its parent.
+EOF
+cat >"$tmp/later.md" << 'EOF'
+## Unreleased
+
+## 7.4-24 - 2026-12-30
+
+- `0155` reparents a memory cgroup without aging its parent.
+EOF
+cat >"$tmp/tight.md" << 'EOF'
+## Unreleased
+## 7.4-23 - 2026-12-31
+- `0155` reparents a memory cgroup without aging its parent.
+EOF
+cat >"$tmp/notes.md" << 'EOF'
+## Unreleased
+
+## Notes
+
+- `0155` reparents a memory cgroup without aging its parent.
+EOF
+cat >"$tmp/missing.md" << 'EOF'
+## Unreleased
+
+## 7.4-22 - 2026-12-30
+
+- a later bullet mentions 0155 as a neighbor
+EOF
+cat >"$tmp/other.md" << 'EOF'
+## Unreleased
+
+## 7.5-1 - 2026-12-31
+
+- `0155` reparents a memory cgroup without aging its parent.
+EOF
+promoted=$(placement_ok "$tmp/promoted.md") || fail 'a 7.4-23 section lost 0155'
+[[ $promoted == "## 7.4-23 - 2026-12-31" ]] ||
+	fail "a 7.4-23 section was not accepted: $promoted"
+direct=$(placement_ok "$tmp/direct.md") || fail 'a 7.4-22 section lost 0155'
+[[ $direct == "## 7.4-22 - 2026-12-31" ]] ||
+	fail "a 7.4-22 section was not accepted: $direct"
+later=$(placement_ok "$tmp/later.md") || fail 'a 7.4-24 section lost 0155'
+[[ $later == "## 7.4-24 - 2026-12-30" ]] ||
+	fail "a 7.4-24 section was not accepted: $later"
+placement_ok "$tmp/unreleased.md" >/dev/null || fail 'an Unreleased bullet was rejected'
+placement_ok "$tmp/tight.md" >/dev/null || fail 'a tight 7.4-23 heading was rejected'
+if placement_ok "$tmp/notes.md" >/dev/null 2>&1; then
+	fail '0155 under ## Notes was accepted'
+fi
+if placement_ok "$tmp/missing.md" >/dev/null 2>&1; then
+	fail 'a changelog without the 0155 bullet was accepted'
+fi
+if placement_ok "$tmp/other.md" >/dev/null 2>&1; then
+	fail '0155 under ## 7.5-1 was accepted'
+fi
+cat >"$tmp/renamed.md" << 'EOF'
+## 7.4-23 - 2026-12-31
+
+- `0155` reparents a memory cgroup without aging its parent.
+
+## 7.4-22 - 2026-12-30
+
+- a later bullet mentions 0155 as a neighbor
+EOF
+renamed=$(placement_ok "$tmp/renamed.md") || fail 'a changelog without an Unreleased heading lost 0155'
+[[ $renamed == "## 7.4-23 - 2026-12-31" ]] ||
+	fail "a changelog without an Unreleased heading was not accepted: $renamed"
+placement_ok CHANGELOG.md >/dev/null || fail 'CHANGELOG.md does not place 0155'
+
+records_0155() {
+	local file=$1 text
+	for text in 0155 9104a488e4d1 max_lru_gen_memcg lru_gen_imbalanced 495ddffaf940 \
+		cgroup_mutex 'mm/vmscan.c' 'mm/memcontrol.c' 'stalled=4' 'stalled=0' \
+		'generic KASAN' lockdep debug_locks TCG; do
+		grep -qF -- "$text" "$file" || {
+			printf 'no "%s" in %s\n' "$text" "$file" >&2
+			return 1
+		}
+	done
+	if grep '0155' "$file" | grep -q 'PENDING'; then
+		return 1
+	fi
+}
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	records_0155 "$doc" || fail "$doc does not record 0155"
+done
+has docs/patches.org "| =$patch= |" 'docs/patches.org has no 0155 row'
+has README.md 'mglru-reparent.yml' 'README.md does not list the workflow'
+
+ascii=$(LC_ALL=C grep -n '[^[:space:] -~]' \
+	"$patch" "$dir/reparent-load.c" "$dir/init" "$dir/run.sh" "$dir/w1.sh" \
+	"$dir/guest.config" "$dir/harness-selftest" "$dir/console-drain.c" "$wf" \
+	CHANGELOG.md README.md docs/patches.org docs/literature.org || true)
+[[ -z $ascii ]] || fail "non-ascii byte: $ascii"
+
+bash "$dir/run.sh" --selftest
+bash "$dir/w1.sh" --selftest
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
+fi
+
+echo 'mglru-reparent harness selftest: passed'

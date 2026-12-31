@@ -28,7 +28,8 @@ hibernation needs physical Intel laptop hardware (=rgx1gen11=,
 =rglat5340=, =rgSURFLat=). =0153= shipped in 7.4-21, and its before
 and after are in =CHANGELOG.md=. =0154= is unreleased. It is Fengnan
 Chang's =f35d17334448=, =a1d4406472c2=, and =f3fa588da2a2=, and its
-before and after are below and in =CHANGELOG.md=. =0156= is unreleased. It honours
+before and after are below and in =CHANGELOG.md=. =0155= is unreleased,
+and its before and after are in =CHANGELOG.md=. =0156= is unreleased. It honours
 =vm.defrag_mode= in bulk allocation and compaction capture. The sysctl
 still comes up 0. At 0, a =GFP_KERNEL= bulk allocation whose preferred
 zone is =ZONE_NORMAL= gets =ALLOC_NOFRAGMENT=, capture refuses a
@@ -1714,3 +1715,67 @@ boots used TCG, not KVM, and 2 GiB of RAM.
 For this package: =ci/defrag-mode= runs that guest. Drop =0156= when
 the base kernel has 5ae57815ad6b, b8513191ac65, b26df3e3a1ee,
 bc809e1ce98c, and 8bfa2f344e0b.
+
+* Mason, 2026, MGLRU reparenting
+
+Reference: Chris Mason, =9104a488e4d1= ("mm/mglru: reparent without
+aging the parent memcg"),
+https://patch.msgid.link/20261213223658.36553-1-baohua@kernel.org. Linux
+7.4 does not contain it. This package carries it as =0155=
+(=0155-mglru-reparent-no-aging.patch=), which is unreleased. Only
+=include/linux/mmzone.h=, =mm/memcontrol.c=, and =mm/vmscan.c= change.
+
+Recorded: =memcg_reparent_objcgs()= runs under =cgroup_mutex=. It called
+=max_lru_gen_memcg()= to age the parent until it had every generation,
+took the LRU locks, and started over when reclaim had dropped an empty
+old generation in between. Nothing bounded that, so steady reclaim from
+the parent kept the offlining and every other cgroup operation waiting.
+The aging is not needed, because all generations are spliced, and the
+evictable size counts all of them. The upstream stress test removes
+three nested cgroups in a loop under a memory limit. It was not run
+here.
+
+Measured here: one QEMU TCG boot of each kernel, =qemu64,-hypervisor=
+with =thread=multi= and no KVM, 16 vCPUs, 2 GiB, generic KASAN with
+stack instrumentation and lockdep. This machine has no =/dev/kvm=. 24
+tasks write to =memory.reclaim= of the parent without a pause while a
+writer keeps the page cache of the parent dirty on a =null_blk= disk
+that takes 500 ms for each request. Five children are removed one after
+the other, and an offlining that takes 60 seconds counts as stalled.
+Both kernels print =uname -rv= as =7.4.0 #2 SMP PREEMPT_DYNAMIC Sun, 28
+Dec 2025 00:00:00 +0000=. Without this patch the result was
+=mglru-reparent: result rounds=5 stalled=4 limit_ms=60000 max_offline_ms=60024 max_age_calls=752 age_calls=3165 max_other_cgroup_ms=59398 max_after_reclaim_stopped_ms=452 scanned_pages=4388353 other_cgroup_calls=556 file_left=0=.
+Four of the five offlinings did not end before the reclaim was stopped,
+and each ended within 452 ms after that. The other one took 18864 ms.
+Another cgroup operation waited up to 59398 ms. The kernel printed 13
+reports of a task blocked for more than 30 seconds. With this patch the
+result was
+=mglru-reparent: result rounds=5 stalled=0 limit_ms=60000 max_offline_ms=997 max_age_calls=0 age_calls=0 max_other_cgroup_ms=404 max_after_reclaim_stopped_ms=0 scanned_pages=245151 other_cgroup_calls=408 file_left=0=.
+Each offlining ended in 780 to 997 ms under the same reclaim, and no
+hung task was reported. Neither guest reported a KASAN fault or a
+lockdep warning, and =debug_locks= stayed 1. =file_left=0= says that
+reclaim reached the file pages of the removed cgroups in both. The times
+are from TCG with KASAN and lockdep and say nothing about the time on
+hardware. The shipping config leaves KASAN and lockdep off. The guest
+hides the hypervisor bit, because x86 otherwise replaces its queued
+spinlocks with unfair ones. How often the unpatched kernel stalls
+depends on timing. An earlier boot of the series without =0154= and
+=0156= gave =stalled=5= without this patch and =stalled=0= with it. With
+=highres=off= the unpatched kernel did not stall in one boot
+(=stalled=0=, =max_offline_ms=6203=), so the load does not stall every
+configuration. Under =thread=multi=, 2 of 30 boots without this patch
+and 1 boot with it ended before =/init= in =Oops: int3= in
+=set_next_task_fair()=, where the kernel patches a jump label. =run.sh=
+boots again after that oops only, at most twice, and prints that it did.
+Neither recorded boot needed that. =mm/vmscan.o= and =mm/memcontrol.o=
+have no warning with =W=1= for GCC 13.3.0 or Clang 18.1.3, with the
+multi-gen LRU and without it. =mm/vmscan.o= has none without
+=CONFIG_MEMCG= either. The series of 131 patches, =0000= through =0156=,
+replays with =patch -Np1 -F0= and unique context.
+
+For this package: upstream's hunk for =lru_gen_imbalanced()= is left
+out. That function came with =495ddffaf940=, which neither Linux 7.4 nor
+this series has. A backport of =495ddffaf940= needs that hunk. The
+removed lines differ from upstream in how they find the lruvec, and the
+Cc list of the commit message is left out. =ci/mglru-reparent= runs that
+guest. Drop =0155= when the base kernel has 9104a488e4d1.
