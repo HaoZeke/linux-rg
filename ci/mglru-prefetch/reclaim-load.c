@@ -349,27 +349,27 @@ static void read_lock(char *hold, char *wait, char *cont, size_t cap)
 static unsigned long read_pgscan(void)
 {
 	char *text = read_file("/sys/fs/cgroup/mglru-prefetch/memory.stat", NULL);
-	unsigned long anon = 0, file = 0, saw_a = 0, saw_f = 0;
+	unsigned long pgscan = 0;
+	int saw = 0;
 	char *line, *save = NULL;
 
 	if (!text)
 		die("memory.stat");
+	/* cgroup v2 publishes one pgscan sum. pgscan_anon is a node counter. */
 	for (line = strtok_r(text, "\n", &save); line;
 	     line = strtok_r(NULL, "\n", &save)) {
 		unsigned long v;
 
-		if (sscanf(line, "pgscan_anon %lu", &v) == 1) {
-			anon = v;
-			saw_a = 1;
-		} else if (sscanf(line, "pgscan_file %lu", &v) == 1) {
-			file = v;
-			saw_f = 1;
+		if (strncmp(line, "pgscan ", 7) == 0 &&
+		    sscanf(line + 7, "%lu", &v) == 1) {
+			pgscan = v;
+			saw = 1;
 		}
 	}
 	free(text);
-	if (!saw_a || !saw_f)
+	if (!saw)
 		die("pgscan");
-	return anon + file;
+	return pgscan;
 }
 
 static void setup_cgroup(long max_mb)
