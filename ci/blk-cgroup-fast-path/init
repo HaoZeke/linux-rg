@@ -1,0 +1,187 @@
+#!/bin/sh
+# First process. blkcgfast.kernel is old without 0154 and new with it.
+#
+# Root reads run before any non-root blkcg exists. The shell then enters
+# a child cgroup and reads the same virtio disk. The proc file only
+# reports the blkg hint; it does not submit a bio. The cgroup is removed
+# afterwards so the destroy path runs.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+field() {
+	printf ' %s\n' "$2" | sed -n "s/.* ${1}=\\([^ ]*\\).*/\\1/p" | head -n 1
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail 'cgroup2 did not mount'
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'blkcg-fast-path: kasan on'
+else
+	echo 'blkcg-fast-path: kasan off'
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'blkcg-fast-path: lockdep on'
+else
+	echo 'blkcg-fast-path: lockdep off'
+	fail 'lockdep is off'
+fi
+hung=$(cat /proc/sys/kernel/hung_task_timeout_secs 2>/dev/null || true)
+echo "blkcg-fast-path: hung_task_timeout_secs=${hung:-missing}"
+if [ "$hung" != 600 ]; then
+	fail 'hung_task_timeout_secs is not 600'
+fi
+
+mode=$(sed -n 's/.*blkcgfast\.kernel=\([^ ]*\).*/\1/p' /proc/cmdline | head -n 1)
+echo "blkcg-fast-path: mode=${mode:-missing}"
+if [ "$mode" != old ] && [ "$mode" != new ]; then
+	fail 'kernel mode is not old or new'
+	mode=missing
+fi
+
+if [ ! -b /dev/vda ]; then
+	fail '/dev/vda is missing'
+fi
+if [ ! -r /proc/blkcg-fast-path ]; then
+	fail 'proc file is missing'
+fi
+
+dd if=/dev/vda of=/dev/null bs=4096 count=8 iflag=direct status=none ||
+	fail 'root read failed'
+root_line=$(cat /proc/blkcg-fast-path 2>/dev/null || true)
+echo "blkcg-fast-path: root ${root_line:-missing}"
+
+controllers=$(cat /sys/fs/cgroup/cgroup.controllers 2>/dev/null || true)
+echo "blkcg-fast-path: controllers=${controllers:-missing}"
+case " $controllers " in
+*' io '*) ;;
+*) fail 'the io controller is not available' ;;
+esac
+echo '+io' >/sys/fs/cgroup/cgroup.subtree_control ||
+	fail 'could not enable the io controller'
+mkdir /sys/fs/cgroup/job || fail 'could not create the cgroup'
+echo $$ >/sys/fs/cgroup/job/cgroup.procs || fail 'could not enter the cgroup'
+cgroup_now=$(cat /proc/self/cgroup 2>/dev/null || true)
+echo "blkcg-fast-path: cgroup=${cgroup_now:-missing}"
+case "$cgroup_now" in
+*'/job'*) ;;
+*) fail 'the shell is not in the job cgroup' ;;
+esac
+
+nonroot_line=''
+tries=0
+while [ "$tries" -lt 3 ]; do
+	tries=$((tries + 1))
+	dd if=/dev/vda of=/dev/null bs=4096 count=32 iflag=direct status=none ||
+		fail 'cgroup read failed'
+	nonroot_line=$(cat /proc/blkcg-fast-path 2>/dev/null || true)
+	echo "blkcg-fast-path: try=${tries} ${nonroot_line:-missing}"
+	if [ "$mode" != new ]; then
+		break
+	fi
+	if [ "$(field hint_match "$nonroot_line")" = 1 ]; then
+		break
+	fi
+done
+
+dev=$(cat /sys/block/vda/dev 2>/dev/null || true)
+statline=$(grep "^${dev} " /sys/fs/cgroup/job/io.stat 2>/dev/null | head -n 1 || true)
+echo "blkcg-fast-path: io.stat ${statline:-missing}"
+rios=$(field rios "$statline")
+rbytes=$(field rbytes "$statline")
+
+echo $$ >/sys/fs/cgroup/cgroup.procs || fail 'could not leave the cgroup'
+removed=0
+if rmdir /sys/fs/cgroup/job; then
+	removed=1
+	echo 'blkcg-fast-path: removed=1'
+else
+	echo 'blkcg-fast-path: removed=0'
+	fail 'could not remove the cgroup'
+fi
+# Let the blkg free work run under KASAN before the log is copied.
+sleep 2
+after_line=$(cat /proc/blkcg-fast-path 2>/dev/null || true)
+echo "blkcg-fast-path: after ${after_line:-missing}"
+
+root_active=$(field active "$root_line")
+nr_root=$(field root "$nonroot_line")
+hint_set=$(field hint_set "$nonroot_line")
+hint_match=$(field hint_match "$nonroot_line")
+blkg=$(field blkg "$nonroot_line")
+online=$(field online "$nonroot_line")
+active=$(field active "$nonroot_line")
+hint_jiffies=$(field hint_jiffies "$nonroot_line")
+probe_dev=$(field dev "$nonroot_line")
+after_active=$(field active "$after_line")
+after_root=$(field root "$after_line")
+root_is_root=$(field root "$root_line")
+
+fast=0
+if [ "$mode" = new ] && [ "$hint_match" = 1 ] && [ "$active" = 1 ] &&
+	[ "$hint_set" = 1 ] && [ "$hint_jiffies" != 0 ] &&
+	[ "$hint_jiffies" != absent ]; then
+	fast=1
+fi
+
+echo "blkcg-fast-path: result kernel=${mode} fast=${fast} root_active=${root_active:-missing} nonroot_root=${nr_root:-missing} hint_set=${hint_set:-missing} hint_match=${hint_match:-missing} blkg=${blkg:-missing} online=${online:-missing} active=${active:-missing} hint_jiffies=${hint_jiffies:-missing} dev=${probe_dev:-missing} rios=${rios:-missing} rbytes=${rbytes:-missing} removed=${removed} after_active=${after_active:-missing} after_root=${after_root:-missing} tries=${tries}"
+
+if [ "$root_is_root" != 1 ]; then
+	fail 'the root read was not in the root cgroup'
+fi
+if [ "$nr_root" != 0 ] || [ "$blkg" != 1 ] || [ "$online" != 1 ]; then
+	fail 'non-root I/O did not leave an online blkg'
+fi
+if [ -z "$rios" ] || [ "$rios" = 0 ] || [ -z "$rbytes" ] || [ "$rbytes" = 0 ]; then
+	fail 'io.stat did not charge the non-root cgroup'
+fi
+if [ "$removed" != 1 ] || [ "$after_root" != 1 ]; then
+	fail 'the cgroup was not removed'
+fi
+if [ "$mode" = new ]; then
+	if [ "$root_active" != 0 ]; then
+		fail 'the key was already on before a non-root blkcg existed'
+	fi
+	if [ "$fast" != 1 ]; then
+		fail 'non-root I/O did not take the fast path'
+	fi
+	if [ "$after_active" != 1 ]; then
+		fail 'the key did not stay on after the cgroup was removed'
+	fi
+	echo 'ok non-root I/O took the fast path'
+elif [ "$mode" = old ]; then
+	if [ "$root_active" != absent ] || [ "$active" != absent ] ||
+		[ "$hint_jiffies" != absent ] || [ "$after_active" != absent ]; then
+		fail 'the unpatched kernel exposed the fast path'
+	fi
+	if [ "$hint_set" != 0 ] || [ "$hint_match" != 0 ] || [ "$fast" != 0 ]; then
+		fail 'the unpatched kernel stored a blkg hint'
+	fi
+	echo 'ok non-root I/O left the hint clear'
+fi
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "blkcg-fast-path: debug_locks=${locks:-missing}"
+if [ "$locks" != 1 ]; then
+	fail 'debug_locks is not 1'
+fi
+echo "blkcg-fast-path: init $failed checks failed"
+sleep 1
+poweroff -f
