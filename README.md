@@ -109,6 +109,29 @@ for GCC and Clang and strict-replay verified. Live PL1/PL2 persistence
 across hibernation needs physical Intel laptop hardware (`rgx1gen11`,
 `rglat5340`, `rgSURFLat`). The notes are in `CHANGELOG.md`.
 `0153` shipped in 7.4-21. Its before and after are in `CHANGELOG.md`.
+`0156` is unreleased. Its before and after are in `CHANGELOG.md`.
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. That guest has no RAM
+above 4 GiB, so `ZONE_NORMAL` is empty and those boots do not show a
+Normal-zone bulk allocation. The sysctl still comes up 0. At 0, capture
+refuses a HIGHATOMIC page and converts a whole block it takes, and a
+`GFP_KERNEL` bulk allocation whose preferred zone is `ZONE_NORMAL`
+gets `ALLOC_NOFRAGMENT` when DMA32 is populated below it. An audit of
+this harness on a 6 GiB guest, with the probe asking for `GFP_KERNEL`,
+measured `flags_off=0x901` and `bulk_off=1` with the patch, and
+`flags_off=0x1` and `bulk_off=0` without it.
+`no_partial_pageblock_steal()` is the shared test. `0083` edits
+`__free_pages_prepare()` only in `mm/page_alloc.c`. 7.4 also lacks
+`bfbc73f7588a` and `c0b1c272333d`, so `__compact_finished()` can still
+accept a partial foreign block that capture and the freelists refuse.
+That is an efficiency gap.
+Without the patch the result was
+`defrag-mode: result kernel=old sysctl_default=0 sysctl_on=1 sysctl_off=0 sysctl_reject=1 restored=0 initial=0 seen_off=1 flags_off=0x1 bulk_off=0 seen_on=1 flags_on=0x1 bulk_on=0 partial=1 highatomic=1 block_alloc=1 block_capture=1 converted=0 block_order=9 grouped=1 nof_mask=0x100 enabled=1`.
+With the patch the result was
+`defrag-mode: result kernel=new sysctl_default=0 sysctl_on=1 sysctl_off=0 sysctl_reject=1 restored=0 initial=0 seen_off=1 flags_off=0x801 bulk_off=0 seen_on=1 flags_on=0x901 bulk_on=1 partial=0 highatomic=0 block_alloc=1 block_capture=1 converted=1 block_order=9 grouped=1 nof_mask=0x100 enabled=1`.
+`debug_locks` stayed 1. `bulk_on=0` without the patch and `bulk_on=1`
+with it. `partial=1` and `highatomic=1` and `converted=0` without it.
+`partial=0` and `highatomic=0` and `converted=1` with it.
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
