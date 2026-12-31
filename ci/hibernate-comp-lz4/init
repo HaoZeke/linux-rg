@@ -74,9 +74,9 @@ if [ "$failed" -eq 0 ]; then
 	}
 fi
 
-# test_resume prints while the console is live. Quiet it and drain the
-# UART before the result line. A resume printk otherwise lands on
-# hibernate-comp: state_rc=0, and the host match is the whole line.
+# test_resume prints while the console is live. The command line sets
+# ignore_loglevel, so dmesg -n 1 alone does not hold those messages
+# back. Clear it, then drain, before either result line.
 state_rc=skipped
 if [ "$failed" -eq 0 ]; then
 	if echo disk >/sys/power/state; then
@@ -84,6 +84,13 @@ if [ "$failed" -eq 0 ]; then
 	else
 		state_rc=1
 	fi
+fi
+if [ ! -w /sys/module/printk/parameters/ignore_loglevel ]; then
+	echo 'FAIL  ignore_loglevel is not writable'
+	failed=$((failed + 1))
+elif ! echo 0 >/sys/module/printk/parameters/ignore_loglevel; then
+	echo 'FAIL  could not clear ignore_loglevel'
+	failed=$((failed + 1))
 fi
 quiet=0
 dmesg -n 1 || quiet=1
@@ -110,6 +117,7 @@ dmesg || {
 	failed=$((failed + 1))
 }
 
+console-drain || sleep 1
 printf 'hibernate-comp: init %s checks failed\n' "$failed"
 console-drain || sleep 1
 sync

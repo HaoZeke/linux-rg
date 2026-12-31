@@ -89,13 +89,16 @@ grep -q 'console-drain.c' ci/hibernate-comp-lz4/run.sh ||
 	fail 'the initramfs has no console drain'
 # state_rc is printed only after the UART drain. A resume printk that
 # shares that line used to fail the exact-line match on the runner.
-python3 - ci/hibernate-comp-lz4/init <<'PY' || fail 'state_rc is printed before the console drain'
+python3 - ci/hibernate-comp-lz4/init <<'PY' || fail 'state_rc is printed before the console is quiet'
 import sys
 text = open(sys.argv[1], encoding="ascii").read()
 state = text.find("echo disk >/sys/power/state")
-drain = text.find("console-drain", state)
+quiet = text.find("ignore_loglevel", state)
+drain = text.find("console-drain", quiet if quiet >= 0 else state)
 result = text.find("hibernate-comp: state_rc=", drain)
-if state < 0 or drain < 0 or result < 0 or not (state < drain < result):
+if state < 0 or quiet < 0 or drain < 0 or result < 0:
+    raise SystemExit(1)
+if not (state < quiet < drain < result):
     raise SystemExit(1)
 PY
 grep -q 'parameters/compressor' ci/hibernate-comp-lz4/init ||

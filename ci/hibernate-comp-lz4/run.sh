@@ -183,6 +183,12 @@ EOF
 	out=$(verdict "$bad" lzo 0 2>&1 || true)
 	grep -q 'test_resume did not return success' <<<"$out" ||
 		die "a printk on the state_rc line was accepted: $out"
+	bad=$tmp/joined-init.log
+	sed 's/^hibernate-comp: init 0 checks failed$/hibernate-comp: init 0 checks failed[    1.652587] ata2: found unknown device (class 0)/' \
+		"$tmp/lzo.log" >"$bad"
+	out=$(verdict "$bad" lzo 0 2>&1 || true)
+	grep -q 'the guest did not pass' <<<"$out" ||
+		die "a printk on the init line was accepted: $out"
 	gcc -O2 -Wall -Wextra -Werror -Wunused -static -o "$tmp/console-drain" \
 		"$here/console-drain.c"
 	"$tmp/console-drain"
