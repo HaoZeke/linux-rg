@@ -5,6 +5,50 @@ reason for each patch.
 
 ## Unreleased
 
+- `rgx1gen11.config` selects LZ4 for the hibernation image. The base
+  `config.x86_64` keeps `CONFIG_HIBERNATION_COMP_LZO=y`,
+  `# CONFIG_HIBERNATION_COMP_LZ4 is not set`, and
+  `CONFIG_HIBERNATION_DEF_COMP="lzo"`. The X1 overlay sets
+  `CONFIG_HIBERNATION_COMP_LZ4=y`, clears the LZO choice, and sets
+  `CONFIG_HIBERNATION_DEF_COMP="lz4"`. `CONFIG_CRYPTO_LZ4=y` is already
+  set in the base, and `CONFIG_CRYPTO_LZO=y` stays set because
+  hibernation selects it. The compressor string has no Kconfig prompt,
+  so `olddefconfig` follows the choice and rewrites a stale `lzo`
+  string. `rglat5340`, `rgSURFLat`, `rgam5terra`, `generic`, and
+  `warp-guest` do not mention the choice, so they stay on LZO.
+  There is no new patch. Nothing in the series edits `kernel/power`.
+  `rgx1gen11-hibernate-image-size` still writes 8 GiB. An image that
+  does not fit fails hibernation.
+  `ci/hibernate-comp-lz4` checks the resolved choice and boots
+  `test_resume`.
+- One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`,
+  2 vCPUs, 1 GiB, and a 2 GiB virtio swap. The guest is
+  `x86_64_defconfig` plus the compressor lines the profile resolves
+  to, not the full laptop image. The initrd runs `mkswap`, `swapon`,
+  and `test_resume`. It does not write the compressor parameter.
+  Both images printed
+  `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+- With LZO the guest printed `hibernate-comp: parameter lzo`,
+  `PM: Using 1 thread(s) for lzo compression`, and
+  `PM: Using 1 thread(s) for lzo decompression`.
+  The image was 13502 pages. The kernel printed
+  `PM: hibernation: Wrote 54008 kbytes in 0.80 seconds (67.51 MB/s)`,
+  `PM: Image size after compression: 19753 kbytes`, and
+  `PM: hibernation: Read 54008 kbytes in 0.66 seconds (81.83 MB/s)`.
+- With LZ4 the guest printed `hibernate-comp: parameter lz4`,
+  `PM: Using 1 thread(s) for lz4 compression`, and
+  `PM: Using 1 thread(s) for lz4 decompression`.
+  The image was 13473 pages. The kernel printed
+  `PM: hibernation: Wrote 53892 kbytes in 0.56 seconds (96.23 MB/s)`,
+  `PM: Image size after compression: 20866 kbytes`, and
+  `PM: hibernation: Read 53892 kbytes in 0.67 seconds (80.43 MB/s)`.
+- Both guests printed `hibernate-comp: state_rc=0` and
+  `hibernate-comp: init 0 checks failed`. Neither log has an Oops,
+  a BUG, or a panic. The page counts differ, so these times stay
+  with this pair. Repeated boots of the same guests did not keep
+  the write or read direction. One TCG boot does not measure resume
+  on the X1 disk or firmware. Speed on the X1 is unmeasured. The
+  compressed image was larger with LZ4.
 - `0154` takes one RCU lookup for a non-root blkcg and stores the blkg
   hint from the I/O path. It is Fengnan Chang's `f35d17334448`
   ("blk-cgroup: skip bio association until a non-root blkcg is created"),

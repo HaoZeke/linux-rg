@@ -1,0 +1,98 @@
+#!/bin/sh
+# First process of the guest. Swap is the virtio disk. test_resume writes
+# the hibernation image and reads it back in this boot. The compressor is
+# the kernel default. This script does not write the compressor parameter.
+export PATH=/bin
+failed=0
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev || {
+	echo 'FAIL  could not mount devtmpfs'
+	failed=$((failed + 1))
+}
+
+# Quiet the console before the marker. A printk between two writes
+# splits the compressor line. One printf keeps it on one line.
+dmesg -n 1 || {
+	echo 'FAIL  could not lower the console log level'
+	failed=$((failed + 1))
+}
+
+echo '=== the guest'
+uname -rv
+
+if [ -w /proc/sys/kernel/hung_task_timeout_secs ]; then
+	echo 600 >/proc/sys/kernel/hung_task_timeout_secs || {
+		echo 'FAIL  could not set hung_task_timeout_secs'
+		failed=$((failed + 1))
+	}
+fi
+
+if [ -r /sys/module/hibernate/parameters/compressor ]; then
+	param=$(tr -d ' \t\r\n' </sys/module/hibernate/parameters/compressor)
+	printf 'hibernate-comp: parameter %s\n' "$param"
+else
+	echo 'FAIL  hibernate compressor parameter is missing'
+	failed=$((failed + 1))
+fi
+
+if [ ! -b /dev/vda ]; then
+	echo 'FAIL  /dev/vda is missing'
+	ls -l /dev
+	failed=$((failed + 1))
+else
+	if ! mkswap /dev/vda >/dev/null; then
+		echo 'FAIL  mkswap failed'
+		failed=$((failed + 1))
+	elif ! swapon /dev/vda; then
+		echo 'FAIL  swapon failed'
+		failed=$((failed + 1))
+	else
+		echo 'hibernate-comp: swap on'
+	fi
+fi
+
+if [ ! -w /sys/power/disk ]; then
+	echo 'FAIL  /sys/power/disk is missing'
+	failed=$((failed + 1))
+else
+	if ! echo test_resume >/sys/power/disk; then
+		echo 'FAIL  could not select test_resume'
+		failed=$((failed + 1))
+	fi
+	printf 'hibernate-comp: disk '
+	tr -d '\n' </sys/power/disk
+	printf '\n'
+fi
+
+if [ "$failed" -eq 0 ]; then
+	dmesg -n 8 || {
+		echo 'FAIL  could not raise the console log level'
+		failed=$((failed + 1))
+	}
+fi
+
+if [ "$failed" -eq 0 ]; then
+	if echo disk >/sys/power/state; then
+		echo 'hibernate-comp: state_rc=0'
+	else
+		echo 'hibernate-comp: state_rc=1'
+		echo 'FAIL  test_resume returned an error'
+		failed=$((failed + 1))
+	fi
+else
+	echo 'hibernate-comp: state_rc=skipped'
+	echo 'FAIL  test_resume was not started'
+	failed=$((failed + 1))
+fi
+
+echo '=== dmesg'
+dmesg || {
+	echo 'FAIL  dmesg failed'
+	failed=$((failed + 1))
+}
+
+echo "hibernate-comp: init $failed checks failed"
+sync
+poweroff -f

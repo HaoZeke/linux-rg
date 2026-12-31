@@ -1,0 +1,75 @@
+name: hibernation compressor
+
+# rgx1gen11 selects LZ4 for the hibernation image. The base config stays
+# on LZO. Both guests are x86_64 defconfig plus that choice. test_resume
+# writes the image to a virtio swap disk and reads it back. QEMU uses kvm
+# when the runner has it, and TCG otherwise. There is no patch.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - config.x86_64
+      - rgx1gen11.config
+      - 'ci/hibernate-comp-lz4/**'
+      - .github/workflows/hibernate-comp-lz4.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: hibernate-comp-lz4-${{ hashFiles('ci/hibernate-comp-lz4/guest.config', 'rgx1gen11.config') }}
+          restore-keys: hibernate-comp-lz4-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch
+          if [ -c /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build both compressors
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH COMP=lzo \
+            ci/hibernate-comp-lz4/run.sh "$tree" ~/work/lzo
+          PATH=/usr/lib/ccache:$PATH COMP=lz4 \
+            ci/hibernate-comp-lz4/run.sh "$tree" ~/work/lz4
+      - name: test_resume on both kernels
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 TIMEOUT=900
+          COMP=lzo ci/hibernate-comp-lz4/run.sh "$tree" ~/work/lzo
+          COMP=lz4 ci/hibernate-comp-lz4/run.sh "$tree" ~/work/lz4
+          grep -H -E 'PM: Using |^hibernate-comp guest:' \
+            ~/work/lzo/serial.log ~/work/lz4/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hibernate-comp-lz4
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
