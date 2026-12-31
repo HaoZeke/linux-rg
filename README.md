@@ -247,6 +247,11 @@ GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and from Clang
 replay with `patch -Np1 -F0` and unique context. A live HDA link
 mismatch on the three laptops is not what this guest measures.
 
+`0160` is not in a tagged version yet. It puts the BFQ queue reference
+that a second delayed stable merge overwrites, so a cgroup that was
+removed after its tasks moved no longer keeps a dying io css until
+reboot. Its before and after are in `CHANGELOG.md`.
+
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -392,6 +397,7 @@ block does not match.
 | 0157 | mm: page_alloc: make watermark and compaction checks honour ALLOC_NOFRAGMENT | Kiryl Shutsemau (Meta) <kas@kernel.org>: Linux 7.4 does not contain Kiryl Shutsemau's bfbc73f7588a5605c028c0f132e4b800a10839c4 ("mm: page_alloc: add a watermark check that knows the migratetype") or c0b1c272333dafa5a947b1762f326f0871136ffa ("mm: page_alloc: make the high-order watermark check honour ALLOC_NOFRAGMENT"). commit c0b1c272333d |
 | 0158 | mm/mglru: prefetch the previous folio in scan_folios() | Ridong Chen <chenridong@xiaomi.com>: isolate_lru_folios() and inc_min_seq() prefetch the next folio on the list while walking it, but scan_folios() does not. scan_folios() runs under the lruvec lock, so the cache miss on each folio's flags and lru fields is paid while the lock is held. commit 95f73c733d6c |
 | 0159 | ASoC: SOF: Intel: hda: Fix NULL deref in hw_params and hw_free | Chen Yuxi <chenyuxi19@huawei.com>: When the topology and the machine driver DAI links do not match, the DAI widget may be missing and hda_dai_get_ops() returns NULL. commit 4c30a6661e53 |
+| 0160 | block, bfq: put the stable merge ref that a new one overwrites | Rohit Goswami <rgoswami@ieee.org>: Local fix for a bfq_queue reference leak that Linux 7.4 and mainline have. |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -1303,6 +1309,63 @@ TCG, not KVM. `ci/blk-cgroup-fast-path` runs that guest.
 | --- | --- | --- | --- |
 | `0154`, non-root cgroup read of virtio-blk | `fast=0` `hint_match=0` `active=absent` | `fast=1` `hint_match=1` `active=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The IOPS change is hardware-only |
 
+`0160` puts the BFQ queue reference that a second delayed stable merge
+overwrites. It is a local patch. Linux 7.4 and mainline at
+`f69035c81d74` have the leak. Only `block/bfq-iosched.c` changes. A
+delayed stable merge takes a reference on its target and stores the
+target in `stable_merge_bfqq` of the bic. When a task changes cgroup
+while its queue is shared or about to be merged, `bfq_sync_bfqq_move()`
+detaches the bic from that queue and leaves the stored target in place.
+The next I/O allocates a queue, and `bfq_do_or_sched_stable_merge()` can
+store another target over the first one, whose reference is then never
+dropped. The leaked queue pins its blkg and the blkg pins the io css, so
+the removed cgroup stays dying until reboot. The patch drops the old
+reference before the pointer is overwritten and after the new one is
+taken, so both may be the same queue. The detach came with
+`3bc5e683c67d` ("bfq: Split shared queues on move between cgroups"). The
+store without a check is from `430a67f9d616` ("block, bfq: merge bursts
+of newly-created queues"). That is read from the code, and no older
+kernel was booted. Only BFQ is affected, and only on a disk that is
+rotational or does not queue requests. On other disks BFQ merges at once
+and stores no target.
+
+One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
+KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN with
+stack instrumentation and lockdep. QEMU is 8.2.2. The kernel without the
+patch is the series `0000` through `0159`. No kernel hook is added. Each
+of 10 rounds starts three direct readers of 1500 blocks of 4 KiB in one
+cgroup, moves each of them to a second cgroup and back 10 times, waits
+for them, and removes both cgroups. The guest then waits up to 60 s for
+`nr_dying_subsys_io` in the root `cgroup.stat` to reach 0, and reads it
+again after the disk left BFQ. Without the patch the result was
+`bfq-stable-merge: result kernel=old rotational=1 removed=20 moves=600 rios=45000 start=0 peak=15 waited=60 nr_dying_subsys_io=15 after_none=15`.
+15 of the 20 removed cgroups kept their io css, also after BFQ was gone.
+With the patch the result was
+`bfq-stable-merge: result kernel=new rotational=1 removed=20 moves=600 rios=45000 start=0 peak=0 waited=0 nr_dying_subsys_io=0 after_none=0`.
+Neither guest reported a KASAN fault or a lockdep warning, and
+`debug_locks` stayed 1.
+
+Two more boots of each kernel ended with 20 and 19 dying without the
+patch and 0 and 0 with it. In boots of plain 7.4 with this workload 19
+and 20 of 20 stayed dying. The count depends on timing, and the harness
+only asks for more than 0 without the patch. Without BFQ, or with BFQ on
+a disk that is not rotational, no css stayed. `block/bfq-iosched.o` has
+no warning with `W=1` for GCC 13.3.0 or Clang 18.1.3, with generic KASAN
+and lockdep. The series is 135 patches, `0000` through `0160`, and
+replays with `patch -Np1 -F0`, with no fuzz and no ambiguous context.
+
+`CONFIG_MEMCG` is off in the guest. With it on, cgroup writeback can
+keep up to two more dying io css after buffered writes to the block
+device, until the device is written again. That is not a leak, and this
+patch does not change it. The shipping config leaves KASAN and lockdep
+off. The measured boots used TCG, not KVM. Hardware is unmeasured.
+`ci/bfq-stable-merge-leak` runs both guests. Drop the patch when the
+base kernel puts the reference itself.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
+
 `0155` takes a memory cgroup offline without aging its parent. It is Chris
 Mason's `9104a488e4d1` ("mm/mglru: reparent without aging the parent
 memcg"), which Linux 7.4 does not contain. Only `include/linux/mmzone.h`,
@@ -1773,6 +1836,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0157`, 256 faults of 64 KiB with `vm.defrag_mode=1` and nearly every free block of order 4 to 8 in other migratetypes | `begins=0` `scanned=0` `no_suitable=0` `success=0` `stall=493` `alloc=10` | `begins=98` `scanned=129024` `no_suitable=408` `success=82` `stall=98` `alloc=171` | the first of five QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 1 GiB, generic KASAN and lockdep. Over the five `alloc` was 9 to 14 without the patch and 63 to 193 with it, and it is not judged. `alloc=256` on both with the sysctl at 0. `debug_locks` stayed 1 |
 | `0158`, four threads reclaiming anonymous pages, five alternating boots | `reclaim_ms` median 19439 (17647 to 23334), hold median 783439.40 us (741362.55 to 861538.49) | `reclaim_ms` median 20603 (18290 to 23969), hold median 825687.97 us (781874.22 to 877490.31) | five alternating boots of each kernel, `qemu64,+3dnowprefetch,-hypervisor` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Each difference is smaller than either range. This guest does not show a faster reclaim or a shorter lock hold. `debug_locks` stayed 1 |
 | `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 134 patches, `0000` through `0159` |
+| `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest
@@ -1845,6 +1909,9 @@ runs on Mondays. The second list runs only when started by hand.
   `amd_prefcore` with no value, in a virtual machine
 - `.github/workflows/aslr-ro-after-init.yml` -- sub-page brk and stack entropy,
   and read-only init data, in a virtual machine
+- `.github/workflows/bfq-stable-merge-leak.yml` -- readers moved between cgroups
+  under BFQ and the cgroups removed, with `0160` and without it, with KASAN and
+  lockdep, in a virtual machine
 - `.github/workflows/boot.yml` -- the series in a virtual machine, plain and
   with KASAN
 - `.github/workflows/bore-cgroup-scale.yml` -- the BORE penalty in cgroups with

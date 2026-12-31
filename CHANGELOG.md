@@ -190,6 +190,60 @@ reason for each patch.
   7 percent slower on one hosted Zen 5 guest. No measurement was made on
   a 9950X. The comparison harness and its hand-started workflow are
   removed with the patch.
+- `0160` puts the BFQ queue reference that a second delayed stable merge
+  overwrites. It is a local patch. Linux 7.4 and mainline at
+  `f69035c81d74` have the leak. Only `block/bfq-iosched.c` changes. A
+  delayed stable merge takes a reference on its target and stores the
+  target in `stable_merge_bfqq` of the bic. When a task changes cgroup
+  while its queue is shared or about to be merged,
+  `bfq_sync_bfqq_move()` detaches the bic from that queue and leaves the
+  stored target in place. The next I/O allocates a queue, and
+  `bfq_do_or_sched_stable_merge()` can store another target over the
+  first one, whose reference is then never dropped. The leaked queue
+  pins its blkg and the blkg pins the io css, so the removed cgroup
+  stays dying until reboot. The patch drops the old reference before the
+  pointer is overwritten and after the new one is taken, so both may be
+  the same queue. The detach came with `3bc5e683c67d` ("bfq: Split
+  shared queues on move between cgroups"). The store without a check is
+  from `430a67f9d616` ("block, bfq: merge bursts of newly-created
+  queues"). That is read from the code, and no older kernel was booted.
+  Only BFQ is affected, and only on a disk that is rotational or does
+  not queue requests. On other disks BFQ merges at once and stores no
+  target.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic
+    KASAN with stack instrumentation and lockdep. QEMU is 8.2.2. The
+    kernel without the patch is the series `0000` through `0159`. No
+    kernel hook is added. Each of 10 rounds starts three direct readers
+    of 1500 blocks of 4 KiB in one cgroup, moves each of them to a
+    second cgroup and back 10 times, waits for them, and removes both
+    cgroups. The guest then waits up to 60 s for `nr_dying_subsys_io` in
+    the root `cgroup.stat` to reach 0, and reads it again after the disk
+    left BFQ. Without the patch the result was
+    `bfq-stable-merge: result kernel=old rotational=1 removed=20 moves=600 rios=45000 start=0 peak=15 waited=60 nr_dying_subsys_io=15 after_none=15`.
+    15 of the 20 removed cgroups kept their io css, also after BFQ was
+    gone. With the patch the result was
+    `bfq-stable-merge: result kernel=new rotational=1 removed=20 moves=600 rios=45000 start=0 peak=0 waited=0 nr_dying_subsys_io=0 after_none=0`.
+    Neither guest reported a KASAN fault or a lockdep warning, and
+    `debug_locks` stayed 1.
+  - Two more boots of each kernel ended with 20 and 19 dying without the
+    patch and 0 and 0 with it. In boots of plain 7.4 with this workload
+    19 and 20 of 20 stayed dying. The count depends on timing, and the
+    harness only asks for more than 0 without the patch. Without BFQ, or
+    with BFQ on a disk that is not rotational, no css stayed.
+  - `block/bfq-iosched.o` has no warning with `W=1` for GCC 13.3.0 or
+    Clang 18.1.3, with generic KASAN and lockdep. The series is 135
+    patches, `0000` through `0160`, and replays with `patch -Np1 -F0`,
+    with no fuzz and no ambiguous context. `CONFIG_MEMCG` is off in the
+    guest. With it on, cgroup writeback can keep up to two more dying io
+    css after buffered writes to the block device, until the device is
+    written again. That is not a leak, and this patch does not change
+    it. The shipping config leaves KASAN and lockdep off. The measured
+    boots used TCG, not KVM. Hardware is unmeasured.
+    `ci/bfq-stable-merge-leak` runs both guests. Drop the patch when the
+    base kernel puts the reference itself.
+  - The dying io css noted under `0154` in 7.4-22 are this leak. `0154`
+    neither causes it nor changes it. The records of `0154` now say so.
 
 ## 7.4-22 - 2026-12-31
 
@@ -274,10 +328,11 @@ reason for each patch.
     no RCU warning, and `debug_locks` stayed 1. After that stress, some
     io cgroup states were still dying 43 s later: 6 without this patch
     and 2 with it. Another boot with this patch still had 6 after 3 s.
-    Plain 7.4 was not tested. The shipping config leaves KASAN and
-    lockdep off. The measured boots used TCG, not KVM.
-    `ci/blk-cgroup-fast-path` runs that guest. The carried commit
-    message shortens the three upstream commit messages into one.
+    That is a BFQ reference leak that plain 7.4 also has. This patch
+    neither causes nor changes it, and `0160` fixes it. The shipping
+    config leaves KASAN and lockdep off. The measured boots used TCG,
+    not KVM. `ci/blk-cgroup-fast-path` runs that guest. The carried
+    commit message shortens the three upstream commit messages into one.
     Drop `0154` when the base kernel has f35d17334448, a1d4406472c2,
     and f3fa588da2a2.
 

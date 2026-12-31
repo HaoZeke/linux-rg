@@ -177,6 +177,7 @@ _patches=(
   0157-mm-compaction-watermark-nofragment.patch
   0158-mglru-scan-folios-prefetch.patch
   0159-sof-hda-dai-null-ops-guard.patch
+  0160-block-bfq-put-overwritten-stable-merge-ref.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

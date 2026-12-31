@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rohit Goswami <rgoswami@ieee.org>
+Date: Thu, 31 Dec 2026 00:00:00 +0000
+Subject: [PATCH] block, bfq: put the stable merge ref that a new one overwrites
+
+Local fix for a bfq_queue reference leak that Linux 7.4 and mainline have.
+
+A delayed stable merge takes a reference on the target bfq_queue and
+stores the queue in bic->bfqq_data[].stable_merge_bfqq. That reference is
+dropped when the merge is done or canceled, or when the bic exits.
+
+When a task changes cgroup while its bfqq is shared or about to be
+merged, bfq_sync_bfqq_move() detaches the bic from that bfqq and leaves a
+pending stable_merge_bfqq in place. The next I/O of the task allocates a
+new bfqq, and bfq_do_or_sched_stable_merge() may schedule another delayed
+merge for it. That stores the new target over the old pointer, and the
+reference on the old target can never be dropped.
+
+The leaked bfqq pins its blkg, and the blkg pins the io css, so the
+removed cgroup stays dying until reboot. Moving three readers between two
+cgroups under BFQ on a rotational disk is enough.
+
+Drop the pending reference before the pointer is overwritten. The
+reference on the new target is taken first, so the two may be the same
+queue. bfqd->lock is held, as for the other bfq_put_stable_ref() calls.
+
+Fixes: 3bc5e683c67d ("bfq: Split shared queues on move between cgroups")
+---
+ block/bfq-iosched.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/block/bfq-iosched.c b/block/bfq-iosched.c
+--- a/block/bfq-iosched.c
++++ b/block/bfq-iosched.c
+@@ -5804,6 +5804,10 @@ static struct bfq_queue *bfq_do_or_sched_stable_merge(struct bfq_data *bfqd,
+ 							 bic,
+ 							 last_bfqq_created);
+ 		else { /* schedule tentative stable merge */
++			struct bfq_iocq_bfqq_data *bfqq_data =
++				&bic->bfqq_data[last_bfqq_created->actuator_idx];
++			struct bfq_queue *old;
++
+ 			/*
+ 			 * get reference on last_bfqq_created,
+ 			 * to prevent it from being freed,
+@@ -5816,10 +5820,18 @@ static struct bfq_queue *bfq_do_or_sched_stable_merge(struct bfq_data *bfqd,
+ 			 */
+ 			last_bfqq_created->stable_ref++;
+ 			/*
++			 * A delayed merge may still be pending from a
++			 * bfqq that bfq_sync_bfqq_move() detached from
++			 * this bic. Drop its reference, because the
++			 * pointer to it is overwritten here.
++			 */
++			old = bfqq_data->stable_merge_bfqq;
++			if (old)
++				bfq_put_stable_ref(old);
++			/*
+ 			 * Record the bfqq to merge to.
+ 			 */
+-			bic->bfqq_data[last_bfqq_created->actuator_idx].stable_merge_bfqq =
+-				last_bfqq_created;
++			bfqq_data->stable_merge_bfqq = last_bfqq_created;
+ 		}
+ 	}
+ 
