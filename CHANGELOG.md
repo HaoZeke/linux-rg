@@ -97,7 +97,7 @@ reason for each patch.
   and hw_free"), which Linux 7.4 does not contain. Only
   `sound/soc/sof/intel/hda-dai.c` changes. The error path in
   `hda_dai_hw_params_data()` uses `dai->dev`. `fb79f7e11a77` is not
-  included. There is no `0157` or `0158`. The series is 132 patches,
+  included. There is no `0158`. The series is 133 patches,
   `0000` through `0159`. The SOF driver on `rgx1gen11`, `rglat5340`,
   and `rgSURFLat` is the one this change guards.
   - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
@@ -115,7 +115,7 @@ reason for each patch.
     `make W=1` of `sound/soc/sof/intel/hda-dai.o`, without the probe,
     reported 0 warnings from GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`
     and from Clang `Ubuntu clang version 18.1.3 (1ubuntu1)`.
-    The series of 132 patches replays with `patch -Np1 -F0` and unique
+    The series of 133 patches replays with `patch -Np1 -F0` and unique
     context, with 0 rejects and 0 fuzz.
   - Without the patch each child is killed. The log has
     `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`

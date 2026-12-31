@@ -215,7 +215,7 @@ used TCG, not KVM.
 `hda_dai_hw_free()` when the DAI widget is missing. It is Chen Yuxi's
 `4c30a6661e53`. Only `sound/soc/sof/intel/hda-dai.c` changes. The
 hw_params error path uses `dai->dev`. `fb79f7e11a77` is not included.
-There is no `0157` or `0158`. The series is 132 patches, `0000` through
+There is no `0158`. The series is 133 patches, `0000` through
 `0159`. The SOF driver on `rgx1gen11`, `rglat5340`, and `rgSURFLat` is
 the one this change guards.
 One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no
@@ -237,7 +237,7 @@ With the patch the log has `sof-hda-null-ops: params ret=-22` and
 with `sof-hda-null-ops: debug_locks_after=1`.
 `make W=1` of `sound/soc/sof/intel/hda-dai.o` reported 0 warnings from
 GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and from Clang
-`Ubuntu clang version 18.1.3 (1ubuntu1)`. The 132 patches
+`Ubuntu clang version 18.1.3 (1ubuntu1)`. The 133 patches
 replay with `patch -Np1 -F0` and unique context. A live HDA link
 mismatch on the three laptops is not what this guest measures.
 
@@ -1768,7 +1768,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0155`, five cgroups removed under reclaim from the parent, 60 s limit | `stalled=4`, `max_offline_ms=60024`, `max_other_cgroup_ms=59398` | `stalled=0`, `max_offline_ms=997`, `max_other_cgroup_ms=404` | one QEMU TCG boot of each kernel, `qemu64,-hypervisor`, 16 vCPUs, 2 GiB, generic KASAN and lockdep |
 | `0156`, bulk allocation and capture with the sysctl at 0 and at 1 | `bulk_on=0` `partial=1` `highatomic=1` `converted=0` `flags_off=0x1` | `bulk_on=1` `partial=0` `highatomic=0` `converted=1` `flags_off=0x801` `flags_on=0x901` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `bulk_off=0` on both. A 6 GiB audit with `GFP_KERNEL` measured `flags_off=0x901` and `bulk_off=1` with the patch, and `flags_off=0x1` and `bulk_off=0` without it. `debug_locks` stayed 1 |
 | `0157`, 256 faults of 64 KiB with `vm.defrag_mode=1` and nearly every free block of order 4 to 8 in other migratetypes | `begins=0` `scanned=0` `no_suitable=0` `success=0` `stall=493` `alloc=10` | `begins=98` `scanned=129024` `no_suitable=408` `success=82` `stall=98` `alloc=171` | the first of five QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 1 GiB, generic KASAN and lockdep. Over the five `alloc` was 9 to 14 without the patch and 63 to 193 with it, and it is not judged. `alloc=256` on both with the sysctl at 0. `debug_locks` stayed 1 |
-| `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 132 patches, `0000` through `0159` |
+| `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 133 patches, `0000` through `0159` |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest

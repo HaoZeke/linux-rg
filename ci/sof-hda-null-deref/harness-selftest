@@ -49,9 +49,12 @@ seen = False
 ok = False
 for line in lines:
     if line == "  0156-mm-defrag-mode-bulk-capture.patch":
-        seen = True
+        seen = "0156"
         continue
-    if seen and line == "  0159-sof-hda-dai-null-ops-guard.patch":
+    if seen == "0156" and line == "  0157-mm-compaction-watermark-nofragment.patch":
+        seen = "0157"
+        continue
+    if seen == "0157" and line == "  0159-sof-hda-dai-null-ops-guard.patch":
         ok = True
         break
     if seen and line == ")":
@@ -63,9 +66,10 @@ PY
 patch=0159-sof-hda-dai-null-ops-guard.patch
 [[ -f $patch ]] || fail "missing $patch"
 grep -qx "  $patch" PKGBUILD || fail "$patch missing from PKGBUILD _patches"
-order_0159 PKGBUILD || fail "0159 is not after 0156 in PKGBUILD"
-! grep -q '0157-' PKGBUILD || fail "0157 is not a patch in this series"
+order_0159 PKGBUILD || fail "0159 is not after 0157, which follows 0156"
 ! grep -q '0158-' PKGBUILD || fail "0158 is not a patch in this series"
+npatch=$(sed -n '/^_patches=(/,/^)/p' PKGBUILD | grep -c '^  [0-9]')
+[[ $npatch -eq 133 ]] || fail "expected 133 patches, found $npatch"
 
 if ! python3 - "$patch" ci/sof-hda-null-deref/init ci/sof-hda-null-deref/run.sh \
 	ci/sof-hda-null-deref/w1.sh ci/sof-hda-null-deref/guest.config \
@@ -201,6 +205,10 @@ bash "$dir/run.sh" --selftest
 bash "$dir/w1.sh" --selftest
 
 names_0159 CHANGELOG.md || fail "0159 is not under Unreleased or a 7.4 release"
+grep -q '0159-sof-hda-dai-null-ops-guard.patch' docs/patches.org ||
+	fail "docs/patches.org has no 0159 row"
+grep -q -F 'Drop the patch when the base kernel has 4c30a6661e53' docs/patches.org ||
+	fail "docs/patches.org does not say when to drop 0159"
 for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
 	grep -q '4c30a6661e53' "$doc" || fail "$doc does not name 4c30a6661e53"
 	grep -q 'hda_dai_hw_params_data' "$doc" || fail "$doc does not name hda_dai_hw_params_data"
@@ -218,7 +226,7 @@ for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
 	grep -q -F 'params_ret=-22' "$doc" || fail "$doc does not record the clean return"
 	grep -q -F 'debug_locks_after=1' "$doc" || fail "$doc does not record debug_locks staying on"
 	grep -q -F 'debug_locks_after=0' "$doc" || fail "$doc does not record debug_locks dropping"
-	grep -q -F '132 patches' "$doc" || fail "$doc does not record the series count"
+	grep -q -F '133 patches' "$doc" || fail "$doc does not record the series count"
 	grep -q -F 'Ubuntu clang version 18.1.3 (1ubuntu1)' "$doc" ||
 		fail "$doc does not record the Clang W=1 result"
 done
