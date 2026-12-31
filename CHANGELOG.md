@@ -45,8 +45,10 @@ reason for each patch.
 - Both guests printed `hibernate-comp: state_rc=0` and
   `hibernate-comp: init 0 checks failed`. Neither log has an Oops,
   a BUG, or a panic. The page counts differ, so these times stay
-  with this pair. One TCG boot does not measure resume on the X1
-  disk or firmware. The compressed image was larger with LZ4.
+  with this pair. Repeated boots of the same guests did not keep
+  the write or read direction. One TCG boot does not measure resume
+  on the X1 disk or firmware. Speed on the X1 is unmeasured. The
+  compressed image was larger with LZ4.
 - `0154` takes one RCU lookup for a non-root blkcg and stores the blkg
   hint from the I/O path. It is Fengnan Chang's `f35d17334448`
   ("blk-cgroup: skip bio association until a non-root blkcg is created"),

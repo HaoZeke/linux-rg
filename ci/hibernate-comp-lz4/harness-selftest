@@ -26,6 +26,13 @@ lz4_lines=(
 	'# CONFIG_HIBERNATION_COMP_LZO is not set'
 	'CONFIG_HIBERNATION_DEF_COMP="lz4"'
 )
+# The LZ4 choice with the compressor string still set to lzo.
+# olddefconfig rewrites that string to lz4.
+stale_lz4=(
+	'CONFIG_HIBERNATION_COMP_LZ4=y'
+	'# CONFIG_HIBERNATION_COMP_LZO is not set'
+	'CONFIG_HIBERNATION_DEF_COMP="lzo"'
+)
 
 for line in "${lzo_lines[@]}"; do
 	has "$line" config.x86_64 || fail "base config lost $line"
@@ -122,7 +129,14 @@ resolve() {
 	mkdir -p "$odir"
 	cp -- "$work/base.config" "$odir/.config"
 	if [[ $label == lz4 ]]; then
-		printf '%s\n' "${lz4_lines[@]}" >>"$odir/.config"
+		printf '%s\n' "${stale_lz4[@]}" >>"$odir/.config"
+		has 'CONFIG_HIBERNATION_COMP_LZ4=y' "$odir/.config" ||
+			fail 'lz4 input lost the choice'
+		has 'CONFIG_HIBERNATION_DEF_COMP="lzo"' "$odir/.config" ||
+			fail 'lz4 input lost the stale string'
+		if has 'CONFIG_HIBERNATION_DEF_COMP="lz4"' "$odir/.config"; then
+			fail 'lz4 input already had the rewritten string'
+		fi
 	fi
 	if ! make -C "$src" O="$odir" ARCH=x86 olddefconfig >"$odir/olddefconfig.log" 2>&1; then
 		tail -n 40 "$odir/olddefconfig.log" >&2 || true
@@ -152,20 +166,26 @@ resolve() {
 	has 'CONFIG_CRYPTO_LZO=y' "$odir/.config" || fail "$label dropped CONFIG_CRYPTO_LZO"
 }
 
-# The shipping base file, then the same file with the X1 lines appended.
-# A choice with a stale compressor string is rewritten to the choice.
+# The shipping base file, then the same file with the X1 choice and a
+# stale lzo string. olddefconfig rewrites the string to the choice.
 cp -- "$repo/config.x86_64" "$work/base.config"
 resolve lzo
 resolve lz4
 
-# defconfig plus the same pins, which is what the guest boots.
+# defconfig plus the guest fragment. The LZ4 input keeps a stale lzo
+# string, and olddefconfig rewrites it. That is the guest that boots.
 make -C "$src" O="$work/def" ARCH=x86 defconfig >"$work/def.log" 2>&1
 cp -- "$work/def/.config" "$work/def-lzo.config"
 cp -- "$work/def/.config" "$work/def-lz4.config"
 cat -- ci/hibernate-comp-lz4/guest.config >>"$work/def-lzo.config"
 cat -- ci/hibernate-comp-lz4/guest.config >>"$work/def-lz4.config"
 printf '%s\n' "${lzo_lines[@]}" >>"$work/def-lzo.config"
-printf '%s\n' "${lz4_lines[@]}" >>"$work/def-lz4.config"
+printf '%s\n' "${stale_lz4[@]}" >>"$work/def-lz4.config"
+has 'CONFIG_HIBERNATION_DEF_COMP="lzo"' "$work/def-lz4.config" ||
+	fail 'guest LZ4 input lost the stale string'
+if has 'CONFIG_HIBERNATION_DEF_COMP="lz4"' "$work/def-lz4.config"; then
+	fail 'guest LZ4 input already had the rewritten string'
+fi
 cp -- "$work/def-lzo.config" "$work/def/.config"
 make -C "$src" O="$work/def" ARCH=x86 olddefconfig >"$work/def-lzo.log" 2>&1
 for line in "${lzo_lines[@]}"; do
