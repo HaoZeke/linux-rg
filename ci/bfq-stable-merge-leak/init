@@ -1,0 +1,156 @@
+#!/bin/sh
+# First process. bfqleak.kernel is old without 0160 and new with it.
+#
+# Each round makes two cgroups, starts three direct readers of the virtio
+# disk under BFQ, and moves them back and forth while they read. The
+# readers exit and both cgroups are removed. A bfq_queue that keeps a
+# reference pins the io css of its cgroup, and the root cgroup.stat counts
+# that css in nr_dying_subsys_io. Nothing here writes to the disk.
+export PATH=/bin
+failed=0
+rounds=10
+readers=3
+wait_s=60
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail 'cgroup2 did not mount'
+cg=/sys/fs/cgroup
+queue=/sys/block/vda/queue
+
+stat_of() {
+	sed -n "s/^$1 //p" "$cg/cgroup.stat"
+}
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'bfq-stable-merge: kasan on'
+else
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'bfq-stable-merge: lockdep on'
+else
+	fail 'lockdep is off'
+fi
+
+mode=$(sed -n 's/.*bfqleak\.kernel=\([^ ]*\).*/\1/p' /proc/cmdline | head -n 1)
+echo "bfq-stable-merge: mode=${mode:-missing}"
+case "$mode" in
+old | new) ;;
+*) fail 'kernel mode is not old or new' ;;
+esac
+
+[ -b /dev/vda ] || fail '/dev/vda is missing'
+# BFQ only delays a stable merge when the disk is rotational or does not
+# queue requests.
+echo 1 >"$queue/rotational" || fail 'could not mark the disk rotational'
+rotational=$(cat "$queue/rotational")
+echo bfq >"$queue/scheduler" || fail 'could not select bfq'
+echo "bfq-stable-merge: scheduler $(cat "$queue/scheduler")"
+grep -q '\[bfq\]' "$queue/scheduler" || fail 'bfq is not the scheduler'
+echo '+io' >"$cg/cgroup.subtree_control" ||
+	fail 'could not enable the io controller'
+
+start=$(stat_of nr_dying_subsys_io)
+echo "bfq-stable-merge: start nr_dying_subsys_io=${start:-missing}"
+
+peak=0
+moves=0
+rios=0
+removed=0
+r=0
+while [ "$r" -lt "$rounds" ]; do
+	mkdir "$cg/a$r" "$cg/b$r" || fail "could not create the cgroups of round $r"
+	pids=''
+	j=0
+	while [ "$j" -lt "$readers" ]; do
+		(
+			echo 0 >"$cg/a$r/cgroup.procs"
+			exec dd if=/dev/vda of=/dev/null bs=4096 count=1500 \
+				iflag=direct status=none
+		) &
+		pids="$pids $!"
+		j=$((j + 1))
+	done
+	# A reader that has exited cannot be moved, and is not counted.
+	n=0
+	while [ "$n" -lt 10 ]; do
+		for to in b a; do
+			for p in $pids; do
+				if echo "$p" 2>/dev/null >"$cg/$to$r/cgroup.procs"; then
+					moves=$((moves + 1))
+				fi
+			done 2>/dev/null
+		done
+		n=$((n + 1))
+	done
+	for p in $pids; do
+		wait "$p" || fail "a reader failed in round $r"
+	done
+	for c in "a$r" "b$r"; do
+		got=$(sed -n 's/.* rios=\([0-9]*\).*/\1/p' "$cg/$c/io.stat" | head -n 1)
+		rios=$((rios + ${got:-0}))
+		if rmdir "$cg/$c"; then
+			removed=$((removed + 1))
+		else
+			fail "could not remove $c"
+		fi
+	done
+	dying=$(stat_of nr_dying_subsys_io)
+	echo "bfq-stable-merge: round=$r nr_dying_subsys_io=${dying:-missing}"
+	[ "${dying:-0}" -le "$peak" ] || peak=$dying
+	r=$((r + 1))
+done
+
+# Removal is asynchronous. A css with no reference left goes away here.
+waited=0
+dying=$(stat_of nr_dying_subsys_io)
+while [ "${dying:-1}" != 0 ] && [ "$waited" -lt "$wait_s" ]; do
+	sleep 1
+	waited=$((waited + 1))
+	dying=$(stat_of nr_dying_subsys_io)
+done
+echo "bfq-stable-merge: waited=${waited} nr_dying_subsys_io=${dying:-missing}"
+
+# Leaving BFQ frees the scheduler and every bfq_io_cq.
+echo none >"$queue/scheduler" || fail 'could not leave bfq'
+sleep 10
+after=$(stat_of nr_dying_subsys_io)
+
+echo "bfq-stable-merge: result kernel=${mode:-missing} rotational=${rotational:-missing} removed=${removed} moves=${moves} rios=${rios} start=${start:-missing} peak=${peak} waited=${waited} nr_dying_subsys_io=${dying:-missing} after_none=${after:-missing}"
+
+if [ "$mode" = new ]; then
+	if [ "$dying" = 0 ] && [ "$after" = 0 ]; then
+		echo 'ok nr_dying_subsys_io returned to 0'
+	else
+		fail 'removed cgroups are still dying'
+	fi
+elif [ "$mode" = old ]; then
+	if [ "${dying:-0}" -gt 0 ] && [ "${after:-0}" -gt 0 ]; then
+		echo 'ok the removed cgroups stay dying without 0160'
+	else
+		fail 'the kernel without 0160 did not leak'
+	fi
+fi
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "bfq-stable-merge: debug_locks=${locks:-missing}"
+[ "$locks" = 1 ] || fail 'debug_locks is not 1'
+echo "bfq-stable-merge: init $failed checks failed"
+sleep 1
+poweroff -f
