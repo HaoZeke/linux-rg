@@ -107,12 +107,18 @@ check_result() {
 			return 1
 		}
 	else
-		[[ ${n[begins]} -gt 0 && ${n[scanned]} -gt 0 && ${n[success]} -gt 0 ]] || {
+		[[ ${n[begins]} -gt 0 ]] || {
 			printf 'FAIL: the watermark check did not honour ALLOC_NOFRAGMENT: %s\n' "$line" >&2
 			return 1
 		}
+		# With the watermark half alone each compaction begins and then
+		# ends at the first pageblock, on a free page it may not take.
 		[[ ${n[no_suitable]} -gt 0 ]] || {
 			printf 'FAIL: __compact_finished did not honour ALLOC_NOFRAGMENT: %s\n' "$line" >&2
+			return 1
+		}
+		[[ ${n[scanned]} -gt 0 && ${n[success]} -gt 0 ]] || {
+			printf 'FAIL: compaction made no folio: %s\n' "$line" >&2
 			return 1
 		}
 	fi
@@ -169,7 +175,7 @@ check_log() {
 }
 
 selftest() {
-	local tmp old new off out st
+	local tmp old new half off out st
 
 	tmp=$(mktemp -d)
 	gcc -O2 -Wall -Wextra -Werror -Wunused -static -o "$tmp/console-drain" \
@@ -215,8 +221,11 @@ EOF
 	rejects "$tmp/bad.log" old 'the unpatched kernel compacted'
 	rejects "$tmp/new.log" old 'no single old result'
 	# The watermark half alone.
-	sed 's/no_suitable=300/no_suitable=0/' "$tmp/new.log" >"$tmp/bad.log"
+	half='faults=256 alloc=13 fallback=243 stall=487 fail=487 success=0 scanned=0 tries=487 begins=487 finished=487 no_suitable=0 fin_success=487 foreign=45808 whole=0 bad=0'
+	sample new "$half" "$tmp/bad.log"
 	rejects "$tmp/bad.log" new '__compact_finished did not honour'
+	sed 's/success=70/success=0/' "$tmp/new.log" >"$tmp/bad.log"
+	rejects "$tmp/bad.log" new 'compaction made no folio'
 	sed 's/tries=492/tries=0/' "$tmp/old.log" >"$tmp/bad.log"
 	rejects "$tmp/bad.log" old 'direct compaction was not reached'
 	sed 's/alloc=256 fallback=0/alloc=255 fallback=1/' "$tmp/new.log" >"$tmp/bad.log"
