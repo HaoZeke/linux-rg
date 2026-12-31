@@ -184,6 +184,12 @@ reason for each patch.
     `widget is NULL` from `hda_dai_get_ops()` before the ops check.
     A live HDA link mismatch on the three laptops is not what this
     guest measures.
+- `0037`, which read program text in 16K folios on Zen, is removed. It was
+  never in `_patches`. Nested guests spent less time in the kernel while
+  user time stayed the same. Random calls over 8 MiB of text were 6 to
+  7 percent slower on one hosted Zen 5 guest. No measurement was made on
+  a 9950X. The comparison harness and its hand-started workflow are
+  removed with the patch.
 
 ## 7.4-22 - 2026-12-31
 

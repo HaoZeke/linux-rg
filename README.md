@@ -1395,10 +1395,6 @@ is a multiple of the block. The host has no KVM device.
 | --- | --- | --- | --- |
 | `0141`, `O_DIRECT` `pread` at offset 4096 for 8192 on an 8192-byte btrfs file, first byte of the writable page past the returned count | `good_tail=0` | `good_tail=238` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep; `PROT_NONE` returns 4096 on both because btrfs passes `IOMAP_DIO_PARTIAL` |
 
-`0037-x86-exec-folio-16k.patch` is not in `PKGBUILD` and not in the package.
-It waits for a measurement on a Ryzen 9 9950X; `docs/patches.org` has the
-reason and the commands.
-
 ## Build one profile
 
 ```sh
@@ -2143,8 +2139,6 @@ Started by hand:
   and `scx_rusty` in a guest, and only from the default branch
 - `.github/workflows/tcp.yml` -- `cubic`, `bbr`, `bbr3`, and `bbrrg` on the
   lines in `ci/tcp/lines.json`
-- `.github/workflows/text-folios.yml` -- this kernel with `0037` and without it;
-  `PKGBUILD` does not apply `0037`
 - `.github/workflows/thp.yml` -- transparent hugepage modes on EESSI programs
 - `.github/workflows/tmpfs-compaction.yml` -- tmpfs `huge=advise` against
   `huge=within_size`, and `vm.compaction_proactiveness` 20 (the kernel default)
