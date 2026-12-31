@@ -5,6 +5,82 @@ reason for each patch.
 
 ## Unreleased
 
+- `0154` takes one RCU lookup for a non-root blkcg and stores the blkg
+  hint from the I/O path. It is Fengnan Chang's `f35d17334448`
+  ("blk-cgroup: skip bio association until a non-root blkcg is created"),
+  `a1d4406472c2` ("blk-cgroup: unify bio blkg lookup into a single RCU
+  path"), and `f3fa588da2a2` ("blk-cgroup: update the blkg lookup hint
+  from the I/O path"), which Linux 7.4 does not contain. The seven files
+  are `block/bfq-cgroup.c`, `block/blk-cgroup-fc-appid.c`,
+  `block/blk-cgroup.c`, `block/blk-cgroup.h`, `block/blk-ioprio.c`,
+  `block/blk-throttle.c`, and `block/blk-throttle.h`. Each hunk of
+  `0154` applies with `patch -Np1 -F0` and no offset. Nothing else in
+  `0000` through `0153` edits those files. `0092` names `bfq-cgroup.o`
+  in a Makefile context line and includes `linux/blk-cgroup.h` from its
+  own scheduler. `blkcg_active_key` starts off and is enabled once, in
+  `blkcg_css_online()`, when the parent is not NULL. It is not disabled.
+  Until then `bio_associate_blkg()` returns and `bi_blkg` stays NULL,
+  which stands for root. One `rcu_read_lock()` then looks up the blkg.
+  `blkg_tryget_closest()` is `__always_inline` and uses
+  `percpu_ref_tryget_live_rcu()`. `blkg_lookup_create()` is `noinline`
+  and takes `queue_lock`. A dying non-root css falls back to
+  `&blkcg_root`. The first I/O creates the blkg and does not store the
+  hint. The next I/O finds it and calls `blkg_update_hint()`, which
+  `trylock`s `queue_lock` and, if the blkg is online, stores the hint
+  and `blkg_hint_jiffies`. The root blkcg does not update the hint.
+  Without the patch the second I/O takes the old RCU fast path and the
+  hint stays NULL.
+  - One QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and
+    no KVM, 2 vCPUs, 2 GiB, virtio-blk, generic KASAN with stack
+    instrumentation and lockdep. This machine has no `/dev/kvm`. The
+    command line sets `cgroup_no_v1=io` and
+    `sysctl.kernel.hung_task_timeout_secs=600`. The guest reads
+    `/dev/vda` with `dd` `iflag=direct` before any non-root blkcg
+    exists, then again from a child cgroup after `echo '+io'` into
+    `cgroup.subtree_control`. `/proc/blkcg-fast-path` is added by
+    `ci/blk-cgroup-fast-path/probe-old.hook.patch` or
+    `probe-new.hook.patch` and is not part of the series. The proc
+    file opens `/dev/vda` and reads the hint. It does not call
+    `submit_bio()`. `io.stat` on the child cgroup is the charge.
+    Both images are the first link of their own build directory.
+    Both `uname -rv` lines were
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    Both logs printed `KernelAddressSanitizer initialized (generic)`
+    and `blkcg-fast-path: debug_locks=1`. The init check count was 0.
+    Both logs have the QEMU ACPI method abort
+    `ACPI Error: Aborting method \_SB.PCI0._PRT due to previous error (AE_AML_LOOP_TIMEOUT)`.
+  - Without this patch the result was
+    `blkcg-fast-path: result kernel=old fast=0 root_active=absent nonroot_root=0 hint_set=0 hint_match=0 blkg=1 online=1 active=absent hint_jiffies=absent dev=254:0 rios=32 rbytes=131072 removed=1 after_active=absent after_root=1 tries=1`.
+    The hint stayed clear. `active` and `hint_jiffies` are absent.
+    `io.stat` was `254:0 rbytes=131072 wbytes=0 rios=32 wios=0 dbytes=0 dios=0`.
+  - With this patch the root read, before the child cgroup existed,
+    was `root=1 hint_set=0 hint_match=0 blkg=0 online=0 active=0 hint_jiffies=0 dev=254:0`.
+    The key was off. The result was
+    `blkcg-fast-path: result kernel=new fast=1 root_active=0 nonroot_root=0 hint_set=1 hint_match=1 blkg=1 online=1 active=1 hint_jiffies=4294709768 dev=254:0 rios=32 rbytes=131072 removed=1 after_active=1 after_root=1 tries=1`.
+    The hint matched the blkg, `hint_jiffies` was 4294709768, and the
+    key stayed on after `rmdir` (`after_active=1`). `tries=1`, so the
+    `trylock` did not need a retry. `io.stat` was the same 32 reads
+    and 131072 bytes. Neither guest reported a KASAN fault, a lockdep
+    warning, or a kernel panic.
+  - Removing the empty cgroup does not show the dying-css fallback.
+    The after read is from the root cgroup. `css_is_dying()` was not
+    what this guest measured.
+  - `block/blk-cgroup.o`, `block/blk-cgroup-fc-appid.o`,
+    `block/blk-ioprio.o`, `block/blk-throttle.o`, and
+    `block/bfq-cgroup.o` have no warning with `W=1` for GCC 13.3.0
+    (`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`) or Clang 18.1.3
+    (`Ubuntu clang version 18.1.3 (1ubuntu1)`), with generic KASAN and
+    lockdep. The warning count is 0 for each compiler.
+  - The series is 130 patches, `0000` through `0156`, including `0154`. Each applied
+    with `patch -Np1 -F0`. No hunk was rejected and no hunk applied
+    with fuzz. The unique-context check printed nothing.
+  - The author's single-CPU `t/io_uring` 4K random reads on NVMe are
+    not this guest. The IOPS change is hardware-only. `rios=32` is the
+    `dd` count on both kernels, not a rate. The shipping config leaves
+    KASAN and lockdep off. The measured boots used TCG, not KVM.
+    `ci/blk-cgroup-fast-path` runs that guest. Drop `0154` when the
+    base kernel has f35d17334448, a1d4406472c2, and f3fa588da2a2.
+
 - `0156` makes bulk allocation and compaction capture honour
   `vm.defrag_mode`. It is Kiryl Shutsemau's
   `5ae57815ad6ba24d5d58cbfafa5ddafbd3a95f97` ("mm: page_alloc: add
@@ -95,7 +171,7 @@ reason for each patch.
     `mm/page_alloc.o` and `mm/compaction.o` have no warning with
     `W=1` for GCC 13.3.0 (`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0`)
     or Clang 18.1.3 (`Ubuntu clang version 18.1.3 (1ubuntu1)`), with
-    generic KASAN and lockdep. The series is 129 patches and replays
+    generic KASAN and lockdep. The series is 130 patches and replays
     with `patch -Np1 -F0`, with no fuzz and no ambiguous context.
     The shipping config leaves KASAN and lockdep off. The measured
     boots used TCG, not KVM, and 2 GiB of RAM, so they do not show the
