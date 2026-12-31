@@ -54,8 +54,18 @@ The machine overlays share PSI, MGLRU (`min_ttl_ms` 1000 at boot), zswap
 is the one overlay that compresses the hibernation image with LZ4
 (`CONFIG_HIBERNATION_COMP_LZ4=y`, `CONFIG_HIBERNATION_DEF_COMP="lz4"`).
 `config.x86_64` and the other machine overlays keep LZO.
-`CONFIG_CRYPTO_LZ4=y` is already set in the base. The QEMU `test_resume`
-record is in `CHANGELOG.md` and `docs/rgx1gen11.org`. `0086` gives zram
+`CONFIG_CRYPTO_LZ4=y` is already set in the base. One QEMU TCG
+`test_resume` of the base choice printed
+`PM: Using 1 thread(s) for lzo compression` and
+`PM: Image size after compression: 19753 kbytes` (13502 pages,
+`PM: hibernation: Wrote 54008 kbytes in 0.80 seconds (67.51 MB/s)`).
+The same `test_resume` of this overlay printed
+`PM: Using 1 thread(s) for lz4 compression` and
+`PM: Image size after compression: 20866 kbytes` (13473 pages,
+`PM: hibernation: Wrote 53892 kbytes in 0.56 seconds (96.23 MB/s)`).
+The page counts differ, so these times stay with this pair. One TCG
+boot does not measure resume on the X1 disk. The read lines are in
+`CHANGELOG.md` and `docs/rgx1gen11.org`. `0086` gives zram
 separate compression and decompression streams. A read then does not
 wait for a preempted write on the same CPU, and there is no switch.
 `0096` (`CONFIG_BPF_FAULT`, on in `config.x86_64`) lets a `fault_ops`

@@ -17,11 +17,36 @@ reason for each patch.
   string. `rglat5340`, `rgSURFLat`, `rgam5terra`, `generic`, and
   `warp-guest` do not mention the choice, so they stay on LZO.
   There is no new patch. Nothing in the series edits `kernel/power`.
-  LZ4 compresses and decompresses the image faster, and the image is
-  larger. An image that does not fit fails hibernation instead of
-  resuming slowly. `rgx1gen11-hibernate-image-size` still writes 8 GiB.
+  `rgx1gen11-hibernate-image-size` still writes 8 GiB. An image that
+  does not fit fails hibernation.
   `ci/hibernate-comp-lz4` checks the resolved choice and boots
   `test_resume`.
+- One QEMU TCG boot of each kernel, `qemu64` with `thread=multi`,
+  2 vCPUs, 1 GiB, and a 2 GiB virtio swap. The guest is
+  `x86_64_defconfig` plus the compressor lines the profile resolves
+  to, not the full laptop image. The initrd runs `mkswap`, `swapon`,
+  and `test_resume`. It does not write the compressor parameter.
+  Both images printed
+  `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+- With LZO the guest printed `hibernate-comp: parameter lzo`,
+  `PM: Using 1 thread(s) for lzo compression`, and
+  `PM: Using 1 thread(s) for lzo decompression`.
+  The image was 13502 pages. The kernel printed
+  `PM: hibernation: Wrote 54008 kbytes in 0.80 seconds (67.51 MB/s)`,
+  `PM: Image size after compression: 19753 kbytes`, and
+  `PM: hibernation: Read 54008 kbytes in 0.66 seconds (81.83 MB/s)`.
+- With LZ4 the guest printed `hibernate-comp: parameter lz4`,
+  `PM: Using 1 thread(s) for lz4 compression`, and
+  `PM: Using 1 thread(s) for lz4 decompression`.
+  The image was 13473 pages. The kernel printed
+  `PM: hibernation: Wrote 53892 kbytes in 0.56 seconds (96.23 MB/s)`,
+  `PM: Image size after compression: 20866 kbytes`, and
+  `PM: hibernation: Read 53892 kbytes in 0.67 seconds (80.43 MB/s)`.
+- Both guests printed `hibernate-comp: state_rc=0` and
+  `hibernate-comp: init 0 checks failed`. Neither log has an Oops,
+  a BUG, or a panic. The page counts differ, so these times stay
+  with this pair. One TCG boot does not measure resume on the X1
+  disk or firmware. The compressed image was larger with LZ4.
 - `0154` takes one RCU lookup for a non-root blkcg and stores the blkg
   hint from the I/O path. It is Fengnan Chang's `f35d17334448`
   ("blk-cgroup: skip bio association until a non-root blkcg is created"),
