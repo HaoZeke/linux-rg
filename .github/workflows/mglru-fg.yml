@@ -1,13 +1,18 @@
 name: mglru-fg
 
-# The two series of 0097 in a KVM guest: the page cache and the rotation of
-# cgroups against the same kernel without 0097, and once more with lockdep and
-# KASAN.
+# The page cache and the cgroup rotation, against the same kernel without
+# 0097. 0102 rewrote gup_fast_pte_range() around the call 0097 added, and
+# 0155 deletes other lines 0097 added. Reverse those two, reverse 0097,
+# then put 0102 back. Its context line calls folio_inc_lru_refs_fast(),
+# which leaves with 0097, so the reapplied patch calls
+# folio_set_referenced(), the call 0102's message says mainline has.
+# The kernel without 0097 also lacks 0155. Once more with lockdep and KASAN.
 on:
   push:
     branches: ['**']
     paths:
       - 0097-mm-mglru-frequency-guided-promotion-memcg-rotation.patch
+      - 0102-mm-gup-fast-pte-batch.patch
       - 'ci/mglru-fg/**'
       - .github/workflows/mglru-fg.yml
   workflow_dispatch:
@@ -59,7 +64,11 @@ jobs:
         if: matrix.name == 'compare'
         run: |
           cp -a ~/replay/linux-* ~/without
+          patch -d ~/without -Rp1 -F0 --batch < 0102-*.patch
+          patch -d ~/without -Rp1 -F0 --batch < 0155-*.patch
           patch -d ~/without -Rp1 -F0 --batch < 0097-*.patch
+          sed 's/folio_inc_lru_refs_fast(folio);/folio_set_referenced(folio);/' \
+            0102-*.patch | patch -d ~/without -Np1 -F0 --batch
           ci/mglru-fg/ab.sh ~/without ~/replay/linux-* ~/work 3
       - name: Run the checks with KASAN and lockdep
         if: matrix.name == 'debug'

@@ -5,6 +5,8 @@ reason for each patch.
 
 ## Unreleased
 
+## 7.4-23 - 2026-12-31
+
 - `0157` makes the high-order watermark check and `__compact_finished()`
   honour `ALLOC_NOFRAGMENT`, which completes `0156` for direct
   compaction. It is Kiryl Shutsemau's
@@ -115,7 +117,9 @@ reason for each patch.
   PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The patched one was
   `7.4.0 #2` with the same timestamp. GCC inlined `scan_folios()` into
   `isolate_folios.constprop.0`. The guest kprobe is on that symbol.
-  That function calls `scan_folios()` on every entry. `prefetchw` did
+  `scan_hits` counts `isolate_folios()` entries, because GCC inlines
+  `scan_folios()`. Upstream measured file reads. This TCG guest
+  reclaims anonymous pages. `prefetchw` did
   not raise SIGILL. `hold_us` is the summed `lock_stat` hold time of
   every `lru_lock` line, in microseconds, with the kprobe and
   `lock_stat` on for both kernels. It is not the average wait from
@@ -187,9 +191,9 @@ reason for each patch.
 - `0037`, which read program text in 16K folios on Zen, is removed. It was
   never in `_patches`. Nested guests spent less time in the kernel while
   user time stayed the same. Random calls over 8 MiB of text were 6 to
-  7 percent slower on one hosted Zen 5 guest. No measurement was made on
-  a 9950X. The comparison harness and its hand-started workflow are
-  removed with the patch.
+  7 percent slower. That slowdown came from one hosted Zen 5 guest
+  machine. No measurement was made on a 9950X. The comparison harness
+  and its hand-started workflow are removed with the patch.
 - `0160` puts the BFQ queue reference that a second delayed stable merge
   overwrites. It is a local patch. Linux 7.4 and mainline at
   `f69035c81d74` have the leak. Only `block/bfq-iosched.c` changes. A
@@ -328,8 +332,9 @@ reason for each patch.
     no RCU warning, and `debug_locks` stayed 1. After that stress, some
     io cgroup states were still dying 43 s later: 6 without this patch
     and 2 with it. Another boot with this patch still had 6 after 3 s.
-    That is a BFQ reference leak that plain 7.4 also has. This patch
-    neither causes nor changes it, and `0160` fixes it. The shipping
+    That is a BFQ reference leak that plain 7.4 also has: the same
+    stress left 5 there. This patch neither causes nor changes it, and
+    `0160`, which shipped in 7.4-23, fixes it. The shipping
     config leaves KASAN and lockdep off. The measured boots used TCG,
     not KVM. `ci/blk-cgroup-fast-path` runs that guest. The carried
     commit message shortens the three upstream commit messages into one.

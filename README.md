@@ -153,7 +153,7 @@ With the patch the result was
 `debug_locks` stayed 1. `bulk_on=0` without the patch and `bulk_on=1`
 with it. `partial=1` and `highatomic=1` and `converted=0` without it.
 `partial=0` and `highatomic=0` and `converted=1` with it.
-`0157` is not in a tagged version yet. With `vm.defrag_mode=1` the slow
+`0157` shipped in 7.4-23. With `vm.defrag_mode=1` the slow
 path sets `ALLOC_NOFRAGMENT`, so a request below `pageblock_order` may
 take a free page of its own migratetype or claim a whole pageblock, and
 nothing else. The high-order watermark check counted the free blocks of
@@ -211,11 +211,13 @@ unmeasured. The numbers in the upstream messages are not repeated here.
 The shipping config leaves KASAN and lockdep off. The measured boots
 used TCG, not KVM.
 
-`0158` is unreleased. It prefetches the previous folio in `scan_folios()`.
+`0158` shipped in 7.4-23. It prefetches the previous folio in `scan_folios()`.
 It is Ridong Chen's `95f73c733d6c`. `ea7406582bed` is not included. The
 i7-13700HX figures are from commit `95f73c733d6c`, including 24-thread
-throughput +15.5%. This tree did not run that hardware. The record is
-in `CHANGELOG.md`.
+throughput +15.5%. This tree did not run that hardware. Upstream
+measured file reads. This TCG guest reclaims anonymous pages.
+`scan_hits` counts `isolate_folios()` entries, because GCC inlines
+`scan_folios()`. The record is in `CHANGELOG.md`.
 
 `0159` returns `-EINVAL` from `hda_dai_hw_params_data()` and
 `hda_dai_hw_free()` when the DAI widget is missing. It is Chen Yuxi's
@@ -247,10 +249,13 @@ GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and from Clang
 replay with `patch -Np1 -F0` and unique context. A live HDA link
 mismatch on the three laptops is not what this guest measures.
 
-`0160` is not in a tagged version yet. It puts the BFQ queue reference
+`0160` shipped in 7.4-23. It puts the BFQ queue reference
 that a second delayed stable merge overwrites, so a cgroup that was
 removed after its tasks moved no longer keeps a dying io css until
 reboot. Its before and after are in `CHANGELOG.md`.
+`0037`, which read program text in 16K folios on Zen, is not carried.
+The slowdown came from one hosted Zen 5 guest machine. No measurement
+was made on a 9950X.
 
 Scheduler userspace: `docs/scheduler-userspace.org`.
 

@@ -31,7 +31,8 @@
 #
 # An existing WORKDIR/build/.config is kept. Delete .config to configure
 # again. The pass condition is that scan_folios ran, pages were scanned,
-# and the guest reported no KASAN fault and no lockdep warning.
+# and the guest reported no KASAN fault, no lockdep warning, and no
+# hung task. hold_us=absent and prefetch_ns=absent fail the run.
 # reclaim_ms and the lru_lock hold time are recorded. They are not a pass gate.
 # Under TCG, prefetchw is a hint and may not change the time.
 set -euo pipefail
@@ -81,6 +82,10 @@ check_log() {
 		printf 'FAIL: the kernel reported a fault, see %s\n' "$log" >&2
 		return 1
 	fi
+	if grep -q 'blocked for more than' "$log"; then
+		printf 'FAIL: a hung task was reported, see %s\n' "$log" >&2
+		return 1
+	fi
 	if grep -q '^FAIL' "$log"; then
 		printf 'FAIL: a check failed, see %s\n' "$log" >&2
 		return 1
@@ -117,9 +122,19 @@ check_log() {
 	hits=$(field scan_hits "$result") || return
 	ms=$(field reclaim_ms "$result") || return
 	pgscan=$(field pgscan "$result") || return
-	field hold_us "$result" >/dev/null || return
+	hold=$(field hold_us "$result") || return
+	[[ $hold != absent ]] || {
+		printf 'FAIL: hold_us=absent: %s\n' "$result" >&2
+		return 1
+	}
 	field wait_us "$result" >/dev/null || return
 	field contentions "$result" >/dev/null || return
+	probe=$(grep -m 1 '^mglru-prefetch: probe ' "$log")
+	prefetch=$(field prefetch_ns "$probe") || return
+	[[ $prefetch != absent ]] || {
+		printf 'FAIL: prefetch_ns=absent: %s\n' "$probe" >&2
+		return 1
+	}
 	[[ $threads -ge 2 && $passes -ge 1 && $hits -ge 1 && $ms -ge 1 && $pgscan -ge 1 ]] || {
 		printf 'FAIL: scan_folios was not exercised: %s\n' "$result" >&2
 		return 1
@@ -187,6 +202,15 @@ EOF
 	rejects "$tmp/noscan.log" new 0 'scan_folios was not exercised'
 	printf 'KASAN: use-after-free\n' >>"$tmp/new.log"
 	rejects "$tmp/new.log" new 0 'reported a fault'
+	sample new "$rest" "$tmp/hold.log"
+	sed -i 's/hold_us=1.00/hold_us=absent/' "$tmp/hold.log"
+	rejects "$tmp/hold.log" new 0 'hold_us=absent'
+	sample new "$rest" "$tmp/prefetch.log"
+	sed -i 's/prefetch_ns=10/prefetch_ns=absent/' "$tmp/prefetch.log"
+	rejects "$tmp/prefetch.log" new 0 'prefetch_ns=absent'
+	sample new "$rest" "$tmp/hung.log"
+	printf 'INFO: task reclaim-load:12 blocked for more than 120 seconds.\n' >>"$tmp/hung.log"
+	rejects "$tmp/hung.log" new 0 'hung task'
 	sample new "$rest" "$tmp/locks.log"
 	sed -i 's/debug_locks=1/debug_locks=0/' "$tmp/locks.log"
 	rejects "$tmp/locks.log" new 0 'lockdep turned off'
