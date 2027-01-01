@@ -1,0 +1,107 @@
+name: sched group runnable
+
+# Where the load balancer puts busy tasks with 0163 and without it: next to
+# sleepers whose dequeue is delayed, and across scheduling groups with
+# different core counts. QEMU with KVM when the runner has it, otherwise
+# TCG. The counts come from a plain kernel. A KASAN and lockdep build of
+# each has to boot with a clean log. W=1 of the file the patch edits.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0163-sched-fair-runnable-group-balance.patch
+      - 'ci/sched-group-runnable/**'
+      - .github/workflows/sched-group-runnable.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0163-sched-fair-runnable-group-balance.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: sched-group-runnable-${{ hashFiles('0163-sched-fair-runnable-group-balance.patch', 'ci/sched-group-runnable/*.config') }}
+          restore-keys: sched-group-runnable-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static ccache gcc make patch git qemu-system-x86 python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Use KVM when the runner has it
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+      - name: Build with 0163 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          KERNEL=new ci/sched-group-runnable/run.sh "$tree" ~/work/new
+          KERNEL=new DEBUG=1 ci/sched-group-runnable/run.sh "$tree" ~/work/new-debug
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          KERNEL=old ci/sched-group-runnable/run.sh "$tree" ~/work/old
+          KERNEL=old DEBUG=1 ci/sched-group-runnable/run.sh "$tree" ~/work/old-debug
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels, the counts
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1
+          KERNEL=old ci/sched-group-runnable/run.sh "$tree" ~/work/old
+          KERNEL=new ci/sched-group-runnable/run.sh "$tree" ~/work/new
+      - name: Both kernels, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 DEBUG=1 ROUNDS=5 SECONDS_EACH=10
+          KERNEL=old ci/sched-group-runnable/run.sh "$tree" ~/work/old-debug
+          KERNEL=new ci/sched-group-runnable/run.sh "$tree" ~/work/new-debug
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sched-group-runnable
+          path: ~/work/*/serial-*.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/sched-group-runnable/w1.sh ~/replay/linux-* ~/sched-group-w1

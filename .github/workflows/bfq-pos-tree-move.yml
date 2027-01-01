@@ -1,0 +1,97 @@
+name: bfq pos tree move
+
+# Readers moved between cgroups under BFQ and the cgroups removed, with 0165
+# and without it. QEMU with KVM when the runner has it and TCG otherwise,
+# 4 vCPUs, 2 GiB, generic KASAN with stack instrumentation, and lockdep.
+# Without 0165 one guest has a use-after-free in rb_erase() and the other
+# takes queue_lock twice. With it neither reports anything. W=1 of the files
+# the patch edits.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0165-block-bfq-pos-tree-move-and-dispatch-lock.patch
+      - 'ci/bfq-pos-tree-move/**'
+      - .github/workflows/bfq-pos-tree-move.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0165-block-bfq-pos-tree-move-and-dispatch-lock.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: bfq-pos-tree-move-${{ hashFiles('0165-block-bfq-pos-tree-move-and-dispatch-lock.patch', 'ci/bfq-pos-tree-move/guest.config') }}
+          restore-keys: bfq-pos-tree-move-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static ccache gcc make patch git qemu-system-x86 python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+          [ ! -e /dev/kvm ] || sudo chmod 666 /dev/kvm
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0165 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          KERNEL=new ci/bfq-pos-tree-move/run.sh "$tree" ~/work/new
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          KERNEL=old ci/bfq-pos-tree-move/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels, both cases, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 SMP=4 MEM=2G TIMEOUT=1800
+          KERNEL=old ci/bfq-pos-tree-move/run.sh "$tree" ~/work/old
+          KERNEL=new ci/bfq-pos-tree-move/run.sh "$tree" ~/work/new
+          grep -H '^bfq-pos-tree: result' ~/work/*/*.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bfq-pos-tree-move
+          path: ~/work/*/*.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/bfq-pos-tree-move/w1.sh ~/replay/linux-* ~/bfq-pos-tree-w1

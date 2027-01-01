@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0165 and ci/bfq-pos-tree-move. No root, no
+# kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# Trailer names are assembled so this file does not store them whole.
+forbid_sign() { printf '%s-%s' 'Signed' 'off-by'; }
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+forbid_codev() { printf '%s-%s' 'Co' 'developed-by'; }
+forbid_kit() { printf '%s%s' 'Kit' 'line-Change'; }
+
+patch=0165-block-bfq-pos-tree-move-and-dispatch-lock.patch
+dir=ci/bfq-pos-tree-move
+wf=.github/workflows/bfq-pos-tree-move.yml
+files=("$dir"/guest.config "$dir"/bfqio.c "$dir"/init "$dir"/run.sh "$dir"/w1.sh
+	"$dir"/harness-selftest "$wf")
+
+[[ -f $patch ]] || fail "missing $patch"
+for f in "${files[@]}"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail 'init, run.sh, and w1.sh must be executable'
+
+python3 - "$patch" "${files[@]}" << 'PY' || fail 'a file is not ASCII or is too large'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw) or len(raw) >= 500 * 1024:
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(bad)
+PY
+
+if grep -n -i -E -- "$(forbid_sign):|$(forbid_codev):|$(forbid_coauth):|$(forbid_kit):" \
+	"$patch" "${files[@]}"; then
+	fail 'a file carries a trailer'
+fi
+
+grep -qx "  $patch" PKGBUILD || fail "$patch is missing from PKGBUILD _patches"
+for want in 'Fixes: 8cacc5ab3eac ("block, bfq: do not merge queues on flash storage with queueing")' \
+	'Fixes: 6bda857bcbb8 ("block: fix ordering between checking QUEUE_FLAG_QUIESCED request adding")' \
+	'Link: https://patch.msgid.link/20261229173423.997527-2-bestswngs@gmail.com' \
+	'Link: https://patch.msgid.link/20261219114336.1550795-1-sashal@kernel.org' \
+	'Link: https://patch.msgid.link/20261219114336.1550795-2-sashal@kernel.org'; do
+	grep -qxF "$want" "$patch" || fail "the patch has no line $want"
+done
+for want in fc44bb70e4e451383dff101a067f0f99eb10b4b5 cc0210eaef31fc885b6aae0acadbfb6b355f93d2 \
+	55587c73d4304b3b59a935923a11a24cf6256c53; do
+	grep -q "$want" "$patch" || fail "the patch does not name $want"
+done
+
+# The queue leaves the old tree before the reference on the old group is
+# dropped, and nothing else changes.
+python3 - "$patch" << 'PY' || fail 'the patch is not the three upstream commits'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+body = text[text.index("diff --git "):]
+for key in ("+\tif (bfqq->pos_root) {\n"
+            "+\t\trb_erase(&bfqq->pos_node, bfqq->pos_root);\n"
+            "+\t\tbfqq->pos_root = NULL;\n"
+            "+\t}\n"
+            " \tbfqg_and_blkg_put(old_parent);\n",
+            "-\t\tblk_mq_run_hw_queues(bfqd->queue, true);\n"
+            "+\t\tblk_mq_delay_run_hw_queues(bfqd->queue, 0);\n",
+            "-\t\tif (delayed_work_pending(&hctx->run_work))\n"
+            "+\t\tif (msecs && delayed_work_pending(&hctx->run_work))\n"):
+    if key not in body:
+        raise SystemExit("missing: " + key)
+lines = body.splitlines()
+files = [l for l in lines if l.startswith("diff --git ")]
+if files != ["diff --git a/block/bfq-cgroup.c b/block/bfq-cgroup.c",
+             "diff --git a/block/bfq-iosched.c b/block/bfq-iosched.c",
+             "diff --git a/block/blk-mq.c b/block/blk-mq.c"]:
+    raise SystemExit("the patch edits another file")
+added = [l for l in lines if l.startswith("+") and not l.startswith("+++")]
+gone = [l for l in lines if l.startswith("-") and not l.startswith("---")]
+if (len(added), len(gone)) != (9, 3):
+    raise SystemExit("the patch changes other lines")
+PY
+
+for f in "$dir"/init "$dir"/run.sh "$dir"/w1.sh; do
+	bash -n "$f"
+done
+"$dir/run.sh" --selftest
+"$dir/w1.sh" --selftest
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+if command -v gcc >/dev/null 2>&1; then
+	gcc -O2 -Wall -Wextra -Werror -o "$tmp/bfqio" "$dir/bfqio.c" ||
+		fail 'bfqio.c does not compile without a warning'
+fi
+
+# The tree that is built has to match KERNEL, and a part of 0165 is neither.
+mkdir -p "$tmp/tree/block"
+tree_of() {
+	{
+		echo 'void bfq_bfqq_move(struct bfq_data *bfqd)'
+		echo '{'
+		[[ $1 == 0 ]] || echo 'rb_erase(&bfqq->pos_node, bfqq->pos_root);'
+		echo '}'
+	} >"$tmp/tree/block/bfq-cgroup.c"
+	{
+		echo 'void bfq_schedule_dispatch(struct bfq_data *bfqd)'
+		echo '{'
+		[[ $2 == 0 ]] || echo 'blk_mq_delay_run_hw_queues(bfqd->queue, 0);'
+		echo '}'
+	} >"$tmp/tree/block/bfq-iosched.c"
+	{
+		echo 'void blk_mq_delay_run_hw_queues(struct request_queue *q, unsigned long msecs)'
+		echo '{'
+		[[ $3 == 0 ]] || echo 'if (msecs && delayed_work_pending(&hctx->run_work))'
+		echo '}'
+	} >"$tmp/tree/block/blk-mq.c"
+}
+for bad in 'new 0 0 0' 'new 0 1 1' 'new 1 0 1' 'new 1 1 0' \
+	'old 1 1 1' 'old 0 1 0' 'old 1 0 0' 'old 0 0 1'; do
+	read -r kind move dispatch delay <<<"$bad"
+	tree_of "$move" "$dispatch" "$delay"
+	if out=$(ACCEL=tcg KERNEL=$kind "$dir/run.sh" "$tmp/tree" "$tmp/work" 2>&1); then
+		fail "KERNEL=$bad was accepted"
+	fi
+	grep -q 'FAIL: TREE ' <<<"$out" || fail "KERNEL=$bad was not named: $out"
+done
+
+for want in CONFIG_KASAN_GENERIC=y CONFIG_PROVE_LOCKING=y CONFIG_IOSCHED_BFQ=y \
+	CONFIG_BFQ_GROUP_IOSCHED=y CONFIG_DM_MULTIPATH=y '# CONFIG_MEMCG is not set'; do
+	grep -qx "$want" "$dir/guest.config" || fail "guest.config has no $want"
+done
+
+python3 - "$dir/init" << 'PY' || fail 'the guest steps are out of order'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+at = -1
+for key in ("tree_round() {", 'echo 1 >"$queue/rotational"',
+            'echo bfq >"$queue/scheduler"', 'echo 0 >"$queue/rotational"',
+            "start_readers", "reads_done $((before + 35))", 'move_readers "$cg/b$r"', "kill -USR1", 'remove "$cg/a$r."*',
+            "none_dying", "kill -TERM", "end_readers",
+            "dispatch_round() {", "dm suspend", "start_readers",
+            'move_readers "$cg"', "taskset 8", '"$cg/a$r."* &', "lockdep_off",
+            'wait "$remover"', "some_dying",
+            "dm resume", "end_readers",
+            "dmesg -n 1", "echo '=== the guest'", "+io", "bfq-pos-tree: result",
+            "echo '=== dmesg'", "init $failed checks failed", "echo b >/proc/sysrq-trigger", "poweroff -n -f"):
+    found = text.find(key, at + 1)
+    if found < 0:
+        raise SystemExit("missing or out of order: " + key)
+    at = found
+PY
+
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+	if out=$(ACCEL=kvm "$dir/run.sh" /tmp /tmp 2>&1); then
+		fail "ACCEL=kvm exited 0 without /dev/kvm: $out"
+	fi
+	grep -q 'this run needs /dev/kvm' <<<"$out" ||
+		fail "an explicit ACCEL=kvm did not check /dev/kvm: $out"
+fi
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+if grep -E 'uses: ' "$wf" | grep -v -q -E '@[0-9a-f]{40} '; then
+	fail "$wf has an action that is not pinned"
+fi
+for want in "$patch" 'KERNEL=new' 'KERNEL=old' 'w1.sh' 'chmod 666 /dev/kvm'; do
+	grep -q "$want" "$wf" || fail "$wf has no $want"
+done
+if grep -q 'ACCEL=' "$wf"; then
+	fail "$wf does not leave ACCEL to run.sh"
+fi
+
+# The 0165 bullet belongs under Unreleased or a released 7.4 section.
+names_0165() {
+	python3 - "$1" << 'PY'
+import re, sys
+where = None
+for line in open(sys.argv[1], encoding="ascii"):
+    if line.startswith("## "):
+        where = line.rstrip("\n")
+    if line.startswith("- `0165`"):
+        break
+else:
+    raise SystemExit(1)
+ok = where == "## Unreleased" or re.fullmatch(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}", where or "")
+raise SystemExit(0 if ok else 1)
+PY
+}
+printf '## Unreleased\n\n- `0165` unlinks a queue.\n' >"$tmp/unreleased"
+printf '## Unreleased\n\n## 7.4-24 - 2027-01-01\n\n- `0165` unlinks a queue.\n' >"$tmp/tagged"
+printf '## Unreleased\n\n## 7.4-24\n\n- `0165` unlinks a queue.\n' >"$tmp/undated"
+printf '## Notes\n\n- `0165` unlinks a queue.\n' >"$tmp/notes"
+printf '## Unreleased\n\n- `0154` is not `0165`.\n' >"$tmp/absent"
+names_0165 "$tmp/unreleased" || fail 'an Unreleased entry was rejected'
+names_0165 "$tmp/tagged" || fail 'an entry under a 7.4 release was rejected'
+! names_0165 "$tmp/undated" || fail 'an entry under an undated release was accepted'
+! names_0165 "$tmp/notes" || fail 'an entry under Notes was accepted'
+! names_0165 "$tmp/absent" || fail 'a changelog without the entry was accepted'
+names_0165 CHANGELOG.md || fail 'CHANGELOG.md does not place 0165 under Unreleased or a 7.4 release'
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	for want in 'bfq-pos-tree: result kernel=old case=tree' \
+		'bfq-pos-tree: result kernel=new case=tree' \
+		'bfq-pos-tree: result kernel=old case=dispatch' \
+		'bfq-pos-tree: result kernel=new case=dispatch' \
+		fc44bb70e4e4 55587c73d430 cc0210eaef31; do
+		grep -q "$want" "$doc" || fail "$doc does not record $want"
+	done
+done
+scripts/linux-rg-patch-table --check || fail 'the README patch table is stale'
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir"/init "$dir"/run.sh "$dir"/w1.sh "$dir"/harness-selftest
+fi
+
+echo 'ok: patch 0165, its guest checks, the workflow, and the records'

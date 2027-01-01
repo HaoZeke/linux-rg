@@ -1,0 +1,275 @@
+#!/bin/sh
+# First process. bfqpos.kernel is old without 0165 and new with it.
+# bfqpos.case is tree or dispatch, one for each BFQ commit in 0165.
+#
+# tree: BFQ starts while the disk is marked rotational, so it keeps queues
+# in the position tree of their cgroup. The mark is then removed. BFQ
+# looks at it again after 33 requests and stops maintaining the tree, as
+# on any disk whose queueing it detects late. Each reader has its first
+# reads in the queue before that. After 35 reads have completed it moves to
+# another cgroup and adds more reads, so its queue moves too and is not
+# empty when the first reads are done and the first cgroup is freed. The
+# readers go on between two cgroups, stop, and their queues run empty. Each
+# reader starts in a cgroup of its own. Queues that start together in one
+# cgroup can merge, and a pending merge pins the cgroup.
+#
+# dispatch: readers fill BFQ on a suspended request-based dm device, leave
+# their cgroups, and the cgroups are removed before the device resumes.
+#
+# Nothing here writes to the disk.
+export PATH=/bin
+failed=0
+rounds=10
+readers=4
+cg=/sys/fs/cgroup
+moves=0
+removed=0
+reads=0
+done_rounds=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+stat_of() {
+	sed -n "s/^$1 //p" "$cg/cgroup.stat"
+}
+
+debug_locks() {
+	awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats
+}
+
+# wait_for SECONDS COMMAND... polls every 0.1 s.
+wait_for() {
+	tries=$(($1 * 10))
+	shift
+	while [ "$tries" -gt 0 ]; do
+		if "$@"; then
+			return 0
+		fi
+		sleep 0.1
+		tries=$((tries - 1))
+	done
+	return 1
+}
+
+all_ready() {
+	[ "$(find /tmp -name "ready.$r.*" | wc -l)" = "$readers" ]
+}
+
+some_dying() {
+	[ "$(stat_of nr_dying_subsys_io)" -gt 0 ]
+}
+
+none_dying() {
+	[ "$(stat_of nr_dying_subsys_io)" = 0 ]
+}
+
+lockdep_off() {
+	[ "$(debug_locks)" = 0 ]
+}
+
+# The first field of stat is the number of completed reads.
+reads_done() {
+	read -r done_now _ </sys/block/vda/stat
+	[ "$done_now" -ge "$1" ]
+}
+
+# start_readers DEV FIRST MORE CGROUP. Reader J starts in CGROUP.J.
+start_readers() {
+	pids=''
+	j=0
+	while [ "$j" -lt "$readers" ]; do
+		(
+			echo 0 >"$4.$j/cgroup.procs" || exit 1
+			exec bfqio read "$1" "$2" "$3" $((r * 100 + j + 1)) \
+				"/tmp/ready.$r.$j" >"/tmp/reads.$r.$j"
+		) &
+		pids="$pids $!"
+		j=$((j + 1))
+	done
+	wait_for 60 all_ready || fail "the readers of round $r did not start"
+}
+
+move_readers() {
+	for p in $pids; do
+		if echo "$p" >"$1/cgroup.procs"; then
+			moves=$((moves + 1))
+		else
+			fail "a reader of round $r could not be moved"
+		fi
+	done
+}
+
+end_readers() {
+	for p in $pids; do
+		wait "$p" || fail "a reader failed in round $r"
+	done
+	for f in "/tmp/reads.$r."*; do
+		reads=$((reads + $(cat "$f")))
+	done
+}
+
+create() {
+	for c in "$@"; do
+		mkdir "$c" || fail "could not create $c"
+	done
+}
+
+remove() {
+	for c in "$@"; do
+		if rmdir "$c"; then
+			removed=$((removed + 1))
+		else
+			fail "could not remove $c"
+		fi
+	done
+}
+
+tree_round() {
+	# The flag is only reset when BFQ starts.
+	echo none >"$queue/scheduler"
+	echo 1 >"$queue/rotational"
+	echo bfq >"$queue/scheduler" || fail 'could not select bfq'
+	echo 256 >"$queue/nr_requests" || fail 'could not set nr_requests'
+	echo 0 >"$queue/rotational"
+	create "$cg/a$r.0" "$cg/a$r.1" "$cg/a$r.2" "$cg/a$r.3" "$cg/b$r" "$cg/c$r"
+	read -r before _ </sys/block/vda/stat
+	start_readers /dev/vda 24 32 "$cg/a$r"
+	# BFQ stops maintaining the tree when the 33rd request completes. A
+	# queue that moves before that is unlinked also without 0165.
+	wait_for 60 reads_done $((before + 35)) ||
+		fail "35 reads of round $r did not complete"
+	move_readers "$cg/b$r"
+	# A queue follows its reader at the next read.
+	# shellcheck disable=SC2086
+	kill -USR1 $pids
+	remove "$cg/a$r."*
+	wait_for 60 none_dying || fail "a cgroup a$r stayed dying"
+	n=0
+	while [ "$n" -lt 5 ]; do
+		move_readers "$cg/c$r"
+		sleep 0.1
+		move_readers "$cg/b$r"
+		sleep 0.1
+		n=$((n + 1))
+	done
+	# The group is freed after an RCU grace period.
+	sleep 1
+	# shellcheck disable=SC2086
+	kill -TERM $pids
+	end_readers
+	remove "$cg/b$r" "$cg/c$r"
+	wait_for 60 none_dying || fail "a cgroup of round $r stayed dying"
+}
+
+dispatch_round() {
+	create "$cg/a$r.0" "$cg/a$r.1" "$cg/a$r.2" "$cg/a$r.3"
+	bfqio dm suspend rgpos || fail 'could not suspend the dm device'
+	start_readers "/dev/$dm" 16 0 "$cg/a$r"
+	move_readers "$cg"
+	# An unpatched kernel stops in the worker that takes the first cgroup
+	# offline. It holds cgroup_mutex, so a later rmdir never returns and
+	# must not run in this process. It also spins with interrupts off on
+	# the CPU of the rmdir, which is therefore one that nothing else uses.
+	: >/tmp/removed
+	# shellcheck disable=SC2016
+	taskset 8 sh -c 'for c; do rmdir "$c" && echo "$c" >>/tmp/removed; done' \
+		sh "$cg/a$r."* &
+	remover=$!
+	# Do not touch the cgroups or the block layer after the report.
+	if [ "$mode" = old ] && wait_for 30 lockdep_off; then
+		removed=$((removed + $(wc -l </tmp/removed)))
+		return 1
+	fi
+	wait "$remover"
+	n=$(wc -l </tmp/removed)
+	removed=$((removed + n))
+	[ "$n" = 4 ] || fail "only $n of 4 cgroups a$r were removed"
+	wait_for 30 some_dying || fail "no cgroup a$r went offline"
+	sleep 0.5
+	bfqio dm resume rgpos || fail 'could not resume the dm device'
+	end_readers
+	wait_for 60 none_dying || fail "a cgroup a$r stayed dying"
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /tmp
+mkdir -p "$cg"
+mount -t cgroup2 cgroup2 "$cg" || fail 'cgroup2 did not mount'
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'bfq-pos-tree: kasan on'
+else
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ] && [ "$(debug_locks)" = 1 ]; then
+	echo 'bfq-pos-tree: lockdep on'
+else
+	fail 'lockdep is off'
+fi
+
+mode=$(sed -n 's/.*bfqpos\.kernel=\([^ ]*\).*/\1/p' /proc/cmdline | head -n 1)
+case=$(sed -n 's/.*bfqpos\.case=\([^ ]*\).*/\1/p' /proc/cmdline | head -n 1)
+echo "bfq-pos-tree: mode=${mode:-missing} case=${case:-missing}"
+case "$mode" in
+old | new) ;;
+*) fail 'kernel mode is not old or new' ;;
+esac
+
+[ -b /dev/vda ] || fail '/dev/vda is missing'
+echo '+io' >"$cg/cgroup.subtree_control" ||
+	fail 'could not enable the io controller'
+
+case "$case" in
+tree)
+	queue=/sys/block/vda/queue
+	;;
+dispatch)
+	# CPU 3 is for the rmdir in dispatch_round.
+	taskset -p 7 $$ >/dev/null || fail 'could not leave CPU 3'
+	bfqio dm create rgpos /dev/vda "$(cat /sys/block/vda/dev)" ||
+		fail 'could not create the dm device'
+	dm=$(basename /sys/block/dm-*)
+	queue=/sys/block/$dm/queue
+	echo bfq >"$queue/scheduler" || fail 'could not select bfq'
+	;;
+*) fail 'case is not tree or dispatch' ;;
+esac
+
+r=0
+while [ "$r" -lt "$rounds" ] && [ "$failed" = 0 ]; do
+	"${case}_round" || break
+	grep -q '\[bfq\]' "$queue/scheduler" || fail 'bfq is not the scheduler'
+	r=$((r + 1))
+	done_rounds=$r
+	echo "bfq-pos-tree: round=$r moves=$moves reads=$reads"
+done
+
+if [ "$done_rounds" = "$rounds" ]; then
+	echo none >"$queue/scheduler" || fail 'could not leave bfq'
+	sleep 1
+fi
+
+dmesg >/tmp/dmesg || fail 'dmesg failed'
+kasan=$(grep -c 'BUG: KASAN:' /tmp/dmesg)
+uaf=$(grep -c 'BUG: KASAN: slab-use-after-free in ' /tmp/dmesg)
+lockdep=$(grep -c -E 'WARNING: (possible|inconsistent|suspicious|bad|held)' /tmp/dmesg)
+echo "bfq-pos-tree: result kernel=${mode:-missing} case=${case:-missing} rounds=${done_rounds} removed=${removed} moves=${moves} reads=${reads} kasan=${kasan} uaf=${uaf} lockdep=${lockdep} debug_locks=$(debug_locks)"
+dmesg -n 5
+echo '=== dmesg'
+cat /tmp/dmesg
+echo "bfq-pos-tree: init $failed checks failed"
+sleep 1
+# An unpatched kernel may hold the locks of the queue and spin on a CPU with
+# interrupts off, so it is reset with no sync and no device shutdown.
+[ "$mode" != old ] || echo b >/proc/sysrq-trigger
+poweroff -n -f

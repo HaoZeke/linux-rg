@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0162 and ci/bio-merge-adj. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# Trailer names are assembled so this file does not store them whole.
+forbid_sign() { printf '%s-%s' 'Signed' 'off-by'; }
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+forbid_codev() { printf '%s-%s' 'Co' 'developed-by'; }
+forbid_kit() { printf '%s%s' 'Kit' 'line-Change'; }
+
+patch=0162-block-check-adjacency-before-merge.patch
+dir=ci/bio-merge-adj
+wf=.github/workflows/bio-merge-adj.yml
+files=("$dir"/guest.config "$dir"/w1.config "$dir"/init "$dir"/run.sh
+	"$dir"/w1.sh "$dir"/bench.c "$dir"/harness-selftest "$wf")
+
+[[ -f $patch ]] || fail "missing $patch"
+for f in "${files[@]}"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail 'init, run.sh, and w1.sh must be executable'
+
+python3 - "$patch" "${files[@]}" << 'PY' || fail 'a file is not ASCII or is too large'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw) or len(raw) >= 500 * 1024:
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(bad)
+PY
+
+if grep -n -i -E -- "$(forbid_sign):|$(forbid_codev):|$(forbid_coauth):|$(forbid_kit):" \
+	"$patch" "${files[@]}"; then
+	fail 'a file carries a trailer'
+fi
+
+grep -qx "  $patch" PKGBUILD || fail "$patch is missing from PKGBUILD _patches"
+grep -q '^From: Fengnan Chang <changfengnan@bytedance.com>$' "$patch" ||
+	fail 'the patch has no upstream From'
+grep -q '5705367ccee679' "$patch" || fail 'the patch does not name 5705367ccee679'
+
+python3 - "$patch" << 'PY' || fail 'the patch does not check adjacency first'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+at = -1
+for key in (
+        "+\tenum elv_merge type = blk_try_merge(rq, bio);\n",
+        "+\tif (type == ELEVATOR_NO_MERGE || !blk_rq_merge_ok(rq, bio))\n",
+        "+\tswitch (type) {\n",
+):
+    found = text.find(key, at + 1)
+    if found < 0:
+        raise SystemExit("missing or out of order: " + key.strip())
+    at = found
+files = [line for line in text.splitlines() if line.startswith("diff --git ")]
+if files != ["diff --git a/block/blk-merge.c b/block/blk-merge.c"]:
+    raise SystemExit("the patch edits another file")
+PY
+
+for f in "$dir"/init "$dir"/run.sh "$dir"/w1.sh; do
+	bash -n "$f"
+done
+"$dir/run.sh" --selftest
+"$dir/w1.sh" --selftest
+
+for want in CONFIG_BLK_DEV_NULL_BLK=y CONFIG_BLK_DEV_INTEGRITY=y \
+	CONFIG_BLK_INLINE_ENCRYPTION=y CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK=y \
+	CONFIG_BLK_CGROUP=y CONFIG_PREEMPT_RCU=y CONFIG_IO_URING=y \
+	'# CONFIG_KASAN is not set' '# CONFIG_PROVE_LOCKING is not set'; do
+	grep -qx "$want" "$dir/guest.config" || fail "guest.config has no $want"
+done
+grep -qx 'CONFIG_KASAN=y' "$dir/w1.config" || fail 'w1.config has no KASAN'
+grep -qx 'CONFIG_PROVE_LOCKING=y' "$dir/w1.config" || fail 'w1.config has no lockdep'
+if grep -qx '# CONFIG_KASAN is not set' "$dir/w1.config"; then
+	fail 'w1.config turns KASAN off'
+fi
+
+python3 - "$dir/init" << 'PY' || fail 'the guest steps are out of order'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+at = -1
+for key in ("dmesg -n 1", "echo '=== the guest'", "echo none >",
+            "echo 0 >", "+io", "cgroup.procs", "/bench",
+            "echo '=== dmesg'", "init $failed checks failed", "poweroff -f"):
+    found = text.find(key, at + 1)
+    if found < 0:
+        raise SystemExit("missing or out of order: " + key)
+    at = found
+PY
+
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+	if out=$(ACCEL=kvm "$dir/run.sh" /tmp /tmp 2>&1); then
+		fail "ACCEL=kvm exited 0 without /dev/kvm: $out"
+	fi
+	grep -q 'this run needs /dev/kvm' <<<"$out" ||
+		fail "an explicit ACCEL=kvm did not check /dev/kvm: $out"
+fi
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+if grep -E 'uses: ' "$wf" | grep -v -q -E '@[0-9a-f]{40} '; then
+	fail "$wf has an action that is not pinned"
+fi
+for want in "$patch" 'KERNEL=new' 'KERNEL=old' 'ACCEL=tcg' 'CPU=qemu64' 'w1.sh'; do
+	grep -q "$want" "$wf" || fail "$wf has no $want"
+done
+if grep -q '/dev/kvm' "$wf"; then
+	fail "$wf requires /dev/kvm"
+fi
+
+# The 0162 bullet belongs under Unreleased or a released 7.4 section.
+names_0162() {
+	python3 - "$1" << 'PY'
+import re, sys
+where = None
+for line in open(sys.argv[1], encoding="ascii"):
+    if line.startswith("## "):
+        where = line.rstrip("\n")
+    if line.startswith("- `0162`"):
+        break
+else:
+    raise SystemExit(1)
+ok = where == "## Unreleased" or re.fullmatch(r"## 7\.4-\d+ - \d{4}-\d{2}-\d{2}", where or "")
+raise SystemExit(0 if ok else 1)
+PY
+}
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+printf '## Unreleased\n\n- `0162` checks adjacency.\n' >"$tmp/unreleased"
+printf '## Unreleased\n\n## 7.4-23 - 2027-01-01\n\n- `0162` checks adjacency.\n' >"$tmp/tagged"
+printf '## Notes\n\n- `0162` checks adjacency.\n' >"$tmp/notes"
+printf '## Unreleased\n\n- `0160` is not `0162`.\n' >"$tmp/absent"
+names_0162 "$tmp/unreleased" || fail 'an Unreleased entry was rejected'
+names_0162 "$tmp/tagged" || fail 'an entry under a 7.4 release was rejected'
+! names_0162 "$tmp/notes" || fail 'an entry under Notes was accepted'
+! names_0162 "$tmp/absent" || fail 'a changelog without the entry was accepted'
+names_0162 CHANGELOG.md || fail 'CHANGELOG.md does not place 0162 under Unreleased or a 7.4 release'
+
+compare='bio-merge-adj: compare accel=tcg cpu=qemu64 smp=1 mem=1G runs=5 old_median=169161 old_min=163220 old_max=170257 new_median=168614 new_min=154546 new_max=175039 gain=-547 old_range=7037 new_range=20493 verdict=noise'
+old_samples='bio-merge-adj: samples kernel=old iops=170257,163821,163220,169161,170022'
+new_samples='bio-merge-adj: samples kernel=new iops=175039,172850,154546,167752,168614'
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	for want in "$compare" "$old_samples" "$new_samples" \
+		'bio-merge-adj: result kernel=old' 'bio-merge-adj: result kernel=new' \
+		5705367ccee679 'rios=327744' 'verdict=noise'; do
+		grep -q -F "$want" "$doc" || fail "$doc does not record $want"
+	done
+done
+for doc in docs/rgam5terra.org docs/rglat5340.org docs/rgx1gen11.org docs/rgSURFLat.org; do
+	for want in 169161 168614 163220 170257 154546 175039 '4K'; do
+		grep -q -F "$want" "$doc" || fail "$doc does not record $want"
+	done
+done
+scripts/linux-rg-patch-table --check || fail 'the README patch table is stale'
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir"/init "$dir"/run.sh "$dir"/w1.sh "$dir"/harness-selftest
+fi
+
+echo 'ok: patch 0162, its guest checks, the workflow, and the records'

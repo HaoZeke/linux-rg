@@ -5,7 +5,7 @@ pkgbase=linux-rg
 # Without .archN: a kernel.org release that Arch has not tagged yet. pacman
 # takes 7.4.arch1 as newer than 7.4.
 pkgver=7.4
-pkgrel=23
+pkgrel=24
 pkgdesc="Arch's kernel with BORE, BBRv3 and a sched_ext router"
 url='https://github.com/HaoZeke/linux-rg'
 arch=(
@@ -178,6 +178,11 @@ _patches=(
   0158-mglru-scan-folios-prefetch.patch
   0159-sof-hda-dai-null-ops-guard.patch
   0160-block-bfq-put-overwritten-stable-merge-ref.patch
+  0161-blk-wbt-cap-close-io-boost.patch
+  0162-block-check-adjacency-before-merge.patch
+  0163-sched-fair-runnable-group-balance.patch
+  0164-mm-swap-table-defrag-mode.patch
+  0165-block-bfq-pos-tree-move-and-dispatch-lock.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

@@ -253,6 +253,62 @@ mismatch on the three laptops is not what this guest measures.
 that a second delayed stable merge overwrites, so a cgroup that was
 removed after its tasks moved no longer keeps a dying io css until
 reboot. Its before and after are in `CHANGELOG.md`.
+
+`0161` shipped in 7.4-24. It caps the `wb_recent_wait()` writeback boost
+at `wb_normal` while `close_io()` sees a recent read. Its before and
+after are in `CHANGELOG.md`.
+
+`0162` shipped in 7.4-24. It checks sector adjacency in
+`blk_attempt_bio_merge()` before `blk_rq_merge_ok()`. It is Fengnan
+Chang's `5705367ccee679`. Only
+`block/blk-merge.c` changes. `0113` stays in `blk_recalc_rq_segments()`
+in that file. Five alternating QEMU TCG boots, old
+then new, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to
+CPU 0, 1 GiB. This machine has no `/dev/kvm`. QEMU is
+`QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)`.
+`null_blk` uses the `none` scheduler, `nomerges=0`, softirq completion,
+and a non-root cgroup. Each boot times 262144 direct 4K random reads
+through io_uring at depth 64 after 65536 warmup reads.
+`bio-merge-adj: samples kernel=old iops=170257,163821,163220,169161,170022`
+`bio-merge-adj: samples kernel=new iops=175039,172850,154546,167752,168614`
+`bio-merge-adj: compare accel=tcg cpu=qemu64 smp=1 mem=1G runs=5 old_median=169161 old_min=163220 old_max=170257 new_median=168614 new_min=154546 new_max=175039 gain=-547 old_range=7037 new_range=20493 verdict=noise`
+The median with the patch is 547 IOPS lower, and that difference is
+smaller than either range. This guest does not show a higher 4K
+random-read rate. Every boot printed `rios=327744`, `seq_merges=31`,
+and `gap_merges=0`.
+`bio-merge-adj: result kernel=old iops=170257 reads=262144 elapsed_ns=1539695306 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0`
+`bio-merge-adj: result kernel=new iops=175039 reads=262144 elapsed_ns=1497631678 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0`
+Commit 5705367ccee679 reports +1.8% to +4.1% on NVMe, incremental
+over patch 3 of that series. The low end is raw IRQ and the high end
+is ext4 polled in the root cgroup. The raw IRQ non-root cgroup v2
+case is +2.1%. This tree did not run that hardware. The measured
+boots used TCG, not KVM.
+`PKGBUILD` lists 137 patches. `0162` follows `0161`. Every one of
+them replays with `patch -Np1 -F0`, with no fuzz and with unique
+context. `block/blk-merge.o` has no warning with `W=1` for GCC
+`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` or Clang
+`Ubuntu clang version 18.1.3 (1ubuntu1)`, for the boot configuration
+and for generic KASAN with lockdep. The record is in `CHANGELOG.md`.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
+
+`0163` shipped in 7.4-24. It balances scheduling groups by the
+tasks that can run, so a sleeper whose dequeue is delayed no longer makes an
+idle CPU pull the busy task next to it. Its before and after are in
+`CHANGELOG.md`.
+
+`0164` shipped in 7.4-24. It lets reclaim allocate its swap tables with
+`vm.defrag_mode=1` when the free pages are all in movable pageblocks,
+and skips a retry that cannot reclaim. The sysctl still comes up 0. Its
+before and after are in `CHANGELOG.md`.
+
+`0165` shipped in 7.4-24. It unlinks a BFQ queue from the position
+tree of its old cgroup when it moves, and restarts dispatch without
+`queue_lock`. It closes a use after free and a deadlock. Its before and
+after are in `CHANGELOG.md`.
+
 `0037`, which read program text in 16K folios on Zen, is not carried.
 The slowdown came from one hosted Zen 5 guest machine. No measurement
 was made on a 9950X.
@@ -403,6 +459,11 @@ block does not match.
 | 0158 | mm/mglru: prefetch the previous folio in scan_folios() | Ridong Chen <chenridong@xiaomi.com>: isolate_lru_folios() and inc_min_seq() prefetch the next folio on the list while walking it, but scan_folios() does not. scan_folios() runs under the lruvec lock, so the cache miss on each folio's flags and lru fields is paid while the lock is held. commit 95f73c733d6c |
 | 0159 | ASoC: SOF: Intel: hda: Fix NULL deref in hw_params and hw_free | Chen Yuxi <chenyuxi19@huawei.com>: When the topology and the machine driver DAI links do not match, the DAI widget may be missing and hda_dai_get_ops() returns NULL. commit 4c30a6661e53 |
 | 0160 | block, bfq: put the stable merge ref that a new one overwrites | Rohit Goswami <rgoswami@ieee.org>: Local fix for a bfq_queue reference leak that Linux 7.4 and mainline have. |
+| 0161 | blk-wbt: cap wb_recent_wait() boost to wb_normal under close_io() | Xing Ma <maxing.lan@bytedance.com>: In get_limit(), wb_recent_wait() currently shares the REQ_HIPRIO branch and unconditionally raises the writeback depth limit to max_depth. commit e592f40751d7 |
+| 0162 | block: check request adjacency before blk_rq_merge_ok() | Fengnan Chang <changfengnan@bytedance.com>: Backport of commit 5705367ccee679, which mainline has and which Linux 7.4 does not contain. commit 5705367ccee6 |
+| 0163 | sched/fair: balance groups by the tasks that can run | Srikar Dronamraju <srikar@linux.ibm.com>: Linux 7.4 does not contain Srikar Dronamraju's 02846e7c35c5fa7700da2a55f517d477f4a0d1d4 ("sched/fair: Exclude delayed-dequeued tasks from sum_nr_running") or 305ff902a21e35fcf199088dde3f4f6c7375fa7c ("sched/fair: Use runnable task imbalance for asymmetric groups"). commit 305ff902a21e |
+| 0164 | mm/swap: make swap table allocation work under defrag_mode | Joshua Hahn <joshua.hahnjy@gmail.com>: Neither Linux 7.4 nor mainline contains Joshua Hahn's 1a76a1489a8b13b81f62b84c25c8d25f3651ea3f ("mm/swap: make swap table allocation more reliable for defrag_mode") or 0547b69ed82e47248999e4b12e82d56ca6fc4953 ("mm/swap: don't retry swap table allocation from reclaim context"); both ids are from the 7.4/fixes branch of CachyOS. commit 0547b69ed82e |
+| 0165 | block, bfq: unlink a moved bfqq from the old position tree, and dispatch without queue_lock | Weiming Shi <bestswngs@gmail.com>: Linux 7.4 does not contain Weiming Shi's fc44bb70e4e451383dff101a067f0f99eb10b4b5 ("block, bfq: unlink bfqq from old group position tree on move") or Sasha Levin's 55587c73d4304b3b59a935923a11a24cf6256c53 ("blk-mq: don't skip a run without delay in blk_mq_delay_run_hw_queues()") and cc0210eaef31fc885b6aae0acadbfb6b355f93d2 ("block, bfq: don't take queue_lock under bfqd->lock in bfq_schedule_dispatch()"). commit fc44bb70e4e4 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -1371,6 +1432,266 @@ base kernel puts the reference itself.
 | --- | --- | --- | --- |
 | `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
 
+`0161` caps the `wb_recent_wait()` writeback boost at `wb_normal` while
+`close_io()` sees a recent read. It is Xing Ma's
+`e592f40751d7928595536dbb3afb7af13b9f3596`, which Linux 7.4 does not
+contain. Only `block/blk-wbt.c` changes. `REQ_HIPRIO` still gets
+`max_depth`. A dirty-throttled write with no recent read still gets
+`max_depth`.
+
+Five alternating QEMU TCG boots of each kernel, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 3 GiB. QEMU is 8.2.2. This machine
+has no KVM device, so the accelerator is TCG. KASAN and lockdep are off.
+The disk is memory-backed `null_blk` at 4 MiB/s, with inline completion,
+4 KiB requests, and the none scheduler, so a direct read waits behind
+queued writeback. The filesystem is ext2 mounted by the ext4 driver, so
+the writeback is not a journal commit. The WBT target is 200000 us. A
+buffered writer runs while 4 KiB direct reads are timed for 8 seconds.
+`wb_normal` stayed 24 on every boot. The median mean read latency was
+23717 us without the patch (22975 to 26865) and 15079 us with it (13773
+to 15235). The median drop is larger than either range. Peak background
+inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24
+with it. The p95 drop is smaller than the range without the patch, so
+it is not a shown gain. This is not the upstream author's KVM fio, and
+hardware is unmeasured. `block/blk-wbt.o` has no warning with `W=1` for
+GCC 13.3.0 or Clang 18.1.3. `ci/wbt-close-io` boots one pair. The five
+pairs are the comparison. The before and after are in `CHANGELOG.md`.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
+
+`0163` balances scheduling groups by the tasks that can run. It is Srikar
+Dronamraju's `02846e7c35c5fa7700da2a55f517d477f4a0d1d4` ("sched/fair:
+Exclude delayed-dequeued tasks from sum_nr_running") and
+`305ff902a21e35fcf199088dde3f4f6c7375fa7c` ("sched/fair: Use runnable task
+imbalance for asymmetric groups"), which Linux 7.4 does not contain. Only
+`kernel/sched/fair.c` changes. A task that sleeps before its lag is repaid
+stays queued, and `update_sg_lb_stats()` counted it as running. A CPU with
+one busy task and one such sleeper looked like a CPU with two tasks, and an
+idle CPU pulled the busy task for no gain. The patch leaves these tasks out.
+When two groups have different core counts and the domain does not prefer
+siblings, `calculate_imbalance()` evened the number of idle CPUs, which
+sends too much to the larger group. It now evens the tasks per core.
+
+In this tree only NUMA domains clear `SD_PREFER_SIBLING`, and the flag is
+read from the domain below. So the second change needs two NUMA levels with
+groups of different core counts. `rgx1gen11`, `rglat5340`, `rgSURFLat`, and
+`rgam5terra` are single-socket machines, so only the first change should act
+there. That is read from the code and was not checked on the machines.
+
+Four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and
+no KVM, 2 GiB, without KASAN and lockdep. QEMU is 8.2.2. The kernel without
+the patch is the series `0000` through `0160`. No kernel hook is added. The
+first guest has two sockets of two CPUs, one busy task on each socket, and
+nice 19 sleepers next to the first task. In each of 40 rounds the sleepers
+run one burst and block, and the busy tasks may move once every sleeper is
+delayed. `moved` counts the rounds in which one moved within 250 ms.
+Without the patch the last boot printed
+`sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=40 first_move_ms=15 still_delayed=0 set_up_again=0`
+and with it
+`sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=0 first_move_ms=0 still_delayed=38 set_up_again=0`.
+Over the four boots and one or two sleepers, a busy task moved in 316 of 320
+rounds without the patch and in 1 of 320 with it. With no sleeper none moved
+in 160 rounds on either kernel. Two earlier sets of three boots with the
+same load had 239 and 233 of 240 without the patch and 30 and 21 of 240 with
+it, so other balancing still moves a task at times. With both CPUs of the
+first socket busy there was nothing to gain from the patch: in one boot
+each, a task moved in 0 of 80 rounds without it and in 3 of 80 with it. The
+harness asks for more than three quarters without the patch and fewer than
+half with it.
+
+The second guest has a group of two cores and a group of four, two threads
+each, in four NUMA nodes, and six busy tasks, which fit one to a core.
+`level_pct` is the share of 30 s with two tasks in the small group.
+From a spread start the last boot without the patch printed
+`sched-group: unequal start=spread seconds=30 samples=1500 small_avg=1.02 small_last=1 level_pct=2.0 shared_cores_avg=0.98 moves=13`
+and with it
+`sched-group: unequal start=spread seconds=30 samples=1500 small_avg=2.00 small_last=2 level_pct=100.0 shared_cores_avg=0.00 moves=4`.
+From a spread start `level_pct` was 1.2 to 2.0 without the patch and 100.0
+in all four boots with it. With all six tasks started in the small group it
+was 0.6 to 1.0 and 97.8 to 98.4. Without the patch both ended with one task
+in the small group. With all six started in the large group the patched
+kernel reached two tasks in two boots and stayed at one in the other two.
+With one and five tasks both groups have three idle CPUs, and the balancer
+stops there before the changed code. The harness prints that start and does
+not judge it.
+
+One more boot of each guest and kernel with generic KASAN and lockdep
+reported no fault, and `debug_locks` stayed 1. One other boot of the kernel
+without the patch died at 1.8 s with `Oops: int3` in `set_next_task_fair()`,
+before a load ran, and was replaced. The cause was not found.
+`kernel/sched/fair.o` has no warning with `W=1` for GCC 13.3.0 or Clang
+18.1.3. The series is 138 patches, `0000` through `0163`, and replays with
+`patch -Np1 -F0`, with no fuzz and no ambiguous context.
+
+TCG does not model threads that share a core, so the boots show placement
+and not speed. Throughput, latency, and hardware are unmeasured. The loads
+are built to reach these states and are not workloads. The measured boots
+used TCG, not KVM. `ci/sched-group-runnable` runs the guests. Drop the patch
+when the base kernel has 02846e7c35c5 and 305ff902a21e.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0163`, rounds in which a busy task left its CPU next to one or two delayed sleepers | `moved` 316 of 320 | `moved` 1 of 320 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 5 vCPUs, two sockets of two CPUs and one for the sampler. None of 160 moved with no sleeper on either kernel. Two earlier sets had 239 and 233 of 240 without the patch and 30 and 21 with it |
+| `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
+
+`0164` makes the swap-table allocation of reclaim work with
+`vm.defrag_mode=1`. It is Joshua Hahn's
+`1a76a1489a8b13b81f62b84c25c8d25f3651ea3f` ("mm/swap: make swap table
+allocation more reliable for defrag_mode") and
+`0547b69ed82e47248999e4b12e82d56ca6fc4953` ("mm/swap: don't retry swap
+table allocation from reclaim context"). Both are on the 7.4/fixes
+branch of CachyOS. Linux 7.4 does not contain them, and neither did
+mainline on 2027-01-01, so they may still change. Only `mm/swapfile.c`
+changes, no other patch edits it, and every hunk applies with fuzz 0 and
+no offset. A swap table is one unmovable page for each 512 swap slots,
+and reclaim allocates it when it takes a free cluster. Since
+`4c0ed883e051`, which 7.4 has, an allocation that cannot reclaim falls
+back to another migratetype under `vm.defrag_mode=1` only when it passes
+`__GFP_KSWAPD_RECLAIM`. `swap_cluster_populate()` did not pass it. When
+no unmovable page and no whole pageblock was free, the atomic attempt
+failed even with plenty of free memory. The `GFP_KERNEL` retry cannot
+reclaim under `PF_MEMALLOC`, so it failed too, and it printed allocation
+warnings. The attempt now uses `GFP_ATOMIC` and keeps
+`__GFP_NOMEMALLOC`, and the retry is skipped under `PF_MEMALLOC`.
+
+The recorded pair is the first of five pairs of QEMU TCG boots of each
+kernel, one boot for each value of the sysctl, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 1 GiB, a 4 GiB virtio swap disk
+without indirect descriptors, generic KASAN with stack instrumentation,
+lockdep and `CONFIG_DEBUG_VM`. QEMU is 8.2.2. Both kernels are the
+series `0000` through `0165`, one of them without `0164`. No kernel hook
+is added. `swap-load` fills the memory with 4 KiB pages, drops every
+eighth one, and uses up the free unmovable pages and whole pageblocks
+with pipe pages. 48 to 73 MiB is then free, at most 16 pages of it
+unmovable, and the rest in movable pageblocks that are partly in use.
+`MADV_PAGEOUT` then asks for about 38500 pages to be written to swap,
+spread over all pageblocks. Trace histograms count the allocations by
+their GFP flags. Without the patch the result at 1 was
+`swap-table: result kernel=old mode=1 free=17513 unmovable=0 whole=0 asked=38528 pswpout=9847 atomic=29003 atomic_fail=28872 wakes=0 retry=28988 retry_fail=28957 memcg=131 memcg_fail=116 memcg_retry=31 ms=30733 pswpin=2230 bad=0 warnings=3`.
+28872 of 29003 atomic attempts failed, 28957 of 28988 retries failed
+too, and 9847 of 38528 pages were written. With the patch the result at
+1 was
+`swap-table: result kernel=new mode=1 free=17417 unmovable=0 whole=0 asked=38528 pswpout=42935 atomic=84 atomic_fail=0 wakes=84 retry=0 retry_fail=0 memcg=84 memcg_fail=0 memcg_retry=0 ms=64294 pswpin=21892 bad=0 warnings=0`.
+None of 84 atomic attempts failed, nothing was retried, and 42935 pages
+were written. `pswpout` counts the whole guest, so it can be above
+`asked`. The load took 31 s without the patch and 64 s with it, because
+it wrote more than four times as many pages. The other four pairs agree.
+Over the five, 28872 to 40444 attempts failed without the patch, more
+than 99.5% of them in each boot, and 1023 to 9847 pages were written.
+With it none of 76 to 85 attempts failed. With `vm.defrag_mode=0` no
+attempt failed on either kernel. One more boot did not get to the state
+and measured nothing. No boot reported a KASAN fault or a lockdep
+warning, and `debug_locks` stayed 1. Two one-off kernels are the series
+through `0160` with half of the patch. With only `0547b69ed82e` 37089 of
+37097 attempts still failed, without a retry or a warning. With only
+`1a76a1489a8b` none of 83 failed, so the guest shows the first commit in
+the failures and the second in the retries. The harness fails the kernel
+without the patch when that is booted as the patched one. An earlier
+form of the load left up to 485 free unmovable pages and paged out half
+of each pageblock. Another caller could then claim a pageblock that was
+half free, which served the swap tables, and one KVM boot without the
+patch failed only 1 of 153 attempts.
+
+`mm/swapfile.o` has no warning with `W=1` for GCC 13.3.0 or Clang
+18.1.3, with generic KASAN and lockdep, and also without `CONFIG_MEMCG`
+and `CONFIG_THP_SWAP`. The series is 140 patches, `0000` through `0165`,
+and replays with `patch -Np1 -F0`, with no fuzz and no ambiguous
+context. The state is built and is not a workload. A plain load that
+wrote 640 MiB in a 512 MiB guest and read it back, five boots of each
+kernel, did not separate the two reliably: at 1 the kernel without the
+patch failed 1 to 7850 attempts and the patched one 0 or 1, but at 0
+both had boots with failures, up to 14331 without the patch and 4576
+with it, because memory itself ran out. Both kernels wrote about 164600
+pages to swap in it. At 0 the patch still changes the flags, so an
+attempt also wakes kswapd. The cost of that, allocation latency, zswap,
+and any effect on hardware are unmeasured. The sysctl still comes up 0,
+and no profile sets it. The failure rates in the upstream message are
+not repeated here. The shipping config leaves KASAN and lockdep off. The
+measured boots used TCG, not KVM. `ci/swap-table-defrag` runs these
+guests. Drop the patch when the base kernel has 1a76a1489a8b and
+0547b69ed82e.
+
+`0165` unlinks a BFQ queue from the position tree of its old cgroup when
+it moves, and lets BFQ restart dispatch without `queue_lock`. It is
+Weiming Shi's `fc44bb70e4e4` ("block, bfq: unlink bfqq from old group
+position tree on move") and Sasha Levin's `55587c73d430` ("blk-mq: don't
+skip a run without delay in blk_mq_delay_run_hw_queues()") and
+`cc0210eaef31` ("block, bfq: don't take queue_lock under bfqd->lock in
+bfq_schedule_dispatch()"), which Linux 7.4 does not contain.
+`block/bfq-cgroup.c`, `block/bfq-iosched.c`, and `block/blk-mq.c`
+change. The three commits are one patch with the upstream code, and
+every hunk applies with no fuzz. `0154` and `0160` edit other functions
+of the BFQ files and are unchanged. Nothing else in the series edits
+`block/blk-mq.c`. `bfq_bfqq_move()` skipped the unlink when BFQ had
+stopped maintaining the tree, which it can do while the disk runs. A
+queue linked before that kept pointing at the old cgroup, and
+`rb_erase()` wrote to its group after the group was freed.
+`bfq_schedule_dispatch()` called `blk_mq_run_hw_queues()`, which takes
+`queue_lock` on a quiesced queue, and `bfq_pd_offline()` calls it with
+that lock held. Removing an io cgroup while a request-based dm device
+under BFQ is suspended could then hang. It now calls
+`blk_mq_delay_run_hw_queues()` with no delay. `55587c73d430` comes right
+before that change upstream. Without it such a call skips a hardware
+queue that has a delayed run pending, and the dispatch waits for that
+run. That part is read from the code and was not measured. Only BFQ is
+affected. The first fault needs a disk whose queueing BFQ detects after
+queues are linked. The second needs a request-based dm device, such as
+multipath.
+
+One QEMU TCG boot of each kernel for each of the two cases, `qemu64`
+with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation and lockdep. QEMU is 8.2.2. The kernel without the patch
+is the series `0000` through `0162`. `0163` came later and only edits
+`kernel/sched/fair.c`. No kernel hook is added. In the `tree` case BFQ
+starts on a virtio disk that is marked rotational, and the mark is
+removed while four direct readers have reads queued. After 35 reads have
+completed, when BFQ has stopped maintaining the tree, the readers move
+to another cgroup, their first cgroups are removed, and they move on
+between two cgroups. The disk is limited to 50 requests a second so that
+reads wait in BFQ. In the `dispatch` case four readers queue reads on a
+suspended multipath device and leave their cgroups, and the cgroups are
+removed before the device resumes. Each case has 10 rounds.
+
+Without the patch the results were
+`bfq-pos-tree: result kernel=old case=tree rounds=10 removed=60 moves=440 reads=8181 kasan=8 uaf=8 lockdep=0 debug_locks=0`
+and
+`bfq-pos-tree: result kernel=old case=dispatch rounds=0 removed=1 moves=4 reads=0 kasan=0 uaf=0 lockdep=1 debug_locks=0`.
+The eight KASAN reports are `slab-use-after-free in rb_erase`. The
+lockdep report is `possible recursive locking detected` on
+`&q->queue_lock`. That kernel then deadlocked in the first round, in the
+worker that takes the cgroup offline. With the patch the results were
+`bfq-pos-tree: result kernel=new case=tree rounds=10 removed=60 moves=440 reads=7715 kasan=0 uaf=0 lockdep=0 debug_locks=1`
+and
+`bfq-pos-tree: result kernel=new case=dispatch rounds=10 removed=40 moves=40 reads=640 kasan=0 uaf=0 lockdep=0 debug_locks=1`.
+Neither case reported a KASAN fault or a lockdep warning.
+
+Two more boots of each kernel for each case gave 4 and 7 KASAN reports
+without the patch and 0 and 0 with it, and the lockdep report in both
+dispatch boots without the patch and in neither with it. The number of
+KASAN reports depends on timing, and the harness only asks for more than
+0 without the patch. One other boot of the patched kernel stopped with
+an `int3` oops in `hrtimer_start_range_ns_common()` on the idle task, 9
+seconds into boot and before the guest init started. No cgroup or BFQ
+load was running. Its cause was not found, it is not in the counts
+above, and it did not come back in the six later boots of that kernel.
+
+`block/bfq-cgroup.o`, `block/bfq-iosched.o`, and `block/blk-mq.o` have
+no warning with `W=1` for GCC 13.3.0 or Clang 18.1.3, with generic KASAN
+and lockdep. The series is now 139 patches, `0000` through `0165`, and
+replays with `patch -Np1 -F0`, with no fuzz and no ambiguous context.
+The load is built to reach these states and is not a workload.
+`CONFIG_MEMCG` is off in the guest. The shipping config leaves KASAN and
+lockdep off. The measured boots used TCG, not KVM. Hardware is
+unmeasured. `ci/bfq-pos-tree-move` runs the guests. Drop the patch when
+the base kernel has `fc44bb70e4e4`, `55587c73d430`, and `cc0210eaef31`.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0165`, readers moved between cgroups under BFQ while the disk stops counting as rotational | `kasan=8` `uaf=8` | `kasan=0` `uaf=0` `debug_locks=1` | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave 4 and 7 reports without the patch and 0 with it |
+| `0165`, cgroups removed while a multipath device under BFQ is suspended | `lockdep=1` `debug_locks=0`, then a deadlock in the first of 10 rounds | `lockdep=0` `debug_locks=1`, 10 rounds finished | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave the same verdict |
+
 `0155` takes a memory cgroup offline without aging its parent. It is Chris
 Mason's `9104a488e4d1` ("mm/mglru: reparent without aging the parent
 memcg"), which Linux 7.4 does not contain. Only `include/linux/mmzone.h`,
@@ -1842,6 +2163,13 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0158`, four threads reclaiming anonymous pages, five alternating boots | `reclaim_ms` median 19439 (17647 to 23334), hold median 783439.40 us (741362.55 to 861538.49) | `reclaim_ms` median 20603 (18290 to 23969), hold median 825687.97 us (781874.22 to 877490.31) | five alternating boots of each kernel, `qemu64,+3dnowprefetch,-hypervisor` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Each difference is smaller than either range. This guest does not show a faster reclaim or a shorter lock hold. `debug_locks` stayed 1 |
 | `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 134 patches, `0000` through `0159` |
 | `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
+| `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
+| `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
+| `0163`, rounds in which a busy task left its CPU next to one or two delayed sleepers | `moved` 316 of 320 | `moved` 1 of 320 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 5 vCPUs, two sockets of two CPUs and one for the sampler. None of 160 moved with no sleeper on either kernel. Two earlier sets had 239 and 233 of 240 without the patch and 30 and 21 with it |
+| `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
+| `0164`, about 38500 pages paged out with `vm.defrag_mode=1` and nearly all free pages in movable pageblocks | `atomic=29003` `atomic_fail=28872` `retry=28988` `retry_fail=28957` `pswpout=9847` | `atomic=84` `atomic_fail=0` `retry=0` `retry_fail=0` `pswpout=42935` | the first of five pairs of QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 1 GiB, a 4 GiB virtio swap disk, generic KASAN and lockdep. Over the five `atomic_fail` was 28872 to 40444 without the patch and 0 with it. `atomic_fail=0` on both with the sysctl at 0. The state is built and is not a workload |
+| `0165`, readers moved between cgroups under BFQ while the disk stops counting as rotational | `kasan=8` `uaf=8` | `kasan=0` `uaf=0` `debug_locks=1` | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave 4 and 7 reports without the patch and 0 with it |
+| `0165`, cgroups removed while a multipath device under BFQ is suspended | `lockdep=1` `debug_locks=0`, then a deadlock in the first of 10 rounds | `lockdep=0` `debug_locks=1`, 10 rounds finished | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave the same verdict |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest
@@ -1914,6 +2242,9 @@ runs on Mondays. The second list runs only when started by hand.
   `amd_prefcore` with no value, in a virtual machine
 - `.github/workflows/aslr-ro-after-init.yml` -- sub-page brk and stack entropy,
   and read-only init data, in a virtual machine
+- `.github/workflows/bfq-pos-tree-move.yml` -- readers moved between cgroups and
+  cgroups removed under BFQ, on a disk and on a suspended multipath device, with
+  `0165` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/bfq-stable-merge-leak.yml` -- readers moved between cgroups
   under BFQ and the cgroups removed, with `0160` and without it, with KASAN and
   lockdep, in a virtual machine
@@ -2129,6 +2460,9 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/sched-deadline.yml` -- a throttled `SCHED_DEADLINE` task
   switched out and back, and a second 3.1 s/4 s reservation, with `0111` and
   without it, with KASAN and lockdep, in a virtual machine
+- `.github/workflows/sched-group-runnable.yml` -- where the load balancer puts
+  busy tasks next to delayed sleepers and across unequal groups, with `0163` and
+  without it, in a virtual machine
 - `.github/workflows/sched-keep-params.yml` -- `sched_setattr` with
   `SCHED_FLAG_KEEP_PARAMS` and `SCHED_BATCH`, then `SCHED_DEADLINE`, with `0144`
   and without it, with KASAN and lockdep, in a virtual machine
@@ -2149,6 +2483,9 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/so-passcred-thread.yml` -- `setsockopt(SO_PASSCRED_THREAD)`
   on an `AF_UNIX` datagram socket, with `0138` and without it, with KASAN and
   lockdep, in a virtual machine
+- `.github/workflows/swap-table-defrag.yml` -- swap tables allocated under
+  `vm.defrag_mode=1`, with `0164` and without it, with KASAN and lockdep, in
+  a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress
   fence, in a virtual machine
 - `.github/workflows/tcp-bind-odd-port.yml` -- `bind()` to port 0 in a

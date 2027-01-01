@@ -1,5 +1,5 @@
 #+TITLE: rgSURFLat
-#+DATE: [2026-12-31 Thu]
+#+DATE: [2027-01-01 Fri]
 
 Dell Latitude 7430. Build with =LINUX_RG_PROFILE=rgSURFLat=. The overlay is
 =rgSURFLat.config= and the snapshot is =rgSURFLat.lsmod=. The module cap is
@@ -131,6 +131,52 @@ in the firmware variables. PCIe ASPM supersave is on, as on the X1.
 The fingerprint reader needs its userspace library. That library is not
 part of this package.
 
+* v7.4-24 checks
+
+=0161=, =0162=, =0163=, =0164=, and =0165= shipped in 7.4-24. The series
+is 140 patches, =0000= through =0165=. The before and after are in
+=CHANGELOG.md=. Counts in older sections are the series at that boot.
+
+=0161= shipped in 7.4-24. It caps the =wb_recent_wait()= boost at
+=wb_normal= while =close_io()= sees a recent read. Five alternating
+QEMU TCG boots of each kernel, =qemu64= with =thread=multi= and no
+KVM, 2 vCPUs and 3 GiB, with KASAN and lockdep off, measured a median
+mean direct-read latency of 23717 us without the patch and 15079 us
+with it. Background inflight peaked at 48 without the patch and at a
+median of 24 with it, and =wb_normal= stayed 24. The disk is
+memory-backed =null_blk= at 4 MiB/s with 4 KiB requests, not this
+machine. The before and after are in =CHANGELOG.md=.
+
+=0162= shipped in 7.4-24. It checks sector adjacency in
+=blk_attempt_bio_merge()= before =blk_rq_merge_ok()=. It is the
+generic block path. The recorded guest
+is QEMU TCG, not this machine: =qemu64=, =thread=single=, 1 vCPU, 1 GiB,
+=null_blk= with the =none= scheduler and a non-root cgroup. Five
+alternating boots gave an old median of 169161 IOPS (163220 to 170257)
+and a new median of 168614 (154546 to 175039). The difference is
+smaller than either range. This guest does not show a higher 4K
+random-read rate.
+
+=0163= shipped in 7.4-24. It leaves sleepers whose dequeue is
+delayed out of the task count of a scheduling group. Its second change, for
+groups with different core counts, needs two NUMA levels. This is a
+single-socket machine, so that change should do nothing here. That is read
+from the code and was not checked on the machine. The recorded guests are
+not this machine, and speed is unmeasured. The before and after are in
+=CHANGELOG.md=.
+
+=0164= shipped in 7.4-24. It lets reclaim allocate its swap tables
+with =vm.defrag_mode=1= when the free pages are all in movable
+pageblocks. This profile leaves
+the sysctl at 0, where neither kernel failed in the recorded guest. That
+guest is not this machine, and nothing was measured here. The before and
+after are in =CHANGELOG.md=.
+
+=0165= shipped in 7.4-24. It closes a use after free and a deadlock in
+BFQ when readers leave an io cgroup and the cgroup is removed, and it
+lets a dispatch without delay pass a pending delayed run. The recorded
+guest is not this machine. The before and after are in =CHANGELOG.md=.
+
 * v7.4-23 checks
 
 =0157=, =0158=, =0159=, and =0160= shipped in 7.4-23. =0037= is not
@@ -138,6 +184,11 @@ carried. The slowdown that dropped it came from one hosted Zen 5 guest
 machine, and no measurement was made on a 9950X. The series is 135
 patches, =0000= through =0160=. The before and after are in
 =CHANGELOG.md=.
+
+=0157= makes the high-order watermark check and =__compact_finished()=
+honour =ALLOC_NOFRAGMENT=, so direct compaction with =vm.defrag_mode=1=
+no longer reports success on free blocks the request may not take. The
+sysctl still comes up 0. The recorded guest is not this machine.
 
 =0159= returns =-EINVAL= when the SOF DAI widget is missing. The SOF
 driver on this machine is the one this change guards. The recorded
