@@ -180,6 +180,7 @@ _patches=(
   0160-block-bfq-put-overwritten-stable-merge-ref.patch
   0161-blk-wbt-cap-close-io-boost.patch
   0162-block-check-adjacency-before-merge.patch
+  0163-sched-fair-runnable-group-balance.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the
