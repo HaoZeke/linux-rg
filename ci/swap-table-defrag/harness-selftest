@@ -117,6 +117,30 @@ fi
 grep -qF 'indirect_desc=off' "$dir/run.sh" ||
 	fail 'the swap disk allocates indirect descriptors'
 
+python3 - CHANGELOG.md << 'PY' || fail "CHANGELOG.md does not place 0164 under Unreleased or a 7.4 release"
+import re, sys
+where = None
+for line in open(sys.argv[1], encoding="ascii"):
+    if line.startswith("## "):
+        where = line[3:].strip()
+    if line.startswith("- `0164`"):
+        ok = where == "Unreleased" or re.fullmatch(r"7\.4-\d+ - \d{4}-\d{2}-\d{2}", where or "")
+        raise SystemExit(not ok)
+raise SystemExit(1)
+PY
+
+for doc in CHANGELOG.md README.md docs/patches.org docs/literature.org; do
+	flat=$(tr -s '[:space:]' ' ' <"$doc")
+	for want in 1a76a1489a8b13b81f62b84c25c8d25f3651ea3f \
+		0547b69ed82e47248999e4b12e82d56ca6fc4953 \
+		'swap-table: result kernel=old mode=1 ' 'atomic=29003 atomic_fail=28872 ' \
+		'swap-table: result kernel=new mode=1 ' 'atomic=84 atomic_fail=0 ' \
+		'thread=multi' '1 GiB' 'is not a workload' 'TCG, not KVM' \
+		'on hardware are unmeasured'; do
+		grep -q -F -- "$want" <<<"$flat" || fail "$doc omits: $want"
+	done
+done
+
 if command -v shellcheck >/dev/null 2>&1; then
 	shellcheck -S error "$dir/init" "$dir/run.sh" "$dir/w1.sh" "$dir/harness-selftest"
 fi

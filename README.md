@@ -297,6 +297,11 @@ and for generic KASAN with lockdep. The record is in `CHANGELOG.md`.
 The slowdown came from one hosted Zen 5 guest machine. No measurement
 was made on a 9950X.
 
+`0164` is unreleased. It lets reclaim allocate its swap tables with
+`vm.defrag_mode=1` when the free pages are all in movable pageblocks,
+and skips a retry that cannot reclaim. The sysctl still comes up 0. Its
+before and after are in `CHANGELOG.md`.
+
 `0165` is not released yet. It unlinks a BFQ queue from the position
 tree of its old cgroup when it moves, and restarts dispatch without
 `queue_lock`. It closes a use after free and a deadlock. Its before and
@@ -1525,6 +1530,83 @@ pairs are the comparison. The before and after are in `CHANGELOG.md`.
 | --- | --- | --- | --- |
 | `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
 
+`0164` makes the swap-table allocation of reclaim work with
+`vm.defrag_mode=1`. It is Joshua Hahn's
+`1a76a1489a8b13b81f62b84c25c8d25f3651ea3f` ("mm/swap: make swap table
+allocation more reliable for defrag_mode") and
+`0547b69ed82e47248999e4b12e82d56ca6fc4953` ("mm/swap: don't retry swap
+table allocation from reclaim context"). Both are on the 7.4/fixes
+branch of CachyOS. Linux 7.4 does not contain them, and neither did
+mainline on 2027-01-01, so they may still change. Only `mm/swapfile.c`
+changes, no other patch edits it, and every hunk applies with fuzz 0 and
+no offset. A swap table is one unmovable page for each 512 swap slots,
+and reclaim allocates it when it takes a free cluster. Since
+`4c0ed883e051`, which 7.4 has, an allocation that cannot reclaim falls
+back to another migratetype under `vm.defrag_mode=1` only when it passes
+`__GFP_KSWAPD_RECLAIM`. `swap_cluster_populate()` did not pass it. When
+no unmovable page and no whole pageblock was free, the atomic attempt
+failed even with plenty of free memory. The `GFP_KERNEL` retry cannot
+reclaim under `PF_MEMALLOC`, so it failed too, and it printed allocation
+warnings. The attempt now uses `GFP_ATOMIC` and keeps
+`__GFP_NOMEMALLOC`, and the retry is skipped under `PF_MEMALLOC`.
+
+The recorded pair is the first of five pairs of QEMU TCG boots of each
+kernel, one boot for each value of the sysctl, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 1 GiB, a 4 GiB virtio swap disk
+without indirect descriptors, generic KASAN with stack instrumentation,
+lockdep and `CONFIG_DEBUG_VM`. QEMU is 8.2.2. Both kernels are the
+series `0000` through `0165`, one of them without `0164`. No kernel hook
+is added. `swap-load` fills the memory with 4 KiB pages, drops every
+eighth one, and uses up the free unmovable pages and whole pageblocks
+with pipe pages. 48 to 73 MiB is then free, at most 16 pages of it
+unmovable, and the rest in movable pageblocks that are partly in use.
+`MADV_PAGEOUT` then asks for about 38500 pages to be written to swap,
+spread over all pageblocks. Trace histograms count the allocations by
+their GFP flags. Without the patch the result at 1 was
+`swap-table: result kernel=old mode=1 free=17513 unmovable=0 whole=0 asked=38528 pswpout=9847 atomic=29003 atomic_fail=28872 wakes=0 retry=28988 retry_fail=28957 memcg=131 memcg_fail=116 memcg_retry=31 ms=30733 pswpin=2230 bad=0 warnings=3`.
+28872 of 29003 atomic attempts failed, 28957 of 28988 retries failed
+too, and 9847 of 38528 pages were written. With the patch the result at
+1 was
+`swap-table: result kernel=new mode=1 free=17417 unmovable=0 whole=0 asked=38528 pswpout=42935 atomic=84 atomic_fail=0 wakes=84 retry=0 retry_fail=0 memcg=84 memcg_fail=0 memcg_retry=0 ms=64294 pswpin=21892 bad=0 warnings=0`.
+None of 84 atomic attempts failed, nothing was retried, and 42935 pages
+were written. `pswpout` counts the whole guest, so it can be above
+`asked`. The load took 31 s without the patch and 64 s with it, because
+it wrote more than four times as many pages. The other four pairs agree.
+Over the five, 28872 to 40444 attempts failed without the patch, more
+than 99.5% of them in each boot, and 1023 to 9847 pages were written.
+With it none of 76 to 85 attempts failed. With `vm.defrag_mode=0` no
+attempt failed on either kernel. One more boot did not get to the state
+and measured nothing. No boot reported a KASAN fault or a lockdep
+warning, and `debug_locks` stayed 1. Two one-off kernels are the series
+through `0160` with half of the patch. With only `0547b69ed82e` 37089 of
+37097 attempts still failed, without a retry or a warning. With only
+`1a76a1489a8b` none of 83 failed, so the guest shows the first commit in
+the failures and the second in the retries. The harness fails the kernel
+without the patch when that is booted as the patched one. An earlier
+form of the load left up to 485 free unmovable pages and paged out half
+of each pageblock. Another caller could then claim a pageblock that was
+half free, which served the swap tables, and one KVM boot without the
+patch failed only 1 of 153 attempts.
+
+`mm/swapfile.o` has no warning with `W=1` for GCC 13.3.0 or Clang
+18.1.3, with generic KASAN and lockdep, and also without `CONFIG_MEMCG`
+and `CONFIG_THP_SWAP`. The series is 140 patches, `0000` through `0165`,
+and replays with `patch -Np1 -F0`, with no fuzz and no ambiguous
+context. The state is built and is not a workload. A plain load that
+wrote 640 MiB in a 512 MiB guest and read it back, five boots of each
+kernel, did not separate the two reliably: at 1 the kernel without the
+patch failed 1 to 7850 attempts and the patched one 0 or 1, but at 0
+both had boots with failures, up to 14331 without the patch and 4576
+with it, because memory itself ran out. Both kernels wrote about 164600
+pages to swap in it. At 0 the patch still changes the flags, so an
+attempt also wakes kswapd. The cost of that, allocation latency, zswap,
+and any effect on hardware are unmeasured. The sysctl still comes up 0,
+and no profile sets it. The failure rates in the upstream message are
+not repeated here. The shipping config leaves KASAN and lockdep off. The
+measured boots used TCG, not KVM. `ci/swap-table-defrag` runs these
+guests. Drop the patch when the base kernel has 1a76a1489a8b and
+0547b69ed82e.
+
 `0165` unlinks a BFQ queue from the position tree of its old cgroup when
 it moves, and lets BFQ restart dispatch without `queue_lock`. It is
 Weiming Shi's `fc44bb70e4e4` ("block, bfq: unlink bfqq from old group
@@ -2079,6 +2161,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
 | `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
 | `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
+| `0164`, about 38500 pages paged out with `vm.defrag_mode=1` and nearly all free pages in movable pageblocks | `atomic=29003` `atomic_fail=28872` `retry=28988` `retry_fail=28957` `pswpout=9847` | `atomic=84` `atomic_fail=0` `retry=0` `retry_fail=0` `pswpout=42935` | the first of five pairs of QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 1 GiB, a 4 GiB virtio swap disk, generic KASAN and lockdep. Over the five `atomic_fail` was 28872 to 40444 without the patch and 0 with it. `atomic_fail=0` on both with the sysctl at 0. The state is built and is not a workload |
 | `0165`, readers moved between cgroups under BFQ while the disk stops counting as rotational | `kasan=8` `uaf=8` | `kasan=0` `uaf=0` `debug_locks=1` | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave 4 and 7 reports without the patch and 0 with it |
 | `0165`, cgroups removed while a multipath device under BFQ is suspended | `lockdep=1` `debug_locks=0`, then a deadlock in the first of 10 rounds | `lockdep=0` `debug_locks=1`, 10 rounds finished | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave the same verdict |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
@@ -2394,6 +2477,9 @@ runs on Mondays. The second list runs only when started by hand.
 - `.github/workflows/so-passcred-thread.yml` -- `setsockopt(SO_PASSCRED_THREAD)`
   on an `AF_UNIX` datagram socket, with `0138` and without it, with KASAN and
   lockdep, in a virtual machine
+- `.github/workflows/swap-table-defrag.yml` -- swap tables allocated under
+  `vm.defrag_mode=1`, with `0164` and without it, with KASAN and lockdep, in
+  a virtual machine
 - `.github/workflows/tailscale.yml` -- rule 5250 beside a tunnel and the egress
   fence, in a virtual machine
 - `.github/workflows/tcp-bind-odd-port.yml` -- `bind()` to port 0 in a

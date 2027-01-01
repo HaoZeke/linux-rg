@@ -58,17 +58,21 @@ this change guards. Its record is in =CHANGELOG.md=.
 that a second delayed stable merge overwrites, so a cgroup that was
 removed after its tasks moved no longer keeps a dying io css until
 reboot. Its before and after are in =CHANGELOG.md=.
-=0165= is not released yet. It unlinks a BFQ queue from the position
-tree of its old cgroup when it moves, and restarts dispatch without
-=queue_lock=. It closes a use after free and a deadlock. Its before and
-after are in =CHANGELOG.md=.
+=0162= checks sector adjacency in =blk_attempt_bio_merge()= before
+=blk_rq_merge_ok()=. It is Fengnan Chang's =5705367ccee679=. It is
+not in a tag. The record is below and in =CHANGELOG.md=.
 =0163= is not in a tagged version yet. It balances scheduling groups by the
 tasks that can run, so a sleeper whose dequeue is delayed no longer makes an
 idle CPU pull the busy task next to it. Its before and after are in
 =CHANGELOG.md=.
-=0162= checks sector adjacency in =blk_attempt_bio_merge()= before
-=blk_rq_merge_ok()=. It is Fengnan Chang's =5705367ccee679=. It is
-not in a tag. The record is below and in =CHANGELOG.md=.
+=0164= is unreleased. It lets reclaim allocate its swap tables with
+=vm.defrag_mode=1= when the free pages are all in movable pageblocks,
+and skips a retry that cannot reclaim. The sysctl still comes up 0. Its
+before and after are in =CHANGELOG.md=.
+=0165= is not released yet. It unlinks a BFQ queue from the position
+tree of its old cgroup when it moves, and restarts dispatch without
+=queue_lock=. It closes a use after free and a deadlock. Its before and
+after are in =CHANGELOG.md=.
 
 * Cardwell, Cheng, Gunn, Yeganeh, and Jacobson, 2016
 
@@ -2173,6 +2177,92 @@ and for generic KASAN with lockdep.
 For this package: =ci/bio-merge-adj= runs the guest. A pass does not
 require the patched kernel to be faster. Drop the patch when the base
 kernel has 5705367ccee679.
+
+* Hahn, 2026, swap tables under defrag_mode
+
+Reference: Joshua Hahn, =1a76a1489a8b13b81f62b84c25c8d25f3651ea3f=
+("mm/swap: make swap table allocation more reliable for defrag_mode")
+and =0547b69ed82e47248999e4b12e82d56ca6fc4953= ("mm/swap: don't retry
+swap table allocation from reclaim context"), both on the 7.4/fixes
+branch of CachyOS, https://github.com/CachyOS/linux. Linux 7.4 does not
+contain them, and neither did mainline on 2027-01-01, so they may still
+change. This package carries both as =0164=
+(=0164-mm-swap-table-defrag-mode.patch=).
+
+Recorded: A swap table is one unmovable page for each 512 swap slots,
+and reclaim allocates it when it takes a free cluster. Since
+=4c0ed883e051=, which 7.4 has, an allocation that cannot reclaim falls
+back to another migratetype under =vm.defrag_mode=1= only when it passes
+=__GFP_KSWAPD_RECLAIM=. =swap_cluster_populate()= did not pass it. When
+no unmovable page and no whole pageblock was free, the atomic attempt
+failed even with plenty of free memory. The =GFP_KERNEL= retry cannot
+reclaim under =PF_MEMALLOC=, so it failed too, and it printed allocation
+warnings. The attempt now uses =GFP_ATOMIC= and keeps
+=__GFP_NOMEMALLOC=, and the retry is skipped under =PF_MEMALLOC=. Only
+=mm/swapfile.c= changes, no other patch edits it, and every hunk applies
+with fuzz 0 and no offset.
+
+Measured here: The recorded pair is the first of five pairs of QEMU TCG
+boots of each kernel, one boot for each value of the sysctl, =qemu64=
+with =thread=multi= and no KVM, 2 vCPUs, 1 GiB, a 4 GiB virtio swap disk
+without indirect descriptors, generic KASAN with stack instrumentation,
+lockdep and =CONFIG_DEBUG_VM=. QEMU is 8.2.2. Both kernels are the
+series =0000= through =0165=, one of them without =0164=. No kernel hook
+is added. =swap-load= fills the memory with 4 KiB pages, drops every
+eighth one, and uses up the free unmovable pages and whole pageblocks
+with pipe pages. 48 to 73 MiB is then free, at most 16 pages of it
+unmovable, and the rest in movable pageblocks that are partly in use.
+=MADV_PAGEOUT= then asks for about 38500 pages to be written to swap,
+spread over all pageblocks. Trace histograms count the allocations by
+their GFP flags. Without the patch the result at 1 was
+=swap-table: result kernel=old mode=1 free=17513 unmovable=0 whole=0 asked=38528 pswpout=9847 atomic=29003 atomic_fail=28872 wakes=0 retry=28988 retry_fail=28957 memcg=131 memcg_fail=116 memcg_retry=31 ms=30733 pswpin=2230 bad=0 warnings=3=.
+28872 of 29003 atomic attempts failed, 28957 of 28988 retries failed
+too, and 9847 of 38528 pages were written. With the patch the result at
+1 was
+=swap-table: result kernel=new mode=1 free=17417 unmovable=0 whole=0 asked=38528 pswpout=42935 atomic=84 atomic_fail=0 wakes=84 retry=0 retry_fail=0 memcg=84 memcg_fail=0 memcg_retry=0 ms=64294 pswpin=21892 bad=0 warnings=0=.
+None of 84 atomic attempts failed, nothing was retried, and 42935 pages
+were written. =pswpout= counts the whole guest, so it can be above
+=asked=. The load took 31 s without the patch and 64 s with it, because
+it wrote more than four times as many pages.
+
+The other four pairs agree. Over the five, 28872 to 40444 attempts
+failed without the patch, more than 99.5% of them in each boot, and 1023
+to 9847 pages were written. With it none of 76 to 85 attempts failed.
+With =vm.defrag_mode=0= no attempt failed on either kernel. One more
+boot did not get to the state and measured nothing. No boot reported a
+KASAN fault or a lockdep warning, and =debug_locks= stayed 1. Two
+one-off kernels are the series through =0160= with half of the patch.
+With only =0547b69ed82e= 37089 of 37097 attempts still failed, without a
+retry or a warning. With only =1a76a1489a8b= none of 83 failed, so the
+guest shows the first commit in the failures and the second in the
+retries. The harness fails the kernel without the patch when that is
+booted as the patched one. An earlier form of the load left up to 485
+free unmovable pages and paged out half of each pageblock. Another
+caller could then claim a pageblock that was half free, which served the
+swap tables, and one KVM boot without the patch failed only 1 of 153
+attempts.
+
+=mm/swapfile.o= has no warning with =W=1= for GCC 13.3.0 or Clang
+18.1.3, with generic KASAN and lockdep, and also without =CONFIG_MEMCG=
+and =CONFIG_THP_SWAP=. The series is 140 patches, =0000= through =0165=,
+and replays with =patch -Np1 -F0=, with no fuzz and no ambiguous
+context.
+
+Limits: The state is built and is not a workload. A plain load that
+wrote 640 MiB in a 512 MiB guest and read it back, five boots of each
+kernel, did not separate the two reliably: at 1 the kernel without the
+patch failed 1 to 7850 attempts and the patched one 0 or 1, but at 0
+both had boots with failures, up to 14331 without the patch and 4576
+with it, because memory itself ran out. Both kernels wrote about 164600
+pages to swap in it. At 0 the patch still changes the flags, so an
+attempt also wakes kswapd. The cost of that, allocation latency, zswap,
+and any effect on hardware are unmeasured. The sysctl still comes up 0,
+and no profile sets it. The failure rates in the upstream message are
+not repeated here. The shipping config leaves KASAN and lockdep off. The
+measured boots used TCG, not KVM.
+
+For this package: =ci/swap-table-defrag= runs these guests. Drop =0164=
+when the base kernel has 1a76a1489a8b and 0547b69ed82e.
 
 * Shi and Levin, BFQ queue moves and dispatch
 
