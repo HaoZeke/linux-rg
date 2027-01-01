@@ -1,0 +1,82 @@
+From 0547b69ed82e47248999e4b12e82d56ca6fc4953 Mon Sep 17 00:00:00 2001
+From: Joshua Hahn <joshua.hahnjy@gmail.com>
+Date: Wed, 16 Dec 2026 05:34:39 -0800
+Subject: [PATCH] mm/swap: make swap table allocation work under defrag_mode
+
+Neither Linux 7.4 nor mainline contains Joshua Hahn's 1a76a1489a8b13b81f62b84c25c8d25f3651ea3f ("mm/swap: make swap table allocation more reliable for defrag_mode") or 0547b69ed82e47248999e4b12e82d56ca6fc4953 ("mm/swap: don't retry swap table allocation from reclaim context"); both ids are from the 7.4/fixes branch of CachyOS.
+
+Since commit 4c0ed883e051 ("mm/page_alloc: fix defrag_mode for
+non-reclaimable allocations"), which 7.4 has, an allocation under
+vm.defrag_mode=1 that can't reclaim can only fall back to other
+migratetypes when it passes __GFP_KSWAPD_RECLAIM.
+swap_cluster_populate() doesn't pass the flag in its atomic attempt, so
+the attempt fails whenever there is no free unmovable page and no free
+pageblock to claim, even when there is plenty of free memory that can
+serve it.
+
+1a76a1489a8b uses GFP_ATOMIC instead of __GFP_HIGH for that attempt, so
+that it wakes kswapd and can fall back to other migratetypes under
+defrag_mode. It keeps __GFP_NOMEMALLOC, so the watermark doesn't change.
+
+When the atomic attempt fails, swap_cluster_populate() drops the cluster
+locks and retries with GFP_KERNEL. Every caller of shrink_folio_list()
+runs with PF_MEMALLOC set. There the retry has the same min / 2
+watermark and no access to the reserves, and __alloc_pages_slowpath()
+gives up before direct reclaim and compaction. The retry also doesn't
+pass __GFP_NOWARN, so its failures print allocation warnings.
+
+0547b69ed82e skips the retry under PF_MEMALLOC and puts the cluster back
+on the free list, as the existing failure path does. Callers outside of
+reclaim keep the fallback. In the worst case shrink_folio_list()
+activates the folio instead of reclaiming it, the same as when the retry
+fails today.
+
+The failure rates in the upstream message come from the author's machine
+and are not repeated here.
+
+[ linux-rg: both commits as one patch. Every hunk applies to Linux 7.4
+  with 0000 through 0163 with fuzz 0 and no offset, and the result is
+  the same mm/swapfile.c as with the two commits on plain 7.4. Nothing
+  else in the series edits that file.
+  The sign-off lines are left out. ]
+
+Fixes: 07adc4cf1ecd ("mm, swap: implement dynamic allocation of swap table")
+---
+ mm/swapfile.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/mm/swapfile.c b/mm/swapfile.c
+index 697ee88..0f40818 100644
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -570,7 +570,7 @@ static void swap_cluster_assert_empty(struct swap_cluster_info *ci,
+ 
+ /*
+  * Allocate swap table for one cluster. Attempt an atomic allocation first,
+- * then fallback to sleeping allocation.
++ * then fallback to sleeping allocation outside of reclaim.
+  */
+ static struct swap_cluster_info *
+ swap_cluster_populate(struct swap_info_struct *si,
+@@ -587,10 +587,20 @@ swap_cluster_populate(struct swap_info_struct *si,
+ 		lockdep_assert_held(&si->global_cluster_lock);
+ 	lockdep_assert_held(&ci->lock);
+ 
+-	if (!swap_cluster_alloc_table(si, ci, __GFP_HIGH | __GFP_NOMEMALLOC |
++	if (!swap_cluster_alloc_table(si, ci, GFP_ATOMIC | __GFP_NOMEMALLOC |
+ 					      __GFP_NOWARN, true))
+ 		return ci;
+ 
++	/*
++	 * Under PF_MEMALLOC, the fallback can't reclaim and has the same
++	 * watermark as the atomic attempt, so it is unlikely to do better.
++	 */
++	if (current->flags & PF_MEMALLOC) {
++		move_cluster(si, ci, &si->free_clusters, CLUSTER_FLAG_FREE);
++		spin_unlock(&ci->lock);
++		return NULL;
++	}
++
+ 	/*
+ 	 * Try a sleep allocation. Each isolated free cluster may cause
+ 	 * a sleep allocation, but there is a limited number of them, so
