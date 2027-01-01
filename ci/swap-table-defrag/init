@@ -1,0 +1,90 @@
+#!/bin/sh
+# First process of the guest. swaptable.kernel on the command line is old
+# or new. old is the series without 0164. new is the series with it.
+#
+# Lower the console before any guest marker. Boot text is already in the
+# ring buffer. The marker lines stay on one line each, and a KASAN or
+# lockdep report stays in the buffer until dmesg below.
+export PATH=/bin
+failed=0
+fail() {
+	echo "FAIL  $1"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tracefs tracefs /sys/kernel/tracing
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'swap-table: kasan on'
+else
+	fail 'kasan is off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'swap-table: lockdep on'
+else
+	fail 'lockdep is off'
+fi
+
+kind=missing
+mode=missing
+for arg in $(cat /proc/cmdline); do
+	case $arg in
+	swaptable.kernel=*) kind=${arg#swaptable.kernel=} ;;
+	swaptable.mode=*) mode=${arg#swaptable.mode=} ;;
+	esac
+done
+
+sys=/proc/sys/vm/defrag_mode
+if [ -r "$sys" ]; then
+	echo "swap-table: defrag_mode default $(cat "$sys")"
+else
+	fail 'defrag_mode sysctl is missing'
+fi
+echo "swap-table: lru_gen $(cat /sys/kernel/mm/lru_gen/enabled)"
+
+warnings() {
+	dmesg | grep -c 'page allocation failure: order:0.*__GFP_NOMEMALLOC'
+}
+
+# swap-load holds CPU 0 as SCHED_FIFO, and these wait for it there.
+echo -1 >/proc/sys/kernel/sched_rt_runtime_us ||
+	fail 'could not lift the real-time limit'
+pinned=0
+for task in /proc/[0-9]*; do
+	case $(cat "$task/comm" 2>/dev/null) in
+	kswapd0 | kcompactd0)
+		taskset -p 1 "${task#/proc/}" >/dev/null &&
+			pinned=$((pinned + 1))
+		;;
+	esac
+done
+[ "$pinned" = 2 ] || fail 'kswapd0 and kcompactd0 were not pinned'
+
+mkswap /dev/vda >/dev/null || fail 'mkswap failed'
+# One value in each boot. The pipe pages turn pageblocks unmovable, and a
+# second run would start with those.
+before=$(warnings)
+out=$(swap-load "$mode" /dev/vda) || fail "swap-load $mode exited $?"
+after=$(warnings)
+echo "$out" | sed "s/^swap-load: /swap-table: /; s/ result / result kernel=$kind /; s/\$/ warnings=$((after - before))/"
+swapoff /dev/vda || fail 'swapoff failed'
+echo 0 >"$sys"
+
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+dmesg -n 7 || fail 'could not restore the console log level'
+locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)
+echo "swap-table: debug_locks=${locks:-missing}"
+[ "$locks" = 1 ] || fail 'debug_locks is not 1'
+echo "swap-table: init $failed checks failed"
+console-drain || sleep 1
+sleep 1
+poweroff -f

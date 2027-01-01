@@ -1,0 +1,104 @@
+name: swap table defrag
+
+# Paging out under vm.defrag_mode=1, the series with 0164 and without it.
+# QEMU with KVM when the runner has it and TCG otherwise, 2 vCPUs, 1 GiB,
+# a 4 GiB virtio swap disk, generic KASAN with stack instrumentation,
+# lockdep and DEBUG_VM. Without 0164 most atomic swap-table allocations
+# fail and are retried in reclaim. With it they fall back to another
+# migratetype and are not retried. W=1 of mm/swapfile.c.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0156-mm-defrag-mode-bulk-capture.patch
+      - 0157-mm-compaction-watermark-nofragment.patch
+      - 0164-mm-swap-table-defrag-mode.patch
+      - 'ci/swap-table-defrag/**'
+      - .github/workflows/swap-table-defrag.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0164-mm-swap-table-defrag-mode.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: swap-table-defrag-${{ hashFiles('0164-mm-swap-table-defrag-mode.patch', 'ci/swap-table-defrag/guest.config') }}
+          restore-keys: swap-table-defrag-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static qemu-system-x86 ccache gcc make patch python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+          # The package of QEMU sets the mode of the device again.
+          sudo udevadm settle
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0164 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          PATH=/usr/lib/ccache:$PATH KERNEL=new \
+            ci/swap-table-defrag/run.sh "$tree" ~/work/new
+          patch -Np1 -F0 -R -d "$tree" < "$PATCH"
+          PATH=/usr/lib/ccache:$PATH KERNEL=old \
+            ci/swap-table-defrag/run.sh "$tree" ~/work/old
+          patch -Np1 -F0 -d "$tree" < "$PATCH"
+      - name: Both kernels, KASAN and lockdep
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 TIMEOUT=1800 SMP=2 MEM=1G
+          KERNEL=new ci/swap-table-defrag/run.sh "$tree" ~/work/new
+          KERNEL=old ci/swap-table-defrag/run.sh "$tree" ~/work/old
+          grep -H -E '^(swap-table: result|swap-table guest:)' \
+            ~/work/new/serial-*.log ~/work/old/serial-*.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: swap-table-defrag
+          path: ~/work/*/serial-*.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch python3
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/swap-table-defrag/w1.sh ~/replay/linux-* ~/swap-table-defrag-w1
