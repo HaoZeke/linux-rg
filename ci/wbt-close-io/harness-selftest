@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Offline checks for patch 0161 and ci/wbt-close-io. No root, no kernel.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+cd -- "$repo"
+
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+
+# Trailer names are assembled so this file does not store them whole.
+forbid_coauth() { printf '%s-%s' 'Co' 'authored-by'; }
+forbid_codev() { printf '%s-%s' 'Co' 'developed-by'; }
+forbid_kit() { printf '%s%s' 'Kit' 'line-Change'; }
+
+patch=0161-blk-wbt-cap-close-io-boost.patch
+dir=ci/wbt-close-io
+wf=.github/workflows/wbt-close-io.yml
+files=("$dir"/guest.config "$dir"/init "$dir"/run.sh "$dir"/w1.sh
+	"$dir"/wbt-load.c "$dir"/harness-selftest "$wf")
+
+[[ -f $patch ]] || fail "missing $patch"
+for f in "${files[@]}"; do
+	[[ -f $f ]] || fail "missing $f"
+done
+[[ -x $dir/init && -x $dir/run.sh && -x $dir/w1.sh ]] ||
+	fail 'init, run.sh, and w1.sh must be executable'
+
+python3 - "$patch" "${files[@]}" << 'PY' || fail 'a file is not ASCII or is too large'
+import pathlib, sys
+bad = False
+for name in sys.argv[1:]:
+    raw = pathlib.Path(name).read_bytes()
+    if any(b > 127 for b in raw) or len(raw) >= 500 * 1024:
+        print(name, file=sys.stderr)
+        bad = True
+raise SystemExit(bad)
+PY
+
+if grep -n -i -E -- "$(forbid_codev):|$(forbid_coauth):|$(forbid_kit):" \
+	"$patch" "${files[@]}"; then
+	fail 'a file carries a trailer'
+fi
+
+grep -qx "  $patch" PKGBUILD || fail "$patch is missing from PKGBUILD _patches"
+
+python3 - "$patch" << 'PY' || fail 'the patch does not cap close_io at wb_normal'
+import sys
+text = open(sys.argv[1], encoding="ascii").read()
+need = "+\t\tlimit = close_io(rwb) ? rwb->wb_normal : rwb->rq_depth.max_depth;"
+if need not in text:
+    raise SystemExit("missing the wb_normal cap")
+files = [ln for ln in text.splitlines() if ln.startswith("diff --git ")]
+if files != ["diff --git a/block/blk-wbt.c b/block/blk-wbt.c"]:
+    raise SystemExit("the patch edits another file")
+if "e592f40751d7928595536dbb3afb7af13b9f3596" not in text.split("\n", 1)[0]:
+    raise SystemExit("the patch is not e592f40751d7")
+PY
+
+for f in "$dir"/init "$dir"/run.sh "$dir"/w1.sh; do
+	bash -n "$f"
+done
+"$dir/run.sh" --selftest
+"$dir/w1.sh" --selftest
+
+for want in CONFIG_BLK_WBT=y CONFIG_BLK_WBT_MQ=y CONFIG_BLK_DEV_NULL_BLK=y \
+	CONFIG_EXT4_FS=y CONFIG_BLK_DEBUG_FS=y '# CONFIG_KASAN is not set'; do
+	grep -qxF "$want" "$dir/guest.config" || fail "guest.config has no $want"
+done
+
+python3 - "$dir/init" << 'PY' || fail 'the guest steps are out of order'
+import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+at = -1
+for key in ("dmesg -n 1", "echo '=== the guest'", "echo none >",
+            "nr_requests", "max_sectors_kb", "wbt_lat_usec", "mbps",
+            "dirty_background_bytes",
+            "dirty_bytes", "mke2fs", "mount -t ext4", "drop_caches",
+            "wb_normal", "wbt-load", "echo '=== dmesg'",
+            "init $failed checks failed", "poweroff -f"):
+    found = text.find(key, at + 1)
+    if found < 0:
+        raise SystemExit("missing or out of order: " + key)
+    at = found
+PY
+
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+	if out=$(ACCEL=kvm "$dir/run.sh" /tmp /tmp 2>&1); then
+		fail "ACCEL=kvm exited 0 without /dev/kvm: $out"
+	fi
+	grep -q 'this run needs /dev/kvm' <<<"$out" ||
+		fail "an explicit ACCEL=kvm did not check /dev/kvm: $out"
+fi
+
+grep -q 'runs-on: ubuntu-24.04' "$wf" || fail "$wf must use ubuntu-24.04"
+grep -q "branches: \\['\\*\\*'\\]" "$wf" || fail "$wf must trigger on branches: ['**']"
+grep -q "cancel-in-progress: \${{ github.ref != 'refs/heads/main' }}" "$wf" ||
+	fail "$wf missing concurrency auto-cancel"
+grep -q 'contents: read' "$wf" || fail "$wf is not read-only"
+if grep -E 'uses: ' "$wf" | grep -v -q -E '@[0-9a-f]{40} '; then
+	fail "$wf has an action that is not pinned"
+fi
+for want in "$patch" 'KERNEL=new' 'KERNEL=old' 'ACCEL=tcg' 'CPU=qemu64' 'w1.sh'; do
+	grep -q "$want" "$wf" || fail "$wf has no $want"
+done
+if grep -q '/dev/kvm' "$wf"; then
+	fail "$wf requires /dev/kvm"
+fi
+
+grep -q '0161-blk-wbt-cap-close-io-boost.patch' docs/patches.org ||
+	fail 'docs/patches.org does not name 0161'
+scripts/linux-rg-patch-table --check || fail 'the README patch table is stale'
+
+if command -v shellcheck >/dev/null 2>&1; then
+	shellcheck -S error "$dir"/init "$dir"/run.sh "$dir"/w1.sh "$dir"/harness-selftest
+fi
+
+echo 'ok: patch 0161, its guest checks, the workflow, and the records'

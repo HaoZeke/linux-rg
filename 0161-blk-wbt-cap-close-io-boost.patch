@@ -1,0 +1,119 @@
+From e592f40751d7928595536dbb3afb7af13b9f3596 Mon Sep 17 00:00:00 2001
+From: Xing Ma <maxing.lan@bytedance.com>
+Date: Tue, 22 Dec 2026 11:20:38 +0800
+Subject: [PATCH] blk-wbt: cap wb_recent_wait() boost to wb_normal under
+ close_io()
+
+In get_limit(), wb_recent_wait() currently shares the REQ_HIPRIO branch
+and unconditionally raises the writeback depth limit to max_depth.
+Under sustained buffered writes, foreground writers regularly sleep in
+balance_dirty_pages(), keeping wb_recent_wait() (last_bdp_sleep + HZ)
+true almost continuously.
+
+When recent read activity is present (close_io(), within 100ms of a
+read bio submission or completion), non-REQ_HIPRIO buffered writeback
+therefore bypasses close_io() and receives max_depth (~2x wb_normal and
+4x wb_background) whenever max_depth > 2 -- for default_depth=16 and
+blk_queue_depth() == 1023, that is 767 vs 384 at step -6, 31 vs 16 at
+step -1, 16 vs 8 at step 0, 8 vs 4 at step 1, and 4 vs 2 at step 2.
+
+Split wb_recent_wait() out of the REQ_HIPRIO branch in get_limit():
+
+- Keep REQ_HIPRIO (REQ_SYNC | REQ_META | REQ_PRIO | REQ_SWAP) at
+  max_depth.  As in the existing !wb_recent_wait() path, non-swap
+  REQ_HIPRIO shares WBT_RWQ_BG with lower-limit async writeback (only
+  REQ_SWAP uses WBT_RWQ_SWAP), so capping async writeback at wb_normal
+  extends that wait-queue sharing to dirty-throttled writeback; giving
+  REQ_HIPRIO its own wait queue is orthogonal.
+- When wb_recent_wait() and close_io() are both true, cap the limit at
+  wb_normal instead of max_depth.  Dirty-throttled writers retain ~2x
+  wb_background depth while roughly halving async writeback depth
+  competing with reads when max_depth > 2 (for default_depth=16,
+  step 0..4 gives 8->4->2->2->1 since calc_wb_limits() sets
+  wb_normal == max_depth for max_depth <= 2).  When reads stay within
+  min_lat_nsec, LAT_OK still scales scale_step negative (up to
+  wb_normal = 3/8 of queue_depth).
+- When wb_recent_wait() is true and !close_io(), retain max_depth so
+  buffered writeback without recent read activity is unchanged.
+
+Leave wbt_rqw_done() unchanged: under wb_recent_wait(), it continues to
+use limit = wb_normal (regardless of blk_queue_write_cache()) and wakes
+waiters once inflight < wb_normal and wb_normal - inflight >=
+wb_background / 2 (or !inflight).
+
+Tested in KVM (8 vCPU, 8 GiB RAM, ext4 on virtual NVMe with
+nr_requests=1023, wbt_lat_usec=2000, vm.dirty_background_bytes=128M,
+vm.dirty_bytes=512M; strictly interleaved A/B pairs; paired delta is
+median of per-pair ratios):
+
+- 6000 MiB write-to-drain (2x 3000 MiB 512KB buffered psync over
+  separate 1500 MiB files + end_fsync + sync) with concurrent 15 IOPS
+  4KB direct randread (QD=1) and 20 IOPS 4KB fsync (5 pairs; 99-100%
+  of wbt_timer windows in step <= 2):
+  * write-cache=on: read mean 16.67 -> 9.08ms (paired -39.5%, 5/5),
+    read P95 65.80 -> 42.73ms (-38.2%, 5/5); fsync P95 168.8 -> 135.3ms
+    (-17.4%, 5/5), mean 43.3 -> 45.3ms (+4.9%); drain 5.36 -> 5.11s
+    (paired 0.0%, range -4.6%..+4.7%), write P99 17.2 -> 16.9ms (-1.7%);
+    wbt_timer inflight avg step -1: 19.9 -> 13.9, step 0: 10.2 -> 7.1.
+  * write-cache=off: read mean 18.04 -> 11.21ms (paired -26.6%, 5/5),
+    read P95 68.68 -> 57.93ms (-37.0%, 5/5); fsync P95 179.3 -> 141.6ms
+    (-31.3%, 4/5), mean 46.7 -> 45.3ms (-2.7%); drain 5.36 -> 5.18s
+    (paired +1.4%, range -23.0%..+5.3%), write P99 17.2 -> 17.8ms
+    (+1.2%); inflight avg step -1: 18.4 -> 13.2, step 0: 11.9 -> 7.4.
+- 15s-overlap write-burst then read (2x 512KB writers 0..23s, 4KB direct
+  randread QD=8 rate_iops=400 8..23s, write-cache=on, 3 pairs):
+  read mean 13.25 -> 10.83ms (-18.3%, 3/3), P95 78.12 -> 58.98ms
+  (-24.5%, 3/3); device writes paired +1.2% (-4.7%..+7.8%).
+- 30s trickle-read (15 IOPS) and 20s 4x 4KB random buffered writes +
+  15 IOPS reads (write-cache=on, 3 pairs each):
+  read mean 17.99 -> 10.96ms (-25.0%, 3/3) and 1.28 -> 0.93ms (-24.3%,
+  3/3), P95 66.85 -> 47.97ms and 4.29 -> 2.80ms, at the cost of paired
+  median device writes -6.1% (-8.8%..+0.7%) and -5.7% (-9.2%..+8.6%).
+
+Signed-off-by: Xing Ma <maxing.lan@bytedance.com>
+Reviewed-by: Jan Kara <jack@suse.cz>
+Link: https://patch.msgid.link/20261222112038.1308046-1-maxing.lan@bytedance.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ block/blk-wbt.c | 26 +++++++++++++-------------
+ 1 file changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/block/blk-wbt.c b/block/blk-wbt.c
+--- a/block/blk-wbt.c
++++ b/block/blk-wbt.c
+@@ -542,22 +542,22 @@ static inline unsigned int get_limit(struct rq_wb *rwb, blk_opf_t opf)
+ 		return rwb->wb_background;
+ 
+ 	/*
+-	 * At this point we know it's a buffered write. If this is
+-	 * swap trying to free memory, or REQ_SYNC is set, then
+-	 * it's WB_SYNC_ALL writeback, and we'll use the max limit for
+-	 * that. If the write is marked as a background write, then use
+-	 * the idle limit, or go to normal if we haven't had competing
+-	 * IO for a bit.
++	 * At this point we know it's a buffered write. Allow REQ_HIPRIO
++	 * (sync, metadata, prio, or swap writes) up to max_depth.
++	 * When a task recently waited in balance_dirty_pages(), cap
++	 * non-hiprio writeback at wb_normal while close_io() sees recent
++	 * read activity so sustained buffered writes do not bypass read
++	 * protection, and keep max_depth otherwise.  For other writes,
++	 * use wb_background if marked REQ_BACKGROUND or under close_io(),
++	 * and wb_normal otherwise.
+ 	 */
+-	if ((opf & REQ_HIPRIO) || wb_recent_wait(rwb))
++	if (opf & REQ_HIPRIO)
+ 		limit = rwb->rq_depth.max_depth;
+-	else if ((opf & REQ_BACKGROUND) || close_io(rwb)) {
+-		/*
+-		 * If less than 100ms since we completed unrelated IO,
+-		 * limit us to half the depth for background writeback.
+-		 */
++	else if (wb_recent_wait(rwb))
++		limit = close_io(rwb) ? rwb->wb_normal : rwb->rq_depth.max_depth;
++	else if ((opf & REQ_BACKGROUND) || close_io(rwb))
+ 		limit = rwb->wb_background;
+-	} else
++	else
+ 		limit = rwb->wb_normal;
+ 
+ 	return limit;

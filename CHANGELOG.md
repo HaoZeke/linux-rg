@@ -5,6 +5,53 @@ reason for each patch.
 
 ## Unreleased
 
+- `0161` caps the `wb_recent_wait()` writeback boost at `wb_normal` while
+  `close_io()` sees a recent read. It is Xing Ma's
+  `e592f40751d7928595536dbb3afb7af13b9f3596` ("blk-wbt: cap wb_recent_wait()
+  boost to wb_normal under close_io()"), which Linux 7.4 does not contain.
+  Only `block/blk-wbt.c` changes. The hunk applies with `patch -Np1 -F0`
+  and no offset. Nothing in `0000` through `0160` edits that file. In
+  `get_limit()`, a task that has slept in `balance_dirty_pages()` within
+  the last second used to take `max_depth`, the same limit as
+  `REQ_HIPRIO`, even while `close_io()` had seen a read in the last
+  100 ms. Non-hiprio writeback now stays at `wb_normal` in that case.
+  `REQ_HIPRIO` still gets `max_depth`. A dirty-throttled write with no
+  recent read still gets `max_depth`. `wbt_rqw_done()` is unchanged.
+  - Five alternating QEMU TCG boots of each kernel, `qemu64` with
+    `thread=multi` and no KVM, 2 vCPUs, 3 GiB. QEMU is 8.2.2. This
+    machine has no KVM device, so the accelerator is TCG. KASAN and
+    lockdep are off. The disk is memory-backed `null_blk`, 1 GiB, 4 KiB
+    blocks, a 4 MiB/s cap, inline completion, hardware queue depth 64,
+    `nr_requests` 64, and `max_sectors_kb` 4. The none scheduler is
+    selected, so a direct read is not moved ahead of writeback. The
+    filesystem is ext2, mounted by the ext4 driver, so the writeback is
+    not a journal commit and is not `REQ_HIPRIO`. The WBT target is
+    200000 us. `dirty_background_bytes` is 8388608 and `dirty_bytes` is
+    33554432. A buffered writer runs for the whole test. Direct reads
+    are 4 KiB, paced at 40 ms, for 8 seconds. `wb_normal` stayed 24 on
+    every boot, which is half of the scaled-up `max_depth`.
+  - The five mean read latencies without the patch were 23717, 22975,
+    26865, 23840, and 23279 us. With the patch they were 15079, 14264,
+    13773, 15182, and 15235 us. The medians are 23717 us and 15079 us.
+    The ranges are 22975 to 26865 and 13773 to 15235. The median drop,
+    8638 us, is larger than either range, and the ranges do not overlap.
+  - Peak background inflight was 48 on every boot without the patch.
+    With the patch it was 24, 31, 24, 24, and 24. The medians are 48
+    and 24. Samples where that inflight exceeded `wb_normal` were 171,
+    164, 183, 178, and 175 without the patch, and 0, 1, 0, 0, and 0
+    with it. The medians are 175 and 0.
+  - The p95 medians were 40162 us (39668 to 58063) and 35670 us (34965
+    to 37391). That drop is smaller than the range without the patch,
+    so the p95 is not a shown gain.
+  - This is not the upstream author's KVM fio on a virtual NVMe disk,
+    and it is not a measurement on `rgx1gen11`, `rglat5340`,
+    `rgSURFLat`, or `rgam5terra`. `block/blk-wbt.o` has no warning with
+    `W=1` for GCC 13.3.0 or Clang 18.1.3 on the guest configuration,
+    which leaves KASAN and lockdep off. The series is 136 patches,
+    `0000` through `0161`. `ci/wbt-close-io` boots one pair and does not
+    treat one boot as the comparison. Drop the patch when the base
+    kernel caps the boost itself.
+
 ## 7.4-23 - 2026-12-31
 
 - `0157` makes the high-order watermark check and `__compact_finished()`
