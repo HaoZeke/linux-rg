@@ -168,6 +168,79 @@ reason for each patch.
     `ci/bio-merge-adj` runs the guest. A pass does not require the
     patched kernel to be faster.
 
+- `0165` unlinks a BFQ queue from the position tree of its old cgroup
+  when it moves, and lets BFQ restart dispatch without `queue_lock`. It
+  is Weiming Shi's `fc44bb70e4e4` ("block, bfq: unlink bfqq from old
+  group position tree on move") and Sasha Levin's `55587c73d430`
+  ("blk-mq: don't skip a run without delay in
+  blk_mq_delay_run_hw_queues()") and `cc0210eaef31` ("block, bfq: don't
+  take queue_lock under bfqd->lock in bfq_schedule_dispatch()"), which
+  Linux 7.4 does not contain. `block/bfq-cgroup.c`,
+  `block/bfq-iosched.c`, and `block/blk-mq.c` change. The three commits
+  are one patch with the upstream code, and every hunk applies with no
+  fuzz. `0154` and `0160` edit other functions of the BFQ files and are
+  unchanged. Nothing else in the series edits `block/blk-mq.c`.
+  `bfq_bfqq_move()` skipped the unlink when BFQ had stopped maintaining
+  the tree, which it can do while the disk runs. A queue linked before
+  that kept pointing at the old cgroup, and `rb_erase()` wrote to its
+  group after the group was freed. `bfq_schedule_dispatch()` called
+  `blk_mq_run_hw_queues()`, which takes `queue_lock` on a quiesced
+  queue, and `bfq_pd_offline()` calls it with that lock held. Removing
+  an io cgroup while a request-based dm device under BFQ is suspended
+  could then hang. It now calls `blk_mq_delay_run_hw_queues()` with no
+  delay. `55587c73d430` comes right before that change upstream. Without
+  it such a call skips a hardware queue that has a delayed run pending,
+  and the dispatch waits for that run. That part is read from the code
+  and was not measured. Only BFQ is affected. The first fault needs a
+  disk whose queueing BFQ detects after queues are linked. The second
+  needs a request-based dm device, such as multipath.
+  - One QEMU TCG boot of each kernel for each of the two cases, `qemu64`
+    with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN with
+    stack instrumentation and lockdep. QEMU is 8.2.2. The kernel without
+    the patch is the series `0000` through `0162`. `0163` came later and
+    only edits `kernel/sched/fair.c`. No kernel hook is added. In the
+    `tree` case BFQ starts on a virtio disk that is marked rotational,
+    and the mark is removed while four direct readers have reads queued.
+    After 35 reads have completed, when BFQ has stopped maintaining the
+    tree, the readers move to another cgroup, their first cgroups are
+    removed, and they move on between two cgroups. The disk is limited
+    to 50 requests a second so that reads wait in BFQ. In the `dispatch`
+    case four readers queue reads on a suspended multipath device and
+    leave their cgroups, and the cgroups are removed before the device
+    resumes. Each case has 10 rounds. Without the patch the results were
+    `bfq-pos-tree: result kernel=old case=tree rounds=10 removed=60 moves=440 reads=8181 kasan=8 uaf=8 lockdep=0 debug_locks=0`
+    and
+    `bfq-pos-tree: result kernel=old case=dispatch rounds=0 removed=1 moves=4 reads=0 kasan=0 uaf=0 lockdep=1 debug_locks=0`.
+    The eight KASAN reports are `slab-use-after-free in rb_erase`. The
+    lockdep report is `possible recursive locking detected` on
+    `&q->queue_lock`. That kernel then deadlocked in the first round, in
+    the worker that takes the cgroup offline. With the patch the results
+    were
+    `bfq-pos-tree: result kernel=new case=tree rounds=10 removed=60 moves=440 reads=7715 kasan=0 uaf=0 lockdep=0 debug_locks=1`
+    and
+    `bfq-pos-tree: result kernel=new case=dispatch rounds=10 removed=40 moves=40 reads=640 kasan=0 uaf=0 lockdep=0 debug_locks=1`.
+    Neither case reported a KASAN fault or a lockdep warning.
+  - Two more boots of each kernel for each case gave 4 and 7 KASAN
+    reports without the patch and 0 and 0 with it, and the lockdep
+    report in both dispatch boots without the patch and in neither with
+    it. The number of KASAN reports depends on timing, and the harness
+    only asks for more than 0 without the patch. One other boot of the
+    patched kernel stopped with an `int3` oops in
+    `hrtimer_start_range_ns_common()` on the idle task, 9 seconds into
+    boot and before the guest init started. No cgroup or BFQ load was
+    running. Its cause was not found, it is not in the counts above, and
+    it did not come back in the six later boots of that kernel.
+  - `block/bfq-cgroup.o`, `block/bfq-iosched.o`, and `block/blk-mq.o`
+    have no warning with `W=1` for GCC 13.3.0 or Clang 18.1.3, with
+    generic KASAN and lockdep. The series is now 139 patches, `0000`
+    through `0165`, and replays with `patch -Np1 -F0`, with no fuzz and
+    no ambiguous context. The load is built to reach these states and is
+    not a workload. `CONFIG_MEMCG` is off in the guest. The shipping
+    config leaves KASAN and lockdep off. The measured boots used TCG,
+    not KVM. Hardware is unmeasured. `ci/bfq-pos-tree-move` runs the
+    guests. Drop the patch when the base kernel has `fc44bb70e4e4`,
+    `55587c73d430`, and `cc0210eaef31`.
+
 ## 7.4-23 - 2026-12-31
 
 - `0157` makes the high-order watermark check and `__compact_finished()`
