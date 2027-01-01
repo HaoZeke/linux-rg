@@ -403,6 +403,7 @@ block does not match.
 | 0158 | mm/mglru: prefetch the previous folio in scan_folios() | Ridong Chen <chenridong@xiaomi.com>: isolate_lru_folios() and inc_min_seq() prefetch the next folio on the list while walking it, but scan_folios() does not. scan_folios() runs under the lruvec lock, so the cache miss on each folio's flags and lru fields is paid while the lock is held. commit 95f73c733d6c |
 | 0159 | ASoC: SOF: Intel: hda: Fix NULL deref in hw_params and hw_free | Chen Yuxi <chenyuxi19@huawei.com>: When the topology and the machine driver DAI links do not match, the DAI widget may be missing and hda_dai_get_ops() returns NULL. commit 4c30a6661e53 |
 | 0160 | block, bfq: put the stable merge ref that a new one overwrites | Rohit Goswami <rgoswami@ieee.org>: Local fix for a bfq_queue reference leak that Linux 7.4 and mainline have. |
+| 0161 | blk-wbt: cap wb_recent_wait() boost to wb_normal under close_io() | Xing Ma <maxing.lan@bytedance.com>: In get_limit(), wb_recent_wait() currently shares the REQ_HIPRIO branch and unconditionally raises the writeback depth limit to max_depth. commit e592f40751d7 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a

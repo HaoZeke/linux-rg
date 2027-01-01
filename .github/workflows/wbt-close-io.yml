@@ -1,0 +1,95 @@
+name: wbt close_io cap
+
+# Direct reads during buffered writeback, with 0161 and without it.
+# QEMU TCG, 2 vCPUs, 3 GiB, WBT on, KASAN off. The guest records read
+# latency and how often background inflight exceeds wb_normal. One boot
+# is not the comparison. W=1 of the file the patch edits.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 0161-blk-wbt-cap-close-io-boost.patch
+      - 'ci/wbt-close-io/**'
+      - .github/workflows/wbt-close-io.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PATCH: 0161-blk-wbt-cap-close-io-boost.patch
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ccache
+          key: wbt-close-io-${{ hashFiles('0161-blk-wbt-cap-close-io-boost.patch', 'ci/wbt-close-io/guest.config') }}
+          restore-keys: wbt-close-io-
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev cpio \
+            busybox-static ccache gcc make patch git qemu-system-x86 python3
+          echo /usr/lib/ccache >> "$GITHUB_PATH"
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: Build with 0161 and without it
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BUILD_ONLY=1
+          KERNEL=new ci/wbt-close-io/run.sh "$tree" ~/work/new
+          patch -d "$tree" -Rp1 -F0 < "$PATCH"
+          KERNEL=old ci/wbt-close-io/run.sh "$tree" ~/work/old
+          patch -d "$tree" -Np1 -F0 < "$PATCH"
+      - name: Both kernels, TCG, WBT on
+        run: |
+          tree=$(echo ~/replay/linux-*)
+          export BOOT_ONLY=1 ACCEL=tcg CPU=qemu64 SMP=2 MEM=3G TIMEOUT=900
+          KERNEL=old ci/wbt-close-io/run.sh "$tree" ~/work/old
+          KERNEL=new ci/wbt-close-io/run.sh "$tree" ~/work/new
+          grep -H -E '^wbt-close-io: result ' \
+            ~/work/old/serial.log ~/work/new/serial.log
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wbt-close-io
+          path: ~/work/*/serial.log
+          if-no-files-found: warn
+
+  w1:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Source key
+        id: key
+        run: echo "pkgver=$(sed -n 's/^\tpkgver = //p' .SRCINFO)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/linux-rg-srcdest
+          key: srcdest-${{ steps.key.outputs.pkgver }}
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flex bison bc libelf-dev libssl-dev \
+            clang lld llvm make gcc patch
+      - name: Replay the series
+        run: scripts/linux-rg-ci-replay ~/linux-rg-srcdest ~/replay
+      - name: W=1 for GCC and LLVM
+        run: ci/wbt-close-io/w1.sh ~/replay/linux-* ~/wbt-close-io-w1

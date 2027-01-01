@@ -1,0 +1,94 @@
+#!/bin/sh
+# First process. wbtclose.kernel is old without 0161 and new with it.
+#
+# null_blk is the disk. Its timer completion and queue depth come from the
+# kernel command line. An ext2 filesystem is mounted with the ext4 driver,
+# so writeback has no journal and is not REQ_HIPRIO. A buffered writer
+# sleeps in balance_dirty_pages while direct reads are timed.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+arg() {
+	sed -n "s/.*wbtclose\\.$1=\\([^ ]*\\).*/\\1/p" /proc/cmdline | head -n 1
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev
+mount -t devtmpfs devtmpfs /dev || fail 'devtmpfs did not mount'
+mkdir -p /sys/kernel/debug
+mount -t debugfs debugfs /sys/kernel/debug || fail 'debugfs did not mount'
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+
+mode=$(arg kernel)
+secs=$(arg secs)
+interval=$(arg interval_ms)
+read_mb=$(arg read_mb)
+nr_req=$(arg nr_requests)
+lat=$(arg wbt_lat_usec)
+dirty_bg=$(arg dirty_bg)
+dirty=$(arg dirty)
+echo "wbt-close-io: mode=${mode:-missing}"
+case "$mode" in
+old | new) ;;
+*) fail 'kernel mode is not old or new' ;;
+esac
+
+[ -b /dev/nullb0 ] || fail '/dev/nullb0 is missing'
+q=/sys/block/nullb0/queue
+echo none >"$q/scheduler" || fail 'could not select none'
+grep -q '\[none\]' "$q/scheduler" || fail 'none is not the scheduler'
+echo "$nr_req" >"$q/nr_requests" || fail 'could not set nr_requests'
+got_nr=$(cat "$q/nr_requests")
+[ "$got_nr" = "$nr_req" ] || fail "nr_requests is $got_nr, wanted $nr_req"
+echo "$lat" >"$q/wbt_lat_usec" || fail 'could not set wbt_lat_usec'
+got_lat=$(cat "$q/wbt_lat_usec")
+[ "$got_lat" = "$lat" ] || fail "wbt_lat_usec is $got_lat, wanted $lat"
+echo "wbt-close-io: scheduler $(cat "$q/scheduler") nr_requests=$got_nr wbt_lat_usec=$got_lat"
+
+for name in completion_nsec hw_queue_depth irqmode memory_backed; do
+	node=/sys/module/null_blk/parameters/$name
+	if [ -r "$node" ]; then
+		echo "wbt-close-io: $name $(cat "$node")"
+	else
+		fail "$node is missing"
+	fi
+done
+
+echo "$dirty_bg" >/proc/sys/vm/dirty_background_bytes ||
+	fail 'could not set dirty_background_bytes'
+echo "$dirty" >/proc/sys/vm/dirty_bytes || fail 'could not set dirty_bytes'
+echo "wbt-close-io: dirty_background_bytes $(cat /proc/sys/vm/dirty_background_bytes) dirty_bytes $(cat /proc/sys/vm/dirty_bytes)"
+
+mke2fs -F -b 4096 -L wbt /dev/nullb0 || fail 'mke2fs failed'
+mkdir -p /mnt
+mount -t ext4 /dev/nullb0 /mnt || fail 'ext4 mount failed'
+dd if=/dev/zero of=/mnt/read bs=1048576 count="$read_mb" || fail 'could not seed the read file'
+sync || fail 'sync failed'
+echo 3 >/proc/sys/vm/drop_caches || fail 'could not drop caches'
+
+debug=/sys/kernel/debug/block/nullb0/rqos/wbt
+[ -r "$debug/wb_normal" ] || fail 'wb_normal is missing'
+[ -r "$debug/inflight" ] || fail 'inflight is missing'
+echo "wbt-close-io: wb_normal $(cat "$debug/wb_normal") before the run"
+
+if [ "$failed" -eq 0 ]; then
+	/bin/wbt-load "$mode" /mnt/read /mnt/write "$secs" "$interval" \
+		1048576 "$debug" || fail 'wbt-load failed'
+else
+	fail 'skipped the timed reads'
+fi
+
+echo '=== dmesg'
+dmesg
+echo "wbt-close-io: init $failed checks failed"
+poweroff -f
