@@ -1,0 +1,109 @@
+#!/bin/sh
+# First process. sgr.kernel is old without 0163 and new with it. sgr.topo
+# picks the load that fits the CPUs QEMU was given:
+#
+# even    two sockets of two CPUs. One busy task in each, and nice 19
+#         sleepers whose dequeue is delayed next to the first one.
+#         sgr.rounds sets how often.
+# uneven  two NUMA nodes with one core each are near each other, and so
+#         are two nodes with two cores each. The domain over all four has
+#         a group of two cores and a group of four, and does not prefer
+#         siblings. Six busy tasks fit one to a core.
+#
+# One more CPU is isolated and runs the sampler.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+arg() {
+	sed -n "s/.*sgr\\.$1=\\([^ ]*\\).*/\\1/p" /proc/cmdline | head -n 1
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t debugfs debugfs /sys/kernel/debug || fail 'debugfs did not mount'
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail 'cgroup2 did not mount'
+cg=/sys/fs/cgroup
+domains=/sys/kernel/debug/sched/domains
+
+dmesg -n 1 || fail 'could not lower the console log level'
+
+echo '=== the guest'
+uname -rv
+mode=$(arg kernel)
+topo=$(arg topo)
+seconds=$(arg seconds)
+rounds=$(arg rounds)
+echo "sched-group: mode=${mode:-missing} topo=${topo:-missing}"
+
+if grep -q ' kasan_report$' /proc/kallsyms; then
+	echo 'sched-group: kasan on'
+else
+	echo 'sched-group: kasan off'
+fi
+if [ -r /proc/lockdep_stats ]; then
+	echo 'sched-group: lockdep on'
+else
+	echo 'sched-group: lockdep off'
+fi
+grep -qw DELAY_DEQUEUE /sys/kernel/debug/sched/features ||
+	fail 'DELAY_DEQUEUE is off'
+echo "sched-group: sched_bore=$(cat /proc/sys/kernel/sched_bore)"
+
+for d in "$domains"/cpu0/domain*; do
+	echo "sched-group: cpu0 ${d##*/} $(cat "$d/name") flags $(cat "$d/flags")"
+done
+top=$(ls -d "$domains"/cpu0/domain* | tail -n 1)
+below=$(ls -d "$domains"/cpu0/domain* | tail -n 2 | head -n 1)
+
+echo '+cpu' >"$cg/cgroup.subtree_control" || fail 'could not enable the cpu controller'
+mkdir "$cg/load" || fail 'could not create the cgroup'
+
+# The loads count tasks by CPU number, so the groups of the top domain have to
+# be the ones the loads assume. sched_verbose prints them, parents last.
+groups_are() {
+	dmesg | sed -n '/CPU0 attaching sched-domain/,/CPU1 attaching/p' |
+		sed -n 's/.* groups: //p' | tail -n 1 | grep -q "$1" ||
+		fail "the top groups of CPU 0 are not $1"
+}
+
+case "$topo" in
+even)
+	groups_are '^0:{ span=0-1 .*, 2:{ span=2-3 '
+	# The groups of the top domain take their flags from the domain below.
+	grep -qw SD_PREFER_SIBLING "$below/flags" ||
+		fail 'the sockets do not prefer siblings'
+	for sleepers in 0 1 2; do
+		sg-load delayed "$rounds" "$sleepers" 4 "$cg/load/cgroup.procs" ||
+			fail "the delayed load with $sleepers sleepers failed"
+	done
+	;;
+uneven)
+	groups_are '^0:{ span=0-3 .*, 4:{ span=4-11 '
+	grep -qw SD_NUMA "$top/flags" || fail 'the top domain is not NUMA'
+	if grep -qw SD_PREFER_SIBLING "$below/flags"; then
+		fail 'the uneven groups prefer siblings'
+	fi
+	for from in spread small large; do
+		sg-load unequal "$seconds" "$from" 12 ||
+			fail "the unequal load from $from failed"
+	done
+	;;
+*) fail 'the topology is not even or uneven' ;;
+esac
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+if [ -r /proc/lockdep_stats ]; then
+	echo "sched-group: debug_locks=$(awk '/debug_locks:/ { print $2; exit }' /proc/lockdep_stats)"
+fi
+echo "sched-group: init $failed checks failed"
+sleep 1
+poweroff -f
