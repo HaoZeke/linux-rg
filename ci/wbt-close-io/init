@@ -1,10 +1,12 @@
 #!/bin/sh
 # First process. wbtclose.kernel is old without 0161 and new with it.
 #
-# null_blk is the disk. Its timer completion and queue depth come from the
-# kernel command line. An ext2 filesystem is mounted with the ext4 driver,
-# so writeback has no journal and is not REQ_HIPRIO. A buffered writer
-# sleeps in balance_dirty_pages while direct reads are timed.
+# null_blk is the disk. Its bandwidth cap and queue depth come from the
+# kernel command line. Requests are 4 KiB, so the writeback limit is a
+# queue of requests a direct read waits behind. Completion is inline.
+# An ext2 filesystem is mounted with the ext4 driver, so writeback has
+# no journal and is not REQ_HIPRIO. A buffered writer sleeps in
+# balance_dirty_pages while direct reads are timed.
 export PATH=/bin
 failed=0
 
@@ -34,7 +36,9 @@ secs=$(arg secs)
 interval=$(arg interval_ms)
 read_mb=$(arg read_mb)
 nr_req=$(arg nr_requests)
+sectors=$(arg max_sectors_kb)
 lat=$(arg wbt_lat_usec)
+mbps=$(arg mbps)
 dirty_bg=$(arg dirty_bg)
 dirty=$(arg dirty)
 echo "wbt-close-io: mode=${mode:-missing}"
@@ -50,12 +54,16 @@ grep -q '\[none\]' "$q/scheduler" || fail 'none is not the scheduler'
 echo "$nr_req" >"$q/nr_requests" || fail 'could not set nr_requests'
 got_nr=$(cat "$q/nr_requests")
 [ "$got_nr" = "$nr_req" ] || fail "nr_requests is $got_nr, wanted $nr_req"
+echo "$sectors" >"$q/max_sectors_kb" || fail 'could not set max_sectors_kb'
+got_sec=$(cat "$q/max_sectors_kb")
+[ "$got_sec" = "$sectors" ] || fail "max_sectors_kb is $got_sec, wanted $sectors"
+echo "wbt-close-io: max_sectors_kb $got_sec"
 echo "$lat" >"$q/wbt_lat_usec" || fail 'could not set wbt_lat_usec'
 got_lat=$(cat "$q/wbt_lat_usec")
 [ "$got_lat" = "$lat" ] || fail "wbt_lat_usec is $got_lat, wanted $lat"
 echo "wbt-close-io: scheduler $(cat "$q/scheduler") nr_requests=$got_nr wbt_lat_usec=$got_lat"
 
-for name in completion_nsec hw_queue_depth irqmode memory_backed; do
+for name in completion_nsec hw_queue_depth irqmode memory_backed mbps; do
 	node=/sys/module/null_blk/parameters/$name
 	if [ -r "$node" ]; then
 		echo "wbt-close-io: $name $(cat "$node")"
@@ -63,6 +71,8 @@ for name in completion_nsec hw_queue_depth irqmode memory_backed; do
 		fail "$node is missing"
 	fi
 done
+got_mbps=$(cat /sys/module/null_blk/parameters/mbps)
+[ "$got_mbps" = "$mbps" ] || fail "mbps is $got_mbps, wanted $mbps"
 
 echo "$dirty_bg" >/proc/sys/vm/dirty_background_bytes ||
 	fail 'could not set dirty_background_bytes'

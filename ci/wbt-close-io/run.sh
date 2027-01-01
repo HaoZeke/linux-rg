@@ -19,12 +19,19 @@
 #   SECS    seconds of overlapped reads, default 8
 #   INTERVAL_MS  gap between read starts, default 40
 #   READ_MB size of the direct-read file, default 32
-#   NR_REQUESTS queue nr_requests, default 32
-#   WBT_LAT writeback latency target in microseconds, default 100000
+#   NR_REQUESTS queue nr_requests, default 64. With no scheduler this
+#           cannot exceed HW_DEPTH.
+#   WBT_LAT writeback latency target in microseconds, default 200000.
+#           It stays above the queued read wait so WBT remains scaled up,
+#           where wb_normal is half of max_depth.
 #   DIRTY_BG dirty_background_bytes, default 8388608
 #   DIRTY   dirty_bytes, default 33554432
-#   COMPLETION_NSEC null_blk timer delay, default 1000000
-#   HW_DEPTH null_blk hardware queue depth, default 1
+#   COMPLETION_NSEC null_blk timer delay, default 0. irqmode is 0, so
+#           completion is inline and this delay is unused.
+#   HW_DEPTH null_blk hardware queue depth, default 64
+#   MBPS    null_blk bandwidth cap in MiB/s, default 4. A direct read
+#           waits behind the writeback requests the cap lets in.
+#   MAX_SECTORS_KB queue max request size, default 4
 #   LOG     WORKDIR/serial.log
 #   IMAGE   boot this bzImage and do not build
 #   BUILD_ONLY  1 does not start the guest
@@ -88,6 +95,10 @@ check_log() {
 	done
 	grep -E -q 'wbt_lat_usec=[1-9][0-9]*' "$log" ||
 		bad 'the log has no positive wbt_lat_usec' || return
+	grep -E -q 'wbt-close-io: max_sectors_kb [1-9][0-9]*' "$log" ||
+		bad 'the log has no positive max_sectors_kb' || return
+	grep -E -q 'wbt-close-io: mbps [1-9][0-9]*' "$log" ||
+		bad 'the log has no positive mbps' || return
 	[[ $(grep -c '^wbt-close-io: result ' "$log") -eq 1 ]] ||
 		bad 'the guest did not print one result line' || return
 	result=$(grep '^wbt-close-io: result ' "$log")
@@ -121,7 +132,9 @@ selftest() {
 Linux 7.4.0
 wbt-close-io: mode=$1
 wbt-close-io: scheduler [none] nr_requests=32 wbt_lat_usec=100000
-wbt-close-io: completion_nsec 1000000
+wbt-close-io: max_sectors_kb 4
+wbt-close-io: completion_nsec 0
+wbt-close-io: mbps 4
 wbt-close-io: wb_normal 8 before the run
 wbt-close-io: result kernel=$1 reads=$2 read_min_us=400 read_mean_us=$3 read_p95_us=$4 wb_normal_min=8 wb_normal_max=12 inflight_max=$5 over_normal=$6 samples=40
 === dmesg
@@ -239,13 +252,16 @@ boot() {
 	append='earlyprintk=serial,ttyS0,115200 console=ttyS0,115200'
 	append+=' panic=1 oops=panic loglevel=7 tsc=reliable mitigations=off'
 	append+=" null_blk.nr_devices=1 null_blk.gb=1 null_blk.bs=4096"
-	append+=" null_blk.completion_nsec=${COMPLETION_NSEC:-1000000}"
-	append+=" null_blk.irqmode=2 null_blk.hw_queue_depth=${HW_DEPTH:-1}"
+	append+=" null_blk.completion_nsec=${COMPLETION_NSEC:-0}"
+	append+=" null_blk.irqmode=0 null_blk.hw_queue_depth=${HW_DEPTH:-64}"
 	append+=" null_blk.submit_queues=1 null_blk.memory_backed=1"
+	append+=" null_blk.mbps=${MBPS:-4}"
 	append+=" wbtclose.kernel=${kernel_kind}"
 	append+=" wbtclose.secs=${SECS:-8} wbtclose.interval_ms=${INTERVAL_MS:-40}"
-	append+=" wbtclose.read_mb=${READ_MB:-32} wbtclose.nr_requests=${NR_REQUESTS:-32}"
-	append+=" wbtclose.wbt_lat_usec=${WBT_LAT:-100000}"
+	append+=" wbtclose.read_mb=${READ_MB:-32} wbtclose.nr_requests=${NR_REQUESTS:-64}"
+	append+=" wbtclose.max_sectors_kb=${MAX_SECTORS_KB:-4}"
+	append+=" wbtclose.mbps=${MBPS:-4}"
+	append+=" wbtclose.wbt_lat_usec=${WBT_LAT:-200000}"
 	append+=" wbtclose.dirty_bg=${DIRTY_BG:-8388608} wbtclose.dirty=${DIRTY:-33554432}"
 	if [[ $accel == tcg ]]; then
 		accel='tcg,thread=multi'
