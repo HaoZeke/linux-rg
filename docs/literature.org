@@ -1,5 +1,5 @@
 #+TITLE: Literature
-#+DATE: [2026-12-31 Thu]
+#+DATE: [2027-01-01 Fri]
 
 Each entry is a reference, what it measured or recorded, and what this
 package does because of that. Papers are not re-run here. The local rows
@@ -58,18 +58,21 @@ this change guards. Its record is in =CHANGELOG.md=.
 that a second delayed stable merge overwrites, so a cgroup that was
 removed after its tasks moved no longer keeps a dying io css until
 reboot. Its before and after are in =CHANGELOG.md=.
-=0162= checks sector adjacency in =blk_attempt_bio_merge()= before
-=blk_rq_merge_ok()=. It is Fengnan Chang's =5705367ccee679=. It is
-not in a tag. The record is below and in =CHANGELOG.md=.
-=0163= is not in a tagged version yet. It balances scheduling groups by the
+=0161= shipped in 7.4-24. It caps the =wb_recent_wait()= boost at
+=wb_normal= while =close_io()= sees a recent read. Its before and
+after are in =CHANGELOG.md=.
+=0162= shipped in 7.4-24. It checks sector adjacency in
+=blk_attempt_bio_merge()= before =blk_rq_merge_ok()=. It is Fengnan
+Chang's =5705367ccee679=. The record is below and in =CHANGELOG.md=.
+=0163= shipped in 7.4-24. It balances scheduling groups by the
 tasks that can run, so a sleeper whose dequeue is delayed no longer makes an
 idle CPU pull the busy task next to it. Its before and after are in
 =CHANGELOG.md=.
-=0164= is unreleased. It lets reclaim allocate its swap tables with
+=0164= shipped in 7.4-24. It lets reclaim allocate its swap tables with
 =vm.defrag_mode=1= when the free pages are all in movable pageblocks,
 and skips a retry that cannot reclaim. The sysctl still comes up 0. Its
 before and after are in =CHANGELOG.md=.
-=0165= is not released yet. It unlinks a BFQ queue from the position
+=0165= shipped in 7.4-24. It unlinks a BFQ queue from the position
 tree of its old cgroup when it moves, and restarts dispatch without
 =queue_lock=. It closes a use after free and a deadlock. Its before and
 after are in =CHANGELOG.md=.
@@ -1974,6 +1977,126 @@ replays with =patch -Np1 -F0= and unique context.
 The shipping config leaves KASAN and lockdep off. The measured boots
 used TCG, not KVM.
 
+* Valente and Kara, BFQ stable merges across cgroups
+
+Reference: Paolo Valente, =430a67f9d616= ("block, bfq: merge bursts of
+newly-created queues"), 2021, which added the delayed stable merge, and
+Jan Kara, =3bc5e683c67d= ("bfq: Split shared queues on move between
+cgroups"), https://lore.kernel.org/r/20220401102752.8599-3-jack@suse.cz,
+2022, which detaches a shared queue when its task changes cgroup. Linux
+7.4 contains both. This package carries =0160=
+(=0160-block-bfq-put-overwritten-stable-merge-ref.patch=), a local fix.
+
+Recorded: =0160= puts the BFQ queue reference that a second delayed
+stable merge overwrites. It is a local patch. Linux 7.4 and mainline at
+=f69035c81d74= have the leak. Only =block/bfq-iosched.c= changes. A
+delayed stable merge takes a reference on its target and stores the
+target in =stable_merge_bfqq= of the bic. When a task changes cgroup
+while its queue is shared or about to be merged, =bfq_sync_bfqq_move()=
+detaches the bic from that queue and leaves the stored target in place.
+The next I/O allocates a queue, and =bfq_do_or_sched_stable_merge()= can
+store another target over the first one, whose reference is then never
+dropped. The leaked queue pins its blkg and the blkg pins the io css, so
+the removed cgroup stays dying until reboot. The patch drops the old
+reference before the pointer is overwritten and after the new one is
+taken, so both may be the same queue. The detach came with
+=3bc5e683c67d= ("bfq: Split shared queues on move between cgroups"). The
+store without a check is from =430a67f9d616= ("block, bfq: merge bursts
+of newly-created queues"). That is read from the code, and no older
+kernel was booted. Only BFQ is affected, and only on a disk that is
+rotational or does not queue requests. On other disks BFQ merges at once
+and stores no target.
+
+Measured here: One QEMU TCG boot of each kernel, =qemu64= with
+=thread=multi= and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked
+rotational, generic KASAN with stack instrumentation and lockdep. QEMU
+is 8.2.2. The kernel without the patch is the series =0000= through
+=0159=. No kernel hook is added. Each of 10 rounds starts three direct
+readers of 1500 blocks of 4 KiB in one cgroup, moves each of them to a
+second cgroup and back 10 times, waits for them, and removes both
+cgroups. The guest then waits up to 60 s for =nr_dying_subsys_io= in the
+root =cgroup.stat= to reach 0, and reads it again after the disk left
+BFQ. Without the patch the result was
+=bfq-stable-merge: result kernel=old rotational=1 removed=20 moves=600 rios=45000 start=0 peak=15 waited=60 nr_dying_subsys_io=15 after_none=15=.
+15 of the 20 removed cgroups kept their io css, also after BFQ was gone.
+With the patch the result was
+=bfq-stable-merge: result kernel=new rotational=1 removed=20 moves=600 rios=45000 start=0 peak=0 waited=0 nr_dying_subsys_io=0 after_none=0=.
+Neither guest reported a KASAN fault or a lockdep warning, and
+=debug_locks= stayed 1.
+
+Two more boots of each kernel ended with 20 and 19 dying without the
+patch and 0 and 0 with it. In boots of plain 7.4 with this workload 19
+and 20 of 20 stayed dying. The count depends on timing, and the harness
+only asks for more than 0 without the patch. Without BFQ, or with BFQ on
+a disk that is not rotational, no css stayed. =block/bfq-iosched.o= has
+no warning with =W=1= for GCC 13.3.0 or Clang 18.1.3, with generic KASAN
+and lockdep. The series is 135 patches, =0000= through =0160=, and
+replays with =patch -Np1 -F0=, with no fuzz and no ambiguous context.
+
+Limits: =CONFIG_MEMCG= is off in the guest. With it on, cgroup writeback
+can keep up to two more dying io css after buffered writes to the block
+device, until the device is written again. That is not a leak, and this
+patch does not change it. The shipping config leaves KASAN and lockdep
+off. The measured boots used TCG, not KVM. Hardware is unmeasured.
+
+For this package: =ci/bfq-stable-merge-leak= runs both guests. Drop the
+patch when the base kernel puts the reference itself.
+
+* Chang, adjacency before merge eligibility
+
+Reference: Fengnan Chang, =5705367ccee679= ("block: check request
+adjacency before blk_rq_merge_ok()"), 10 Dec 2026. Linux 7.4 does not
+contain it. The commit reports +1.8% to +4.1% for single-CPU
+=t/io_uring= 4K random reads on NVMe, with =PREEMPT_RCU= and active
+cgroups. Those figures are incremental over patch 3 of that series,
+across raw, ext4, and xfs. The low end is raw IRQ and the high end is
+ext4 polled in the root cgroup. The raw IRQ non-root cgroup v2 case
+is +2.1%. This package carries it as =0162=
+(=0162-block-check-adjacency-before-merge.patch=). It shipped in 7.4-24.
+
+Recorded: =0162= checks sector adjacency in =blk_attempt_bio_merge()=
+before =blk_rq_merge_ok()=. Only =block/blk-merge.c= changes. =0113=
+edits =blk_recalc_rq_segments()= in that file. This hunk edits
+=blk_attempt_bio_merge()=. =blk_try_merge()= runs first. It reads the
+sector, the length, and the flags, and it has no side effects.
+=blk_rq_merge_ok()= runs only when the bio is adjacent or the request
+can merge a discard. The set of merges does not change.
+
+Measured here: Five alternating QEMU TCG boots, old then new,
+=qemu64= with =thread=single= and no KVM, 1 vCPU pinned to CPU 0, 1
+GiB. QEMU is 8.2.2. This machine has no =/dev/kvm=. =null_blk= is
+built in. The scheduler is =none=, =nomerges= is 0, completion is a
+softirq, and the reader is in the non-root cgroup =bench=. Integrity
+and inline encryption are compiled in. KASAN and lockdep are off.
+Each boot warms up for 65536 reads and times 262144 direct 4K random
+reads through io_uring at depth 64. The same seed feeds both kernels.
+=bio-merge-adj: samples kernel=old iops=170257,163821,163220,169161,170022=.
+=bio-merge-adj: samples kernel=new iops=175039,172850,154546,167752,168614=.
+=bio-merge-adj: compare accel=tcg cpu=qemu64 smp=1 mem=1G runs=5 old_median=169161 old_min=163220 old_max=170257 new_median=168614 new_min=154546 new_max=175039 gain=-547 old_range=7037 new_range=20493 verdict=noise=.
+The median with the patch is 547 IOPS lower. That difference is
+smaller than either range. This guest does not show a higher 4K
+random-read rate. Every boot printed =rios=327744=, merged the 32
+adjacent reads into 1 request and 31 merges, and left the 32 gapped
+reads unmerged.
+=bio-merge-adj: result kernel=old iops=170257 reads=262144 elapsed_ns=1539695306 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0=.
+=bio-merge-adj: result kernel=new iops=175039 reads=262144 elapsed_ns=1497631678 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0=.
+Without the patch, =uname -rv= was =7.4.0 #1 SMP PREEMPT_DYNAMIC Sun,
+28 Dec 2025 00:00:00 +0000=. With it, the same timestamp and =#3=,
+because the patched object was linked again. The NVMe figures are
+from commit 5705367ccee679 and are incremental over patch 3 of that
+series. The raw IRQ non-root cgroup v2 case is +2.1%. This tree did
+not run that hardware. The measured boots used TCG, not KVM.
+=PKGBUILD= lists 137 patches. =0162= follows =0161=. Every one of
+them replays with =patch -Np1 -F0=, with no fuzz and with unique
+context. =block/blk-merge.o= has no warning with =W=1= for GCC
+=gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0= or Clang
+=Ubuntu clang version 18.1.3 (1ubuntu1)=, for the boot configuration
+and for generic KASAN with lockdep.
+
+For this package: =ci/bio-merge-adj= runs the guest. A pass does not
+require the patched kernel to be faster. Drop the patch when the base
+kernel has 5705367ccee679.
+
 * Dronamraju, balancing groups by runnable tasks
 
 Reference: Srikar Dronamraju, =02846e7c35c5= ("sched/fair: Exclude
@@ -2057,126 +2180,6 @@ measured boots used TCG, not KVM.
 
 For this package: =ci/sched-group-runnable= runs the guests. Drop the patch
 when the base kernel has 02846e7c35c5 and 305ff902a21e.
-
-* Valente and Kara, BFQ stable merges across cgroups
-
-Reference: Paolo Valente, =430a67f9d616= ("block, bfq: merge bursts of
-newly-created queues"), 2021, which added the delayed stable merge, and
-Jan Kara, =3bc5e683c67d= ("bfq: Split shared queues on move between
-cgroups"), https://lore.kernel.org/r/20220401102752.8599-3-jack@suse.cz,
-2022, which detaches a shared queue when its task changes cgroup. Linux
-7.4 contains both. This package carries =0160=
-(=0160-block-bfq-put-overwritten-stable-merge-ref.patch=), a local fix.
-
-Recorded: =0160= puts the BFQ queue reference that a second delayed
-stable merge overwrites. It is a local patch. Linux 7.4 and mainline at
-=f69035c81d74= have the leak. Only =block/bfq-iosched.c= changes. A
-delayed stable merge takes a reference on its target and stores the
-target in =stable_merge_bfqq= of the bic. When a task changes cgroup
-while its queue is shared or about to be merged, =bfq_sync_bfqq_move()=
-detaches the bic from that queue and leaves the stored target in place.
-The next I/O allocates a queue, and =bfq_do_or_sched_stable_merge()= can
-store another target over the first one, whose reference is then never
-dropped. The leaked queue pins its blkg and the blkg pins the io css, so
-the removed cgroup stays dying until reboot. The patch drops the old
-reference before the pointer is overwritten and after the new one is
-taken, so both may be the same queue. The detach came with
-=3bc5e683c67d= ("bfq: Split shared queues on move between cgroups"). The
-store without a check is from =430a67f9d616= ("block, bfq: merge bursts
-of newly-created queues"). That is read from the code, and no older
-kernel was booted. Only BFQ is affected, and only on a disk that is
-rotational or does not queue requests. On other disks BFQ merges at once
-and stores no target.
-
-Measured here: One QEMU TCG boot of each kernel, =qemu64= with
-=thread=multi= and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked
-rotational, generic KASAN with stack instrumentation and lockdep. QEMU
-is 8.2.2. The kernel without the patch is the series =0000= through
-=0159=. No kernel hook is added. Each of 10 rounds starts three direct
-readers of 1500 blocks of 4 KiB in one cgroup, moves each of them to a
-second cgroup and back 10 times, waits for them, and removes both
-cgroups. The guest then waits up to 60 s for =nr_dying_subsys_io= in the
-root =cgroup.stat= to reach 0, and reads it again after the disk left
-BFQ. Without the patch the result was
-=bfq-stable-merge: result kernel=old rotational=1 removed=20 moves=600 rios=45000 start=0 peak=15 waited=60 nr_dying_subsys_io=15 after_none=15=.
-15 of the 20 removed cgroups kept their io css, also after BFQ was gone.
-With the patch the result was
-=bfq-stable-merge: result kernel=new rotational=1 removed=20 moves=600 rios=45000 start=0 peak=0 waited=0 nr_dying_subsys_io=0 after_none=0=.
-Neither guest reported a KASAN fault or a lockdep warning, and
-=debug_locks= stayed 1.
-
-Two more boots of each kernel ended with 20 and 19 dying without the
-patch and 0 and 0 with it. In boots of plain 7.4 with this workload 19
-and 20 of 20 stayed dying. The count depends on timing, and the harness
-only asks for more than 0 without the patch. Without BFQ, or with BFQ on
-a disk that is not rotational, no css stayed. =block/bfq-iosched.o= has
-no warning with =W=1= for GCC 13.3.0 or Clang 18.1.3, with generic KASAN
-and lockdep. The series is 135 patches, =0000= through =0160=, and
-replays with =patch -Np1 -F0=, with no fuzz and no ambiguous context.
-
-Limits: =CONFIG_MEMCG= is off in the guest. With it on, cgroup writeback
-can keep up to two more dying io css after buffered writes to the block
-device, until the device is written again. That is not a leak, and this
-patch does not change it. The shipping config leaves KASAN and lockdep
-off. The measured boots used TCG, not KVM. Hardware is unmeasured.
-
-For this package: =ci/bfq-stable-merge-leak= runs both guests. Drop the
-patch when the base kernel puts the reference itself.
-
-* Chang, adjacency before merge eligibility
-
-Reference: Fengnan Chang, =5705367ccee679= ("block: check request
-adjacency before blk_rq_merge_ok()"), 10 Dec 2026. Linux 7.4 does not
-contain it. The commit reports +1.8% to +4.1% for single-CPU
-=t/io_uring= 4K random reads on NVMe, with =PREEMPT_RCU= and active
-cgroups. Those figures are incremental over patch 3 of that series,
-across raw, ext4, and xfs. The low end is raw IRQ and the high end is
-ext4 polled in the root cgroup. The raw IRQ non-root cgroup v2 case
-is +2.1%. This package carries it as =0162=
-(=0162-block-check-adjacency-before-merge.patch=). It is not in a tag.
-
-Recorded: =0162= checks sector adjacency in =blk_attempt_bio_merge()=
-before =blk_rq_merge_ok()=. Only =block/blk-merge.c= changes. =0113=
-edits =blk_recalc_rq_segments()= in that file. This hunk edits
-=blk_attempt_bio_merge()=. =blk_try_merge()= runs first. It reads the
-sector, the length, and the flags, and it has no side effects.
-=blk_rq_merge_ok()= runs only when the bio is adjacent or the request
-can merge a discard. The set of merges does not change.
-
-Measured here: Five alternating QEMU TCG boots, old then new,
-=qemu64= with =thread=single= and no KVM, 1 vCPU pinned to CPU 0, 1
-GiB. QEMU is 8.2.2. This machine has no =/dev/kvm=. =null_blk= is
-built in. The scheduler is =none=, =nomerges= is 0, completion is a
-softirq, and the reader is in the non-root cgroup =bench=. Integrity
-and inline encryption are compiled in. KASAN and lockdep are off.
-Each boot warms up for 65536 reads and times 262144 direct 4K random
-reads through io_uring at depth 64. The same seed feeds both kernels.
-=bio-merge-adj: samples kernel=old iops=170257,163821,163220,169161,170022=.
-=bio-merge-adj: samples kernel=new iops=175039,172850,154546,167752,168614=.
-=bio-merge-adj: compare accel=tcg cpu=qemu64 smp=1 mem=1G runs=5 old_median=169161 old_min=163220 old_max=170257 new_median=168614 new_min=154546 new_max=175039 gain=-547 old_range=7037 new_range=20493 verdict=noise=.
-The median with the patch is 547 IOPS lower. That difference is
-smaller than either range. This guest does not show a higher 4K
-random-read rate. Every boot printed =rios=327744=, merged the 32
-adjacent reads into 1 request and 31 merges, and left the 32 gapped
-reads unmerged.
-=bio-merge-adj: result kernel=old iops=170257 reads=262144 elapsed_ns=1539695306 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0=.
-=bio-merge-adj: result kernel=new iops=175039 reads=262144 elapsed_ns=1497631678 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0=.
-Without the patch, =uname -rv= was =7.4.0 #1 SMP PREEMPT_DYNAMIC Sun,
-28 Dec 2025 00:00:00 +0000=. With it, the same timestamp and =#3=,
-because the patched object was linked again. The NVMe figures are
-from commit 5705367ccee679 and are incremental over patch 3 of that
-series. The raw IRQ non-root cgroup v2 case is +2.1%. This tree did
-not run that hardware. The measured boots used TCG, not KVM.
-=PKGBUILD= lists 137 patches. =0162= follows =0161=. Every one of
-them replays with =patch -Np1 -F0=, with no fuzz and with unique
-context. =block/blk-merge.o= has no warning with =W=1= for GCC
-=gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0= or Clang
-=Ubuntu clang version 18.1.3 (1ubuntu1)=, for the boot configuration
-and for generic KASAN with lockdep.
-
-For this package: =ci/bio-merge-adj= runs the guest. A pass does not
-require the patched kernel to be faster. Drop the patch when the base
-kernel has 5705367ccee679.
 
 * Hahn, 2026, swap tables under defrag_mode
 
@@ -2428,17 +2431,6 @@ machine, and no measurement was made on a 9950X. The series is 135
 patches, =0000= through =0160=. The before and after are in
 =CHANGELOG.md=. Counts in older sections are the series at that boot.
 
-=0161= is not in 7.4-23. It caps the =wb_recent_wait()= boost at
-=wb_normal= while =close_io()= sees a recent read. Five alternating
-QEMU TCG boots of each kernel, =qemu64= with =thread=multi= and no
-KVM, 2 vCPUs and 3 GiB, with KASAN and lockdep off, measured a median
-mean direct-read latency of 23717 us without the patch and 15079 us
-with it. Background inflight peaked at 48 without the patch and at a
-median of 24 with it, and =wb_normal= stayed 24. The disk is
-memory-backed =null_blk= at 4 MiB/s with 4 KiB requests. This guest is
-not one of the four host machines. The before and after are in
-=CHANGELOG.md=.
-
 =0158= prefetches the previous folio in =scan_folios()=. Upstream
 measured file reads. This TCG guest reclaims anonymous pages.
 =scan_hits= counts =isolate_folios()= entries, because GCC inlines
@@ -2482,3 +2474,37 @@ Both kernels print =widget is NULL= from =hda_dai_get_ops()= before the
 ops check. The SOF driver on =rgx1gen11=, =rglat5340=, and =rgSURFLat=
 is the one this change guards. A live HDA link mismatch on those
 laptops is not what this guest measures.
+
+* v7.4-24 checks
+
+=0161=, =0162=, =0163=, =0164=, and =0165= shipped in 7.4-24. The series
+is 140 patches, =0000= through =0165=. The before and after are in
+=CHANGELOG.md=. Counts in older sections are the series at that boot.
+
+=0161= shipped in 7.4-24. It caps the =wb_recent_wait()= boost at
+=wb_normal= while =close_io()= sees a recent read. Five alternating
+QEMU TCG boots of each kernel, =qemu64= with =thread=multi= and no
+KVM, 2 vCPUs and 3 GiB, with KASAN and lockdep off, measured a median
+mean direct-read latency of 23717 us without the patch and 15079 us
+with it. Background inflight peaked at 48 without the patch and at a
+median of 24 with it, and =wb_normal= stayed 24. The disk is
+memory-backed =null_blk= at 4 MiB/s with 4 KiB requests. This guest is
+not one of the four host machines. The before and after are in
+=CHANGELOG.md=.
+
+=0162= shipped in 7.4-24. It checks sector adjacency in
+=blk_attempt_bio_merge()= before =blk_rq_merge_ok()=. The recorded
+guest does not show a higher 4K random-read rate. Its before and after
+are in =CHANGELOG.md=.
+
+=0163= shipped in 7.4-24. It balances scheduling groups by the tasks
+that can run. Its before and after are in =CHANGELOG.md=.
+
+=0164= shipped in 7.4-24. It lets reclaim allocate its swap tables with
+=vm.defrag_mode=1= when the free pages are all in movable pageblocks,
+and skips a retry that cannot reclaim. The sysctl still comes up 0. Its
+before and after are in =CHANGELOG.md=.
+
+=0165= shipped in 7.4-24. It unlinks a BFQ queue from the position tree
+of its old cgroup when it moves, and restarts dispatch without
+=queue_lock=. Its before and after are in =CHANGELOG.md=.

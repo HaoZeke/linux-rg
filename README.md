@@ -253,15 +253,16 @@ mismatch on the three laptops is not what this guest measures.
 that a second delayed stable merge overwrites, so a cgroup that was
 removed after its tasks moved no longer keeps a dying io css until
 reboot. Its before and after are in `CHANGELOG.md`.
-`0163` is not in a tagged version yet. It balances scheduling groups by the
-tasks that can run, so a sleeper whose dequeue is delayed no longer makes an
-idle CPU pull the busy task next to it. Its before and after are in
-`CHANGELOG.md`.
 
-`0162` checks sector adjacency in `blk_attempt_bio_merge()` before
-`blk_rq_merge_ok()`. It is Fengnan Chang's `5705367ccee679`. Only
+`0161` shipped in 7.4-24. It caps the `wb_recent_wait()` writeback boost
+at `wb_normal` while `close_io()` sees a recent read. Its before and
+after are in `CHANGELOG.md`.
+
+`0162` shipped in 7.4-24. It checks sector adjacency in
+`blk_attempt_bio_merge()` before `blk_rq_merge_ok()`. It is Fengnan
+Chang's `5705367ccee679`. Only
 `block/blk-merge.c` changes. `0113` stays in `blk_recalc_rq_segments()`
-in that file. It is not in a tag. Five alternating QEMU TCG boots, old
+in that file. Five alternating QEMU TCG boots, old
 then new, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to
 CPU 0, 1 GiB. This machine has no `/dev/kvm`. QEMU is
 `QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)`.
@@ -293,19 +294,24 @@ and for generic KASAN with lockdep. The record is in `CHANGELOG.md`.
 | --- | --- | --- | --- |
 | `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
 
-`0037`, which read program text in 16K folios on Zen, is not carried.
-The slowdown came from one hosted Zen 5 guest machine. No measurement
-was made on a 9950X.
+`0163` shipped in 7.4-24. It balances scheduling groups by the
+tasks that can run, so a sleeper whose dequeue is delayed no longer makes an
+idle CPU pull the busy task next to it. Its before and after are in
+`CHANGELOG.md`.
 
-`0164` is unreleased. It lets reclaim allocate its swap tables with
+`0164` shipped in 7.4-24. It lets reclaim allocate its swap tables with
 `vm.defrag_mode=1` when the free pages are all in movable pageblocks,
 and skips a retry that cannot reclaim. The sysctl still comes up 0. Its
 before and after are in `CHANGELOG.md`.
 
-`0165` is not released yet. It unlinks a BFQ queue from the position
+`0165` shipped in 7.4-24. It unlinks a BFQ queue from the position
 tree of its old cgroup when it moves, and restarts dispatch without
 `queue_lock`. It closes a use after free and a deadlock. Its before and
 after are in `CHANGELOG.md`.
+
+`0037`, which read program text in 16K folios on Zen, is not carried.
+The slowdown came from one hosted Zen 5 guest machine. No measurement
+was made on a 9950X.
 
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
@@ -1369,81 +1375,6 @@ TCG, not KVM. `ci/blk-cgroup-fast-path` runs that guest.
 | --- | --- | --- | --- |
 | `0154`, non-root cgroup read of virtio-blk | `fast=0` `hint_match=0` `active=absent` | `fast=1` `hint_match=1` `active=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. The IOPS change is hardware-only |
 
-`0163` balances scheduling groups by the tasks that can run. It is Srikar
-Dronamraju's `02846e7c35c5fa7700da2a55f517d477f4a0d1d4` ("sched/fair:
-Exclude delayed-dequeued tasks from sum_nr_running") and
-`305ff902a21e35fcf199088dde3f4f6c7375fa7c` ("sched/fair: Use runnable task
-imbalance for asymmetric groups"), which Linux 7.4 does not contain. Only
-`kernel/sched/fair.c` changes. A task that sleeps before its lag is repaid
-stays queued, and `update_sg_lb_stats()` counted it as running. A CPU with
-one busy task and one such sleeper looked like a CPU with two tasks, and an
-idle CPU pulled the busy task for no gain. The patch leaves these tasks out.
-When two groups have different core counts and the domain does not prefer
-siblings, `calculate_imbalance()` evened the number of idle CPUs, which
-sends too much to the larger group. It now evens the tasks per core.
-
-In this tree only NUMA domains clear `SD_PREFER_SIBLING`, and the flag is
-read from the domain below. So the second change needs two NUMA levels with
-groups of different core counts. `rgx1gen11`, `rglat5340`, `rgSURFLat`, and
-`rgam5terra` are single-socket machines, so only the first change should act
-there. That is read from the code and was not checked on the machines.
-
-Four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and
-no KVM, 2 GiB, without KASAN and lockdep. QEMU is 8.2.2. The kernel without
-the patch is the series `0000` through `0160`. No kernel hook is added. The
-first guest has two sockets of two CPUs, one busy task on each socket, and
-nice 19 sleepers next to the first task. In each of 40 rounds the sleepers
-run one burst and block, and the busy tasks may move once every sleeper is
-delayed. `moved` counts the rounds in which one moved within 250 ms.
-Without the patch the last boot printed
-`sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=40 first_move_ms=15 still_delayed=0 set_up_again=0`
-and with it
-`sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=0 first_move_ms=0 still_delayed=38 set_up_again=0`.
-Over the four boots and one or two sleepers, a busy task moved in 316 of 320
-rounds without the patch and in 1 of 320 with it. With no sleeper none moved
-in 160 rounds on either kernel. Two earlier sets of three boots with the
-same load had 239 and 233 of 240 without the patch and 30 and 21 of 240 with
-it, so other balancing still moves a task at times. With both CPUs of the
-first socket busy there was nothing to gain from the patch: in one boot
-each, a task moved in 0 of 80 rounds without it and in 3 of 80 with it. The
-harness asks for more than three quarters without the patch and fewer than
-half with it.
-
-The second guest has a group of two cores and a group of four, two threads
-each, in four NUMA nodes, and six busy tasks, which fit one to a core.
-`level_pct` is the share of 30 s with two tasks in the small group.
-From a spread start the last boot without the patch printed
-`sched-group: unequal start=spread seconds=30 samples=1500 small_avg=1.02 small_last=1 level_pct=2.0 shared_cores_avg=0.98 moves=13`
-and with it
-`sched-group: unequal start=spread seconds=30 samples=1500 small_avg=2.00 small_last=2 level_pct=100.0 shared_cores_avg=0.00 moves=4`.
-From a spread start `level_pct` was 1.2 to 2.0 without the patch and 100.0
-in all four boots with it. With all six tasks started in the small group it
-was 0.6 to 1.0 and 97.8 to 98.4. Without the patch both ended with one task
-in the small group. With all six started in the large group the patched
-kernel reached two tasks in two boots and stayed at one in the other two.
-With one and five tasks both groups have three idle CPUs, and the balancer
-stops there before the changed code. The harness prints that start and does
-not judge it.
-
-One more boot of each guest and kernel with generic KASAN and lockdep
-reported no fault, and `debug_locks` stayed 1. One other boot of the kernel
-without the patch died at 1.8 s with `Oops: int3` in `set_next_task_fair()`,
-before a load ran, and was replaced. The cause was not found.
-`kernel/sched/fair.o` has no warning with `W=1` for GCC 13.3.0 or Clang
-18.1.3. The series is 138 patches, `0000` through `0163`, and replays with
-`patch -Np1 -F0`, with no fuzz and no ambiguous context.
-
-TCG does not model threads that share a core, so the boots show placement
-and not speed. Throughput, latency, and hardware are unmeasured. The loads
-are built to reach these states and are not workloads. The measured boots
-used TCG, not KVM. `ci/sched-group-runnable` runs the guests. Drop the patch
-when the base kernel has 02846e7c35c5 and 305ff902a21e.
-
-| Change | Before | After | Guest |
-| --- | --- | --- | --- |
-| `0163`, rounds in which a busy task left its CPU next to one or two delayed sleepers | `moved` 316 of 320 | `moved` 1 of 320 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 5 vCPUs, two sockets of two CPUs and one for the sampler. None of 160 moved with no sleeper on either kernel. Two earlier sets had 239 and 233 of 240 without the patch and 30 and 21 with it |
-| `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
-
 `0160` puts the BFQ queue reference that a second delayed stable merge
 overwrites. It is a local patch. Linux 7.4 and mainline at
 `f69035c81d74` have the leak. Only `block/bfq-iosched.c` changes. A
@@ -1529,6 +1460,81 @@ pairs are the comparison. The before and after are in `CHANGELOG.md`.
 | Change | Before | After | Guest |
 | --- | --- | --- | --- |
 | `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
+
+`0163` balances scheduling groups by the tasks that can run. It is Srikar
+Dronamraju's `02846e7c35c5fa7700da2a55f517d477f4a0d1d4` ("sched/fair:
+Exclude delayed-dequeued tasks from sum_nr_running") and
+`305ff902a21e35fcf199088dde3f4f6c7375fa7c` ("sched/fair: Use runnable task
+imbalance for asymmetric groups"), which Linux 7.4 does not contain. Only
+`kernel/sched/fair.c` changes. A task that sleeps before its lag is repaid
+stays queued, and `update_sg_lb_stats()` counted it as running. A CPU with
+one busy task and one such sleeper looked like a CPU with two tasks, and an
+idle CPU pulled the busy task for no gain. The patch leaves these tasks out.
+When two groups have different core counts and the domain does not prefer
+siblings, `calculate_imbalance()` evened the number of idle CPUs, which
+sends too much to the larger group. It now evens the tasks per core.
+
+In this tree only NUMA domains clear `SD_PREFER_SIBLING`, and the flag is
+read from the domain below. So the second change needs two NUMA levels with
+groups of different core counts. `rgx1gen11`, `rglat5340`, `rgSURFLat`, and
+`rgam5terra` are single-socket machines, so only the first change should act
+there. That is read from the code and was not checked on the machines.
+
+Four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and
+no KVM, 2 GiB, without KASAN and lockdep. QEMU is 8.2.2. The kernel without
+the patch is the series `0000` through `0160`. No kernel hook is added. The
+first guest has two sockets of two CPUs, one busy task on each socket, and
+nice 19 sleepers next to the first task. In each of 40 rounds the sleepers
+run one burst and block, and the busy tasks may move once every sleeper is
+delayed. `moved` counts the rounds in which one moved within 250 ms.
+Without the patch the last boot printed
+`sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=40 first_move_ms=15 still_delayed=0 set_up_again=0`
+and with it
+`sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=0 first_move_ms=0 still_delayed=38 set_up_again=0`.
+Over the four boots and one or two sleepers, a busy task moved in 316 of 320
+rounds without the patch and in 1 of 320 with it. With no sleeper none moved
+in 160 rounds on either kernel. Two earlier sets of three boots with the
+same load had 239 and 233 of 240 without the patch and 30 and 21 of 240 with
+it, so other balancing still moves a task at times. With both CPUs of the
+first socket busy there was nothing to gain from the patch: in one boot
+each, a task moved in 0 of 80 rounds without it and in 3 of 80 with it. The
+harness asks for more than three quarters without the patch and fewer than
+half with it.
+
+The second guest has a group of two cores and a group of four, two threads
+each, in four NUMA nodes, and six busy tasks, which fit one to a core.
+`level_pct` is the share of 30 s with two tasks in the small group.
+From a spread start the last boot without the patch printed
+`sched-group: unequal start=spread seconds=30 samples=1500 small_avg=1.02 small_last=1 level_pct=2.0 shared_cores_avg=0.98 moves=13`
+and with it
+`sched-group: unequal start=spread seconds=30 samples=1500 small_avg=2.00 small_last=2 level_pct=100.0 shared_cores_avg=0.00 moves=4`.
+From a spread start `level_pct` was 1.2 to 2.0 without the patch and 100.0
+in all four boots with it. With all six tasks started in the small group it
+was 0.6 to 1.0 and 97.8 to 98.4. Without the patch both ended with one task
+in the small group. With all six started in the large group the patched
+kernel reached two tasks in two boots and stayed at one in the other two.
+With one and five tasks both groups have three idle CPUs, and the balancer
+stops there before the changed code. The harness prints that start and does
+not judge it.
+
+One more boot of each guest and kernel with generic KASAN and lockdep
+reported no fault, and `debug_locks` stayed 1. One other boot of the kernel
+without the patch died at 1.8 s with `Oops: int3` in `set_next_task_fair()`,
+before a load ran, and was replaced. The cause was not found.
+`kernel/sched/fair.o` has no warning with `W=1` for GCC 13.3.0 or Clang
+18.1.3. The series is 138 patches, `0000` through `0163`, and replays with
+`patch -Np1 -F0`, with no fuzz and no ambiguous context.
+
+TCG does not model threads that share a core, so the boots show placement
+and not speed. Throughput, latency, and hardware are unmeasured. The loads
+are built to reach these states and are not workloads. The measured boots
+used TCG, not KVM. `ci/sched-group-runnable` runs the guests. Drop the patch
+when the base kernel has 02846e7c35c5 and 305ff902a21e.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0163`, rounds in which a busy task left its CPU next to one or two delayed sleepers | `moved` 316 of 320 | `moved` 1 of 320 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 5 vCPUs, two sockets of two CPUs and one for the sampler. None of 160 moved with no sleeper on either kernel. Two earlier sets had 239 and 233 of 240 without the patch and 30 and 21 with it |
+| `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
 
 `0164` makes the swap-table allocation of reclaim work with
 `vm.defrag_mode=1`. It is Joshua Hahn's
@@ -2157,10 +2163,10 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0158`, four threads reclaiming anonymous pages, five alternating boots | `reclaim_ms` median 19439 (17647 to 23334), hold median 783439.40 us (741362.55 to 861538.49) | `reclaim_ms` median 20603 (18290 to 23969), hold median 825687.97 us (781874.22 to 877490.31) | five alternating boots of each kernel, `qemu64,+3dnowprefetch,-hypervisor` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Each difference is smaller than either range. This guest does not show a faster reclaim or a shorter lock hold. `debug_locks` stayed 1 |
 | `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 134 patches, `0000` through `0159` |
 | `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
-| `0163`, rounds in which a busy task left its CPU next to one or two delayed sleepers | `moved` 316 of 320 | `moved` 1 of 320 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 5 vCPUs, two sockets of two CPUs and one for the sampler. None of 160 moved with no sleeper on either kernel. Two earlier sets had 239 and 233 of 240 without the patch and 30 and 21 with it |
-| `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
 | `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
 | `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
+| `0163`, rounds in which a busy task left its CPU next to one or two delayed sleepers | `moved` 316 of 320 | `moved` 1 of 320 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 5 vCPUs, two sockets of two CPUs and one for the sampler. None of 160 moved with no sleeper on either kernel. Two earlier sets had 239 and 233 of 240 without the patch and 30 and 21 with it |
+| `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
 | `0164`, about 38500 pages paged out with `vm.defrag_mode=1` and nearly all free pages in movable pageblocks | `atomic=29003` `atomic_fail=28872` `retry=28988` `retry_fail=28957` `pswpout=9847` | `atomic=84` `atomic_fail=0` `retry=0` `retry_fail=0` `pswpout=42935` | the first of five pairs of QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 1 GiB, a 4 GiB virtio swap disk, generic KASAN and lockdep. Over the five `atomic_fail` was 28872 to 40444 without the patch and 0 with it. `atomic_fail=0` on both with the sysctl at 0. The state is built and is not a workload |
 | `0165`, readers moved between cgroups under BFQ while the disk stops counting as rotational | `kasan=8` `uaf=8` | `kasan=0` `uaf=0` `debug_locks=1` | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave 4 and 7 reports without the patch and 0 with it |
 | `0165`, cgroups removed while a multipath device under BFQ is suspended | `lockdep=1` `debug_locks=0`, then a deadlock in the first of 10 rounds | `lockdep=0` `debug_locks=1`, 10 rounds finished | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave the same verdict |
