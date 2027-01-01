@@ -1372,6 +1372,35 @@ base kernel puts the reference itself.
 | --- | --- | --- | --- |
 | `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
 
+`0161` caps the `wb_recent_wait()` writeback boost at `wb_normal` while
+`close_io()` sees a recent read. It is Xing Ma's
+`e592f40751d7928595536dbb3afb7af13b9f3596`, which Linux 7.4 does not
+contain. Only `block/blk-wbt.c` changes. `REQ_HIPRIO` still gets
+`max_depth`. A dirty-throttled write with no recent read still gets
+`max_depth`.
+
+Five alternating QEMU TCG boots of each kernel, `qemu64` with
+`thread=multi` and no KVM, 2 vCPUs, 3 GiB. QEMU is 8.2.2. This machine
+has no KVM device, so the accelerator is TCG. KASAN and lockdep are off.
+The disk is memory-backed `null_blk` at 4 MiB/s, with inline completion,
+4 KiB requests, and the none scheduler, so a direct read waits behind
+queued writeback. The filesystem is ext2 mounted by the ext4 driver, so
+the writeback is not a journal commit. The WBT target is 200000 us. A
+buffered writer runs while 4 KiB direct reads are timed for 8 seconds.
+`wb_normal` stayed 24 on every boot. The median mean read latency was
+23717 us without the patch (22975 to 26865) and 15079 us with it (13773
+to 15235). The median drop is larger than either range. Peak background
+inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24
+with it. The p95 drop is smaller than the range without the patch, so
+it is not a shown gain. This is not the upstream author's KVM fio, and
+hardware is unmeasured. `block/blk-wbt.o` has no warning with `W=1` for
+GCC 13.3.0 or Clang 18.1.3. `ci/wbt-close-io` boots one pair. The five
+pairs are the comparison. The before and after are in `CHANGELOG.md`.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
+
 `0155` takes a memory cgroup offline without aging its parent. It is Chris
 Mason's `9104a488e4d1` ("mm/mglru: reparent without aging the parent
 memcg"), which Linux 7.4 does not contain. Only `include/linux/mmzone.h`,
@@ -1843,6 +1872,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0158`, four threads reclaiming anonymous pages, five alternating boots | `reclaim_ms` median 19439 (17647 to 23334), hold median 783439.40 us (741362.55 to 861538.49) | `reclaim_ms` median 20603 (18290 to 23969), hold median 825687.97 us (781874.22 to 877490.31) | five alternating boots of each kernel, `qemu64,+3dnowprefetch,-hypervisor` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Each difference is smaller than either range. This guest does not show a faster reclaim or a shorter lock hold. `debug_locks` stayed 1 |
 | `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 134 patches, `0000` through `0159` |
 | `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
+| `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest
