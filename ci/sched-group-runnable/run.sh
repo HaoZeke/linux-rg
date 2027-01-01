@@ -325,6 +325,10 @@ boot() {
 		accel='tcg,thread=multi'
 		append+=' no_timer_check'
 	fi
+	# The guest says Intel, so it makes hypercalls with vmcall. KVM on an AMD
+	# host rewrites that to vmmcall in place, and the write faults on
+	# read-only kernel text. Without the KVM signature it makes none.
+	[[ $ACCEL != kvm ]] || cpu+=,kvm=off
 	[[ -f $image ]] || die "no kernel $image"
 	: >"$work/serial.raw"
 	timeout --kill-after=20 "${TIMEOUT:-1800}" qemu-system-x86_64 \
