@@ -27,19 +27,19 @@
 # same tree only recompiles what changed. Delete .config to configure
 # again. WORKDIR/swap.img is a sparse 4 GiB swap disk.
 #
-# swap-load.c says how the guest gets there and what is counted. About
-# 70 MiB is free, nearly all of it in movable pageblocks that are partly
-# in use. atomic is the first attempt of swap_cluster_populate(),
-# retry the GFP_KERNEL one after it. With vm.defrag_mode=1 the old kernel
-# fails nearly every first attempt, retries it under PF_MEMALLOC, and does
-# not write most of the pages. The new kernel passes __GFP_KSWAPD_RECLAIM
-# (wakes), which lets the attempt fall back to another migratetype. With
-# vm.defrag_mode=0 both kernels fall back, so a failure there would say
-# that the memory was short and not that the migratetype was. The counts
-# move from boot to boot, so the verdict asks for a failure rate above one
-# half or below one tenth. A setup that does not get to that state measures
-# nothing. The guest is then booted again, at most twice. Neither kernel may report KASAN, lockdep, or a
-# panic.
+# swap-load.c says how the guest gets there and what is counted. About 70
+# MiB is free, nearly all of it in movable pageblocks that are partly in
+# use. atomic is the first attempt of swap_cluster_populate(), retry the
+# GFP_KERNEL one after it. With vm.defrag_mode=1 the old kernel fails nearly
+# every first attempt, retries it under PF_MEMALLOC, and does not write most
+# of the pages. The new kernel passes __GFP_KSWAPD_RECLAIM (wakes), which
+# lets the attempt fall back to another migratetype. With vm.defrag_mode=0
+# both kernels fall back, so a failure there would say that the memory was
+# short and not that the migratetype was. The counts move from boot to boot,
+# so the verdict asks for a failure rate above one half or below one tenth.
+# A setup that does not get to that state measures nothing. The guest is
+# then booted again, at most twice. Neither kernel may report KASAN,
+# lockdep, or a panic.
 set -euo pipefail
 
 export KBUILD_BUILD_USER=linux-rg
@@ -84,7 +84,7 @@ check_result() {
 	local key
 	local -A n=()
 
-	for key in free whole asked pswpout atomic atomic_fail wakes retry \
+	for key in free unmovable whole asked pswpout atomic atomic_fail wakes retry \
 		retry_fail memcg memcg_fail memcg_retry pswpin bad warnings; do
 		n[$key]=$(number "$key" "$line") || return
 	done
@@ -93,8 +93,10 @@ check_result() {
 		return 1
 	}
 	# Without these the guest never got to the case under test. 8192
-	# pages are 32 MiB. swap-load sets the min watermark to 8 MiB.
-	[[ ${n[free]} -ge 8192 && ${n[whole]} == 0 ]] || {
+	# pages are 32 MiB. swap-load sets the min watermark to 8 MiB. Each
+	# free unmovable page is a swap table that cannot fail, and about 75
+	# are needed. swap-load stops at the same 16.
+	[[ ${n[free]} -ge 8192 && ${n[unmovable]} -le 16 && ${n[whole]} == 0 ]] || {
 		printf 'FAIL: the memory was not in the state under test: %s\n' "$line" >&2
 		return 1
 	}
@@ -315,6 +317,8 @@ EOF
 	rejects "$tmp/bad.log" new 'swap tables still fail'
 	change whole=0 whole=512 "$tmp/old.log"
 	rejects "$tmp/bad.log" old 'not in the state under test'
+	change unmovable=0 unmovable=17 "$tmp/old.log"
+	rejects "$tmp/bad.log" old 'not in the state under test'
 	change free=40000 free=900 "$tmp/old.log"
 	rejects "$tmp/bad.log" old 'not in the state under test'
 	sed 's/^swap-table: result .*/swap-table: no state unmovable=202 whole=0 warnings=0/' \
@@ -481,7 +485,8 @@ boot() {
 		-accel "$accel" -cpu "$cpu" -smp "${SMP:-2}" -m "${MEM:-1G}" \
 		-display none -monitor none -no-reboot -nic none \
 		-serial "file:$work/serial.raw" \
-		-drive "file=$work/swap.img,format=raw,if=virtio,cache=unsafe" \
+		-drive "file=$work/swap.img,format=raw,if=none,id=swap,cache=unsafe" \
+		-device virtio-blk-pci,drive=swap,indirect_desc=off \
 		-kernel "$image" -initrd "$work/initramfs.gz" \
 		-append "$append"
 }

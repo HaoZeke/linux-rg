@@ -9,8 +9,17 @@
  * every eighth one is dropped, and pipe pages, which are unmovable, use up
  * the free unmovable pages and the whole free pageblocks. About 70 MiB is
  * then free, in movable pageblocks that are partly in use. MADV_PAGEOUT
- * writes half of the range to swap, two pages of every four, so no
- * pageblock becomes free. Each 512 pages need a swap table.
+ * writes a quarter of the range to swap, one page of every four. Each 512
+ * pages need a swap table.
+ *
+ * try_to_claim_block() turns a movable pageblock unmovable when at least
+ * half of it is free or holds unmovable pages. Other callers may do that
+ * with defrag_mode 1, and the swap tables of the old kernel would then be
+ * served from that pageblock. So the pages are written out in an order that
+ * takes one from each 2 MiB before it takes a second one. The pageblocks
+ * then fill up with free pages evenly and end at three eighths. run.sh
+ * turns off the indirect descriptors of the disk, because virtio_blk
+ * allocates those as unmovable pages for every write.
  *
  * Nothing in the kernel is patched for this. mm_page_alloc fires for an
  * allocation that failed too, with pfn -1. Two histograms over its
@@ -53,8 +62,8 @@
 #define PIPE_STEP (8 * PAGE)
 /* steps without a free unmovable page, more pages than a per-CPU list has */
 #define PIPE_SETTLE 32
-/* free unmovable pages that may be left, half of the swap tables needed */
-#define UNMOVABLE_LEFT 64
+/* free unmovable pages that may be left. About 75 swap tables are needed. */
+#define UNMOVABLE_LEFT 16
 #define PIN_TRIES 20
 #define INSTANCES "/sys/kernel/tracing/instances/"
 #define TABLE "/events/kmem/mm_page_alloc/"
@@ -315,7 +324,7 @@ static void pin_unmovable(void)
 
 int main(int argc, char **argv)
 {
-	size_t total = sysconf(_SC_PHYS_PAGES), filled = 0, at, bad = 0;
+	size_t total = sysconf(_SC_PHYS_PAGES), filled = 0, first, at, bad = 0;
 	struct timespec begin, end;
 	struct counters a, b;
 	struct zone_free free;
@@ -372,28 +381,38 @@ int main(int argc, char **argv)
 		if (madvise(map + at * PAGE, PAGE, MADV_DONTNEED))
 			die("drop page %zu", at);
 	/*
+	 * Reading a histogram allocates unmovable pages and can claim a
+	 * pageblock for them, so it comes before the pages are pinned. Nothing
+	 * is swapped between here and the measurement.
+	 */
+	a = counters();
+	/*
 	 * Per-CPU lists and RCU give unmovable pages back a moment later, and
-	 * those can make up a whole pageblock. Wait for them and pin again.
+	 * those can make up a whole pageblock. Wait for them. The check comes
+	 * last, on CPU 0 with defrag_mode set. Pin again when it fails, with
+	 * defrag_mode 0, because the pipe pages need the fallback.
 	 */
 	for (tries = 0;; tries++) {
 		pin_unmovable();
 		sleep(3);
+		realtime(2);
+		run_on(0);
+		put("/proc/sys/vm/defrag_mode", argv[1]);
 		free = zone_free();
 		if (!free.whole && free.unmovable <= UNMOVABLE_LEFT)
 			break;
+		put("/proc/sys/vm/defrag_mode", "0");
+		run_on(1);
+		realtime(0);
 		if (tries == PIN_TRIES)
 			no_state(free);
 	}
 
-	realtime(2);
-	run_on(0);
-	put("/proc/sys/vm/defrag_mode", argv[1]);
-	a = counters();
-	free = zone_free();
 	clock_gettime(CLOCK_MONOTONIC, &begin);
-	for (at = 0; at < filled; at += 4, asked += 2)
-		if (madvise(map + at * PAGE, 2 * PAGE, MADV_PAGEOUT))
-			die("page out %zu", at);
+	for (first = 0; first < 512; first += 4)
+		for (at = first; at < filled; at += 512, asked++)
+			if (madvise(map + at * PAGE, PAGE, MADV_PAGEOUT))
+				die("page out %zu", at);
 	clock_gettime(CLOCK_MONOTONIC, &end);
 	b = counters();
 	put("/proc/sys/vm/defrag_mode", "0");
