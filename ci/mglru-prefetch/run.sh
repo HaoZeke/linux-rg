@@ -67,7 +67,7 @@ field() {
 check_log() {
 	local log=$1 kind=$2 status=$3
 	local result reason='' count result_at dump_at
-	local threads passes hits ms pgscan
+	local threads passes hits ms pgscan hold probe prefetch
 
 	if [[ $status == 124 ]]; then
 		printf 'FAIL: qemu timed out, see %s\n' "$log" >&2
@@ -204,7 +204,9 @@ EOF
 	rejects "$tmp/new.log" new 0 'reported a fault'
 	sample new "$rest" "$tmp/hold.log"
 	sed -i 's/hold_us=1.00/hold_us=absent/' "$tmp/hold.log"
-	rejects "$tmp/hold.log" new 0 'hold_us=absent'
+	# The pass line reprints the result, so hold_us=absent alone also
+	# matches a log the check accepted. Require the failure prefix.
+	rejects "$tmp/hold.log" new 0 'FAIL: hold_us=absent'
 	sample new "$rest" "$tmp/prefetch.log"
 	sed -i 's/prefetch_ns=10/prefetch_ns=absent/' "$tmp/prefetch.log"
 	rejects "$tmp/prefetch.log" new 0 'prefetch_ns=absent'
