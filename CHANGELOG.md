@@ -5,6 +5,78 @@ reason for each patch.
 
 ## Unreleased
 
+- `0163` balances scheduling groups by the tasks that can run. It is Srikar
+  Dronamraju's `02846e7c35c5fa7700da2a55f517d477f4a0d1d4` ("sched/fair:
+  Exclude delayed-dequeued tasks from sum_nr_running") and
+  `305ff902a21e35fcf199088dde3f4f6c7375fa7c` ("sched/fair: Use runnable task
+  imbalance for asymmetric groups"), which Linux 7.4 does not contain. Only
+  `kernel/sched/fair.c` changes. A task that sleeps before its lag is repaid
+  stays queued, and `update_sg_lb_stats()` counted it as running. A CPU with
+  one busy task and one such sleeper looked like a CPU with two tasks, and
+  an idle CPU pulled the busy task for no gain. The patch leaves these tasks
+  out. When two groups have different core counts and the domain does not
+  prefer siblings, `calculate_imbalance()` evened the number of idle CPUs,
+  which sends too much to the larger group. It now evens the tasks per core.
+
+  In this tree only NUMA domains clear `SD_PREFER_SIBLING`, and the flag is
+  read from the domain below. So the second change needs two NUMA levels
+  with groups of different core counts. `rgx1gen11`, `rglat5340`,
+  `rgSURFLat`, and `rgam5terra` are single-socket machines, so only the
+  first change should act there. That is read from the code and was not
+  checked on the machines.
+
+  Four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi`
+  and no KVM, 2 GiB, without KASAN and lockdep. QEMU is 8.2.2. The kernel
+  without the patch is the series `0000` through `0160`. No kernel hook is
+  added. The first guest has two sockets of two CPUs, one busy task on each
+  socket, and nice 19 sleepers next to the first task. In each of 40 rounds
+  the sleepers run one burst and block, and the busy tasks may move once
+  every sleeper is delayed. `moved` counts the rounds in which one moved
+  within 250 ms.
+  Without the patch the last boot printed
+  `sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=40 first_move_ms=15 still_delayed=0 set_up_again=0`
+  and with it
+  `sched-group: delayed sleepers=1 rounds=40 window_ms=250 moved=0 first_move_ms=0 still_delayed=38 set_up_again=0`.
+  Over the four boots and one or two sleepers, a busy task moved in 316 of
+  320 rounds without the patch and in 1 of 320 with it. With no sleeper none
+  moved in 160 rounds on either kernel. Two earlier sets of three boots with
+  the same load had 239 and 233 of 240 without the patch and 30 and 21 of
+  240 with it, so other balancing still moves a task at times. With both
+  CPUs of the first socket busy there was nothing to gain from the patch: in
+  one boot each, a task moved in 0 of 80 rounds without it and in 3 of 80
+  with it. The harness asks for more than three quarters without the patch
+  and fewer than half with it.
+
+  The second guest has a group of two cores and a group of four, two threads
+  each, in four NUMA nodes, and six busy tasks, which fit one to a core.
+  `level_pct` is the share of 30 s with two tasks in the small group.
+  From a spread start the last boot without the patch printed
+  `sched-group: unequal start=spread seconds=30 samples=1500 small_avg=1.02 small_last=1 level_pct=2.0 shared_cores_avg=0.98 moves=13`
+  and with it
+  `sched-group: unequal start=spread seconds=30 samples=1500 small_avg=2.00 small_last=2 level_pct=100.0 shared_cores_avg=0.00 moves=4`.
+  From a spread start `level_pct` was 1.2 to 2.0 without the patch and 100.0
+  in all four boots with it. With all six tasks started in the small group
+  it was 0.6 to 1.0 and 97.8 to 98.4. Without the patch both ended with one
+  task in the small group. With all six started in the large group the
+  patched kernel reached two tasks in two boots and stayed at one in the
+  other two. With one and five tasks both groups have three idle CPUs, and
+  the balancer stops there before the changed code. The harness prints that
+  start and does not judge it.
+
+  One more boot of each guest and kernel with generic KASAN and lockdep
+  reported no fault, and `debug_locks` stayed 1. One other boot of the
+  kernel without the patch died at 1.8 s with `Oops: int3` in
+  `set_next_task_fair()`, before a load ran, and was replaced. The cause was
+  not found. `kernel/sched/fair.o` has no warning with `W=1` for GCC 13.3.0
+  or Clang 18.1.3. The series is 138 patches, `0000` through `0163`, and
+  replays with `patch -Np1 -F0`, with no fuzz and no ambiguous context.
+
+  TCG does not model threads that share a core, so the boots show placement
+  and not speed. Throughput, latency, and hardware are unmeasured. The loads
+  are built to reach these states and are not workloads. The measured boots
+  used TCG, not KVM. `ci/sched-group-runnable` runs the guests. Drop the
+  patch when the base kernel has 02846e7c35c5 and 305ff902a21e.
+
 - `0161` caps the `wb_recent_wait()` writeback boost at `wb_normal` while
   `close_io()` sees a recent read. It is Xing Ma's
   `e592f40751d7928595536dbb3afb7af13b9f3596` ("blk-wbt: cap wb_recent_wait()
