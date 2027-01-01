@@ -37,7 +37,8 @@
 # vm.defrag_mode=0 both kernels fall back, so a failure there would say
 # that the memory was short and not that the migratetype was. The counts
 # move from boot to boot, so the verdict asks for a failure rate above one
-# half or below one tenth. Neither kernel may report KASAN, lockdep, or a
+# half or below one tenth. A setup that does not get to that state measures
+# nothing. The guest is then booted again, at most twice. Neither kernel may report KASAN, lockdep, or a
 # panic.
 set -euo pipefail
 
@@ -179,6 +180,15 @@ check_log() {
 	echo "swap-table guest: passed ($result)"
 }
 
+# The setup gave up before the measurement, and nothing else went wrong.
+no_state() {
+	local log=$1 status=$2
+
+	[[ $status == 0 ]] && grep -q '^swap-table: no state ' "$log" &&
+		! grep -q '^swap-table: result ' "$log" &&
+		! grep -q '^FAIL' "$log" && ! grep -q -E "$fault" "$log"
+}
+
 # The bits depend on the configuration, so they come from the tree.
 gfp_masks() {
 	local autoconf=$1 types=$2 out=$3 tmp name
@@ -307,6 +317,14 @@ EOF
 	rejects "$tmp/bad.log" old 'not in the state under test'
 	change free=40000 free=900 "$tmp/old.log"
 	rejects "$tmp/bad.log" old 'not in the state under test'
+	sed 's/^swap-table: result .*/swap-table: no state unmovable=202 whole=0 warnings=0/' \
+		"$tmp/new.log" >"$tmp/none.log"
+	no_state "$tmp/none.log" 0 || die 'a guest without the state is not booted again'
+	rejects "$tmp/none.log" new 'no single new result'
+	no_state "$tmp/none.log" 124 && die 'a timeout is booted again'
+	no_state "$tmp/new.log" 0 && die 'a guest with a result is booted again'
+	printf 'BUG: KASAN: slab-use-after-free in swap_cluster_populate\n' >>"$tmp/none.log"
+	no_state "$tmp/none.log" 0 && die 'a guest with a fault is booted again'
 	# A failure with the sysctl at 0 says that memory was short.
 	change atomic_fail=0 atomic_fail=150 "$tmp/off-old.log"
 	rejects "$tmp/bad.log" old 'swap tables still fail' 0
@@ -483,11 +501,15 @@ done
 command -v "$qemu" >/dev/null || [[ -x $qemu ]] || die "$qemu is missing"
 pack
 for mode in 0 1; do
-	status=0
 	log=$work/serial-$mode.log
-	boot "$mode" || status=$?
-	tr -d '\r' <"$work/serial.raw" >"$log"
-	rm -f -- "$work/serial.raw" "$work/swap.img"
+	for try in 1 2 3; do
+		status=0
+		boot "$mode" || status=$?
+		tr -d '\r' <"$work/serial.raw" >"$log"
+		rm -f -- "$work/serial.raw" "$work/swap.img"
+		no_state "$log" "$status" || break
+		echo "run.sh: boot $try of defrag_mode $mode did not get to the state"
+	done
 	sed -n '/^=== the guest/,$p' "$log"
 	check_log "$log" "$kernel_kind" "$mode" "$status"
 done

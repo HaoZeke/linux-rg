@@ -97,6 +97,14 @@ static void die(const char *fmt, ...)
 	exit(1);
 }
 
+/* Nothing was measured. init does not count it, and run.sh boots again. */
+static void no_state(struct zone_free now)
+{
+	printf("swap-load: no state unmovable=%ld whole=%ld\n",
+	       now.unmovable, now.whole);
+	exit(3);
+}
+
 static void put(const char *path, const char *text)
 {
 	int fd = open(path, O_WRONLY | O_TRUNC);
@@ -292,11 +300,8 @@ static void pin_unmovable(void)
 		if (settled == PIPE_SETTLE)
 			return;
 		if (!left) {
-			if (pipes++ == PIPES) {
-				errno = ENOSPC;
-				die("unmovable=%ld whole=%ld are left",
-				    now.unmovable, now.whole);
-			}
+			if (pipes++ == PIPES)
+				no_state(now);
 			/* The pipes stay open until this process exits. */
 			if (pipe(fds) || fcntl(fds[1], F_SETPIPE_SZ, PIPE_BYTES) < 0)
 				die("pipe %d", pipes);
@@ -376,11 +381,8 @@ int main(int argc, char **argv)
 		free = zone_free();
 		if (!free.whole && free.unmovable <= UNMOVABLE_LEFT)
 			break;
-		if (tries == PIN_TRIES) {
-			errno = EAGAIN;
-			die("unmovable=%ld whole=%ld came back",
-			    free.unmovable, free.whole);
-		}
+		if (tries == PIN_TRIES)
+			no_state(free);
 	}
 
 	realtime(2);
