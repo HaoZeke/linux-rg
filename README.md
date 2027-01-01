@@ -297,6 +297,11 @@ and for generic KASAN with lockdep. The record is in `CHANGELOG.md`.
 The slowdown came from one hosted Zen 5 guest machine. No measurement
 was made on a 9950X.
 
+`0165` is not released yet. It unlinks a BFQ queue from the position
+tree of its old cgroup when it moves, and restarts dispatch without
+`queue_lock`. It closes a use after free and a deadlock. Its before and
+after are in `CHANGELOG.md`.
+
 Scheduler userspace: `docs/scheduler-userspace.org`.
 
 ## Patches
@@ -446,6 +451,7 @@ block does not match.
 | 0161 | blk-wbt: cap wb_recent_wait() boost to wb_normal under close_io() | Xing Ma <maxing.lan@bytedance.com>: In get_limit(), wb_recent_wait() currently shares the REQ_HIPRIO branch and unconditionally raises the writeback depth limit to max_depth. commit e592f40751d7 |
 | 0162 | block: check request adjacency before blk_rq_merge_ok() | Fengnan Chang <changfengnan@bytedance.com>: Backport of commit 5705367ccee679, which mainline has and which Linux 7.4 does not contain. commit 5705367ccee6 |
 | 0163 | sched/fair: balance groups by the tasks that can run | Srikar Dronamraju <srikar@linux.ibm.com>: Linux 7.4 does not contain Srikar Dronamraju's 02846e7c35c5fa7700da2a55f517d477f4a0d1d4 ("sched/fair: Exclude delayed-dequeued tasks from sum_nr_running") or 305ff902a21e35fcf199088dde3f4f6c7375fa7c ("sched/fair: Use runnable task imbalance for asymmetric groups"). commit 305ff902a21e |
+| 0165 | block, bfq: unlink a moved bfqq from the old position tree, and dispatch without queue_lock | Weiming Shi <bestswngs@gmail.com>: Linux 7.4 does not contain Weiming Shi's fc44bb70e4e451383dff101a067f0f99eb10b4b5 ("block, bfq: unlink bfqq from old group position tree on move") or Sasha Levin's 55587c73d4304b3b59a935923a11a24cf6256c53 ("blk-mq: don't skip a run without delay in blk_mq_delay_run_hw_queues()") and cc0210eaef31fc885b6aae0acadbfb6b355f93d2 ("block, bfq: don't take queue_lock under bfqd->lock in bfq_schedule_dispatch()"). commit fc44bb70e4e4 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -1518,6 +1524,85 @@ pairs are the comparison. The before and after are in `CHANGELOG.md`.
 | --- | --- | --- | --- |
 | `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
 
+`0165` unlinks a BFQ queue from the position tree of its old cgroup when
+it moves, and lets BFQ restart dispatch without `queue_lock`. It is
+Weiming Shi's `fc44bb70e4e4` ("block, bfq: unlink bfqq from old group
+position tree on move") and Sasha Levin's `55587c73d430` ("blk-mq: don't
+skip a run without delay in blk_mq_delay_run_hw_queues()") and
+`cc0210eaef31` ("block, bfq: don't take queue_lock under bfqd->lock in
+bfq_schedule_dispatch()"), which Linux 7.4 does not contain.
+`block/bfq-cgroup.c`, `block/bfq-iosched.c`, and `block/blk-mq.c`
+change. The three commits are one patch with the upstream code, and
+every hunk applies with no fuzz. `0154` and `0160` edit other functions
+of the BFQ files and are unchanged. Nothing else in the series edits
+`block/blk-mq.c`. `bfq_bfqq_move()` skipped the unlink when BFQ had
+stopped maintaining the tree, which it can do while the disk runs. A
+queue linked before that kept pointing at the old cgroup, and
+`rb_erase()` wrote to its group after the group was freed.
+`bfq_schedule_dispatch()` called `blk_mq_run_hw_queues()`, which takes
+`queue_lock` on a quiesced queue, and `bfq_pd_offline()` calls it with
+that lock held. Removing an io cgroup while a request-based dm device
+under BFQ is suspended could then hang. It now calls
+`blk_mq_delay_run_hw_queues()` with no delay. `55587c73d430` comes right
+before that change upstream. Without it such a call skips a hardware
+queue that has a delayed run pending, and the dispatch waits for that
+run. That part is read from the code and was not measured. Only BFQ is
+affected. The first fault needs a disk whose queueing BFQ detects after
+queues are linked. The second needs a request-based dm device, such as
+multipath.
+
+One QEMU TCG boot of each kernel for each of the two cases, `qemu64`
+with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN with stack
+instrumentation and lockdep. QEMU is 8.2.2. The kernel without the patch
+is the series `0000` through `0162`. `0163` came later and only edits
+`kernel/sched/fair.c`. No kernel hook is added. In the `tree` case BFQ
+starts on a virtio disk that is marked rotational, and the mark is
+removed while four direct readers have reads queued. After 35 reads have
+completed, when BFQ has stopped maintaining the tree, the readers move
+to another cgroup, their first cgroups are removed, and they move on
+between two cgroups. The disk is limited to 50 requests a second so that
+reads wait in BFQ. In the `dispatch` case four readers queue reads on a
+suspended multipath device and leave their cgroups, and the cgroups are
+removed before the device resumes. Each case has 10 rounds.
+
+Without the patch the results were
+`bfq-pos-tree: result kernel=old case=tree rounds=10 removed=60 moves=440 reads=8181 kasan=8 uaf=8 lockdep=0 debug_locks=0`
+and
+`bfq-pos-tree: result kernel=old case=dispatch rounds=0 removed=1 moves=4 reads=0 kasan=0 uaf=0 lockdep=1 debug_locks=0`.
+The eight KASAN reports are `slab-use-after-free in rb_erase`. The
+lockdep report is `possible recursive locking detected` on
+`&q->queue_lock`. That kernel then deadlocked in the first round, in the
+worker that takes the cgroup offline. With the patch the results were
+`bfq-pos-tree: result kernel=new case=tree rounds=10 removed=60 moves=440 reads=7715 kasan=0 uaf=0 lockdep=0 debug_locks=1`
+and
+`bfq-pos-tree: result kernel=new case=dispatch rounds=10 removed=40 moves=40 reads=640 kasan=0 uaf=0 lockdep=0 debug_locks=1`.
+Neither case reported a KASAN fault or a lockdep warning.
+
+Two more boots of each kernel for each case gave 4 and 7 KASAN reports
+without the patch and 0 and 0 with it, and the lockdep report in both
+dispatch boots without the patch and in neither with it. The number of
+KASAN reports depends on timing, and the harness only asks for more than
+0 without the patch. One other boot of the patched kernel stopped with
+an `int3` oops in `hrtimer_start_range_ns_common()` on the idle task, 9
+seconds into boot and before the guest init started. No cgroup or BFQ
+load was running. Its cause was not found, it is not in the counts
+above, and it did not come back in the six later boots of that kernel.
+
+`block/bfq-cgroup.o`, `block/bfq-iosched.o`, and `block/blk-mq.o` have
+no warning with `W=1` for GCC 13.3.0 or Clang 18.1.3, with generic KASAN
+and lockdep. The series is now 139 patches, `0000` through `0165`, and
+replays with `patch -Np1 -F0`, with no fuzz and no ambiguous context.
+The load is built to reach these states and is not a workload.
+`CONFIG_MEMCG` is off in the guest. The shipping config leaves KASAN and
+lockdep off. The measured boots used TCG, not KVM. Hardware is
+unmeasured. `ci/bfq-pos-tree-move` runs the guests. Drop the patch when
+the base kernel has `fc44bb70e4e4`, `55587c73d430`, and `cc0210eaef31`.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0165`, readers moved between cgroups under BFQ while the disk stops counting as rotational | `kasan=8` `uaf=8` | `kasan=0` `uaf=0` `debug_locks=1` | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave 4 and 7 reports without the patch and 0 with it |
+| `0165`, cgroups removed while a multipath device under BFQ is suspended | `lockdep=1` `debug_locks=0`, then a deadlock in the first of 10 rounds | `lockdep=0` `debug_locks=1`, 10 rounds finished | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave the same verdict |
+
 `0155` takes a memory cgroup offline without aging its parent. It is Chris
 Mason's `9104a488e4d1` ("mm/mglru: reparent without aging the parent
 memcg"), which Linux 7.4 does not contain. Only `include/linux/mmzone.h`,
@@ -1993,6 +2078,8 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0163`, six busy tasks over groups of two and four cores, time with two in the small group from a spread start | `level_pct` 1.2 to 2.0 | `level_pct` 100.0 | four QEMU TCG boots of each kernel, CPU model `max` with `thread=multi` and no KVM, 2 GiB. 13 vCPUs in four NUMA nodes. Started in the large group, the patched kernel reached two tasks in two of four boots |
 | `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
 | `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
+| `0165`, readers moved between cgroups under BFQ while the disk stops counting as rotational | `kasan=8` `uaf=8` | `kasan=0` `uaf=0` `debug_locks=1` | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave 4 and 7 reports without the patch and 0 with it |
+| `0165`, cgroups removed while a multipath device under BFQ is suspended | `lockdep=1` `debug_locks=0`, then a deadlock in the first of 10 rounds | `lockdep=0` `debug_locks=1`, 10 rounds finished | one QEMU TCG boot of each kernel for each case, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, generic KASAN and lockdep. Two more boots of each kernel gave the same verdict |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest
@@ -2065,6 +2152,9 @@ runs on Mondays. The second list runs only when started by hand.
   `amd_prefcore` with no value, in a virtual machine
 - `.github/workflows/aslr-ro-after-init.yml` -- sub-page brk and stack entropy,
   and read-only init data, in a virtual machine
+- `.github/workflows/bfq-pos-tree-move.yml` -- readers moved between cgroups and
+  cgroups removed under BFQ, on a disk and on a suspended multipath device, with
+  `0165` and without it, with KASAN and lockdep, in a virtual machine
 - `.github/workflows/bfq-stable-merge-leak.yml` -- readers moved between cgroups
   under BFQ and the cgroups removed, with `0160` and without it, with KASAN and
   lockdep, in a virtual machine

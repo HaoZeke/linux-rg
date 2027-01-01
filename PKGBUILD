@@ -181,6 +181,7 @@ _patches=(
   0161-blk-wbt-cap-close-io-boost.patch
   0162-block-check-adjacency-before-merge.patch
   0163-sched-fair-runnable-group-balance.patch
+  0165-block-bfq-pos-tree-move-and-dispatch-lock.patch
 )
 
 # What is downloaded. The rest comes from this checkout, where git has the

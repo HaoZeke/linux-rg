@@ -1,0 +1,93 @@
+From fc44bb70e4e451383dff101a067f0f99eb10b4b5 Mon Sep 17 00:00:00 2001
+From: Weiming Shi <bestswngs@gmail.com>
+Date: Tue, 29 Dec 2026 09:34:24 -0800
+Subject: [PATCH] block, bfq: unlink a moved bfqq from the old position tree, and dispatch without queue_lock
+
+Linux 7.4 does not contain Weiming Shi's fc44bb70e4e451383dff101a067f0f99eb10b4b5 ("block, bfq: unlink bfqq from old group position tree on move") or Sasha Levin's 55587c73d4304b3b59a935923a11a24cf6256c53 ("blk-mq: don't skip a run without delay in blk_mq_delay_run_hw_queues()") and cc0210eaef31fc885b6aae0acadbfb6b355f93d2 ("block, bfq: don't take queue_lock under bfqd->lock in bfq_schedule_dispatch()").
+
+bfq_bfqq_move() unlinks bfqq->pos_node only through
+bfq_pos_tree_add_move(), and it skips that call when
+bfqd->nonrot_with_queueing is true. bfq_update_hw_tag() can set that flag
+while the device runs. A queue that was linked in old_parent->rq_pos_tree
+before then keeps bfqq->pos_root after bfqg_and_blkg_put(old_parent).
+When the old group is freed, bfq_remove_request() calls rb_erase() on a
+freed root. fc44bb70e4e4 unlinks the queue and clears bfqq->pos_root
+before the reference on the old group is dropped.
+
+bfq_schedule_dispatch() holds bfqd->lock and calls
+blk_mq_run_hw_queues(), which takes q->queue_lock to check a quiesced
+queue again. bfq_pd_offline() takes bfqd->lock under q->queue_lock and
+gets to bfq_schedule_dispatch() through bfq_bfqq_move(). Removing an io
+cgroup while a request-based dm device under BFQ is suspended can then
+hang on q->queue_lock. cc0210eaef31 calls blk_mq_delay_run_hw_queues()
+with no delay. It does not take q->queue_lock, and the work it queues
+checks the quiesce state itself.
+
+blk_mq_delay_run_hw_queues() skipped a hardware queue whose run_work was
+pending, also when it was called with no delay. A dispatch from BFQ would
+then wait for the pending run, such as the BLK_MQ_BUDGET_DELAY retry.
+55587c73d430 comes right before cc0210eaef31 upstream and skips a pending
+run only when a delay is asked for.
+
+[ linux-rg: rebased onto Linux 7.4 with 0154 and 0160, the three commits
+  as one patch. The code is the upstream code, and every hunk applies with
+  fuzz 0. 0154 edits bfqg_stats_update_legacy_io() in block/bfq-cgroup.c
+  and 0160 edits bfq_do_or_sched_stable_merge() in block/bfq-iosched.c.
+  Neither is near a hunk here, and both are unchanged. Nothing else in
+  the series edits block/blk-mq.c.
+  The report and sign-off lines are left out. ]
+
+Fixes: 8cacc5ab3eac ("block, bfq: do not merge queues on flash storage with queueing")
+Fixes: 6bda857bcbb8 ("block: fix ordering between checking QUEUE_FLAG_QUIESCED request adding")
+Link: https://patch.msgid.link/20261229173423.997527-2-bestswngs@gmail.com
+Link: https://patch.msgid.link/20261219114336.1550795-1-sashal@kernel.org
+Link: https://patch.msgid.link/20261219114336.1550795-2-sashal@kernel.org
+---
+ block/bfq-cgroup.c  | 5 +++++
+ block/bfq-iosched.c | 2 +-
+ block/blk-mq.c      | 5 +++--
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/block/bfq-cgroup.c b/block/bfq-cgroup.c
+--- a/block/bfq-cgroup.c
++++ b/block/bfq-cgroup.c
+@@ -685,6 +685,11 @@ void bfq_bfqq_move(struct bfq_data *bfqd
+ 		bfq_deactivate_bfqq(bfqd, bfqq, false, false);
+ 	else if (entity->on_st_or_in_serv)
+ 		bfq_put_idle_entity(bfq_entity_service_tree(entity), entity);
++
++	if (bfqq->pos_root) {
++		rb_erase(&bfqq->pos_node, bfqq->pos_root);
++		bfqq->pos_root = NULL;
++	}
+ 	bfqg_and_blkg_put(old_parent);
+ 
+ 	bfq_reassign_last_bfqq(bfqq, NULL);
+diff --git a/block/bfq-iosched.c b/block/bfq-iosched.c
+--- a/block/bfq-iosched.c
++++ b/block/bfq-iosched.c
+@@ -470,7 +470,7 @@ void bfq_schedule_dispatch(struct bfq_da
+ 
+ 	if (bfqd->queued != 0) {
+ 		bfq_log(bfqd, "schedule dispatch");
+-		blk_mq_run_hw_queues(bfqd->queue, true);
++		blk_mq_delay_run_hw_queues(bfqd->queue, 0);
+ 	}
+ }
+ 
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -2450,9 +2450,10 @@ void blk_mq_delay_run_hw_queues(struct r
+ 		 * If there is already a run_work pending, leave the
+ 		 * pending delay untouched. Otherwise, a hctx can stall
+ 		 * if another hctx is re-delaying the other's work
+-		 * before the work executes.
++		 * before the work executes. A run without delay can't
++		 * extend a pending delay, so let it through.
+ 		 */
+-		if (delayed_work_pending(&hctx->run_work))
++		if (msecs && delayed_work_pending(&hctx->run_work))
+ 			continue;
+ 		/*
+ 		 * Dispatch from this hctx either if there's no hctx preferred
