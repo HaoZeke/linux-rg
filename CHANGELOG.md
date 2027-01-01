@@ -52,6 +52,50 @@ reason for each patch.
     treat one boot as the comparison. Drop the patch when the base
     kernel caps the boost itself.
 
+- `0162` checks sector adjacency in `blk_attempt_bio_merge()` before
+  `blk_rq_merge_ok()`. It is Fengnan Chang's
+  `5705367ccee679a30c5b85e9981766afb08f82fa` ("block: check request
+  adjacency before blk_rq_merge_ok()"), which Linux 7.4 does not
+  contain. Only `block/blk-merge.c` changes. `0113` edits
+  `blk_recalc_rq_segments()` in that file. This hunk edits
+  `blk_attempt_bio_merge()`. `blk_try_merge()` runs first. It reads
+  the sector, the length, and the flags, and it has no side effects.
+  `blk_rq_merge_ok()` runs only when the bio is adjacent or the
+  request can merge a discard. The set of merges does not change.
+  - Five alternating QEMU TCG boots, old then new, `qemu64` with
+    `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. This
+    machine has no `/dev/kvm`. QEMU is 8.2.2. `null_blk` is built in.
+    The scheduler is `none`, `nomerges` is 0, completion is a softirq,
+    and the reader is in the non-root cgroup `bench`. Each boot warms
+    up for 65536 reads and times 262144 direct 4K random reads through
+    io_uring at depth 64. The same seed feeds both kernels.
+    `bio-merge-adj: samples kernel=old iops=170257,163821,163220,169161,170022`
+    `bio-merge-adj: samples kernel=new iops=175039,172850,154546,167752,168614`
+    `bio-merge-adj: compare accel=tcg cpu=qemu64 smp=1 mem=1G runs=5 old_median=169161 old_min=163220 old_max=170257 new_median=168614 new_min=154546 new_max=175039 gain=-547 old_range=7037 new_range=20493 verdict=noise`
+    The median with the patch is 547 IOPS lower. That difference is
+    smaller than either range. This guest does not show a higher 4K
+    random-read rate. Every boot printed `rios=327744`, merged the 32
+    adjacent reads into 1 request and 31 merges, and left the 32
+    gapped reads unmerged. One result from each kernel:
+    `bio-merge-adj: result kernel=old iops=170257 reads=262144 elapsed_ns=1539695306 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0`
+    `bio-merge-adj: result kernel=new iops=175039 reads=262144 elapsed_ns=1497631678 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0`
+    Without the patch, `uname -rv` was
+    `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`.
+    With it, the same timestamp and `#3`, because the patched object
+    was linked again. Commit 5705367ccee679 reports +1.8% to +4.1% on
+    NVMe, incremental over patch 3 of that series. The low end is raw
+    IRQ and the high end is ext4 polled in the root cgroup. The raw IRQ
+    non-root cgroup v2 case is +2.1%. This tree did not run that
+    hardware. The measured boots used TCG, not KVM. `PKGBUILD` lists
+    137 patches. `0162` follows `0161`. Every one of them replays with
+    `patch -Np1 -F0`, with no fuzz and with unique context.
+    `block/blk-merge.o` has no warning with `W=1` for GCC
+    `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` or Clang
+    `Ubuntu clang version 18.1.3 (1ubuntu1)`, for the boot configuration
+    and for generic KASAN with lockdep.
+    `ci/bio-merge-adj` runs the guest. A pass does not require the
+    patched kernel to be faster.
+
 ## 7.4-23 - 2026-12-31
 
 - `0157` makes the high-order watermark check and `__compact_finished()`

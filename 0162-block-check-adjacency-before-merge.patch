@@ -1,0 +1,44 @@
+From 5705367ccee679a30c5b85e9981766afb08f82fa Mon Sep 17 00:00:00 2001
+From: Fengnan Chang <changfengnan@bytedance.com>
+Date: Thu, 10 Dec 2026 13:18:18 +0000
+Subject: [PATCH] block: check request adjacency before blk_rq_merge_ok()
+
+Backport of commit 5705367ccee679, which mainline has and which Linux 7.4 does not contain.
+
+0113 edits blk_recalc_rq_segments() in this same file. This hunk edits
+blk_attempt_bio_merge(). The two do not share context.
+
+blk_attempt_bio_merge() calls blk_rq_merge_ok() before it asks whether
+the bio is adjacent to the request. Random I/O almost never finds a
+neighbor, but blk_rq_merge_ok() still inspects request and bio flags,
+the cgroup association, integrity, the crypto context, and the write
+stream. blk_try_merge() only reads the sector, the length, and the
+flags, and it has no side effects. It runs first. blk_rq_merge_ok()
+runs only when the bio is adjacent or the request can merge a discard.
+The set of merges does not change.
+
+---
+diff --git a/block/blk-merge.c b/block/blk-merge.c
+index 6d21091ee9a7ac..1885776228f243 100644
+--- a/block/blk-merge.c
++++ b/block/blk-merge.c
+@@ -1094,10 +1094,17 @@ static enum bio_merge_status blk_attempt_bio_merge(struct request_queue *q,
+ 						   unsigned int nr_segs,
+ 						   bool sched_allow_merge)
+ {
+-	if (!blk_rq_merge_ok(rq, bio))
++	enum elv_merge type = blk_try_merge(rq, bio);
++
++	/*
++	 * Check for a contiguous or discard merge first: it does not
++	 * dereference @rq->bio, whereas blk_rq_merge_ok() inspects @rq's first
++	 * bio and random I/O almost never finds a mergeable neighbor.
++	 */
++	if (type == ELEVATOR_NO_MERGE || !blk_rq_merge_ok(rq, bio))
+ 		return BIO_MERGE_NONE;
+ 
+-	switch (blk_try_merge(rq, bio)) {
++	switch (type) {
+ 	case ELEVATOR_BACK_MERGE:
+ 		if (!sched_allow_merge || blk_mq_sched_allow_merge(q, rq, bio))
+ 			return bio_attempt_back_merge(rq, bio, nr_segs);

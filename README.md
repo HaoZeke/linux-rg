@@ -253,6 +253,42 @@ mismatch on the three laptops is not what this guest measures.
 that a second delayed stable merge overwrites, so a cgroup that was
 removed after its tasks moved no longer keeps a dying io css until
 reboot. Its before and after are in `CHANGELOG.md`.
+
+`0162` checks sector adjacency in `blk_attempt_bio_merge()` before
+`blk_rq_merge_ok()`. It is Fengnan Chang's `5705367ccee679`. Only
+`block/blk-merge.c` changes. `0113` stays in `blk_recalc_rq_segments()`
+in that file. It is not in a tag. Five alternating QEMU TCG boots, old
+then new, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to
+CPU 0, 1 GiB. This machine has no `/dev/kvm`. QEMU is
+`QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)`.
+`null_blk` uses the `none` scheduler, `nomerges=0`, softirq completion,
+and a non-root cgroup. Each boot times 262144 direct 4K random reads
+through io_uring at depth 64 after 65536 warmup reads.
+`bio-merge-adj: samples kernel=old iops=170257,163821,163220,169161,170022`
+`bio-merge-adj: samples kernel=new iops=175039,172850,154546,167752,168614`
+`bio-merge-adj: compare accel=tcg cpu=qemu64 smp=1 mem=1G runs=5 old_median=169161 old_min=163220 old_max=170257 new_median=168614 new_min=154546 new_max=175039 gain=-547 old_range=7037 new_range=20493 verdict=noise`
+The median with the patch is 547 IOPS lower, and that difference is
+smaller than either range. This guest does not show a higher 4K
+random-read rate. Every boot printed `rios=327744`, `seq_merges=31`,
+and `gap_merges=0`.
+`bio-merge-adj: result kernel=old iops=170257 reads=262144 elapsed_ns=1539695306 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0`
+`bio-merge-adj: result kernel=new iops=175039 reads=262144 elapsed_ns=1497631678 depth=64 warmup=65536 scheduler=none nomerges=0 cgroup=bench rios=327744 seq_n=32 seq_ios=1 seq_merges=31 gap_n=32 gap_ios=32 gap_merges=0`
+Commit 5705367ccee679 reports +1.8% to +4.1% on NVMe, incremental
+over patch 3 of that series. The low end is raw IRQ and the high end
+is ext4 polled in the root cgroup. The raw IRQ non-root cgroup v2
+case is +2.1%. This tree did not run that hardware. The measured
+boots used TCG, not KVM.
+`PKGBUILD` lists 137 patches. `0162` follows `0161`. Every one of
+them replays with `patch -Np1 -F0`, with no fuzz and with unique
+context. `block/blk-merge.o` has no warning with `W=1` for GCC
+`gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` or Clang
+`Ubuntu clang version 18.1.3 (1ubuntu1)`, for the boot configuration
+and for generic KASAN with lockdep. The record is in `CHANGELOG.md`.
+
+| Change | Before | After | Guest |
+| --- | --- | --- | --- |
+| `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
+
 `0037`, which read program text in 16K folios on Zen, is not carried.
 The slowdown came from one hosted Zen 5 guest machine. No measurement
 was made on a 9950X.
@@ -404,6 +440,7 @@ block does not match.
 | 0159 | ASoC: SOF: Intel: hda: Fix NULL deref in hw_params and hw_free | Chen Yuxi <chenyuxi19@huawei.com>: When the topology and the machine driver DAI links do not match, the DAI widget may be missing and hda_dai_get_ops() returns NULL. commit 4c30a6661e53 |
 | 0160 | block, bfq: put the stable merge ref that a new one overwrites | Rohit Goswami <rgoswami@ieee.org>: Local fix for a bfq_queue reference leak that Linux 7.4 and mainline have. |
 | 0161 | blk-wbt: cap wb_recent_wait() boost to wb_normal under close_io() | Xing Ma <maxing.lan@bytedance.com>: In get_limit(), wb_recent_wait() currently shares the REQ_HIPRIO branch and unconditionally raises the writeback depth limit to max_depth. commit e592f40751d7 |
+| 0162 | block: check request adjacency before blk_rq_merge_ok() | Fengnan Chang <changfengnan@bytedance.com>: Backport of commit 5705367ccee679, which mainline has and which Linux 7.4 does not contain. commit 5705367ccee6 |
 <!-- linux-rg-patch-table:end -->
 
 `0105` calculates data checksums without `CONFIG_BTRFS_EXPERIMENTAL` and a
@@ -1873,6 +1910,7 @@ A TCG time is software emulation and is not a time on the machines above.
 | `0159`, NULL DAI widget in `hda_dai_hw_params_data` and `hda_dai_hw_free` | `BUG: KASAN: null-ptr-deref in hda_dai_hw_params_data+0x5f/0x380`, `RIP: 0010:hda_dai_hw_free+0x4c/0xf0`, `params_ret=1`, `debug_locks_after=0` | `sof-hda-null-ops: params ret=-22`, `sof-hda-null-ops: free ret=-22`, `params_ret=-22`, `debug_locks_after=1` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 2 GiB, generic KASAN and lockdep. `uname -rv` is `7.4.0 #1 SMP PREEMPT_DYNAMIC Sun, 28 Dec 2025 00:00:00 +0000`. The old result is `sof-hda-null-ops: result kernel=old params_child=137 free_child=137 params_ret=1 free_ret=1`. The new result is `sof-hda-null-ops: result kernel=new params_child=0 free_child=0 params_ret=-22 free_ret=-22`. GCC `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0` and Clang `Ubuntu clang version 18.1.3 (1ubuntu1)` each reported 0 warnings from `make W=1`. The series is 134 patches, `0000` through `0159` |
 | `0160`, `nr_dying_subsys_io` after 20 cgroups whose readers moved under BFQ are removed | `nr_dying_subsys_io=15` `after_none=15` | `nr_dying_subsys_io=0` `after_none=0` | one QEMU TCG boot of each kernel, `qemu64` with `thread=multi` and no KVM, 4 vCPUs, 2 GiB, a virtio disk marked rotational, generic KASAN and lockdep. Two more pairs of boots gave 20 and 19 without the patch and 0 with it. `debug_locks` stayed 1 |
 | `0161`, mean direct-read latency during writeback, five alternating boots | median 23717 us (22975 to 26865) | median 15079 us (13773 to 15235) | five alternating QEMU TCG boots of each kernel, `qemu64` with `thread=multi` and no KVM, 2 vCPUs, 3 GiB, KASAN and lockdep off, memory-backed `null_blk` at 4 MiB/s, 4 KiB requests, the none scheduler. `wb_normal` stayed 24. Peak background inflight was 48 on every boot without the patch and 24, 31, 24, 24, 24 with it. The p95 drop is smaller than the range without the patch. This is not the upstream KVM fio run |
+| `0162`, 262144 direct 4K random reads on `null_blk` in cgroup `bench` | median 169161 IOPS (163220 to 170257) | median 168614 IOPS (154546 to 175039) | five alternating QEMU TCG boots, `qemu64` with `thread=single` and no KVM, 1 vCPU pinned to CPU 0, 1 GiB. The median with the patch is 547 IOPS lower, and that difference is smaller than either range. This guest does not show a higher 4K random-read rate |
 | `rgx1gen11` hibernation image compressor | LZO: 13502 pages, `PM: Image size after compression: 19753 kbytes`, wrote 54008 kbytes in 0.80 seconds (67.51 MB/s), read 54008 kbytes in 0.66 seconds (81.83 MB/s) | LZ4: 13473 pages, `PM: Image size after compression: 20866 kbytes`, wrote 53892 kbytes in 0.56 seconds (96.23 MB/s), read 53892 kbytes in 0.67 seconds (80.43 MB/s) | one QEMU TCG `test_resume` of each kernel, `qemu64` with `thread=multi`, 2 vCPUs, 1 GiB, 2 GiB virtio swap, `x86_64_defconfig` plus the resolved compressor lines. Page counts differ. Both printed `hibernate-comp: state_rc=0`. Speed on the X1 is unmeasured |
 
 `0108` parses a qdisc size table before it commits a change. The guest

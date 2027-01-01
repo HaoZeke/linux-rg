@@ -1,0 +1,49 @@
+#!/bin/sh
+# First process. bio_merge.kernel is old without 0162 and new with it.
+# null_blk is built in. The shell enters the bench cgroup, then the reader
+# inherits it. The reader prints one result line and returns.
+export PATH=/bin
+failed=0
+
+fail() {
+	echo "FAIL  $*"
+	failed=$((failed + 1))
+}
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /sys/fs/cgroup
+mount -t cgroup2 cgroup2 /sys/fs/cgroup || fail 'cgroup2 did not mount'
+
+dmesg -n 1 || fail 'could not lower the console log level'
+echo '=== the guest'
+uname -rv
+
+n=0
+while [ ! -b /dev/nullb0 ] && [ "$n" -lt 50 ]; do
+	n=$((n + 1))
+done
+[ -b /dev/nullb0 ] || fail '/dev/nullb0 is missing'
+
+queue=/sys/block/nullb0/queue
+echo none >"$queue/scheduler" || fail 'could not select none'
+grep -q '\[none\]' "$queue/scheduler" || fail 'none is not the scheduler'
+echo 0 >"$queue/nomerges" || fail 'could not set nomerges'
+
+echo '+io' >/sys/fs/cgroup/cgroup.subtree_control ||
+	fail 'could not enable the io controller'
+mkdir /sys/fs/cgroup/bench || fail 'could not create the bench cgroup'
+echo $$ >/sys/fs/cgroup/bench/cgroup.procs ||
+	fail 'could not enter the bench cgroup'
+
+if [ "$failed" -eq 0 ]; then
+	/bench || fail 'the reader failed'
+fi
+
+dmesg -n 5 || fail 'could not restore the console log level'
+echo '=== dmesg'
+dmesg || fail 'dmesg failed'
+echo "bio-merge-adj: init $failed checks failed"
+sleep 1
+poweroff -f
